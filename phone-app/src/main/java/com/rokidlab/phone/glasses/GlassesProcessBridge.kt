@@ -107,9 +107,36 @@ object GlassesProcessBridge {
         return AiChannel.ProcessStepFrame(
             key = step.key,
             label = label,
-            detail = step.detail.take(MAX_DETAIL),
+            detail = detailOf(step),
             state = step.state.name,
         )
+    }
+
+    /**
+     * 步骤 → 眼镜端第二行摘要（[AgentStep.detail] 的**精选**，不是原样透传）。
+     *
+     * ⚠️ 为什么必须精选：detail 的设计目标是「手机端过程卡片标题下的一行预览」，
+     * 各 kind 往里灌的内容对眼镜 overlay 全是噪声——
+     * - THINKING 灌的是**模型推理文本**（思维链前几句），透传上去就是半句内心独白；
+     * - TOOL 终态灌的是 `参数 → 结果`，**结果是给模型的原文**（JSON/长文本）；
+     * - MEMORY / REFLECT 灌的是注入摘要与自省长文。
+     *
+     * 眼镜端单绿屏一行 ≈34 列，只放得下「正在操作什么」：
+     * - TOOL 仅 RUNNING（= 参数摘要，结果还没产生）与 AWAITING_CONFIRM（= 完整参数，
+     *   点头前必须看见）带 detail；终态打 √ 即可，结果句留给手机端点开看；
+     * - FRAMEWORK 是全表唯一 title 为空的 kind（App 本地流程状态），没 detail 只剩
+     *   「系统处理」四个字 ⇒ 保留；
+     * - PLAN 的 detail 是 `2/5 · 当前步骤` 进度摘要，短且正是时间线要的 ⇒ 保留；
+     * - 其余 kind（THINKING/KNOWLEDGE/COMPRESS/SUMMARY/MEMORY/REFLECT）一律不带。
+     */
+    private fun detailOf(step: AgentStep): String = when (step.kind) {
+        AgentStep.Kind.TOOL -> when (step.state) {
+            AgentStep.State.RUNNING, AgentStep.State.AWAITING_CONFIRM ->
+                step.detail.take(MAX_DETAIL)
+            else -> ""
+        }
+        AgentStep.Kind.FRAMEWORK, AgentStep.Kind.PLAN -> step.detail.take(MAX_DETAIL)
+        else -> ""
     }
 
     /**
@@ -154,6 +181,7 @@ object GlassesProcessBridge {
             ArrayList(pending.values).also { pending.clear() }
         }
         for (f in frames) {
+            Log.i(TAG, "step↓ key=${f.key} state=${f.state} label=${f.label} detail=${f.detail}")
             send(AiChannel.TOPIC_PROCESS_STEP, AiChannel.encodeProcessStep(f.key, f.label, f.detail, f.state))
         }
     }
