@@ -3650,17 +3650,22 @@ private fun executeToolInTurn(
         // 这里先发一条极短占位，把官方文案的可见时间压到单程链路耗时（约 0.15s）。
         // 注意：入站 `TTS_Result` 只更新 UI、不会触发官方 TTS 播报（播报走我们的 `tts_play`），
         // 所以这条占位是静默的。
+        // ⚠️ 2026-10-14 用户要求去掉正文里的「正在思考」：过程卡片（GlassesProcessBridge →
+        // ProcessTimelineController）已承担「正在思考」的反馈，占位使命（抢文本位）保留但
+        // 内容改为**全角空格**——不可见、非空字符串（不会被"空文本忽略"逻辑跳过）。
+        // TTS_Result 是**追加语义**（真机实证：占位帧与真实回复同泡共存），所以占位不能
+        // 带可见文字，否则每轮对话气泡里都残留一行「→ 正在思考…」。
         if (localTakeover && link != null) {
             var shieldResult: Int? = null
             val shieldCaps = Caps()
             shieldCaps.write("TTS_Result")
-            shieldCaps.write("→ 正在思考…\n\n")
+            shieldCaps.write("　")
             shieldCaps.write(LinkProtocol.AI_REPLY_MARK)
             synchronized(session.aiCmdLock) {
                 if (!abortAiSendIfLinkInvalid(link, onResult)) return
                 shieldResult = link.sendCustomCmd(LinkProtocol.CXR_CHANNEL_AI, shieldCaps)
             }
-            Log.i(TAG, "sendCustomCmd(Ai, TTS_Result, 占位“正在思考…”) -> $shieldResult (shield official text)")
+            Log.i(TAG, "sendCustomCmd(Ai, TTS_Result, 隐形占位) -> $shieldResult (shield official text)")
         }
 
         // ===== 步骤0+1+2: 开启会话 + 显示提问 + 结束识别 =====
@@ -3821,7 +3826,7 @@ private fun executeToolInTurn(
             if (!abortAiSendIfLinkInvalid(link, onResult)) return
             // 时机内容绑定（[SKIP]）：无人值守主动轮里模型判定「此刻没值得说的」的内部控制信号，
             // 不下发眼镜（TTS_Result/tts_play 全部抑制）；改发 TTS_AudioFinished 复位助手页
-            // （清掉「正在思考…」占位），回调照常收尾 —— [SKIP] 由调用方（TimerScheduler）静默收回。
+            // （清掉本轮隐形占位），回调照常收尾 —— [SKIP] 由调用方（TimerScheduler）静默收回。
             if (com.rokidlab.phone.proactive.ProactiveGatePolicy.isSkipReply(reply)) {
                 Log.i(TAG, "reply is [SKIP]: suppress TTS_Result/tts_play, send TTS_AudioFinished to reset scene")
                 try {
