@@ -515,6 +515,15 @@
     <string name="chat_scroll_bottom">回到底部</string>
     <string name="chat_msg_retry">重试</string>
     <string name="chat_at_kb_title">引用知识库</string>
+    <string name="chat_at_kb_empty">知识库还是空的，先去导入文档吧</string>
+    <string name="chat_slash_title">技能与快捷指令</string>
+    <string name="chat_slash_no_match">没有匹配的技能或指令</string>
+    <string name="chat_slash_cmd_new">新建会话</string>
+    <string name="chat_slash_cmd_clear">清空当前会话</string>
+    <string name="chat_slash_cmd_summary">总结当前对话</string>
+    <string name="chat_slash_clear_empty">当前没有可清空的消息</string>
+    <string name="chat_slash_summary_prompt">请总结一下我们当前的对话要点</string>
+    <string name="chat_slash_skill_insert">请使用技能「%1$s」：</string>
     <string name="chat_suggest_translate">帮我翻译一句话</string>
     <string name="chat_suggest_joke">讲个笑话</string>
     <string name="chat_suggest_edit_title">自定义建议词</string>

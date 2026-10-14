@@ -59,6 +59,7 @@ import androidx.compose.material.icons.filled.PhotoCamera
 import androidx.compose.material.icons.filled.Psychology
 import androidx.compose.material.icons.filled.PsychologyAlt
 import androidx.compose.material.icons.filled.Send
+import androidx.compose.material.icons.outlined.Extension
 import androidx.compose.material.icons.outlined.MenuBook
 import androidx.compose.material.icons.outlined.Psychology
 import androidx.compose.material3.AlertDialog
@@ -87,6 +88,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -108,9 +110,11 @@ import com.rokidlab.phone.ai.AgentStep
 import com.rokidlab.phone.ai.ContextUsage
 import com.rokidlab.phone.ai.KbDocInfo
 import com.rokidlab.phone.ai.KnowledgeBase
+import com.rokidlab.phone.ai.SkillRegistry
 import com.rokidlab.phone.aiui.AiuiDemoCard
 import com.rokidlab.phone.aiui.AiuiDemoController
 import com.rokidlab.phone.app.LabApplication
+import androidx.compose.material.icons.outlined.Summarize
 import androidx.compose.material.icons.outlined.Terminal
 import com.rokidlab.phone.design.BrewBg
 import com.rokidlab.phone.design.BrewBorder
@@ -257,6 +261,18 @@ internal data class MsgUsage(
  * 而错位的后果是**编辑/删除作用到别的消息上** —— 比数字错更严重。
  */
 internal data class TurnStamp(val turn: Int, val usage: MsgUsage)
+
+/**
+ * 「/」快捷菜单的一条**内置指令**（label 同时是键入路径的精确匹配词）。
+ *
+ * 为什么指令列表不放文件级常量：三个动作都要闭包 ChatModule 里的状态
+ * （showClearConfirm / input / send），只能在组合作用域内构建。
+ */
+private data class SlashCommand(
+    val label: String,
+    val icon: ImageVector,
+    val exec: () -> Unit,
+)
 
 /**
  * 乐奇聊天 — 文字对话界面
@@ -1063,6 +1079,28 @@ internal fun ChatModule(app: LabApplication) {
             return
         }
         if (sending) return
+        // ── 「/」快捷指令：输入**精确等于**指令名时直接执行（底部菜单点选的同义路径）──
+        // 只认精确匹配：用户真要发以 / 开头的普通消息（如「/usr/bin 是什么」）不会被误拦。
+        // ⚠️ 放在 programMode 分流**之后**：程序模式下输入归运行中的程序，斜杠指令不抢。
+        // ⚠️ /总结 用「灌入提示词后重入 send()」，不把轮号/气泡/派发那三行复制一遍 ——
+        //    复制的代价是将来改发送主路径时这里会静默漂移（turn 取号不变式见下方注释）。
+        when (text) {
+            ctx.getString(R.string.chat_slash_cmd_new) -> {
+                input = ""
+                ChatStateHolder.newSession()
+                return
+            }
+            ctx.getString(R.string.chat_slash_cmd_clear) -> {
+                input = ""
+                if (ChatStateHolder.messages.isNotEmpty()) showClearConfirm = true
+                else Toast.makeText(ctx, ctx.getString(R.string.chat_slash_clear_empty), Toast.LENGTH_SHORT).show()
+                return
+            }
+            ctx.getString(R.string.chat_slash_cmd_summary) -> {
+                input = ctx.getString(R.string.chat_slash_summary_prompt)
+                return send()
+            }
+        }
         if (target != null) {
             editingTarget = null
             draftBeforeEdit = ""
@@ -1795,8 +1833,35 @@ internal fun ChatModule(app: LabApplication) {
             var kbDocs by remember { mutableStateOf<List<KbDocInfo>>(emptyList()) }
             LaunchedEffect(input.endsWith("@")) {
                 if (input.endsWith("@")) {
-                    kbDocs = withContext(Dispatchers.IO) {
+                    val docs = withContext(Dispatchers.IO) {
                         runCatching { KnowledgeBase.listDocs(ctx) }.getOrDefault(emptyList())
+                    }
+                    kbDocs = docs
+                    // 空库也必须给反馈：菜单弹出条件要求 kbDocs 非空，静默不弹就是「输入 @ 没反应」
+                    if (docs.isEmpty()) {
+                        Toast.makeText(ctx, ctx.getString(R.string.chat_at_kb_empty), Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }
+            // 「/」快捷菜单：输入以「/」开头（且还没打完第一个词）时浮出「内置指令 + 已装技能」。
+            // 与 @ 同款模式：菜单可见性只认输入形状；技能点击插入自然语言指引（模型按技能名
+            // 调 load_skill —— 系统提示里已注入技能清单），内置指令点击直接执行。
+            // ⚠️ 与 @ 菜单互斥：输入同时以 / 开头又以 @ 结尾（"/foo@"）时只显示 / 菜单
+            //    （两个 popup 同时展开会重叠，见下方 @ 菜单的 expanded 条件）。
+            var slashDismissed by remember { mutableStateOf(false) }
+            var slashSkills by remember { mutableStateOf<List<SkillRegistry.SkillMeta>>(emptyList()) }
+            val slashActive = input.startsWith("/") && !input.contains(" ") && !input.contains("\n")
+            LaunchedEffect(slashActive) {
+                if (slashActive) {
+                    slashSkills = withContext(Dispatchers.IO) {
+                        runCatching {
+                            // 技能总开关关掉时 load_skill 工具根本不下发，菜单列了也白列
+                            if (SkillRegistry.isEnabled(ctx)) {
+                                SkillRegistry.listSkills(ctx).filter { it.enabled }
+                            } else {
+                                emptyList()
+                            }
+                        }.getOrDefault(emptyList())
                     }
                 }
             }
@@ -1807,6 +1872,10 @@ internal fun ChatModule(app: LabApplication) {
                         input = it
                         // 手动删掉 @ 后允许再次触发（点菜单外关闭则不再自动弹出，直到 @ 重新输入）
                         if (!it.endsWith("@")) atDismissed = false
+                        // 「/」菜单同理；额外放行「删回裸 /」—— 否则点过菜单外关闭后，
+                        // 把 "/ab" 删成 "/" 不会重置 dismissed，菜单像坏掉一样不再弹
+                        val slashActiveNow = it.startsWith("/") && !it.contains(" ") && !it.contains("\n")
+                        if (!slashActiveNow || it == "/") slashDismissed = false
                     },
                     modifier = Modifier
                         .fillMaxWidth()
@@ -1842,7 +1911,8 @@ internal fun ChatModule(app: LabApplication) {
                     },
                 )
                 DropdownMenu(
-                    expanded = input.endsWith("@") && !atDismissed && kbDocs.isNotEmpty(),
+                    // ⚠️ !slashActive："/foo@" 这种输入下两个菜单会同时展开（重叠 popup）
+                    expanded = input.endsWith("@") && !slashActive && !atDismissed && kbDocs.isNotEmpty(),
                     onDismissRequest = { atDismissed = true },
                     modifier = Modifier.widthIn(max = 280.dp),
                 ) {
@@ -1876,6 +1946,121 @@ internal fun ChatModule(app: LabApplication) {
                                 // 输入正以 @ 结尾：把「@」替换为「@文档名 」，保留一个空格方便继续输入
                                 input = input.dropLast(1) + "@${doc.name} "
                                 atDismissed = true
+                            },
+                        )
+                    }
+                }
+                // 「/」菜单：内置指令（点了直接执行）+ 已装技能（点了插入指引，用户接着打字）
+                DropdownMenu(
+                    expanded = slashActive && !slashDismissed,
+                    onDismissRequest = { slashDismissed = true },
+                    modifier = Modifier.widthIn(max = 280.dp),
+                ) {
+                    Text(
+                        text = stringResource(R.string.chat_slash_title),
+                        color = BrewMuted,
+                        fontSize = 11.sp,
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+                    )
+                    val slashQuery = input.drop(1)
+                    val slashCommands = listOf(
+                        SlashCommand(stringResource(R.string.chat_slash_cmd_new), Icons.Filled.Add) {
+                            ChatStateHolder.newSession()
+                            input = ""
+                            slashDismissed = false
+                        },
+                        SlashCommand(stringResource(R.string.chat_slash_cmd_clear), Icons.Filled.Clear) {
+                            if (ChatStateHolder.messages.isNotEmpty()) showClearConfirm = true
+                            else Toast.makeText(ctx, ctx.getString(R.string.chat_slash_clear_empty), Toast.LENGTH_SHORT).show()
+                            input = ""
+                            slashDismissed = false
+                        },
+                        SlashCommand(stringResource(R.string.chat_slash_cmd_summary), Icons.Outlined.Summarize) {
+                            input = ctx.getString(R.string.chat_slash_summary_prompt)
+                            send()
+                            slashDismissed = false
+                        },
+                    )
+                    // 输入 "/xxx" 时按名字/描述过滤（没打完也能缩小范围）；裸 "/" 列全部
+                    val visibleCommands = if (slashQuery.isBlank()) {
+                        slashCommands
+                    } else {
+                        slashCommands.filter { it.label.contains(slashQuery) }
+                    }
+                    val visibleSkills = if (slashQuery.isBlank()) {
+                        slashSkills
+                    } else {
+                        slashSkills.filter { it.name.contains(slashQuery) || it.description.contains(slashQuery) }
+                    }
+                    if (visibleCommands.isEmpty() && visibleSkills.isEmpty()) {
+                        Text(
+                            text = stringResource(R.string.chat_slash_no_match),
+                            color = BrewMuted,
+                            fontSize = 13.sp,
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                        )
+                    }
+                    visibleCommands.forEach { cmd ->
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    text = "/${cmd.label}",
+                                    color = BrewText,
+                                    fontSize = 13.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = cmd.icon,
+                                    contentDescription = null,
+                                    tint = BrewChat,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                            },
+                            onClick = {
+                                hapticTick()
+                                cmd.exec()
+                            },
+                        )
+                    }
+                    visibleSkills.forEach { skill ->
+                        DropdownMenuItem(
+                            text = {
+                                Column {
+                                    Text(
+                                        text = skill.name,
+                                        color = BrewText,
+                                        fontSize = 13.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    if (skill.description.isNotBlank()) {
+                                        Text(
+                                            text = skill.description,
+                                            color = BrewMuted,
+                                            fontSize = 11.sp,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                }
+                            },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.Outlined.Extension,
+                                    contentDescription = null,
+                                    tint = BrewChat,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                            },
+                            onClick = {
+                                hapticTick()
+                                // 插入自然语言指引（不是裸 "/name"）—— 模型按技能名调 load_skill，
+                                // 裸斜杠名没有对应约定，发过去只会让模型猜
+                                input = ctx.getString(R.string.chat_slash_skill_insert, skill.name)
+                                slashDismissed = false
                             },
                         )
                     }

@@ -512,6 +512,15 @@
     <string name="chat_scroll_bottom">Scroll to bottom</string>
     <string name="chat_msg_retry">Retry</string>
     <string name="chat_at_kb_title">Cite knowledge base</string>
+    <string name="chat_at_kb_empty">Knowledge base is empty — import a document first</string>
+    <string name="chat_slash_title">Skills &amp; quick commands</string>
+    <string name="chat_slash_no_match">No matching skills or commands</string>
+    <string name="chat_slash_cmd_new">New session</string>
+    <string name="chat_slash_cmd_clear">Clear current session</string>
+    <string name="chat_slash_cmd_summary">Summarize conversation</string>
+    <string name="chat_slash_clear_empty">No messages to clear</string>
+    <string name="chat_slash_summary_prompt">Please summarize our conversation so far</string>
+    <string name="chat_slash_skill_insert">Use the %1$s skill: </string>
     <string name="chat_suggest_translate">Translate a sentence for me</string>
     <string name="chat_suggest_joke">Tell me a joke</string>
     <string name="chat_suggest_edit_title">Customize suggestion</string>
