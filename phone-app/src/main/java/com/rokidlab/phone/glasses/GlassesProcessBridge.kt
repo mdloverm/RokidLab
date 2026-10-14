@@ -48,8 +48,17 @@ import java.util.concurrent.atomic.AtomicBoolean
 object GlassesProcessBridge {
     private const val TAG = "GlassesProcessBridge"
 
-    /** 批量窗口：同 key 覆盖 + 定时 flush（见类注释） */
-    private const val FLUSH_DELAY_MS = 300L
+    /**
+     * 批量窗口：同 key 覆盖 + 定时 flush。
+     *
+     * 2026-10-14 用户实拍反馈「文字刷新不是实时的」⇒ 300ms 砍到 120ms：
+     * 原值下 RUNNING→OK 的状态切换要等一个完整窗口，用户视角就是"跳一拍"。
+     * 仍保留窗口是因为步骤帧的真正高频源是 `AgentStep.statusProgress`
+     * （拍照答题 OCR 百分比，key 恒为 `status:auto`）—— 逐帧直发会把蓝牙
+     * 串行链路打爆（16KB 图表突发曾挤丢 tts_play 的教训）。120ms 对以秒计的
+     * 工具执行无感知损失，对状态切换已接近实时。
+     */
+    private const val FLUSH_DELAY_MS = 120L
 
     /** detail 眼镜端截断长度：单绿屏一行放得下的摘要（480px / 15sp 等宽 ≈ 34 列，留余量） */
     private const val MAX_DETAIL = 40
@@ -83,7 +92,13 @@ object GlassesProcessBridge {
             // 同 key 覆盖：RUNNING→OK、进度百分比原地更新，窗口内只发最后一态
             pending[frame.key] = frame
         }
-        scheduleFlush()
+        // AWAITING_CONFIRM（等待用户点头/摇头，可能阻塞 40s）立即 flush：
+        // 它是唯一"用户必须在场决策"的帧，等窗口=让用户对着一秒前的旧状态做决定。
+        if (frame.state == AgentStep.State.AWAITING_CONFIRM.name) {
+            executor.execute { flushNow() }
+        } else {
+            scheduleFlush()
+        }
     }
 
     /**

@@ -4,6 +4,7 @@ import android.graphics.PixelFormat
 import android.graphics.drawable.GradientDrawable
 import android.text.SpannableStringBuilder
 import android.text.Spanned
+import android.text.style.AbsoluteSizeSpan
 import android.text.style.ForegroundColorSpan
 import android.util.Log
 import android.util.TypedValue
@@ -15,28 +16,30 @@ import android.widget.TextView
 import com.rokid.cxr.Caps
 
 /**
- * 「过程时间线」眼镜端渲染器（v4.7；2026-10-14 三版重设计后采用**方案 A · 单步聚焦条**）。
+ * 「过程时间线」眼镜端渲染器（v4.7；2026-10-14 三版重设计后采用**方案 A · 单步聚焦条**，
+ * 并按用户实拍反馈定位为**半屏宽左中小卡**）。
  *
  * 手机侧把「过程」汇聚点的每个 AgentStep 转成紧凑帧经
- * [AiChannel.TOPIC_PROCESS_STEP] 下行，本控制器在眼镜端渲染成**贴底单步聚焦条**：
- *  - **只演当前一步**（不堆历史）：大状态圆点 + label（亮）+ detail（暗）两级文字，
- *    一步一推，完成即被下一步取代 —— 占屏 ~10%，步骤再多也不侵占屏幕；
- *  - 状态用**圆点**不用字形（用户 2026-10-14 选定）：RUNNING 实心亮圆 /
+ * [AiChannel.TOPIC_PROCESS_STEP] 下行，本控制器在眼镜端渲染成**左中半屏小卡**：
+ *  - **只演当前一步**（不堆历史）：状态圆点 + label（13sp 亮）+ detail（11sp 暗）
+ *    两级文字，一步一推，完成即被下一步取代；
+ *  - 状态用**圆点**（用户 2026-10-14 选定）：RUNNING 实心亮圆 /
  *    AWAITING_CONFIRM 亮圆环（全场最高优先级）/ OK 实心暗圆 / 失败取消暗圆环；
+ *  - 卡片带 1.5dp 亮绿描边 + 12dp 圆角纯黑底（无边框/无底在单绿屏上＝一坨浮字）；
  *  - 顶部三个流动小圆点＝不确定进度（手机侧不下发总数，不编造百分比；
  *    done 帧到达时三点全亮＝本轮结束，3s 后收起）；
- *  - AWAITING_CONFIRM 时整条面板变暗绿底 + 亮描边，detail 换完整参数 +
+ *  - AWAITING_CONFIRM 时卡片变暗绿底，detail 换完整参数 +
  *    「[点头]允许 [摇头]取消」—— 点头之前先看见自己要批什么。
  *
  * ## 与既有悬浮层的关系（单槽位问题的一期处置）
  * 复用歌词/图片/工具确认同一套 `SYSTEM_ALERT_WINDOW` 授权与 overlay 机制，
- * 但**独立窗口实例**：贴底通栏（左右各留 10dp 边距）、y=100（歌词条 y=90 之上）。
+ * 但**独立窗口实例**：半屏宽、左中放置（Gravity.LEFT|CENTER_VERTICAL）。
  * ⚠️ 图片层（居中）与图表全屏查看器仍可能视觉重叠 —— 统一 overlay 调度
  * （优先级+队列）是已知待办，本期不做。
  *
  * ## 容量与状态
  * 只有「当前一步」一个视图，无淘汰逻辑；同 key 帧原地更新（RUNNING→OK），
- * 换 key 即换步骤。本地 stepCount 仅用于日志，不上屏（见 [markDone]）。
+ * 换 key 即换步骤。本地 stepCount 仅用于日志，不上屏（不编造总数）。
  */
 internal class ProcessTimelineController(
     private val service: KeyButtonService,
@@ -61,18 +64,24 @@ internal class ProcessTimelineController(
         private const val COLOR_AWAIT_BG = 0xFF14401F.toInt()
         private const val COLOR_TRACK = 0xFF14301D.toInt()
         private const val COLOR_TRANSPARENT = 0x00000000
-        /** 面板底边距：避开歌词悬浮条（y=90） */
-        private const val PANEL_Y = 100
+        /** 面板左边距（dp）：用户 2026-10-14 要求放屏幕左中 */
+        private const val PANEL_X_DP = 10f
+        /** 面板宽度占屏宽比例：用户要求"缩到屏幕一半" */
+        private const val PANEL_WIDTH_RATIO = 0.5f
         /** 面板圆角（dp） */
         private const val PANEL_RADIUS_DP = 12f
-        /** 面板左右边距（dp）：贴底但不顶边 */
-        private const val PANEL_MARGIN_DP = 10f
+        /** 面板描边（dp）：单绿屏上 1dp 几乎不可见（2026-10-14 实拍教训），1.5dp 起 */
+        private const val PANEL_STROKE_DP = 1.5f
         /** 主状态圆点直径（dp） */
-        private const val STATUS_DOT_DP = 11f
+        private const val STATUS_DOT_DP = 9f
         /** 流动进度点直径（dp） */
-        private const val PROGRESS_DOT_DP = 4f
+        private const val PROGRESS_DOT_DP = 3f
+        /** label 字号（sp）：用户反馈 15sp 太大 */
+        private const val LABEL_SP = 13f
+        /** detail 字号（sp） */
+        private const val DETAIL_SP = 11f
         /** detail 眼镜端二次截断（字符）：url 等无空格长 token 按字符断行极丑，提前截 */
-        private const val MAX_DETAIL_COLS = 28
+        private const val MAX_DETAIL_COLS = 24
     }
 
     private var box: View? = null
@@ -185,24 +194,27 @@ internal class ProcessTimelineController(
     }
 
     /**
-     * 文字内容：label（亮）+ detail（暗，缩进两格，截断防 url 硬断行）+ 确认提示行。
-     * 两级颜色用 Spannable 分段设——单色TextView 做不出"卡片两级文字"的层级。
+     * 文字内容：label（亮 13sp）+ detail（暗 11sp，缩进两格，截断防 url 硬断行）+ 确认提示行。
+     * 两级颜色与字号都用 Spannable 分段设——单色单字号 TextView 做不出层级。
      */
     private fun bodyText(f: AiChannel.ProcessStepFrame): CharSequence {
         val label = f.label.ifEmpty { "处理中" }
         val ss = SpannableStringBuilder(label)
         ss.setSpan(ForegroundColorSpan(COLOR_TEXT), 0, label.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        ss.setSpan(AbsoluteSizeSpan(LABEL_SP.toInt(), true), 0, label.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
         if (f.detail.isNotEmpty()) {
             val detail = "\n  " + f.detail.take(MAX_DETAIL_COLS)
             val start = ss.length
             ss.append(detail)
             ss.setSpan(ForegroundColorSpan(COLOR_DIM), start, ss.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            ss.setSpan(AbsoluteSizeSpan(DETAIL_SP.toInt(), true), start, ss.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
         }
         if (f.state == "AWAITING_CONFIRM") {
             val hint = "\n  [点头]允许  [摇头]取消"
             val start = ss.length
             ss.append(hint)
             ss.setSpan(ForegroundColorSpan(COLOR_DIM), start, ss.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            ss.setSpan(AbsoluteSizeSpan(DETAIL_SP.toInt(), true), start, ss.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
         }
         return ss
     }
@@ -240,11 +252,12 @@ internal class ProcessTimelineController(
             setSize(dp(sizeDp).toInt(), dp(sizeDp).toInt())
         }
 
-    /** 面板底：确认态暗绿，其余纯黑；统一 12dp 圆角。 */
+    /** 面板底：确认态暗绿，其余纯黑；统一 12dp 圆角 + 1.5dp 亮绿描边（边框不能少）。 */
     private fun panelBackground(await: Boolean): GradientDrawable = GradientDrawable().apply {
         shape = GradientDrawable.RECTANGLE
         cornerRadius = dp(PANEL_RADIUS_DP)
         setColor(if (await) COLOR_AWAIT_BG else COLOR_BG)
+        setStroke(dp(PANEL_STROKE_DP).toInt(), COLOR_TEXT)
     }
 
     private fun dp(v: Float): Float = v * density
@@ -287,7 +300,7 @@ internal class ProcessTimelineController(
             )
         }
         val text = TextView(service).apply {
-            textSize = 15f
+            textSize = LABEL_SP
             typeface = android.graphics.Typeface.MONOSPACE
             setTextColor(COLOR_TEXT)
             setLineSpacing(0f, 1.15f)
@@ -297,27 +310,28 @@ internal class ProcessTimelineController(
         val mainRow = LinearLayout(service).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, dp(8f).toInt(), 0, 0)
+            setPadding(0, dp(7f).toInt(), 0, 0)
             addView(dot)
             addView(text)
         }
         val panel = LinearLayout(service).apply {
             orientation = LinearLayout.VERTICAL
             background = panelBackground(false)
-            setPadding(dp(14f).toInt(), dp(9f).toInt(), dp(14f).toInt(), dp(10f).toInt())
+            setPadding(dp(12f).toInt(), dp(8f).toInt(), dp(12f).toInt(), dp(9f).toInt())
             addView(progress)
             addView(mainRow)
         }
+        // 半屏宽、左中放置（用户 2026-10-14 指定）
         val screenW = service.resources.displayMetrics.widthPixels
         val params = WindowManager.LayoutParams(
-            (screenW - dp(PANEL_MARGIN_DP * 2).toInt()).coerceAtLeast(dp(240f).toInt()),
+            (screenW * PANEL_WIDTH_RATIO).toInt().coerceAtLeast(dp(200f).toInt()),
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE,
             PixelFormat.TRANSLUCENT,
         ).apply {
-            gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
-            y = PANEL_Y
+            gravity = Gravity.LEFT or Gravity.CENTER_VERTICAL
+            x = dp(PANEL_X_DP).toInt()
         }
         val added = runCatching { wmSafe.addView(panel, params) }
         added.onFailure { Log.e(TAG, "addView(process timeline) failed", it) }
