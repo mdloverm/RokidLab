@@ -48,22 +48,32 @@ internal class ProcessTimelineController(
         /** 轮次结束到自动收起的延迟：让用户看清最终态，又不长期占屏 */
         private const val COLLAPSE_DELAY_MS = 3_000L
 
-        // 单绿屏配色：绿字黑底（与歌词/确认层同一授权体系与视觉语言）
+        // 单绿屏配色：绿字黑底（与歌词/确认层同一授权体系与视觉语言）。
+        // ⚠️ 2026-10-14 实拍教训：卡片/面板底**必须不透明**——90% 黑会把官方对话
+        // 正文透印上来（文字叠文字），1dp 暗绿描边在绿屏上等于没有。设计稿的
+        // 卡片感来自「不透明深色圆角块 + 亮描边」，不是描边画个轮廓就行。
         private const val COLOR_TEXT = 0xFF46FF86.toInt()
         private const val COLOR_DIM = 0xFF9FE8B8.toInt()
-        private const val COLOR_BG = 0xE6000000.toInt()
-        private const val COLOR_AWAIT_BG = 0xFF0D2B18.toInt()
+        /** 面板底：纯黑不透明（彻底遮住正文，面板内只演过程） */
+        private const val COLOR_BG = 0xFF000000.toInt()
+        /** 卡片底：很暗的绿黑，不透明（与面板纯黑有微弱层次） */
+        private const val COLOR_CARD_BG = 0xFF0C1F13.toInt()
+        private const val COLOR_AWAIT_BG = 0xFF14401F.toInt()
         private const val COLOR_TRANSPARENT = 0x00000000
         /** 面板底边距：避开歌词悬浮条（y=90） */
         private const val PANEL_Y = 140
+        /** 面板圆角（dp） */
+        private const val PANEL_RADIUS_DP = 12f
         /** 卡片圆角（dp） */
         private const val CARD_RADIUS_DP = 10f
-        /** 卡片描边宽度（dp） */
-        private const val CARD_STROKE_DP = 1f
+        /** 卡片描边宽度（dp）：2dp 起，1dp 在绿屏上几乎不可见 */
+        private const val CARD_STROKE_DP = 2f
         /** 卡片间距（dp） */
         private const val CARD_GAP_DP = 6f
         /** 图标列宽（dp）：固定列宽保证多张卡的图标垂直对齐 */
         private const val ICON_COL_DP = 26f
+        /** detail 眼镜端二次截断（字符）：url 等无空格长 token 按字符断行极丑，提前截 */
+        private const val MAX_DETAIL_COLS = 28
     }
 
     private var container: LinearLayout? = null
@@ -192,16 +202,17 @@ internal class ProcessTimelineController(
         }
     }
 
-    /** 文字列内容：label 一行 + detail（暗，可选）+ 确认提示行。 */
+    /** 文字列内容：label 一行 + detail（暗，缩进两格，截断防 url 硬断行）+ 确认提示行。 */
     private fun bodyText(f: AiChannel.ProcessStepFrame): String = buildString {
         append(f.label.ifEmpty { "处理中" })
         if (f.detail.isNotEmpty()) {
             append('\n')
-            append(f.detail)
+            append("  ")
+            append(f.detail.take(MAX_DETAIL_COLS))
         }
         if (f.state == "AWAITING_CONFIRM") {
             append('\n')
-            append("[点头]允许  [摇头]取消")
+            append("  [点头]允许  [摇头]取消")
         }
     }
 
@@ -214,10 +225,13 @@ internal class ProcessTimelineController(
     }
 
     /**
-     * 卡片轮廓（单绿屏没有灰阶，卡片感只能靠描边+底色制造）：
-     * - RUNNING：透明底 + 绿描边 —— 「正在做的是这张」；
-     * - AWAITING_CONFIRM：暗绿底 + 亮描边 —— 全场最高优先级，要批了；
-     * - 终态（√/×/·）：无轮廓透明底，文字已褪暗 —— 让位给最终答案。
+     * 卡片轮廓（单绿屏没有灰阶，卡片感只能靠「不透明深色底 + 亮描边」制造）：
+     * - RUNNING：暗绿黑底 + 亮绿 2dp 描边 —— 「正在做的是这张」；
+     * - AWAITING_CONFIRM：更亮的暗绿底 + 亮绿 2dp 描边 —— 全场最高优先级，要批了；
+     * - 终态（√/×/·）：不透明底 + 无描边，文字已褪暗 —— 是卡，但主动退场。
+     *
+     * ⚠️ 所有状态底**都不透明**：透明底会让正文从卡片底下透上来（2026-10-14 实拍：
+     * 正文一行从两张卡之间透出，文字叠文字）。描边至少 2dp——1dp 在绿屏上几乎不可见。
      */
     private fun cardBackground(state: String): GradientDrawable = GradientDrawable().apply {
         shape = GradientDrawable.RECTANGLE
@@ -228,11 +242,11 @@ internal class ProcessTimelineController(
                 setStroke(dp(CARD_STROKE_DP).toInt(), COLOR_TEXT)
             }
             "RUNNING" -> {
-                setColor(COLOR_TRANSPARENT)
-                setStroke(dp(CARD_STROKE_DP).toInt(), COLOR_DIM)
+                setColor(COLOR_CARD_BG)
+                setStroke(dp(CARD_STROKE_DP).toInt(), COLOR_TEXT)
             }
             else -> {
-                setColor(COLOR_TRANSPARENT)
+                setColor(COLOR_CARD_BG)
                 setStroke(0, COLOR_TRANSPARENT)
             }
         }
@@ -275,8 +289,13 @@ internal class ProcessTimelineController(
         }
         val box = LinearLayout(service).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(8f).toInt(), dp(8f).toInt(), dp(8f).toInt(), dp(8f).toInt())
-            setBackgroundColor(COLOR_BG)
+            setPadding(dp(10f).toInt(), dp(8f).toInt(), dp(10f).toInt(), dp(8f).toInt())
+            // 圆角纯黑不透明面板：遮住正文、托住卡片，贴屏底左右留 8dp 边距
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(PANEL_RADIUS_DP)
+                setColor(COLOR_BG)
+            }
             addView(header)
             addView(cards)
         }
