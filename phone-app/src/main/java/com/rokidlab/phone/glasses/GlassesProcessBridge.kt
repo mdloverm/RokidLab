@@ -3,6 +3,7 @@ package com.rokidlab.phone.glasses
 import android.content.Context
 import android.util.Log
 import com.rokid.cxr.Caps
+import com.rokidlab.phone.R
 import com.rokidlab.phone.ai.AgentStep
 import com.rokidlab.phone.ai.GlassToolConfirmChannel
 import java.util.concurrent.Executors
@@ -14,23 +15,27 @@ import java.util.concurrent.atomic.AtomicBoolean
  * 把「过程」全局汇聚点（[com.rokidlab.phone.domain.AiConversationService.setAgentTraceSink]，
  * App 启动时由 `LabApplication.setCxrL` 注册）收到的每个 [AgentStep] 转成紧凑帧，
  * 经 CXR 自定义频道下行到眼镜端，由 RokidLink 的 `ProcessTimelineController`
- * 渲染成底部时间线 overlay（步骤流式流出 / 同 key 覆盖 / 确认态高亮 / 轮次结束收起）。
+ * 渲染成贴底小卡（单步聚焦 / 同 key 覆盖 / 确认态高亮 / 轮次结束收起）。
  *
  * ## 与既有两条通道的分工（改这条链前必读，三者的边界是刻意的）
  * 1. **Ai 频道单行进度帧**（`AiConversationService.sendGlassesProgress`，形如
  *    `→ 正在查询天气…`）：混在官方对话正文里的旧形态。**眼镜端带
- *    [LinkProtocol.Cap.PROCESS_TIMELINE] 时手机侧不再发它**（见下方 [forward] 的门禁），
+ *    [LinkProtocol.Cap.PROCESS_TIMELINE] 时手机侧不再发它** —— 全部 5 个 AI 过程
+ *    发出点统一走 `AiConversationService.sendGlassesProcessLine` 门禁（2026-10-14
+ *    用户实拍反馈「√ 获取位置」仍混在正文里，根因是当时只堵了 runToolWorker 一处），
  *    旧眼镜端（无该 Cap 位）不收本文件的 topic ⇒ 继续吃单行帧，**旧路径零改动**。
  * 2. **手机端过程面板**（`ChatStateHolder.upsertTrace`）：数据面与本桥**完全同源**
  *    （同一个 sink lambda 转发，见 `LabApplication.setCxrL`），不存在第二套采集逻辑。
+ *    步骤标题也保持同源：本桥 [labelOf] 直接取 phone-app 的 `R.string.chat_trace_*`
+ *    （手机 UI 同一资源），且与 ChatBubble 一样**整体剔除 PLAN 步骤**。
  * 3. **本桥**：只做「序列化 + 节流 + 下行」，不做任何显示决策。
  *
- * ## 节流模型（为什么是 300ms 批量窗口）
+ * ## 节流模型（为什么是 120ms 批量窗口）
  * 步骤帧的真正高频源是 `AgentStep.statusProgress`（拍照答题 OCR 百分比，key 恒为
  * `status:auto`）与自省/框架步骤连发。固定窗口 + **同 key 在窗口内覆盖**（map 语义）
- * 把任意突发合并为 ≤1 帧/300ms：蓝牙串行纪律（16KB 图表突发曾挤丢 tts_play 的教训）
+ * 把任意突发合并为 ≤1 帧/120ms：蓝牙串行纪律（16KB 图表突发曾挤丢 tts_play 的教训）
  * 要求下行小且匀速，这里每帧 ≤6 字段、总量 <300B。
- * 代价是步骤显示最多延迟 300ms —— 相对工具执行以秒计，用户无感。
+ * 代价是步骤显示最多延迟 120ms —— 相对工具执行以秒计，用户无感。
  *
  * ## 顺序保证
  * [finish]（轮次结束）必须先于它 flush 掉在途帧再发 done 帧：两者都排到同一单线程
@@ -60,7 +65,7 @@ object GlassesProcessBridge {
      */
     private const val FLUSH_DELAY_MS = 120L
 
-    /** detail 眼镜端截断长度：单绿屏一行放得下的摘要（480px / 15sp 等宽 ≈ 34 列，留余量） */
+    /** detail 手机侧截断长度：窄卡一行 ≈7 个汉字，眼镜端还会按状态再截（见 ProcessTimelineController） */
     private const val MAX_DETAIL = 40
 
     /** 待发帧（key → 帧；同 key 在窗口内覆盖）。forward 多线程调用，全部访问走 [pendingLock] */
@@ -117,6 +122,10 @@ object GlassesProcessBridge {
     }
 
     private fun toFrame(step: AgentStep): AiChannel.ProcessStepFrame? {
+        // PLAN 与手机端过程卡片保持一致：ChatBubble 把 PLAN 步骤从过程时间线整体剔除
+        // （计划另有输入框上方 PlanChip 入口，见 ChatBubble.kt 的 traceSteps 过滤），
+        // 眼镜端也不显示 —— 否则同一件计划在两端的「过程」里一有一无。
+        if (step.kind == AgentStep.Kind.PLAN) return null
         val label = labelOf(step)
         if (label.isEmpty()) return null
         return AiChannel.ProcessStepFrame(
@@ -155,30 +164,51 @@ object GlassesProcessBridge {
     }
 
     /**
-     * 步骤 → 眼镜端短名（眼镜端没有 ToolRegistry，工具名→中文的映射只能在这一侧做）。
+     * 步骤 → 眼镜端标题（2026-10-14 用户要求：与手机端过程卡片**同一套标题**）。
      *
-     * ⚠️ 与 `ToolRegistry.displayNameOf` 同一纪律：**只用于渲染**。[AgentStep.title]
-     * 继续是 wire name（落盘/排查用），本函数查表失败时原样返回标识符 ——
-     * 宁可显示英文工具名，也不编一个中文动作。
+     * 手机端 `ChatBubble.stepText/stepLabel` 的映射原样复刻，且文案直接取
+     * phone-app 的 `R.string.chat_trace_*`（与手机 UI 同一资源 —— 改文案不会两端漂移）；
+     * ctx 未附着（仅理论可能：`attach` 在 App 启动即执行）时退回硬编码兜底。
+     *
+     * - TOOL：`ToolRegistry.displayNameOf`（工具设置页同一套名字；查不到回退 wire name，
+     *   宁可显示英文工具名也不编一个中文动作）。标题恒非空 ⇒ 任何状态都显示工具名，
+     *   与手机端一致（确认/取消态靠 detail 与圆点表达，不改写标题）。
+     * - PLAN：**不进帧**（手机端过程卡片也剔除，见 [toFrame]）。
      */
-    private fun labelOf(step: AgentStep): String = when (step.kind) {
-        AgentStep.Kind.TOOL -> {
-            val c = ctx
-            if (step.title.isBlank() || c == null) "执行操作"
-            else runCatching {
+    private fun labelOf(step: AgentStep): String {
+        val c = ctx
+        if (step.kind == AgentStep.Kind.TOOL) {
+            // 防御性分支：title 按约定恒非空（AgentStep.tool），空则与手机端
+            // stepLabel 的兜底文案一致（chat_trace_tool_running）
+            if (step.title.isBlank() || c == null) {
+                return str(c, R.string.chat_trace_tool_running, "执行中…")
+            }
+            return runCatching {
                 com.rokidlab.phone.ai.ToolRegistry.displayNameOf(step.title, c)
             }.getOrDefault(step.title)
         }
-        AgentStep.Kind.THINKING ->
-            if (step.state == AgentStep.State.OK) "已思考" else "思考中"
-        AgentStep.Kind.KNOWLEDGE -> "检索知识库"
-        AgentStep.Kind.PLAN -> "制定计划"
-        AgentStep.Kind.COMPRESS -> "压缩历史"
-        AgentStep.Kind.SUMMARY -> "收尾写入"
-        AgentStep.Kind.FRAMEWORK -> "系统处理"
-        AgentStep.Kind.MEMORY -> "上下文注入"
-        AgentStep.Kind.REFLECT -> "自省提醒"
+        return when (step.kind) {
+            AgentStep.Kind.THINKING ->
+                if (step.state == AgentStep.State.RUNNING) str(c, R.string.chat_trace_thinking, "正在思考")
+                else str(c, R.string.chat_trace_thought, "思考完毕")
+            AgentStep.Kind.KNOWLEDGE ->
+                if (step.state == AgentStep.State.RUNNING) str(c, R.string.chat_trace_kb_running, "正在检索知识库")
+                else str(c, R.string.chat_trace_kb_done, "已检索知识库")
+            AgentStep.Kind.COMPRESS -> str(c, R.string.chat_trace_compress_done, "已压缩早期对话以继续回答")
+            AgentStep.Kind.SUMMARY ->
+                if (step.state == AgentStep.State.RUNNING) str(c, R.string.chat_trace_summary_running, "正在收尾写入文件")
+                else str(c, R.string.chat_trace_summary_done, "收尾完成")
+            AgentStep.Kind.FRAMEWORK -> str(c, R.string.chat_trace_framework, "框架处理")
+            AgentStep.Kind.MEMORY -> str(c, R.string.chat_trace_memory, "已注入上下文")
+            AgentStep.Kind.REFLECT -> str(c, R.string.chat_trace_reflect, "自我检查")
+            // TOOL 在上方已提前 return；保留分支只为 when 穷尽（防御性不可达）
+            AgentStep.Kind.TOOL, AgentStep.Kind.PLAN -> ""
+        }
     }
+
+    /** 取手机端过程卡片的同源文案；ctx 缺失（仅理论可能）时用硬编码兜底。 */
+    private fun str(c: Context?, res: Int, fallback: String): String =
+        c?.getString(res) ?: fallback
 
     private fun scheduleFlush() {
         if (flushScheduled.compareAndSet(false, true)) {

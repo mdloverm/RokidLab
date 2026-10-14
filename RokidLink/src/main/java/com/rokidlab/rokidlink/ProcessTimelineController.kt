@@ -17,10 +17,10 @@ import com.rokid.cxr.Caps
 
 /**
  * 「过程时间线」眼镜端渲染器（v4.7；2026-10-14 三版重设计后采用**方案 A · 单步聚焦条**，
- * 并按用户实拍反馈定位为**半屏宽左中小卡**）。
+ * 并按用户实拍反馈定位为**贴底窄条小卡**）。
  *
  * 手机侧把「过程」汇聚点的每个 AgentStep 转成紧凑帧经
- * [AiChannel.TOPIC_PROCESS_STEP] 下行，本控制器在眼镜端渲染成**左中半屏小卡**：
+ * [AiChannel.TOPIC_PROCESS_STEP] 下行，本控制器在眼镜端渲染成**贴底小卡**：
  *  - **只演当前一步**（不堆历史）：状态圆点 + label（13sp 亮）+ detail（11sp 暗）
  *    两级文字，一步一推，完成即被下一步取代；
  *  - 状态用**圆点**（用户 2026-10-14 选定）：RUNNING 实心亮圆 /
@@ -30,10 +30,14 @@ import com.rokid.cxr.Caps
  *    done 帧到达时三点全亮＝本轮结束，3s 后收起）；
  *  - AWAITING_CONFIRM 时卡片变暗绿底，detail 换完整参数 +
  *    「[点头]允许 [摇头]取消」—— 点头之前先看见自己要批什么。
+ *  - 标题与手机端过程卡片**同源**：手机侧 labelOf 取 phone-app 的
+ *    `R.string.chat_trace_*`（同一资源），PLAN 步骤两端都不显示。
  *
  * ## 与既有悬浮层的关系（单槽位问题的一期处置）
  * 复用歌词/图片/工具确认同一套 `SYSTEM_ALERT_WINDOW` 授权与 overlay 机制，
- * 但**独立窗口实例**：半屏宽、左中放置（Gravity.LEFT|CENTER_VERTICAL）。
+ * 但**独立窗口实例**：44% 屏宽、贴底放在官方对话页底部提示行
+ * （「滑动翻页 / 双击退出」那一行、"⋯" 按钮左侧，Gravity.LEFT|BOTTOM，
+ * y=12dp 让开系统状态栏）—— 用户 2026-10-14 实拍指定，不占屏幕中央。
  * ⚠️ 图片层（居中）与图表全屏查看器仍可能视觉重叠 —— 统一 overlay 调度
  * （优先级+队列）是已知待办，本期不做。
  *
@@ -64,10 +68,23 @@ internal class ProcessTimelineController(
         private const val COLOR_AWAIT_BG = 0xFF14401F.toInt()
         private const val COLOR_TRACK = 0xFF14301D.toInt()
         private const val COLOR_TRANSPARENT = 0x00000000
-        /** 面板左边距（dp）：用户 2026-10-14 要求放屏幕左中 */
+        /**
+         * 面板左边距（dp）：用户 2026-10-14 要求贴到官方对话页底部提示行
+         * （「滑动翻页 / 双击退出」那一行）的中间左侧、"⋯" 按钮左边
+         */
         private const val PANEL_X_DP = 10f
-        /** 面板宽度占屏宽比例：用户要求"缩到屏幕一半" */
-        private const val PANEL_WIDTH_RATIO = 0.5f
+        /**
+         * 面板宽度占屏宽比例：在上版基础上再缩小（用户 2026-10-14 要求）。
+         *
+         * ⚠️ 宽度**只按屏宽像素比例**算。2026-10-14 实测教训：旧写法
+         * `coerceAtLeast(dp(200f))` 在密度 240 的眼镜上等于 400px，「半屏卡」
+         * 实际占了 83% 屏宽 —— 这就是用户看到的"占全屏、太丑"。
+         */
+        private const val PANEL_WIDTH_RATIO = 0.44f
+        /** 面板宽度像素下限（防极端小屏；480px 宽眼镜上不会触发） */
+        private const val PANEL_WIDTH_MIN_PX = 160
+        /** 面板底边距（dp）：坐在底部提示行上、系统状态栏（时间/电量）之上 */
+        private const val PANEL_Y_DP = 12f
         /** 面板圆角（dp） */
         private const val PANEL_RADIUS_DP = 12f
         /** 面板描边（dp）：单绿屏上 1dp 几乎不可见（2026-10-14 实拍教训），1.5dp 起 */
@@ -80,8 +97,13 @@ internal class ProcessTimelineController(
         private const val LABEL_SP = 13f
         /** detail 字号（sp） */
         private const val DETAIL_SP = 11f
-        /** detail 眼镜端二次截断（字符）：url 等无空格长 token 按字符断行极丑，提前截 */
-        private const val MAX_DETAIL_COLS = 24
+        /**
+         * detail 眼镜端二次截断（字符）：url 等无空格长 token 按字符断行极丑，提前截。
+         * 窄卡（44% 屏宽）文字区 ≈7 个汉字/行：普通 detail 截 16（约两行）；
+         * 确认态参数是点头前的决策依据，允许换行多显示，单独放宽到 24。
+         */
+        private const val MAX_DETAIL_COLS = 16
+        private const val MAX_DETAIL_COLS_CONFIRM = 24
     }
 
     private var box: View? = null
@@ -203,7 +225,8 @@ internal class ProcessTimelineController(
         ss.setSpan(ForegroundColorSpan(COLOR_TEXT), 0, label.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
         ss.setSpan(AbsoluteSizeSpan(LABEL_SP.toInt(), true), 0, label.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
         if (f.detail.isNotEmpty()) {
-            val detail = "\n  " + f.detail.take(MAX_DETAIL_COLS)
+            val limit = if (f.state == "AWAITING_CONFIRM") MAX_DETAIL_COLS_CONFIRM else MAX_DETAIL_COLS
+            val detail = "\n  " + f.detail.take(limit)
             val start = ss.length
             ss.append(detail)
             ss.setSpan(ForegroundColorSpan(COLOR_DIM), start, ss.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
@@ -321,17 +344,19 @@ internal class ProcessTimelineController(
             addView(progress)
             addView(mainRow)
         }
-        // 半屏宽、左中放置（用户 2026-10-14 指定）
+        // 44% 屏宽、贴底放在官方对话页底部提示行（「滑动翻页 / 双击退出」那一行、
+        // "⋯" 按钮左侧）：Gravity.BOTTOM 时 y 为距屏幕底边的偏移，坐在系统状态栏之上
         val screenW = service.resources.displayMetrics.widthPixels
         val params = WindowManager.LayoutParams(
-            (screenW * PANEL_WIDTH_RATIO).toInt().coerceAtLeast(dp(200f).toInt()),
+            (screenW * PANEL_WIDTH_RATIO).toInt().coerceAtLeast(PANEL_WIDTH_MIN_PX),
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE,
             PixelFormat.TRANSLUCENT,
         ).apply {
-            gravity = Gravity.LEFT or Gravity.CENTER_VERTICAL
+            gravity = Gravity.LEFT or Gravity.BOTTOM
             x = dp(PANEL_X_DP).toInt()
+            y = dp(PANEL_Y_DP).toInt()
         }
         val added = runCatching { wmSafe.addView(panel, params) }
         added.onFailure { Log.e(TAG, "addView(process timeline) failed", it) }

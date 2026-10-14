@@ -715,6 +715,28 @@ class AiConversationService(private val session: com.rokidlab.phone.glasses.CxrL
     }
 
     /**
+     * 旧单行进度帧的**门禁发送**（v4.7，AI 过程发出点的唯一入口）。
+     *
+     * 眼镜端带 [LinkProtocol.Cap.PROCESS_TIMELINE] 时，过程已由
+     * [com.rokidlab.phone.glasses.GlassesProcessBridge] 走结构化时间线帧
+     * （与手机过程面板同一个 trace sink 转发，数据面同源）⇒ 本单行帧**停发**，
+     * 否则同一事件在眼镜端显示两遍（时间线一张卡 + 官方对话正文里混一行）。
+     *
+     * ⚠️ 2026-10-14 用户实拍反馈「√ 获取位置」仍混在对话正文里，根因是当时只堵了
+     * runToolWorker 一处，其余出口（计划续做 / 代码落盘 / 通用完成 / 预算追加续做）
+     * 全部漏发。**新增 AI 过程发出点必须走本函数，禁止直接调 [sendGlassesProgress]。**
+     * （`MotionRuleEngine.notifyGlass` 的头势规则反馈不是过程，仍直走原函数。）
+     *
+     * 门禁取「!= true」而非「== false」：冷启头几秒握手未完成（null）时旧路径兜底，
+     * 握手完成后自然切换。旧眼镜端（无该 Cap 位）行为零变化。
+     */
+    private fun sendGlassesProcessLine(link: CXRLink, text: String) {
+        if (GlassesHandshake.supports(LinkProtocol.Cap.PROCESS_TIMELINE) != true) {
+            sendGlassesProgress(link, text)
+        }
+    }
+
+    /**
      * 请求眼镜端官方 AssistServer 重开拾音 —— 「连续对话（多轮免唤醒）」的下一轮入口。
      *
      * ⚠️ **为什么这一帧必须由手机端发（而不是眼镜端本机 `sendAi`）**：
@@ -2369,7 +2391,7 @@ private fun executeToolInTurn(
                                     put("role", "user")
                                     put("content", planPrompt)
                                 })
-                                link?.let { sendGlassesProgress(it, "→ 继续执行…") }
+                                link?.let { sendGlassesProcessLine(it, "→ 继续执行…") }
                                 // ★ 同时上报手机过程（2026-10-06 审计修）：原先只发眼镜，
                                 //   手机过程里**没有任何痕迹** ⇒ 用户看到的是
                                 //   「多出几个 think 但工具行没增加」，以为它卡住重复思考；
@@ -2570,20 +2592,17 @@ private fun executeToolInTurn(
                                 link?.let {
                                     // ★ v4.7：眼镜端带 Cap.PROCESS_TIMELINE 时，过程改走
                                     // GlassesProcessBridge 的结构化时间线帧（同 sink 转发），
-                                    // 本单行帧**停发** —— 否则同一事件在眼镜端显示两遍
-                                    // （时间线一行 + 正文里混一行）。未握手（null）按旧行为发：
-                                    // 门禁取「!= true」而非「== false」，冷启头几秒握手未完成时
-                                    // 旧路径兜底，握手完成后自然切换。
-                                    if (GlassesHandshake.supports(LinkProtocol.Cap.PROCESS_TIMELINE) != true) {
-                                        // 「→」＝进行中图标（GB2312 字形，单色屏不缺字）
-                                        sendGlassesProgress(
-                                            it,
-                                            // ★ 精简（2026-10-12 用户要求）：眼镜单色屏只留「操作 + 文件名」，
-                                            //   进行中/成功/失败三个状态靠 →/√/× 区分，不再铺一句完整说明
-                                            if (isCodeFile && relFile.isNotEmpty()) "→ 生成 $relFile"
-                                            else "→ " + ToolRegistry.statusText(tc.name),
-                                        )
-                                    }
+                                    // 本单行帧**停发**（sendGlassesProcessLine 门禁）——
+                                    // 否则同一事件在眼镜端显示两遍。未握手（null）按旧行为发：
+                                    // 门禁取「!= true」而非「== false」，冷启头几秒握手
+                                    // 未完成时旧路径兜底，握手完成后自然切换。
+                                    sendGlassesProcessLine(
+                                        it,
+                                        // ★ 精简（2026-10-12 用户要求）：眼镜单色屏只留「操作 + 文件名」，
+                                        //   进行中/成功/失败三个状态靠 →/√/× 区分，不再铺一句完整说明
+                                        if (isCodeFile && relFile.isNotEmpty()) "→ 生成 $relFile"
+                                        else "→ " + ToolRegistry.statusText(tc.name),
+                                    )
                                 }
                             }
                             // Agent 过程：把这一步工具调用呈现到手机端「过程」时间线。
@@ -2744,7 +2763,7 @@ private fun executeToolInTurn(
                             if (isCodeFile && relFile.isNotEmpty()) {
                                 val r = results[idx]
                                 link?.let {
-                                    sendGlassesProgress(
+                                    sendGlassesProcessLine(
                                         it,
                                         // ★ 精简：只回「符号 + 文件名」，失败建议留给手机端/TTS 总结
                                         if (r?.startsWith("已生成") == true) "√ $relFile"
@@ -2758,7 +2777,7 @@ private fun executeToolInTurn(
                                 val r = results[idx]
                                 val ok = r != null && !AgentStep.isFailureResult(r)
                                 link?.let {
-                                    sendGlassesProgress(
+                                    sendGlassesProcessLine(
                                         it,
                                         // ★ 精简：× 已经表达失败，不再补「失败」二字
                                         if (ok) "√ ${ToolRegistry.doneText(tc.name)}"
@@ -3174,7 +3193,7 @@ private fun executeToolInTurn(
                                         "请接着完成目标；若确实已经全部完成，直接用一两句中文给出最终结论。",
                                 )
                             })
-                            link?.let { sendGlassesProgress(it, "→ 继续执行…") }
+                            link?.let { sendGlassesProcessLine(it, "→ 继续执行…") }
                             // ★ 同上：手机过程也要能看到预算触顶的自动续做（原先只有眼镜有）
                             onTrace?.invoke(
                                 AgentStep.thinking(
