@@ -145,8 +145,10 @@ object LinkProtocol {
         const val TTS_PCM = 1 shl 7
         /** 支持图表全屏查看器（[AiChannel.TOPIC_CHART_PUSH] / [AiChannel.TOPIC_CHART_RESEND]，滑动切换/单击重发/双击退出） */
         const val CHART_VIEW = 1 shl 8
+        /** 支持过程时间线 overlay（AgentStep 步骤流，见 [AiChannel.TOPIC_PROCESS_STEP] / [AiChannel.TOPIC_PROCESS_DONE]） */
+        const val PROCESS_TIMELINE = 1 shl 9
         /** 当前版本眼镜端默认能力全集 */
-        const val ALL = TOOL_CONFIRM or LYRIC_OVERLAY or AIUI_HOST or SELF_HEAL_PING or SHOW_IMAGE or OPEN_APP or AMBIENT_LISTEN or TTS_PCM or CHART_VIEW
+        const val ALL = TOOL_CONFIRM or LYRIC_OVERLAY or AIUI_HOST or SELF_HEAL_PING or SHOW_IMAGE or OPEN_APP or AMBIENT_LISTEN or TTS_PCM or CHART_VIEW or PROCESS_TIMELINE
     }
 
     /**

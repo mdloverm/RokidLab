@@ -29,6 +29,7 @@ internal class CxrBridgeCoordinator(
     private val ipReporter: GlassesIpReporter,
     private val aiuiHost: AiuiHostController,
     private val configHandlers: ConfigHandlers,
+    private val processTimeline: ProcessTimelineController,
 ) {
     companion object {
         private const val TAG = KeyButtonService.TAG
@@ -309,6 +310,29 @@ internal class CxrBridgeCoordinator(
                 }
             )
             Log.i(TAG, "subscribe(${AiChannel.TOPIC_CHART_PUSH}) -> $chartPushResult")
+
+            // 过程时间线（v4.7，Cap.PROCESS_TIMELINE）：手机侧把 AgentStep 步骤流转成
+            // 紧凑帧下行，眼镜端渲染成底部时间线 overlay（步骤流式流出 / 同 key 覆盖 /
+            // 确认态高亮）。与 Ai 频道单行进度帧互斥由手机侧门禁保证（带本 Cap 位的
+            // 眼镜端不再发单行帧），眼镜端只渲染本通道 ⇒ 不会出现两套过程显示。
+            val processStepResult = core.bridge?.subscribe(
+                AiChannel.TOPIC_PROCESS_STEP,
+                CXRServiceBridge.MsgCallback { _, args, _ ->
+                    core.markDownlink()
+                    processTimeline.handleStep(args)
+                }
+            )
+            Log.i(TAG, "subscribe(${AiChannel.TOPIC_PROCESS_STEP}) -> $processStepResult")
+
+            // 轮次结束：时间线标终态并延迟收起（无失败/失败两种终态）。
+            val processDoneResult = core.bridge?.subscribe(
+                AiChannel.TOPIC_PROCESS_DONE,
+                CXRServiceBridge.MsgCallback { _, args, _ ->
+                    core.markDownlink()
+                    processTimeline.handleDone(args)
+                }
+            )
+            Log.i(TAG, "subscribe(${AiChannel.TOPIC_PROCESS_DONE}) -> $processDoneResult")
 
             // 打开页面：手机端要求把某个眼镜端 Activity 拉到前台（如说「显示歌词」→ 系统音乐页）。
             val openAppResult = core.bridge?.subscribe(

@@ -2568,14 +2568,22 @@ private fun executeToolInTurn(
                             if (!silent) {
                                 // 本机模式（link == null）没有眼镜可推，进度只进手机端过程时间线
                                 link?.let {
-                                    // 「→」＝进行中图标（GB2312 字形，单色屏不缺字）
-                                    sendGlassesProgress(
-                                        it,
-                                        // ★ 精简（2026-10-12 用户要求）：眼镜单色屏只留「操作 + 文件名」，
-                                        //   进行中/成功/失败三个状态靠 →/√/× 区分，不再铺一句完整说明
-                                        if (isCodeFile && relFile.isNotEmpty()) "→ 生成 $relFile"
-                                        else "→ " + ToolRegistry.statusText(tc.name),
-                                    )
+                                    // ★ v4.7：眼镜端带 Cap.PROCESS_TIMELINE 时，过程改走
+                                    // GlassesProcessBridge 的结构化时间线帧（同 sink 转发），
+                                    // 本单行帧**停发** —— 否则同一事件在眼镜端显示两遍
+                                    // （时间线一行 + 正文里混一行）。未握手（null）按旧行为发：
+                                    // 门禁取「!= true」而非「== false」，冷启头几秒握手未完成时
+                                    // 旧路径兜底，握手完成后自然切换。
+                                    if (GlassesHandshake.supports(LinkProtocol.Cap.PROCESS_TIMELINE) != true) {
+                                        // 「→」＝进行中图标（GB2312 字形，单色屏不缺字）
+                                        sendGlassesProgress(
+                                            it,
+                                            // ★ 精简（2026-10-12 用户要求）：眼镜单色屏只留「操作 + 文件名」，
+                                            //   进行中/成功/失败三个状态靠 →/√/× 区分，不再铺一句完整说明
+                                            if (isCodeFile && relFile.isNotEmpty()) "→ 生成 $relFile"
+                                            else "→ " + ToolRegistry.statusText(tc.name),
+                                        )
+                                    }
                                 }
                             }
                             // Agent 过程：把这一步工具调用呈现到手机端「过程」时间线。

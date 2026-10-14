@@ -386,4 +386,64 @@ object AiChannel {
             else -> null
         }
     }
+
+    // ── 过程时间线（手机端 → 眼镜端）：AgentStep 步骤流上眼镜 ──
+    // 手机侧把「过程」汇聚点（setAgentTraceSink）收到的每个 AgentStep 转成本帧下行，
+    // 眼镜端渲染成底部时间线 overlay（步骤流式流出 / 同 key 覆盖 / 确认态高亮）。
+    // 与 Ai 频道单行进度帧（sendGlassesProgress）的分工：**眼镜端带 Cap.PROCESS_TIMELINE
+    // 时手机侧只发本帧**，旧眼镜端不收本 topic、继续吃单行帧 ⇒ 无重复显示、无需改旧路径。
+    // label/detail 由手机侧算好（眼镜端无 ToolRegistry，不做工具名→中文映射）；
+    // state 传 AgentStep.State 枚举名（字符串契约，双端各映射字形，不共享枚举）。
+    const val TOPIC_PROCESS_STEP = "rokidlab_process_step"
+    const val CMD_PROCESS_STEP = "process_step"
+
+    /** 轮次结束下行：眼镜端据此把时间线标记终态并延迟收起。caps = [cmd, version, failed(0/1)] */
+    const val TOPIC_PROCESS_DONE = "rokidlab_process_done"
+    const val CMD_PROCESS_DONE = "process_done"
+
+    /** 一条过程步骤帧（眼镜端渲染的最小数据集：覆盖键 + 短名 + 摘要 + 状态名） */
+    data class ProcessStepFrame(
+        val key: String,
+        val label: String,
+        val detail: String,
+        val state: String,
+    )
+
+    /** 编码 process_step：[cmd, version, key, label, detail, state] */
+    fun encodeProcessStep(key: String, label: String, detail: String, state: String): List<String> =
+        listOf(CMD_PROCESS_STEP, SCHEMA_VERSION.toString(), key, label, detail, state)
+
+    /**
+     * 解析 process_step 载荷。
+     * @return null = cmd 不符 / 版本不受支持 / 关键字段缺失（接收端整体丢弃）
+     */
+    fun decodeProcessStep(fields: List<String?>): ProcessStepFrame? {
+        if (fields.size < 6 || fields[0] != CMD_PROCESS_STEP) return null
+        if (fields[1]?.toIntOrNull() != SCHEMA_VERSION) return null
+        val key = fields[2]?.takeIf { it.isNotBlank() } ?: return null
+        return ProcessStepFrame(
+            key = key,
+            label = fields[3].orEmpty(),
+            detail = fields[4].orEmpty(),
+            state = fields[5]?.takeIf { it.isNotBlank() } ?: "RUNNING",
+        )
+    }
+
+    /** 编码 process_done：[cmd, version, "0"/"1"]（"1" = 本轮有失败/被取消） */
+    fun encodeProcessDone(failed: Boolean): List<String> =
+        listOf(CMD_PROCESS_DONE, SCHEMA_VERSION.toString(), if (failed) "1" else "0")
+
+    /**
+     * 解析 process_done 载荷。
+     * @return true=本轮失败 false=正常结束；null = 载荷非法/版本不支持（忽略）
+     */
+    fun decodeProcessDone(fields: List<String?>): Boolean? {
+        if (fields.size < 3 || fields[0] != CMD_PROCESS_DONE) return null
+        if (fields[1]?.toIntOrNull() != SCHEMA_VERSION) return null
+        return when (fields[2]) {
+            "1" -> true
+            "0" -> false
+            else -> null
+        }
+    }
 }

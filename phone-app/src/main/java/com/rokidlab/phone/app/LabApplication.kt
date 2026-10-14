@@ -523,9 +523,20 @@ class LabApplication : Application() {
         // ChatStateHolder 是 App 级单例，与当前停留在哪个页面无关，因此停在别的页面时
         // 用眼镜提问，过程照样记录、回到聊天页即可看到。
         session.setAgentTraceSink(
-            onStep = { step -> com.rokidlab.phone.store.ChatStateHolder.upsertTrace(step) },
-            onFinish = { failed -> com.rokidlab.phone.store.ChatStateHolder.finishTrace(failed) },
+            onStep = { step ->
+                com.rokidlab.phone.store.ChatStateHolder.upsertTrace(step)
+                // 过程时间线上眼镜（v4.7）：同一个 AgentStep 多路复用到眼镜端。
+                // 内部按 Cap.PROCESS_TIMELINE 门禁 —— 旧眼镜端在此静默跳过，
+                // 继续走 Ai 频道单行进度帧（sendGlassesProgress），两条通道不会同时亮。
+                com.rokidlab.phone.glasses.GlassesProcessBridge.forward(step)
+            },
+            onFinish = { failed ->
+                com.rokidlab.phone.store.ChatStateHolder.finishTrace(failed)
+                com.rokidlab.phone.glasses.GlassesProcessBridge.finish(failed)
+            },
         )
+        // context 仅用于工具名→中文显示名解析（见 GlassesProcessBridge.labelOf）
+        com.rokidlab.phone.glasses.GlassesProcessBridge.attach(this)
     }
 
     /** 会话是否已创建（跨类访问 lateinit 的 isInitialized） */
