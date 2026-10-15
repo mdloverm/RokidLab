@@ -55,6 +55,7 @@ import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.Cloud
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.NotificationsActive
 import androidx.compose.material.icons.filled.PhotoCamera
 import androidx.compose.material.icons.filled.Psychology
 import androidx.compose.material.icons.filled.PsychologyAlt
@@ -110,6 +111,7 @@ import com.rokidlab.phone.ai.AgentStep
 import com.rokidlab.phone.ai.ContextUsage
 import com.rokidlab.phone.ai.KbDocInfo
 import com.rokidlab.phone.ai.KnowledgeBase
+import com.rokidlab.phone.ai.PhoneFinder
 import com.rokidlab.phone.ai.SkillRegistry
 import com.rokidlab.phone.aiui.AiuiDemoCard
 import com.rokidlab.phone.aiui.AiuiDemoController
@@ -2204,7 +2206,10 @@ internal fun ChatModule(app: LabApplication) {
                 }
                 Spacer(Modifier.width(8.dp))
                 // 发送 / 停止：右下角圆形图标钮（**与附件键同尺寸 38dp**，只图标无文字）
-                val canSend = sending || input.isNotBlank() || pendingFile != null || pendingImage != null
+                // 第三态「查找手机响铃中」（2026-10-15 新增）：发送键临时变「停止响铃」，
+                // 本次点击**不发消息** —— 用户要求（说「查找手机」后走到手机旁按发送键停铃）。
+                val finding = PhoneFinder.ringing.value
+                val canSend = sending || finding || input.isNotBlank() || pendingFile != null || pendingImage != null
                 Box(
                     modifier = Modifier
                         .size(38.dp)
@@ -2212,6 +2217,7 @@ internal fun ChatModule(app: LabApplication) {
                         .background(
                             when {
                                 sending -> BrewRed
+                                finding -> BrewRed
                                 // 程序模式：绿色 = 输入直发程序（不进 AI）；与未连接时的 BrewChat 区分
                                 canSend && programMode && latestRun != null -> BrewSuccess
                                 canSend -> BrewChat
@@ -2230,6 +2236,10 @@ internal fun ChatModule(app: LabApplication) {
                                         sess.abortCurrentAi()
                                     }
                                 }
+                            } else if (finding) {
+                                // 响铃期间发送键 = 停止响铃（不发消息）；PhoneFinder.stop 幂等
+                                PhoneFinder.stop()
+                                Toast.makeText(ctx, R.string.chat_find_phone_stopped, Toast.LENGTH_SHORT).show()
                             } else {
                                 send()
                             }
@@ -2240,6 +2250,14 @@ internal fun ChatModule(app: LabApplication) {
                     if (sending) {
                         Icon(
                             imageVector = Icons.Filled.Clear,
+                            contentDescription = stringResource(R.string.chat_stop),
+                            tint = BrewBg,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    } else if (finding) {
+                        // 铃铛图标直读「正在响、点了就停」；description 沿用「停止」文案
+                        Icon(
+                            imageVector = Icons.Filled.NotificationsActive,
                             contentDescription = stringResource(R.string.chat_stop),
                             tint = BrewBg,
                             modifier = Modifier.size(18.dp),

@@ -1064,7 +1064,7 @@
     <string name="ai_tool_get_now_playing_name">Now Playing Info</string>
     <string name="ai_tool_get_now_playing_desc">Current song info: title, cover, lyrics</string>
     <string name="ai_tool_get_cover_image_name">Cover Image Data</string>
-    <string name="ai_tool_get_cover_image_desc">Current song cover for AIUI pages</string>
+    <string name="ai_tool_get_cover_image_desc">Current song cover data for AIUI pages only (does not display anything)</string>
     <string name="ai_tool_show_image_name">Show Image</string>
     <string name="ai_tool_show_image_desc">Show an image on phone and glasses</string>
     <string name="ai_tool_push_chart_name">Chart to Glasses</string>
@@ -1233,6 +1233,9 @@
     <string name="ai_tool_set_flashlight_desc">Toggle the phone flashlight</string>
     <string name="ai_tool_get_step_count_name">Step Count</string>
     <string name="ai_tool_get_step_count_desc">Steps taken since boot</string>
+    <string name="ai_tool_find_phone_name">Find my phone</string>
+    <string name="ai_tool_find_phone_desc">Ring the phone to locate it (press the chat send key to stop)</string>
+    <string name="chat_find_phone_stopped">Ringing stopped</string>
     <string name="chat_settings_aiui">AIUI App Manager</string>
     <string name="chat_settings_aiui_hint">Manage chat-created or uploaded agent apps</string>
     <string name="aiui_manage_title">AIUI App Manager</string>
@@ -1818,6 +1821,15 @@
     <string name="voice_pick_rate">Speed</string>
     <string name="voice_pick_audition">Preview</string>
     <string name="voice_pick_auditioning">Previewing…</string>
+    <!-- Custom image (entry in AI settings, above the voice manage button; switch + pick, shown when the glasses assistant page is open) -->
+    <string name="glass_img_title">Custom Image</string>
+    <string name="glass_img_desc">Pick an image; it shows at the top of the glasses screen when the assistant page is open</string>
+    <string name="glass_img_pick">Choose Image</string>
+    <string name="glass_img_saving">Saving…</string>
+    <string name="glass_img_saved">Image saved (%1$d KB), tap to replace</string>
+    <string name="glass_img_saved_toast">Saved; it shows when you open the glasses assistant</string>
+    <string name="glass_img_bad_format">jpeg / webp / png only</string>
+    <string name="glass_img_failed">Save failed (image too large or unreadable)</string>
     <string name="chat_speaker_play">Play</string>
     <string name="export_compat_diag_desc">Export device, ROM and Bluetooth info for reports</string>
     <!-- Dual recording (Leqi Tools page) -->

@@ -13,6 +13,7 @@ import com.rokidlab.phone.ai.KnowledgeBase
 import com.rokidlab.phone.ai.KuwoMusicApi
 import com.rokidlab.phone.ai.LocationTools
 import com.rokidlab.phone.ai.MusicPlayerController
+import com.rokidlab.phone.ai.PhoneFinder
 import com.rokidlab.phone.ai.PhoneTools
 import com.rokidlab.phone.ai.ScreenCaptureTools
 import com.rokidlab.phone.ai.ToolRegistry
@@ -58,6 +59,7 @@ internal object PhoneToolProvider : ToolProvider {
         "uninstall_phone_app",
         "set_flashlight",
         "get_step_count",
+        "find_phone",
     )
 
     override fun tools(): List<ToolEntry> = listOf(
@@ -493,6 +495,38 @@ internal object PhoneToolProvider : ToolProvider {
                 parameters = mapOf("type" to "object", "properties" to emptyMap<String, Any>()),
             ),
         ),
+        // 查找手机：本机响铃、发送键一按即停、超时自停 —— 全程用户可即时撤销 ⇒ LOCAL 档
+        // 静默执行（对齐 set_flashlight 口径：找手机还要先点头确认就荒唐了）。
+        // 停止路径有三条：聊天页发送键 / 再调本工具 action=stop / 2 分钟超时。
+        ToolEntry(
+            name = "find_phone",
+            group = ToolRegistry.DOMAIN_PHONE,
+            displayNameRes = R.string.ai_tool_find_phone_name,
+            descriptionRes = R.string.ai_tool_find_phone_desc,
+            risk = ToolRisk.LOCAL_SIDE_EFFECT,
+            sideEffect = true,
+            statusText = "正在让手机响铃…",
+            summarize = { args ->
+                if (args.optString("action").equals("stop", true)) "停止查找手机" else "查找手机（响铃）"
+            },
+            schema = toolSchema(
+                name = "find_phone",
+                description = "让**手机**响铃帮用户找到它——铃声在**手机本机**播放（用手机当前设置的来电铃声，走闹钟音量并自动调到最大，静音模式下也会响，声音绝不会跑到眼镜上）。" +
+                    "当用户说「查找手机」「帮我找手机」「我手机呢」时调用。" +
+                    "响铃后用户走到手机旁，按聊天页右下角的**发送键**即可停止（响铃期间发送键临时变「停止响铃」）；也可以再调本工具传 action=\"stop\"。" +
+                    "最长响 2 分钟自动停。⚠️ 已在响铃时重复调用 start 无效，如实告诉用户「手机正在响」即可。",
+                parameters = mapOf(
+                    "type" to "object",
+                    "properties" to mapOf(
+                        "action" to mapOf(
+                            "type" to "string",
+                            "enum" to listOf("start", "stop"),
+                            "description" to "start=开始响铃（默认，用户说「查找手机」时可不传）；stop=停止响铃（用户说「别找了」「停止响铃」时传）",
+                        ),
+                    ),
+                ),
+            ),
+        ),
     )
 
     override fun execute(context: Context, name: String, args: JSONObject): String {
@@ -627,6 +661,20 @@ internal object PhoneToolProvider : ToolProvider {
             }
 
             "get_step_count" -> PhoneTools.readStepCount(context)
+
+            // 查找手机：action 缺省按 start（闸门不校验 required，模型不传参是常态而非异常）
+            "find_phone" -> when (args.optString("action").trim().lowercase().ifBlank { "start" }) {
+                "stop" -> if (PhoneFinder.stop()) "已停止响铃" else "当前没有在响铃"
+                "start" -> when (PhoneFinder.start(context)) {
+                    PhoneFinder.Result.STARTED ->
+                        "手机已开始响铃（最长 2 分钟自动停）。提醒用户：走到手机旁，按聊天页右下角的发送键即可立即停止。"
+                    PhoneFinder.Result.ALREADY_RINGING ->
+                        "手机已经在响铃中（无需重复触发），告诉用户直接按聊天页发送键停止即可。"
+                    PhoneFinder.Result.FAILED ->
+                        "手机响铃启动失败（可能没有可用的系统铃声文件）。如实告诉用户，不要编造已开始响铃。"
+                }
+                else -> "action 只支持 start/stop"
+            }
 
         else -> throw IllegalArgumentException("未知工具: $name")
         }

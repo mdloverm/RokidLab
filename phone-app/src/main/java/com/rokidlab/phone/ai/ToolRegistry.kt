@@ -509,11 +509,18 @@ object ToolRegistry {
         /**
          * 系统性/内部工具：设置页**不展示**，但仍会正常下发给模型、也仍可被调用。
          *
-         * 为什么只隐藏 UI 而不摘掉工具：这些能力（自检 / 读日志 / 放弃任务记录 / 给 AIUI 页面取封面）
+         * 为什么只隐藏 UI 而不摘掉工具：这些能力（自检 / 读日志 / 放弃任务记录）
          * 是模型自己判断该用时才用的**内部机制**，不是让用户逐项开关的「能力」——
          * 摆进设置页只会让用户困惑「这个关了会怎样」，且它默认开启、几乎没人会去关。
+         * ⚠️ 「给 AIUI 页面取封面」的 `get_cover_image` 曾在本名单里，2026-10-15 起
+         * 改标 [pageOnly]（它的返回形态对主模型有害无益，见 [pageOnly] 文档）。
          */
         val hidden: Boolean = false,
+        /**
+         * true = **不进主模型 Schema 与工具菜单**，仅供 AIUI 页面调用
+         * （执行路径与能力发现不受影响，见 [com.rokidlab.phone.ai.tools.ToolEntry.pageOnly]）。
+         */
+        val pageOnly: Boolean = false,
     ) {
         /**
          * 设置页显示名：**动态优先、资源兜底**。
@@ -600,6 +607,7 @@ object ToolRegistry {
         dynamicDescription = dynamicDescription,
         category = category ?: categoryOfGroup(group),
         hidden = hidden,
+        pageOnly = pageOnly,
     )
 
     /** 已知 AIUI agent（眼镜端 PACKAGE_INDEX 已安装的 .aix 智能体应用），供 open_aiui_app 匹配 */
@@ -749,7 +757,9 @@ object ToolRegistry {
             if (cachedSnapshot == snapshot) cachedSchemas else null
         }
         val result = cached ?: tools
-            .filter { it.group in domains && snapshot[it.name] == true }
+            // pageOnly 工具不进主模型 Schema（AIUI 页面经 ToolGateway.call 直达，
+            // 不需要 Schema；见 ToolEntry.pageOnly——结构性隔离优于提示词约束）
+            .filter { it.group in domains && snapshot[it.name] == true && !it.pageOnly }
             .map { buildSchema(it) }
             .also { schemaCache[cacheKey] = snapshot to it }
         return if (excludeGlassesTools) {
@@ -774,6 +784,8 @@ object ToolRegistry {
         val prefs = context.getSharedPreferences(TOOL_PREFS, Context.MODE_PRIVATE)
         return toolList
             .filter { prefs.getBoolean(KEY_PREFIX + it.name, true) }
+            // pageOnly 工具不进主模型菜单（口径与 schemasFor 一致，见 ToolEntry.pageOnly）
+            .filter { !it.pageOnly }
             .filter { !(excludeGlassesTools && it.name in GLASSES_REQUIRED_TOOLS) }
             .joinToString("\n") { meta ->
                 // 描述截到 40 字：菜单只要"一句话用途"，MCP 动态描述可能很长

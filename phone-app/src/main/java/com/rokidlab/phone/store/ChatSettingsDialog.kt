@@ -1,7 +1,10 @@
 package com.rokidlab.phone.store
 
+import android.net.Uri
 import android.util.Log
 import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -61,12 +64,16 @@ import com.rokidlab.phone.design.BrewPanelHi
 import com.rokidlab.phone.design.BrewTextBright
 import com.rokidlab.phone.glasses.AiChannel
 import com.rokidlab.phone.glasses.CxrLHiRokidSession
+import com.rokidlab.phone.glasses.GlassCustomImage
 import com.rokidlab.phone.ai.llm.ProviderCatalog
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 private const val TAG = "ChatScreen"
+
+/** 「自定义图」选图器的 MIME 白名单（与 GlassImageUploader.ALLOWED_MIME 同一口径） */
+private val GLASS_IMG_MIME = arrayOf("image/jpeg", "image/png", "image/webp")
 
 // ===== AI 服务设置对话框（对话来源三选一 + 模型供应商 + 按键答题开关）=====
 @Composable
@@ -130,6 +137,30 @@ internal fun ChatSettingsDialog(
     // 模型供应商管理子页面（品牌列表 → 密钥 → 模型，见 ProviderManagePage）
     var showProviderPage by remember { mutableStateOf(openProviderPage) }
     val scope = rememberCoroutineScope()
+
+    // ── 「自定义图」：开关 + 选一张图存到手机 ──────────────────────────
+    // 纯本地管线零模型参与（见 GlassImageUploader / GlassCustomImage）。
+    // 选完**不推不显示**：只有眼镜端助手页在前台时眼镜才来要图（常驻显示，无超时）。
+    // 存图结果一律 Toast 如实回报三态 —— 尤其「格式不支持」要与「保存失败」分开，
+    // 用户看到"不支持这种格式"才知道该换图，而不是以为手机坏了。
+    var glassImgEnabled by remember { mutableStateOf(GlassCustomImage.isEnabled(ctx)) }
+    var glassImgBusy by remember { mutableStateOf(false) }
+    val pickImageLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument(),
+    ) { uri: Uri? ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        glassImgBusy = true
+        scope.launch {
+            val result = withContext(Dispatchers.IO) { GlassCustomImage.saveFromUri(ctx, uri) }
+            glassImgBusy = false
+            val msg = when (result) {
+                GlassCustomImage.SaveResult.OK -> R.string.glass_img_saved_toast
+                GlassCustomImage.SaveResult.BAD_FORMAT -> R.string.glass_img_bad_format
+                GlassCustomImage.SaveResult.FAILED -> R.string.glass_img_failed
+            }
+            Toast.makeText(ctx, ctx.getString(msg), Toast.LENGTH_SHORT).show()
+        }
+    }
 
     // ── 模型能力（llm 接缝）──────────────────────────────────────────
     // 「这个模型支不支持看图」改造前完全靠用户自己判断，猜错要等拍照失败一轮才知道
@@ -606,6 +637,84 @@ internal fun ChatSettingsDialog(
                     cursorColor = BrewChat,
                 ),
             )
+
+            Spacer(Modifier.height(16.dp))
+            // 「自定义图」开关（位于音色管理入口上方）。语义与早先版本不同（用户 2026-10-14 明确）：
+            // 打开后可以选一张图**存到手机**，选完当下不推不显示；只有眼镜端助手页在前台时，
+            // 眼镜才来要图并常驻显示（无自动隐藏超时）。状态与图都在手机端，见 GlassCustomImage。
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(BrewPanelHi.copy(alpha = 0.5f))
+                    .border(1.dp, BrewBorder, RoundedCornerShape(12.dp))
+                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = stringResource(R.string.glass_img_title),
+                        color = BrewTextBright,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
+                    Text(
+                        text = stringResource(R.string.glass_img_desc),
+                        color = BrewMuted,
+                        fontSize = 11.sp,
+                        maxLines = 2,
+                    )
+                }
+                Spacer(Modifier.width(10.dp))
+                Switch(
+                    checked = glassImgEnabled,
+                    onCheckedChange = { on ->
+                        glassImgEnabled = on
+                        GlassCustomImage.setEnabled(ctx, on)
+                        if (on && !GlassCustomImage.hasImage(ctx)) {
+                            // 首次打开还没存图：直接把选图器推出来
+                            //（否则用户开完开关不知道下一步做什么，白开）
+                            pickImageLauncher.launch(GLASS_IMG_MIME)
+                        } else {
+                            // 关开关 / 重新打开：让眼镜把常驻图收掉。
+                            // 常驻图没有超时兜底，只能靠这条指令（否则用户以为没生效）。
+                            GlassCustomImage.sendHide(ctx)
+                        }
+                    },
+                    colors = SwitchDefaults.colors(
+                        checkedTrackColor = BrewChat,
+                        uncheckedTrackColor = BrewPanelHi,
+                        checkedThumbColor = BrewBg,
+                        uncheckedThumbColor = BrewMuted,
+                    ),
+                )
+            }
+            if (glassImgEnabled) {
+                Spacer(Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(BrewPanelHi.copy(alpha = 0.4f))
+                        .border(1.dp, BrewBorder, RoundedCornerShape(10.dp))
+                        .clickable(enabled = !glassImgBusy) { pickImageLauncher.launch(GLASS_IMG_MIME) }
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = ctx.getString(R.string.glass_img_saved, GlassCustomImage.imageSizeKb(ctx)),
+                        color = BrewMuted,
+                        fontSize = 12.sp,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Text(
+                        text = if (glassImgBusy) stringResource(R.string.glass_img_saving)
+                        else stringResource(R.string.glass_img_pick),
+                        color = if (!glassImgBusy) BrewChat else BrewMuted,
+                        fontSize = 13.sp,
+                    )
+                }
+            }
 
             Spacer(Modifier.height(16.dp))
             // 音色管理入口 → 子页面（对话播报音色，眼镜与手机同步）

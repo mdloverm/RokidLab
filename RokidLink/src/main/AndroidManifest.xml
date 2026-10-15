@@ -15,6 +15,17 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+    <!-- 「自定义图」需要知道官方助手页是否在前台：Rokid 眼镜助手页就是桌面表盘页
+         （com.rokid.os.sprite.launcher/.main.SpriteMainActivity），而 CXR SDK 只给连接态、
+         getRunningTasks 在 API 32 只返回自己 ⇒ 唯一可用途径是 UsageStats 的
+         ACTIVITY_RESUMED 事件。这是「特殊权限」，不会弹框，运行时由手机端经
+         `adb appops set com.rokidlab.rokidlink android:get_usage_stats allow` 下发
+         （与 SYSTEM_ALERT_WINDOW 同一机制）。拿不到时 AssistantPageWatcher 会禁用并
+         高声告警，功能降级为「对话活动触发」，不会静默失效。 -->
+    <uses-permission
+        android:name="android.permission.PACKAGE_USAGE_STATS"
+        tools:ignore="ProtectedPermissions"
+        xmlns:tools="http://schemas.android.com/tools" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
     <!-- 开机自启常驻服务（见 BootReceiver）。

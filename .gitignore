@@ -47,6 +47,7 @@ sembleDebug
 
 # Local work artifacts (must not be committed)
 .workbuddy/
+.fontwork/
 adb_dev.txt
 adb_install.txt
 apk_find.txt

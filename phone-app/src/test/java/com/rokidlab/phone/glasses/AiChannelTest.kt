@@ -1,6 +1,7 @@
 package com.rokidlab.phone.glasses
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -192,17 +193,88 @@ class AiChannelTest {
     @Test
     fun `show_image v1 roundtrip 且图片缺失时整体丢弃`() {
         val encoded = AiChannel.encodeShowImage("BASE64JPEG", "一只猫")
-        assertEquals(listOf(AiChannel.CMD_SHOW_IMAGE, "1", "BASE64JPEG", "一只猫"), encoded)
-        assertEquals("BASE64JPEG" to "一只猫", AiChannel.decodeShowImage(encoded))
+        assertEquals(listOf(AiChannel.CMD_SHOW_IMAGE, "1", "BASE64JPEG", "一只猫", "0", "0"), encoded)
+        assertEquals(
+            AiChannel.ShowImagePayload("BASE64JPEG", "一只猫", persist = false, animated = false),
+            AiChannel.decodeShowImage(encoded),
+        )
 
         // caption 允许缺省（悬浮层只显示图片）
-        assertEquals("BASE64JPEG" to "", AiChannel.decodeShowImage(listOf(AiChannel.CMD_SHOW_IMAGE, "1", "BASE64JPEG")))
+        assertEquals(
+            AiChannel.ShowImagePayload("BASE64JPEG", "", persist = false, animated = false),
+            AiChannel.decodeShowImage(listOf(AiChannel.CMD_SHOW_IMAGE, "1", "BASE64JPEG")),
+        )
+
+        // persist=true（设置页手动传图）：第 5 字段 "1"
+        assertEquals(
+            AiChannel.ShowImagePayload("BASE64JPEG", "一只猫", persist = true, animated = false),
+            AiChannel.decodeShowImage(AiChannel.encodeShowImage("BASE64JPEG", "一只猫", persist = true)),
+        )
+        // animated=true（动画 WebP 透传）：第 6 字段 "1"
+        assertEquals(
+            AiChannel.ShowImagePayload("B64WEBP", "", persist = true, animated = true),
+            AiChannel.decodeShowImage(
+                AiChannel.encodeShowImage("B64WEBP", "", persist = true, animated = true),
+            ),
+        )
+        // 旧端 4 字段兼容：缺省 persist = false（12s 老行为）
+        assertEquals(
+            AiChannel.ShowImagePayload("BASE64JPEG", "一只猫", persist = false, animated = false),
+            AiChannel.decodeShowImage(listOf(AiChannel.CMD_SHOW_IMAGE, "1", "BASE64JPEG", "一只猫")),
+        )
 
         assertNull("版本不符必须整体丢弃", AiChannel.decodeShowImage(listOf(AiChannel.CMD_SHOW_IMAGE, "2", "x", "c")))
         assertNull("图片数据缺失不得下发空图片", AiChannel.decodeShowImage(listOf(AiChannel.CMD_SHOW_IMAGE, "1", "", "c")))
         assertNull(AiChannel.decodeShowImage(listOf(AiChannel.CMD_SHOW_IMAGE, "1", null, "c")))
         assertNull("长度不足（无图片字段）", AiChannel.decodeShowImage(listOf(AiChannel.CMD_SHOW_IMAGE, "1")))
         assertNull(AiChannel.decodeShowImage(emptyList()))
+    }
+
+    @Test
+    fun `custom_img_req 与 image_hide roundtrip 且非法载荷丢弃`() {
+        assertTrue(AiChannel.decodeCustomImgReq(AiChannel.encodeCustomImgReq()))
+        assertTrue(AiChannel.decodeImageHide(AiChannel.encodeImageHide()))
+        // 未知未来版本 / cmd 不符 / 空载荷：静默丢弃（不猜字段、不按错位解析）
+        assertFalse(AiChannel.decodeCustomImgReq(listOf(AiChannel.CMD_CUSTOM_IMG_REQ, "9")))
+        assertFalse(AiChannel.decodeCustomImgReq(listOf("wrong", "1")))
+        assertFalse(AiChannel.decodeCustomImgReq(emptyList()))
+        assertFalse(AiChannel.decodeImageHide(listOf(AiChannel.CMD_IMAGE_HIDE, "9")))
+        assertFalse(AiChannel.decodeImageHide(listOf("wrong", "1")))
+        assertFalse(AiChannel.decodeImageHide(emptyList()))
+    }
+
+    @Test
+    fun `show_image persist 缺省 false 兼容旧端 4 字段`() {
+        // 旧版手机端只写 4 字段 ⇒ 新端必须解出 persist=false（12s 老行为），不能崩也不能当 true
+        assertEquals(
+            AiChannel.ShowImagePayload("B64", "cap", persist = false, animated = false),
+            AiChannel.decodeShowImage(listOf(AiChannel.CMD_SHOW_IMAGE, "1", "B64", "cap")),
+        )
+        // 只有显式 "1" 才是常驻；"0"/"true"/乱值都按 false（宁可不常驻也不误常驻）
+        assertEquals(false, AiChannel.decodeShowImage(AiChannel.encodeShowImage("B64", "", persist = false))?.persist)
+        assertEquals(true, AiChannel.decodeShowImage(AiChannel.encodeShowImage("B64", "", persist = true))?.persist)
+        assertEquals(
+            false,
+            AiChannel.decodeShowImage(listOf(AiChannel.CMD_SHOW_IMAGE, "1", "B64", "", "true"))?.persist,
+        )
+    }
+
+    @Test
+    fun `show_image animated 缺省 false 兼容旧端 5 字段`() {
+        // 旧版手机端只写 5 字段（无 animated）⇒ 新端必须按静态 JPEG 处理，不能崩
+        assertEquals(
+            AiChannel.ShowImagePayload("B64", "cap", persist = true, animated = false),
+            AiChannel.decodeShowImage(listOf(AiChannel.CMD_SHOW_IMAGE, "1", "B64", "cap", "1")),
+        )
+        // 只有显式 "1" 才是动画；"0"/"true"/乱值都按静态（宁可不动也不误解码）
+        assertEquals(
+            false,
+            AiChannel.decodeShowImage(listOf(AiChannel.CMD_SHOW_IMAGE, "1", "B64", "", "1", "true"))?.animated,
+        )
+        assertEquals(
+            true,
+            AiChannel.decodeShowImage(AiChannel.encodeShowImage("B64", "", persist = true, animated = true))?.animated,
+        )
     }
 
     @Test
@@ -280,6 +352,31 @@ class AiChannelTest {
         assertNull(AiChannel.decodeChartResend(listOf(AiChannel.CMD_CHART_RESEND, "1", null)))
         assertNull("长度不足", AiChannel.decodeChartResend(listOf(AiChannel.CMD_CHART_RESEND, "1")))
         assertNull(AiChannel.decodeChartResend(listOf("wrong", "1", "id")))
+    }
+
+    // ── 过程时间线：kind 字段（尾部可选，2026-10-15 新增）──
+
+    @Test
+    fun `process_step kind 往返且位置 0-5 未变`() {
+        val encoded = AiChannel.encodeProcessStep("k1", "正在思考", "", "RUNNING", "THINKING")
+        // 位置 0–5 与旧版逐字一致（尾部追加，不动既有偏移）⇒ 旧眼镜按原偏移解析照常工作
+        assertEquals(AiChannel.CMD_PROCESS_STEP, encoded[0])
+        assertEquals("1", encoded[1])
+        assertEquals("k1", encoded[2])
+        assertEquals("正在思考", encoded[3])
+        assertEquals("", encoded[4])
+        assertEquals("RUNNING", encoded[5])
+        assertEquals("THINKING", encoded[6])
+        val f = AiChannel.decodeProcessStep(encoded)!!
+        assertEquals("THINKING", f.kind)
+    }
+
+    @Test
+    fun `process_step 不传 kind 时编码为尾部空串且解码兜底空串`() {
+        val f = AiChannel.decodeProcessStep(AiChannel.encodeProcessStep("k1", "执行中", "d", "RUNNING"))!!
+        assertEquals("", f.kind)
+        // 旧眼镜（6 字段）送来的帧同样兜底空串：kind 缺失是正常情况，不是协议错误
+        assertEquals("", AiChannel.decodeProcessStep(listOf(AiChannel.CMD_PROCESS_STEP, "1", "k1", "l", "d", "OK"))!!.kind)
     }
 
     // ── 版本契约总检 ──

@@ -32,6 +32,7 @@ import org.json.JSONObject
  * @param dynamicDescription 动态描述；非空则优先于 [descriptionRes]，⚠️ 同样会经 ToolGateway 下发 AIUI 页面
  * @param category       设置页分类（用户视角）；null = 由 [group] 推导
  * @param hidden         true = 设置页不展示，**但仍会下发给模型**（系统性/内部工具的惯例）
+ * @param pageOnly       true = 不下发给主模型，仅供 AIUI 页面调用（详见字段 KDoc）
  * @param risk           风险档，驱动 [com.rokidlab.phone.ai.approval.ApprovalGate] 的确认闸门与无人值守准入
  * @param confirmPolicy  **问不到用户时**的策略（放行 / 拒绝）。默认按 [risk] 派生：
  *   [ToolRisk.EXTERNAL_SIDE_EFFECT] ⇒ [ToolConfirmPolicy.BLOCK]（保守），其余 ⇒ `PROCEED`。
@@ -65,6 +66,20 @@ internal data class ToolEntry(
     val dynamicDescription: String? = null,
     val category: ToolCategory? = null,
     val hidden: Boolean = false,
+    /**
+     * true = **仅供 AIUI 页面**调用的工具（经 `ToolGateway.call` 直达执行、经
+     * `list_tools` 能力发现），**不进主模型的 Schema 与工具菜单**。
+     *
+     * 为什么需要：这类工具的返回形态是给页面消费的（如 `get_cover_image` 返回
+     * 40KB data URL），主模型既渲染不了、也用不上 —— 下发给主模型只会白白吃掉
+     * 上下文，且「拿到数据」会诱导模型幻觉成「已经显示出来了」（2026-10-15 实测：
+     * 模型调 `get_cover_image` 后谎称"封面已经显示在手机和眼镜上"，实际两端什么都没显示）。
+     * 结构性隔离优于提示词约束：模型看不到工具，就不可能调错。
+     *
+     * 与 [hidden] 正交：hidden 管设置页 UI，pageOnly 管主模型 Schema。
+     * 两者都为 true 时工具只存在于页面的 `list_tools` 与执行路径里。
+     */
+    val pageOnly: Boolean = false,
     val risk: ToolRisk,
     /**
      * **问不到用户时**的策略（放行 / 拒绝）；默认按 [risk] 派生（EXTERNAL ⇒ `BLOCK`）。

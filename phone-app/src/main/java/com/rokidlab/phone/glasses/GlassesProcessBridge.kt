@@ -133,6 +133,9 @@ object GlassesProcessBridge {
             label = label,
             detail = detailOf(step),
             state = step.state.name,
+            // 步骤类型：眼镜端据此画过程卡片里的类型图标（与手机过程卡片同一套字形）。
+            // 传枚举名而非序号 —— 两端各映射字形，枚举增删不会让对端读到错位的类型。
+            kind = step.kind.name,
         )
     }
 
@@ -227,7 +230,7 @@ object GlassesProcessBridge {
         }
         for (f in frames) {
             Log.i(TAG, "step↓ key=${f.key} state=${f.state} label=${f.label} detail=${f.detail}")
-            send(AiChannel.TOPIC_PROCESS_STEP, AiChannel.encodeProcessStep(f.key, f.label, f.detail, f.state))
+            send(AiChannel.TOPIC_PROCESS_STEP, AiChannel.encodeProcessStep(f.key, f.label, f.detail, f.state, f.kind))
         }
     }
 

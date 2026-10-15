@@ -134,6 +134,29 @@ object ShellOps {
         }.getOrElse { Capability.Unavailable("isSystemAlertWindowAllowed 失败: ${it.message}") }
 
     /**
+     * 通过 ADB shell 给目标包授予 `GET_USAGE_STATS`（`PACKAGE_USAGE_STATS` 对应的 appop）。
+     *
+     * 用途：眼镜端 RokidLink 靠它读 `ACTIVITY_RESUMED` 事件判断官方助手页是否在前台
+     * （「自定义图」只在助手页显示）。这是**特殊权限**，不走运行时弹框，只能这样下发；
+     * 与 [grantSystemAlertWindow] 同一机制，本 ROM（Rokid RG_glasses）已实测该 op 存在且可 grant。
+     *
+     * 不做复核查询：失败时眼镜端 `AssistantPageWatcher` 会禁用并高声告警 + 降级，
+     * 这里再查一遍的收益低于一次额外 ADB 往返的成本。
+     */
+    fun grantUsageStats(client: AdbShellClient, packageName: String): Capability<Unit> =
+        runCatching {
+            val r = client.executeShellCommand(
+                "appops set $packageName android:get_usage_stats allow 2>&1",
+                10_000,
+            )
+            if (r.isNotBlank() && r.contains("Unknown", ignoreCase = true)) {
+                Capability.Unavailable("appops 返回未知指令: $r")
+            } else {
+                Capability.Available(Unit)
+            }
+        }.getOrElse { Capability.Unavailable("grantUsageStats 失败: ${it.message}") }
+
+    /**
      * 经 `run-as <pkg> sh -c` + base64 分块落盘，把 [body] 写到眼镜端 app 私有目录 [dir]/[fileName]。
      *
      * 要点（来自 AiuiFrontendController 原实现，迁移至此统一管理）：

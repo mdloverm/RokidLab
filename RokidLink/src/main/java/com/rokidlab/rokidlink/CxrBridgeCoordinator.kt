@@ -46,6 +46,8 @@ internal class CxrBridgeCoordinator(
         private const val DOWNLINK_SILENT_LIMIT_MS = 180_000L
         /** 自愈最小间隔：防"重启也救不回来"时反复自杀（例如手机端自己没在发 ping） */
         private const val SELF_HEAL_MIN_GAP_MS = 15 * 60_000L
+        /** 降级路径（无助手页探测）请求自定义图的最小间隔：对话每轮十几帧，不节流会刷爆链路 */
+        private const val CUSTOM_IMG_REQ_THROTTLE_MS = 30_000L
     }
 
     /** 是否处于「断线武装」状态：onDisconnected 置 true，重连成功后启动观察窗口。
@@ -55,6 +57,27 @@ internal class CxrBridgeCoordinator(
 
     /** 环境音监听（官方字幕链路白嫖）：跨断线重连持有会话状态与看门狗，见其文档 */
     private val ambient = AmbientListenController(core)
+
+    /**
+     * 官方助手页在场探测 —— 「自定义图」常驻显示的**唯一触发源**。
+     *
+     * 语义（用户 2026-10-14 明确）：开关打开并存好图后，**推图当下不显示**；
+     * 只有眼镜端助手页在前台才显示，且**不设任何自动隐藏超时**（不要 60s 闪没）。
+     *
+     * 探测不可用（缺 `PACKAGE_USAGE_STATS`，手机端 appops 没下发）时降级为
+     * [requestCustomImageIfNotVisible]：对话频道一有帧就补要一次图 ——
+     * 覆盖不到「打开助手还没出声」，但保证功能不完全瘫掉。
+     */
+    private val assistantPage = AssistantPageWatcher(service, core) { visibleNow ->
+        if (visibleNow) requestCustomImage() else overlays.hideImage()
+    }
+
+    /** watcher 只启动一次（initCxrBridge 可能被重连路径重复调用） */
+    private var assistantPageStarted = false
+
+    /** 降级路径的请求节流时刻（binder 线程读写） */
+    @Volatile
+    private var lastCustomImgReqAt = 0L
 
     /** 重连成功时刻：观察窗口起点，窗口内无下行则判定路由失效 */
     @Volatile
@@ -158,6 +181,8 @@ internal class CxrBridgeCoordinator(
             }
 
             val ttsResult = core.bridge?.subscribe(KeyButtonService.TTS_TOPIC, CXRServiceBridge.MsgCallback { _, args, _ ->
+                // 降级触发：助手页探测不可用时，TTS 播报＝助手正在被使用
+                requestCustomImageIfNotVisible()
                 aiTakeover.handleTtsPlay(args)
             })
             Log.i(TAG, "subscribe(${KeyButtonService.TTS_TOPIC}) -> $ttsResult")
@@ -223,6 +248,8 @@ internal class CxrBridgeCoordinator(
             // 订阅 "Ai" 频道：拦截官方 AI 链路的 ASR 文字，改用 Lab 模型回复。
             // 广播式路由，与 AssistServer 的订阅不冲突（已真机验证）。
             val aiResult = core.bridge?.subscribe(KeyButtonService.AI_TOPIC, CXRServiceBridge.MsgCallback { _, args, _ ->
+                // 降级触发：助手页探测不可用时，ASR 到达＝助手页已在前台
+                requestCustomImageIfNotVisible()
                 aiTakeover.handleAiChannel(args)
             })
             Log.i(TAG, "subscribe(${KeyButtonService.AI_TOPIC}) -> $aiResult")
@@ -289,7 +316,7 @@ internal class CxrBridgeCoordinator(
             )
             Log.i(TAG, "subscribe(${AiChannel.TOPIC_STOP_PHONE_MIRROR}) -> $stopMirrorResult")
 
-            // 图片下发：把手机端对话气泡里的图片显示到眼镜端（悬浮图片层，12s 后自动隐藏）。
+            // 图片下发：把手机端对话气泡里的图片显示到眼镜端（悬浮图片层，persist 跟随助手 / 否则 12s 自动隐藏）。
             // 与歌词/工具确认复用同一套悬浮层授权（SYSTEM_ALERT_WINDOW）。
             val showImageResult = core.bridge?.subscribe(
                 AiChannel.TOPIC_SHOW_IMAGE,
@@ -299,6 +326,22 @@ internal class CxrBridgeCoordinator(
                 }
             )
             Log.i(TAG, "subscribe(${AiChannel.TOPIC_SHOW_IMAGE}) -> $showImageResult")
+
+            // 自定义图开关被关掉：手机端主动下发收起指令。
+            // ⚠️ 常驻图没有超时兜底（用户明确不要 60s 闪没），所以这条指令是「关开关立刻生效」
+            // 的唯一路径；缺了它用户会以为没生效。
+            val imageHideResult = core.bridge?.subscribe(
+                AiChannel.TOPIC_IMAGE_HIDE,
+                CXRServiceBridge.MsgCallback { _, args, _ ->
+                    core.markDownlink()
+                    if (AiChannel.decodeImageHide(capsToStrings(args))) {
+                        core.mainHandler.post { overlays.hideImage() }
+                    } else {
+                        Log.w(TAG, "image_hide: rejected invalid payload (size=${args?.size()})")
+                    }
+                }
+            )
+            Log.i(TAG, "subscribe(${AiChannel.TOPIC_IMAGE_HIDE}) -> $imageHideResult")
 
             // 图表全屏查看器：手机端把 ECharts 图表渲染成图片下发（Cap.CHART_VIEW），
             // 查看器全屏常驻显示，滑动切换/单击重发/双击退出，见 ChartViewerController。
@@ -407,6 +450,14 @@ internal class CxrBridgeCoordinator(
             // init 期武装后，「手机在场（AsrPushServer.hasClient）+ 桥未连成 + 零下行」
             // 180s 即自愈重启；onConnected 里的 arm 因幂等守卫无副作用。
             armDownlinkWatch()
+
+            // 助手页在场探测：常驻自持（不随桥连接状态起停）——
+            // 眼镜可能在手机不在场时被戴上，此时没桥可发请求，但状态仍要跟踪，
+            // 等手机回来后再由下一次状态变化/对话活动补要图。
+            if (!assistantPageStarted) {
+                assistantPageStarted = true
+                assistantPage.start()
+            }
         } catch (e: Exception) {
             Log.e(TAG, "initCxrBridge failed", e)
         }
@@ -573,8 +624,42 @@ internal class CxrBridgeCoordinator(
         }
     }
 
+    /**
+     * 向手机端要一次「自定义图」。
+     *
+     * 手机端是开关与图的唯一真相源：开着且已存图才回 `show_image(persist=true)`，
+     * 否则静默不回 —— 图存不存在、要不要显示，手机端判；眼镜端不猜、不缓存旧图。
+     */
+    private fun requestCustomImage() {
+        val b = core.bridge ?: run {
+            Log.w(TAG, "custom_img_req skipped: no CXR bridge")
+            return
+        }
+        Thread {
+            val r = runCatching {
+                val caps = Caps()
+                for (f in AiChannel.encodeCustomImgReq()) caps.write(f)
+                core.sendCxrWithTimeout(b, AiChannel.TOPIC_CUSTOM_IMG_REQ, caps)
+            }.getOrDefault(-1)
+            Log.i(TAG, "custom_img_req -> $r")
+        }.apply { name = "custom-img-req"; isDaemon = true }.start()
+    }
+
+    /**
+     * 降级触发（助手页探测不可用时）：对话频道有活动就补要一次图。
+     * 已有图 / 刚要过 ⇒ 什么都不做：重复要图等于重复发几十 KB Base64。
+     */
+    private fun requestCustomImageIfNotVisible() {
+        if (overlays.isImageVisible()) return
+        val now = System.currentTimeMillis()
+        if (now - lastCustomImgReqAt < CUSTOM_IMG_REQ_THROTTLE_MS) return
+        lastCustomImgReqAt = now
+        requestCustomImage()
+    }
+
     /** 服务销毁：断开 CXR 连接并清空桥接 */
     fun onDestroy() {
+        assistantPage.stop()
         runCatching { core.bridge?.disconnectCXRDevice() }
         core.bridge = null
     }

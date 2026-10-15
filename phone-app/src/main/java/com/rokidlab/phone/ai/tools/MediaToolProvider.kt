@@ -134,11 +134,17 @@ internal object MediaToolProvider : ToolProvider {
             displayNameRes = R.string.ai_tool_get_cover_image_name,
             descriptionRes = R.string.ai_tool_get_cover_image_desc,
             hidden = true,
+            // ⚠️ pageOnly（2026-10-15）：本工具只返回 data URL 给 AIUI 页面用，
+            // 主模型既渲染不了、也用不上 —— 下发 Schema 只会诱导模型「拿到数据＝已显示」
+            // 的幻觉（实测：模型调它后谎称"封面已经显示在手机和眼镜上"，实际什么都没显示），
+            // 还白白吃 40KB 上下文。结构性摘除优于提示词约束；用户要"显示封面"
+            // 的正路是 show_image（不传 imageUrl 自动用当前歌曲封面）。
+            pageOnly = true,
             risk = ToolRisk.READ_ONLY,
             statusText = "正在获取歌曲封面…",
             schema = toolSchema(
                 name = "get_cover_image",
-                description = "取当前播放歌曲的封面图，返回可直接放进页面显示的 data URL（image/jpeg + base64 纯文本）。为什么必须有这个工具：眼镜端整机没有网络，AIUI 页面里直接写远程图片地址（https://…）一定加载失败，封面只能由手机侧取好再下发。AIUI 播放器页面拿到 get_now_playing 的曲目信息后可调用本工具拿封面；用户说“显示封面”“看下封面”时也可调用。没有在播歌曲或该曲无封面时返回一句中文说明。",
+                description = "取当前播放歌曲的封面图，返回可直接放进页面显示的 data URL（image/jpeg + base64 纯文本）。⚠️ 本工具只返回数据，不会在手机或眼镜上显示任何图片——主对话里不要用它来「给用户看封面」。为什么必须有这个工具：眼镜端整机没有网络，AIUI 页面里直接写远程图片地址（https://…）一定加载失败，封面只能由手机侧取好再下发；所以只有 AIUI 播放器页面取封面数据时才调用本工具。用户想「看/显示封面」时必须用 show_image（不传 imageUrl 会自动显示当前歌曲封面，手机气泡与眼镜悬浮层都会显示）。没有在播歌曲或该曲无封面时返回一句中文说明。",
                 parameters = mapOf(
                     "type" to "object",
                     "properties" to mapOf<String, Any>(),

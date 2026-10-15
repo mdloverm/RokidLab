@@ -786,6 +786,15 @@ class CxrLHiRokidSession(
             is com.rokidlab.phone.platform.Capability.Unavailable ->
                 Log.w(TAG, "grant glasses BAL exemption failed: ${g.reason}")
         }
+        // 「自定义图」要用 UsageStats 探测官方助手页是否在前台（眼镜端 AssistantPageWatcher）。
+        // 与 SYSTEM_ALERT_WINDOW 同为 appops 特殊权限，同一处下发；拿不到时眼镜端会
+        // 高声告警并降级为「对话活动触发」，所以失败只记日志不阻塞链路。
+        when (val u = com.rokidlab.phone.platform.ShellOps.grantUsageStats(client, pkg)) {
+            is com.rokidlab.phone.platform.Capability.Available ->
+                Log.i(TAG, "glasses usage-stats grant issued (自定义图助手页探测)")
+            is com.rokidlab.phone.platform.Capability.Unavailable ->
+                Log.w(TAG, "grant glasses usage-stats failed (自定义图将降级为对话活动触发): ${u.reason}")
+        }
     }
 
     /**
@@ -1229,6 +1238,15 @@ class CxrLHiRokidSession(
                         val chartId = AiChannel.decodeChartResend(capsToFieldList(data))
                         if (!chartId.isNullOrBlank()) {
                             appScope.launch(Dispatchers.IO) { ChartGlassPush.onResendRequest(chartId) }
+                        }
+                    }
+                    AiChannel.TOPIC_CUSTOM_IMG_REQ -> {
+                        // 眼镜端探测到官方助手页进前台，来要「自定义图」。
+                        // 开关没开/没存图 → publishIfEnabled 静默不回（不是错误状态）。
+                        if (AiChannel.decodeCustomImgReq(capsToFieldList(data))) {
+                            appScope.launch(Dispatchers.IO) { GlassCustomImage.publishIfEnabled(appContext) }
+                        } else {
+                            Log.w(TAG, "custom_img_req: rejected invalid payload")
                         }
                     }
                     LinkProtocol.TOPIC_HELLO -> {

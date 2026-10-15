@@ -1070,7 +1070,7 @@
     <string name="ai_tool_get_now_playing_name">读取播放信息</string>
     <string name="ai_tool_get_now_playing_desc">取当前歌曲信息（歌名/封面/歌词）</string>
     <string name="ai_tool_get_cover_image_name">读取封面图片</string>
-    <string name="ai_tool_get_cover_image_desc">取当前歌曲封面（供 AIUI 页面）</string>
+    <string name="ai_tool_get_cover_image_desc">取当前歌曲封面数据（仅供 AIUI 页面取图，不显示任何图片）</string>
     <string name="ai_tool_show_image_name">显示图片</string>
     <string name="ai_tool_show_image_desc">显示图片（手机气泡，眼镜同步）</string>
     <string name="ai_tool_push_chart_name">图表推眼镜</string>
@@ -1242,6 +1242,9 @@
     <string name="ai_tool_set_flashlight_desc">开关手机手电筒</string>
     <string name="ai_tool_get_step_count_name">读取计步</string>
     <string name="ai_tool_get_step_count_desc">查开机以来累计步数</string>
+    <string name="ai_tool_find_phone_name">查找手机</string>
+    <string name="ai_tool_find_phone_desc">让手机响铃帮助定位（按聊天页发送键停止）</string>
+    <string name="chat_find_phone_stopped">已停止响铃</string>
     <string name="chat_settings_aiui">AIUI 应用管理</string>
     <string name="chat_settings_aiui_hint">管理对话生成或上传的智能体应用</string>
     <string name="aiui_manage_title">AIUI 应用管理</string>
@@ -1827,6 +1830,15 @@
     <string name="voice_pick_rate">语速</string>
     <string name="voice_pick_audition">试听</string>
     <string name="voice_pick_auditioning">试听中…</string>
+    <!-- 自定义图（AI 设置页入口，音色管理按钮上方；开关+选图存手机，眼镜助手页才显示） -->
+    <string name="glass_img_title">自定义图</string>
+    <string name="glass_img_desc">选一张图，打开眼镜端助手时显示在屏幕上方</string>
+    <string name="glass_img_pick">选择图片</string>
+    <string name="glass_img_saving">正在保存…</string>
+    <string name="glass_img_saved">已保存图片（%1$d KB），点此可更换</string>
+    <string name="glass_img_saved_toast">已保存，打开眼镜端助手时显示</string>
+    <string name="glass_img_bad_format">仅支持 jpeg / webp / png 图片</string>
+    <string name="glass_img_failed">保存失败（图片过大或读取异常）</string>
     <string name="chat_speaker_play">播放</string>
     <string name="export_compat_diag_desc">导出机型、ROM、蓝牙等信息用于反馈</string>
     <!-- 双端录像（乐奇工具页） -->

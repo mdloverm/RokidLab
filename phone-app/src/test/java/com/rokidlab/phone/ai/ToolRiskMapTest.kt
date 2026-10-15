@@ -174,6 +174,9 @@ class ToolRiskMapTest {
             "download_glasses_file",
             // 删日程：删除不可恢复；改日程与切主动行为开关：本机副作用但无人值守时不该背着用户动
             "delete_calendar_event", "update_calendar_event", "manage_proactive",
+            // 查找手机：响铃是本机可即时撤销的动作，但它改了可听状态 —— 无人值守任务半夜
+            // 自作主张让手机响铃等于骚扰；停止权在用户的发送键上，无人值守没有这个键
+            "find_phone",
         )
         mustBeExcluded.forEach { name ->
             assertTrue(

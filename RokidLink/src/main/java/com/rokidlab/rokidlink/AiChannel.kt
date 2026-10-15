@@ -224,20 +224,74 @@ object AiChannel {
     const val TOPIC_SHOW_IMAGE = "rokidlab_show_image"
     const val CMD_SHOW_IMAGE = "show_image"
 
-    /** 编码 show_image：[cmd, version, base64Jpeg, caption] */
-    fun encodeShowImage(base64Jpeg: String, caption: String): List<String> =
-        listOf(CMD_SHOW_IMAGE, SCHEMA_VERSION.toString(), base64Jpeg, caption)
+    /**
+     * 编码 show_image：[cmd, version, base64, caption, persist, animated]
+     *
+     * @param persist true = **常驻不自动隐藏**：只在眼镜端收到 [encodeImageHide] 或助手页离开时收起
+     *   （设置页「自定义图」走这条：用户是配好一张常驻图，不是瞥一眼）；
+     *   false = 12s 自动隐藏（AI 工具 show_image / 歌曲封面链路，零变化）。
+     * @param animated true = [base64Jpeg] 里装的是**动画 WebP 原始字节**（透传零转码，
+     *   眼镜端用 AnimatedImageDrawable 播放）；false = 静态 JPEG。第 6 字段旧端不认，
+     *   会把动画 WebP 当静态 Bitmap 显示首帧（不崩溃，只是不动）。
+     */
+    fun encodeShowImage(
+        base64Jpeg: String,
+        caption: String,
+        persist: Boolean = false,
+        animated: Boolean = false,
+    ): List<String> =
+        listOf(
+            CMD_SHOW_IMAGE, SCHEMA_VERSION.toString(), base64Jpeg, caption,
+            if (persist) "1" else "0", if (animated) "1" else "0",
+        )
+
+    /** show_image 载荷（解码结果）。[base64] 内容形态由 [animated] 决定：JPEG 字节 / WebP 动画原始字节。 */
+    data class ShowImagePayload(
+        val base64: String,
+        val caption: String,
+        val persist: Boolean,
+        val animated: Boolean,
+    )
 
     /**
      * 解析 show_image 载荷。
-     * @return (base64Jpeg, caption)；null = cmd 不符 / 版本不受支持 / 图片数据缺失（接收端整体丢弃）
+     * @return [ShowImagePayload]；null = cmd 不符 / 版本不受支持 / 图片数据缺失（接收端整体丢弃）
      */
-    fun decodeShowImage(fields: List<String?>): Pair<String, String>? {
+    fun decodeShowImage(fields: List<String?>): ShowImagePayload? {
         if (fields.size < 3 || fields[0] != CMD_SHOW_IMAGE) return null
         if (fields[1]?.toIntOrNull() != SCHEMA_VERSION) return null
         val b64 = fields[2]?.takeIf { it.isNotBlank() } ?: return null
-        return b64 to fields.getOrNull(3).orEmpty()
+        return ShowImagePayload(
+            base64 = b64,
+            caption = fields.getOrNull(3).orEmpty(),
+            persist = fields.getOrNull(4) == "1",
+            // 第 6 字段缺省 false：旧端 5 字段载荷按静态图处理（向前兼容）
+            animated = fields.getOrNull(5) == "1",
+        )
     }
+
+    // ── 自定义图（设置页开关 + 眼镜助手页才显示）──
+    // 眼镜端探测到官方助手页（SpriteMainActivity）进入前台 → 上行请求；手机端若开关开着
+    // 且已存图，就回一张 show_image(persist=true) 常驻显示。开关关掉时手机端主动下发
+    // image_hide 让眼镜立刻收起（否则要等下次离开助手页，用户会以为没生效）。
+    const val TOPIC_CUSTOM_IMG_REQ = "rokidlab_custom_img_req"
+    const val CMD_CUSTOM_IMG_REQ = "custom_img_req"
+    const val TOPIC_IMAGE_HIDE = "rokidlab_image_hide"
+    const val CMD_IMAGE_HIDE = "image_hide"
+
+    /** 编码 custom_img_req：[cmd, version]（无载荷：要图） */
+    fun encodeCustomImgReq(): List<String> = listOf(CMD_CUSTOM_IMG_REQ, SCHEMA_VERSION.toString())
+
+    /** 解析 custom_img_req；true = 合法请求（其余字段整体丢弃） */
+    fun decodeCustomImgReq(fields: List<String?>): Boolean =
+        fields.size >= 2 && fields[0] == CMD_CUSTOM_IMG_REQ && fields[1]?.toIntOrNull() == SCHEMA_VERSION
+
+    /** 编码 image_hide：[cmd, version]（无载荷：收起当前常驻图） */
+    fun encodeImageHide(): List<String> = listOf(CMD_IMAGE_HIDE, SCHEMA_VERSION.toString())
+
+    /** 解析 image_hide；true = 合法指令 */
+    fun decodeImageHide(fields: List<String?>): Boolean =
+        fields.size >= 2 && fields[0] == CMD_IMAGE_HIDE && fields[1]?.toIntOrNull() == SCHEMA_VERSION
 
     // ── 图表全屏查看器（手机端 → 眼镜端，与 show_image 小悬浮层不同：全屏 + 常驻 + 可交互）──
     // 手机端把 ECharts 图表离屏渲染成图片下发，眼镜端进入全屏查看器：
@@ -401,17 +455,39 @@ object AiChannel {
     const val TOPIC_PROCESS_DONE = "rokidlab_process_done"
     const val CMD_PROCESS_DONE = "process_done"
 
-    /** 一条过程步骤帧（眼镜端渲染的最小数据集：覆盖键 + 短名 + 摘要 + 状态名） */
+    /**
+     * 一条过程步骤帧（眼镜端渲染的最小数据集：覆盖键 + 短名 + 摘要 + 状态名 + 步骤类型名）
+     *
+     * [kind] = 手机端 `AgentStep.Kind` 枚举名（字符串契约，与 [state] 同套约定：双端各映射
+     * 字形，不共享枚举）。眼镜端据此在状态圆点后画**步骤类型图标**（Material Outlined 字形，
+     * 与手机过程卡片同一套，字体子集见 [ProcessTimelineController.stepIconCodepoint]）；
+     * 空串 = 未知类型 → 不画图标（不猜）。
+     */
     data class ProcessStepFrame(
         val key: String,
         val label: String,
         val detail: String,
         val state: String,
+        val kind: String = "",
     )
 
-    /** 编码 process_step：[cmd, version, key, label, detail, state] */
-    fun encodeProcessStep(key: String, label: String, detail: String, state: String): List<String> =
-        listOf(CMD_PROCESS_STEP, SCHEMA_VERSION.toString(), key, label, detail, state)
+    /**
+     * 编码 process_step：[cmd, version, key, label, detail, state, kind?]
+     *
+     * ⚠️ [kind] 是**尾部可选字段**，故意不升 SCHEMA_VERSION：
+     *  - 位置 0–5 完全不变 ⇒ 已装的旧手机端/旧眼镜按原偏移解析照常工作（只是没图标），
+     *    而升版会让旧端对**所有** cmd（含 ai_config）返回 null 丢弃 —— 爆炸半径远大于收益；
+     *  - 反向兼容：旧手机端下发 6 字段帧时 [kind] 为 null → 兜底空串 → 不画图标。
+     * 未来若要改位置 0–5 内的字段，才必须 +1。
+     */
+    fun encodeProcessStep(
+        key: String,
+        label: String,
+        detail: String,
+        state: String,
+        kind: String = "",
+    ): List<String> =
+        listOf(CMD_PROCESS_STEP, SCHEMA_VERSION.toString(), key, label, detail, state, kind)
 
     /**
      * 解析 process_step 载荷。
@@ -426,6 +502,7 @@ object AiChannel {
             label = fields[3].orEmpty(),
             detail = fields[4].orEmpty(),
             state = fields[5]?.takeIf { it.isNotBlank() } ?: "RUNNING",
+            kind = fields.getOrNull(6)?.takeIf { it.isNotBlank() } ?: "",
         )
     }
 

@@ -213,6 +213,8 @@ internal object DisplayToolProvider : ToolProvider {
             caps.write(AiChannel.SCHEMA_VERSION.toString())
             caps.write(b64)
             caps.write(caption)
+            // persist 显式 "0"：AI 工具链路保持 12s 老行为（与设置页手动传图的 true 区分）
+            caps.write("0")
             val r = targetSession.rawSendCustomCmd(target, AiChannel.TOPIC_SHOW_IMAGE, caps)
             Log.i(TAG, "push image to glasses: base64Len=${b64.length} -> $r")
             when {
