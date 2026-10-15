@@ -1,20 +1,20 @@
 {
     "schemaVersion":  1,
-    "generatedAt":  "2026-10-11T00:00:00.000Z",
-    "brewVersion":  "4.6",
-    "brewVersionCode":  31,
+    "generatedAt":  "2026-10-15T00:00:00.000Z",
+    "brewVersion":  "4.7",
+    "brewVersionCode":  32,
     "brewIconUrl":  "",
-    "brewApkUrl":  "https://gitee.com/dlover1314/RokidLab/releases/download/v4.6/RokidLab-v4.6-release.apk",
-    "brewReleaseUrl":  "https://gitee.com/dlover1314/RokidLab/releases/tag/v4.6",
-    "brewNotes":  "AI 拍板选项卡 + 本机网页预览 + 聊天页体验重构",
+    "brewApkUrl":  "https://gitee.com/dlover1314/RokidLab/releases/download/v4.7/RokidLab-v4.7-release.apk",
+    "brewReleaseUrl":  "https://gitee.com/dlover1314/RokidLab/releases/tag/v4.7",
+    "brewNotes":  "眼镜自定义图 + 查找手机 + 过程时间线上眼镜",
     "brewChanges":  [
-                        "ask_user 选项卡：AI 需要拍板时手机弹选项，点选即回，不用再打字",
-                        "本机网页预览：AI 生成的网页在手机全屏打开",
-                        "工具产物芯片：zip / 摘要等真实产物路径直点直达",
-                        "聊天页重构：欢迎建议词（可自定义）、回到底部、过程卡实时 token 与等待秒数",
-                        "确认框过期提示：超时后的批准 / 取消如实告知不作数",
-                        "AI 基建加固：SSE 流、任务存储、会话追踪与子代理增强",
-                        "内嵌眼镜端更新为 4.6 release 包（需重装眼镜端生效）"
+                        "眼镜自定义图：AI 设置页选图，打开眼镜助手页时显示在屏幕上方",
+                        "查找手机：眼镜喊话让手机响铃定位，聊天发送键停止",
+                        "眼镜过程时间线：AI 执行步骤聚焦条上眼镜，思维链与工具原文精选展示",
+                        "聊天页「/」快捷菜单 + 「@」空库反馈",
+                        "过程帧全出口门禁旧进度帧，退出后不再残留",
+                        "眼镜隐形占位帧去掉正文「正在思考…」残留",
+                        "内嵌眼镜端更新为 4.7 release 包（需重装眼镜端生效）"
                     ],
     "apps":  [
                  {
