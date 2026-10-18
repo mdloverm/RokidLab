@@ -195,6 +195,10 @@ class MainActivity : AppCompatActivity() {
     private val phoneMirrorProjectionLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
+        // ★ 2026-10-17 二轮审计补：无论授权来自投屏按钮还是 screen_mirror 工具，
+        //   结果都要交给 broker 的 mirror 通道 —— 工具线程在闩锁上等的就是它
+        //   （按钮路径没人等，多交付一次是幂等空操作）。
+        ScreenCaptureBroker.deliverMirrorConsent(result.resultCode, result.data)
         val data = result.data ?: run {
             log(getString(R.string.log_mediaprojection_denied))
             phoneMirrorState = phoneMirrorState.copy(
@@ -387,10 +391,17 @@ class MainActivity : AppCompatActivity() {
             val projectionManager = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
             screenCaptureConsentLauncher.launch(projectionManager.createScreenCaptureIntent())
         }
+        // 「投屏」的授权框同样只能由 Activity 弹（2026-10-17 二轮审计补，screen_mirror 工具用）。
+        // 与截屏各用一条通道，结果互不串线（见 ScreenCaptureBroker 类注释）。
+        ScreenCaptureBroker.attachMirror {
+            val projectionManager = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+            phoneMirrorProjectionLauncher.launch(projectionManager.createScreenCaptureIntent())
+        }
     }
 
     override fun onStop() {
         ScreenCaptureBroker.detach()
+        ScreenCaptureBroker.detachMirror()
         runCatching { unregisterReceiver(phoneInstallStatusReceiver) }
         super.onStop()
     }

@@ -45,11 +45,28 @@ internal object ModelCapabilityProbe {
         data class Inconclusive(val reason: String) : Outcome
     }
 
-    /** 错误正文里出现这些词，才把它读成"这个模型不吃图" */
-    private val IMAGE_REJECT_MARKERS = listOf(
+    /**
+     * 错误正文的分类词表：**同时**命中「在谈论图」与「明确说不支持」两类才判 Rejected。
+     *
+     * 历史坑（2026-10-17，DOUBAO-SEED-2.1-LITE 检测不通过）：旧版只要求正文**提到**
+     * image/图像/图片 就判"模型不吃图"，而方舟大量与"能不能吃图"无关的报错正文都带图字：
+     *  - 429 `ModelAccountIpmRateLimitExceeded`："IPM (Images Per Minute) limit"——限流被读成不支持；
+     *  - 400 图像内容审核（InputImageSensitiveContentDetected 等）："input image may contain..."；
+     *  - 400 `InvalidImageURL.InvalidFormat`："Invalid base64 image url"——探测图自身的问题；
+     *  - 400 `OutofContextError`："Total tokens of image and text exceed..."。
+     * 误判成 Rejected 会落盘 false 并自动关掉图像理解开关，用户平白丢能力。
+     * 判错的代价不对称（见 [Outcome.Rejected] 注释），所以必须要求"不支持"的明确语义。
+     */
+    private val IMAGE_MARKERS = listOf(
         "image", "vision", "visual", "multimodal", "multi-modal",
         "content type", "content_type", "image_url",
         "不支持图", "图像", "图片",
+    )
+
+    /** 明确的"不支持/不支持此类输入"语义（小写匹配；"not supported"/"only supports" 均被包含） */
+    private val UNSUPPORTED_MARKERS = listOf(
+        "not support", "unsupported", "only support", "only accepts",
+        "不支持", "仅支持",
     )
 
     /**
@@ -154,10 +171,15 @@ internal object ModelCapabilityProbe {
         null
     }
 
-    /** 错误正文是否指向"图像输入不被接受" */
-    private fun looksLikeImageRejection(body: String): Boolean {
+    /**
+     * 错误正文是否指向"图像输入不被接受"。
+     *
+     * 判据是双条件（图像词 **AND** 明确"不支持"语义），internal 供护栏单测锁定：
+     * 只要单条件（只提到图）就判否，限流/审核/URL 解析类报错都会被误读成"模型不吃图"。
+     */
+    internal fun looksLikeImageRejection(body: String): Boolean {
         if (body.isBlank()) return false
         val b = body.lowercase()
-        return IMAGE_REJECT_MARKERS.any { b.contains(it) }
+        return IMAGE_MARKERS.any { b.contains(it) } && UNSUPPORTED_MARKERS.any { b.contains(it) }
     }
 }

@@ -1,12 +1,26 @@
 package com.rokidlab.phone.util
 
+import com.rokidlab.phone.BuildConfig
+
 /**
  * 应用配置常量
  * 集中管理硬编码的配置项，便于维护和修改
  */
 object AppConfig {
-    /** 酷我音乐 API（云萌 API 市场）访问 Token，用于 AI「播放歌曲」工具搜索音源 */
-    const val KUWO_API_TOKEN = "api-c3e79d8a039f13569921ae4a5b5eb57d5c645d89"
+    /**
+     * 酷我音乐 API（云萌 API 市场）访问 Token，用于 AI「播放歌曲」工具搜索音源与 TTS 合成。
+     *
+     * ⚠️ **构建期注入，不是明文常量**（2026-10-18 审计 S1）：原为 `const val` 明文写在
+     * 本文件里，既进了 git 远端历史、又随 release APK 派发（可反编译提取）。
+     * 现在由 `phone-app/build.gradle.kts` 的 `buildConfigField` 从 gradle.properties /
+     * 环境变量 `ORG_GRADLE_PROJECT_KUWO_API_TOKEN` 注入，见 `gradle.properties.example`。
+     *
+     * 未配置时为空串 ⇒ 调用方（[com.rokidlab.phone.ai.KuwoMusicApi.search] /
+     * [com.rokidlab.phone.store.VoiceCatalog.synthesize]）自然拿不到结果并返回 null，
+     * 这是**有意的降级**：音乐点歌会答「没找到」，不影响其他功能。
+     * 令牌本身已在远端历史泄露，**必须去云萌后台作废轮换**——改注入方式只防第三次。
+     */
+    val KUWO_API_TOKEN: String get() = BuildConfig.KUWO_API_TOKEN
 
     /** ADB 默认端口 */
     const val DEFAULT_ADB_PORT = 5555

@@ -120,9 +120,13 @@ object MotionRuleEngine {
     fun upsert(rule: MotionRule): String? {
         val current = rules().toMutableList()
         val idx = current.indexOfFirst { it.matchKey == rule.matchKey }
+        val replacedId = if (idx >= 0) current[idx].id else null
         if (idx >= 0) current[idx] = rule else current.add(rule)
         val err = persist(current)
         if (err == null) {
+            // 替换 = 旧 id 作废：它的冷却/边沿状态必须跟着清（id 是每次 build 新生成的 UUID，
+            // 不清就是慢性泄漏；新 id 的状态从零开始，语义上也正确）
+            replacedId?.let { clearRuleState(it) }
             Log.i(TAG, "rule upserted: ${rule.name} (${rule.matchKey})")
             start() // 存在规则即确保引擎在跑（无眼镜时空转，代价可忽略）
         }
@@ -134,11 +138,26 @@ object MotionRuleEngine {
         val current = rules()
         val next = current.filterNot { it.id == id }
         if (next.size == current.size) return false
-        return persist(next) == null
+        val ok = persist(next) == null
+        if (ok) clearRuleState(id)
+        return ok
     }
 
     /** 清空全部规则；@return 成功与否 */
-    fun removeAll(): Boolean = persist(emptyList()) == null
+    fun removeAll(): Boolean {
+        val ok = persist(emptyList()) == null
+        if (ok) {
+            lastFired.clear()
+            edgeGate.clear()
+        }
+        return ok
+    }
+
+    /** 规则删除/替换后的状态回收（冷却时间 + 边沿闸门，两处都按 ruleId 索引） */
+    private fun clearRuleState(ruleId: String) {
+        lastFired.remove(ruleId)
+        edgeGate.clear(ruleId)
+    }
 
     private fun persist(list: List<MotionRule>): String? {
         val ctx = appContext ?: return "应用尚未初始化，无法保存规则"
@@ -178,6 +197,18 @@ object MotionRuleEngine {
         // 边沿状态必须一起清：断连重连后如果沿用旧状态，"保持静止"这类规则会因为
         // 上一段会话里已经处于命中态而永远等不到新的边沿（表现为规则静默失效）
         edgeGate.clear()
+        gestureArmedAfterT = 0L
+    }
+
+    /**
+     * 清审批手势 armed 戳（2026-10-17 二轮审计补）。
+     *
+     * 调用点 = [com.rokidlab.phone.ai.GlassToolConfirmChannel] 的审批结算（应答/超时/叫停）。
+     * 语义：armed 戳只该挡住「触发这次审批的那次手势」，审批结束即作废 ——
+     * 不在 tick 里顺手清是因为 fire() 到 approvalPending 之间有 worker 延迟窗口，
+     * 那样清会把触发手势放行（规则自己把安全确认点了，正是 armed 要防的事）。
+     */
+    internal fun clearGestureArming() {
         gestureArmedAfterT = 0L
     }
 

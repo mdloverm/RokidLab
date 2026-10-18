@@ -44,6 +44,7 @@ internal object BrowserToolProvider : ToolProvider {
     private const val TOOL_TYPE = "browser_type"
     private const val TOOL_SCROLL = "browser_scroll"
     private const val TOOL_BACK = "browser_back"
+    private const val TOOL_CLOSE = "browser_close"
 
     /** 浏览器没打开时的统一文案（四个"作用于当前页面"的工具共用） */
     private const val NOT_OPEN = "手机浏览器还没打开：先用 browser_open 打开一个网址"
@@ -51,7 +52,7 @@ internal object BrowserToolProvider : ToolProvider {
     private val SCROLL_DIRECTIONS = setOf("up", "down", "top", "bottom")
 
     override val toolNames = setOf(
-        TOOL_OPEN, TOOL_SNAPSHOT, TOOL_CLICK, TOOL_TYPE, TOOL_SCROLL, TOOL_BACK,
+        TOOL_OPEN, TOOL_SNAPSHOT, TOOL_CLICK, TOOL_TYPE, TOOL_SCROLL, TOOL_BACK, TOOL_CLOSE,
     )
 
     override fun tools(): List<ToolEntry> = listOf(
@@ -224,6 +225,27 @@ internal object BrowserToolProvider : ToolProvider {
                 ),
             ),
         ),
+        ToolEntry(
+            name = TOOL_CLOSE,
+            group = ToolRegistry.DOMAIN_BROWSER,
+            displayNameRes = R.string.ai_tool_browser_close_name,
+            descriptionRes = R.string.ai_tool_browser_close_desc,
+            // 关页面 = 本机 UI 状态变更（与 open/back/scroll 同档），不碰浏览器外的任何东西；
+            // 重放无重复可见效果（第二次调用只会收到"还没打开"），故不标 sideEffect。
+            risk = ToolRisk.LOCAL_SIDE_EFFECT,
+            statusText = "正在关闭浏览器…",
+            schema = toolSchema(
+                name = TOOL_CLOSE,
+                description = "关闭手机上的浏览器页面（等价于用户自己按返回退出）。" +
+                    "用户说「关掉浏览器」「把网页关了」「不用看了」时用它。" +
+                    "浏览器没开时会如实告诉你——此时不要改用别的方式假装关过。" +
+                    "只想退回上一页用 browser_back，不要用本工具代替。",
+                parameters = mapOf(
+                    "type" to "object",
+                    "properties" to emptyMap<String, Any>(),
+                ),
+            ),
+        ),
     )
 
     override fun execute(context: Context, name: String, args: JSONObject): String {
@@ -234,6 +256,7 @@ internal object BrowserToolProvider : ToolProvider {
             TOOL_TYPE -> type(args)
             TOOL_SCROLL -> scroll(args)
             TOOL_BACK -> back()
+            TOOL_CLOSE -> close()
             else -> throw IllegalArgumentException("未知工具: $name")
         }
     }
@@ -359,6 +382,18 @@ internal object BrowserToolProvider : ToolProvider {
         val url = BrowserSession.currentUrl()
         return "已返回上一页" + (if (url.isNullOrBlank()) "" else "：$url") +
             "。需要看内容请调 browser_snapshot。"
+    }
+
+    /**
+     * 关闭浏览器页面（2026-10-18 审计补：底层 [BrowserSession.close] 早就实现，
+     * 但一直没有工具出口，「关掉浏览器」只能让用户自己按返回键）。
+     *
+     * 未打开时如实说，不假装执行过 —— 与 [back] 的「没有上一页」同一诚实口径。
+     */
+    private fun close(): String {
+        if (!BrowserSession.isOpen()) return "手机浏览器还没打开，无需关闭"
+        BrowserSession.close()
+        return "已关闭手机浏览器。需要时再用 browser_open 打开网址。"
     }
 
     // ═══════════════════ 内部辅助 ═══════════════════

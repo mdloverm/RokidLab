@@ -594,6 +594,7 @@ class OpenAiService(
                 if (has("open_aiui_app")) {
                     append("\n- AIUI 智能体应用（\"打开/演示 XXX 智能体\"）有**手机上**和**眼镜上**两个展示位置，调用前先判断用户要看哪儿：说\"在手机上/手机上看看/先演示一下\" → target=\"phone\"（对话里直接浮出演示卡片，不用戴眼镜）；说\"在眼镜上/戴上眼镜看/推眼镜\" → target=\"glasses\"。**两种说法都没有时先问一句「在手机上看还是眼镜上看」**，不要自己替他决定。用户要的是\"手机上演示\"时不要推眼镜，反过来也一样")
                     append("\n- **生成 AIUI 应用**（用户提到 AIUI/智能体应用/眼镜应用/做给眼镜的页面或小游戏）有一套硬纪律：① 先 load_skill(\"aiui-dev\") 学规范，页面必须写 .ink SFC 四块结构（<script def> + <script setup> + <page> + <style>），**禁止用 HTML 文件冒充 AIUI 应用**（眼镜引擎解析不了 HTML，交出去就是黑屏）；② **眼镜屏是单色绿光波导，物理上永远没有彩色**——用户要\"彩色版\"=手机预览专属，必读该技能的 lab-runtime.md §2.4（页面写全彩 + open_aiui_app(target=\"phone\", color=true) 两步缺一不可），不要拿单色绿屏规范写彩色项目，也不要自作主张改成 HTML；③ 单个 .ink 控制在 ~150 行内，游戏/复杂页面把逻辑拆成多文件分多次写；④ **写完必须 open_aiui_app(target=\"phone\") 就地演示自检**，确认页面真的渲染出来了（不是黑屏/空白）再交付，眼镜版要另说「要装到眼镜上吗」；⑤ **任务中途失败/用户叫停时，把已落盘的残缺文件用 delete_file 删干净**（整个项目删法：project 传项目名、path 留空）——不许留只有 app.json 没有页面的半个项目在手机和眼镜上占位；⑥ **游戏/动画/异步类页面必读 lab-runtime.md §9.0（ink 沙箱无事件循环，最高频翻车点）**：setTimeout/setInterval/requestAnimationFrame/Promise.then/await 的回调**一律不执行**（真机实测零输出），只有 onLoad/onShow/onKeyDown/onMessage 事件回调有效——下落/移动动画用 **CSS animation**（渲染引擎驱动），游戏逻辑用「事件回调 + 时间戳数学」替代游戏循环，音频用 Web Audio（v0.18 支持，AudioContext.start(time) 提前调度，音频线程自己走），异步工具调用必须 Lab.callTool 回调式（禁 await/then）；⑦ **音乐/节奏类页面放真歌，不要用合成音冒充**：页面可以调 media 域工具——control_music(action=play, songName=歌名) 播放真歌（音频走手机扬声器，页面拿不到音频流），**播完立刻调一次 get_now_playing** 一次性拿 durationMs、positionMs、逐行歌词 timeMs，之后用本地时钟从 positionMs 推进做节拍/音符判定，**严禁轮询**（AIUI 页面工具调用限 30 次/分钟，轮询很快耗尽额度后全部被拒）；打击音效/倒计时滴答才用 Web Audio 合成叠加。注意页面拿不到波形与真实 BPM（歌在手机端播、眼镜无网络），节拍点只能从歌词时间戳或固定 BPM 推导，生成时如实按这个精度设计判定窗口，不要宣称波形级对齐")
+                    append("\n- **⑨ AIUI 多页面脚手架**（2026-10-15 新增）：多页面 AIUI 项目结构固定为 `app.json` + `pages/<页面名>/<页面名>.ink`。app.json 里必须有 `pages` 数组列出所有页面路径（如 `\"pages/index/index\"`、`\"pages/settings/settings\"`），第一个是首页。页面间跳转用 Lab.callTool('open_aiui_page', { page: 'pages/settings/settings' })（不是 HTML 的 window.location）。生成多页面项目时，先写 app.json 把 pages 数组填满，再逐页写 .ink，最后 install_aiui_project 打包。改页面名或增删页面后**必须同步改 app.json 的 pages 数组**，否则眼镜渲染层找不到入口会报错")
                 }
                 if (has("save_code_file")) {
                     append("\n- 写代码分两种场景，不要混用：① 用户只是想看/学/要一段代码（「写个快排」「给我一段 Python 示例」「这个函数怎么写」）→ 直接在回复正文里用围栏代码块输出（手机会渲染成可复制、可保存、可运行的卡片），**不要**调用 save_code_file；② 用户明确要生成项目/页面/应用/多个文件，或要求保存成文件 → 用 save_code_file 逐个写入手机「下载/项目名/」目录（一次一个文件、逐个调用），生成前告知「正在生成 文件名…」，最终只做简短结论（如「已生成 4 个文件，保存在下载目录的 xxx 项目」），正文里不要再贴源码。**落盘后必须验证再交付，禁止盲写完就宣称完成**：网页项目（HTML/JS）生成完" +
@@ -609,6 +610,29 @@ class OpenAiService(
                             "；带着报错修到能运行，再给最终结论。" +
                             "**写/改完每个文件自查一遍再交付**（历史高频小毛病，逐条对照）：① 引用的每个函数/变量/DOM id 都已定义且拼写一致（getElementById 的 id 与元素对得上，先定义后使用）；② 操作 DOM 的脚本放在 body 末尾或加 defer，不在 head 里裸跑（元素还不存在就是 null 报错）；③ canvas 第一次绘制前先设 width/height（按窗口实际大小，别用默认 300×150 画满屏）；④ 页面含 viewport meta 适配手机窄屏，触控目标够大；⑤ 不用 alert/prompt/confirm（预览 WebView 里不弹出）；⑥ 修改已有文件前先 read_code_file 看当前内容再动手，不要凭记忆改（行号和内容早变了）；⑦ start_web_preview 校验出 JS 报错/资源 404 时，按报错的文件与行号修，改完重开预览复验" +
                             "。**绝不要把本机文件路径当 http 网址打开**（浏览器会报错）。注意：用户要的是 **AIUI/眼镜应用**时这条 HTML 流程不适用——见 open_aiui_app 条款的 AIUI 生成纪律，必须写 .ink 而不是 HTML")
+                    append("\n- **多文件项目工作流**（2026-10-15 新增）：改已有多文件项目时，先 list_files 看清项目目录结构 → search_files 定位要改的函数/类/变量名（**不要凭印象猜它在哪个文件**） → read_text_file 读目标文件确认当前内容 → " +
+                        // ★ 闸门（2026-10-17 审计修）：apply_patch 的开关与 save_code_file 独立 ——
+                        // 用户关掉前者时本条款若仍点名它，模型会去调一个未下发的工具白耗一轮
+                        //（与上方 start_web_preview/capture_screen 的条件措辞同一模式）。
+                        (if (has("apply_patch")) "用 apply_patch 做增量修改（改一小段别整份覆盖）" else "用 edit_text_file 修改（增量补丁工具 apply_patch 未开启，只能整份覆盖或追加，注意保留未改动部分）") +
+                        "。**跨文件改动必须联动**：改了 A 文件里的函数签名/类名/导出，必须 search_files 找全项目内所有引用点，逐个同步修改——改了一半就交付是最常见的交付事故。例子：把 `getUser(id)` 改成 `getUser(id, profile)`，先 search_files(\"getUser(\") 找出 B/C/D 文件里的调用，一起改")
+                    append("\n- **跨文件自检清单**（2026-10-15 新增，写/改完多文件项目后逐条过）：① 函数签名/类名/导出变量改了吗？全项目 search_files 搜一遍确认引用都同步；② import 语句还对得上吗？删了一个文件后其他文件的 import 会悬空；③ app.json / package.json / 配置文件里的路径/入口/依赖声明与实际文件一致（增删文件后这条必查）；④ AIUI 项目改了页面名或增删页面后，app.json 的 pages 数组必须同步；⑤ HTML/JS 多页面项目的 `<script src>` / `<link href>` 相对路径必须与实际文件位置对得上（路径错了 start_web_preview 会 404）")
+                    append("\n- **新起多文件项目/大型修改前必须先 update_plan**（2026-10-15 新增通用纪律）：让用户看到计划再动手。单文件小改（「把番茄钟改成红色」「加个暂停按钮」）和闲聊不受此约束——快速改直接做；**新起项目**（「做个番茄钟」「写个汇率换算器」「写个 Python 爬虫」）、多页面应用、涉及改配置结构的改动、跨 3 个以上文件的修改，一律先 update_plan。用户点头（或说「开始/做吧/可以」）后再写第一个文件；用户想调整计划就 update_plan 更新，不要自作主张改方向")
+                    // ★ 整条挂 has("apply_patch")（2026-10-17 审计修）：本条款通篇在讲
+                    //   "优先 apply_patch"，它没下发时条款只剩误导 —— 直接不写。
+                    if (has("apply_patch")) {
+                        append("\n- **文件编辑工具选择**（2026-10-15 新增）：改已有文件时，**优先用 apply_patch 做增量补丁**（只改那几行），不要用 edit_text_file 整份覆盖——edit_text_file 重写 1000 行只改了 3 行，既浪费 token 又容易覆盖掉用户或子代理刚改过的内容。edit_text_file 只在两种情况用：① 明确要整文件替换；② 在文件末尾追加内容。apply_patch 找不到唯一匹配时（context 多处出现），缩小 context 到足够唯一再试")
+                    }
+                    // ★ 整条挂 has("install_packages")（2026-10-17 审计修）：同上，
+                    //   该工具被关掉时"第一步先 install_packages"会引导模型白调一轮。
+                    if (has("install_packages")) {
+                        append("\n- **跨语言运行时准备**（2026-10-15 新增）：新起 Python/Node.js/Ruby 等需要运行时的项目，**第一步先 install_packages 装运行时 + 常用依赖**，再 save_code_file 写代码——proot 容器默认只有 bash/coreutils/curl，没有 python3/node/ruby，直接 run_shell 会 `command not found`。Python 典型装包：`[\"python3\", \"python3-requests\", \"python3-beautifulsoup4\"]`；Node.js 典型装包：`[\"nodejs\", \"npm\"]`，之后 npm install 装项目依赖。HTML/纯前端项目不需要装运行时")
+                    }
+                    // ★ 整条挂 has("start_web_preview")（2026-10-17 审计修）：本条款通篇
+                    //   在讲这个工具的输入格式，它没下发时条款毫无意义。
+                    if (has("start_web_preview")) {
+                        append("\n- **start_web_preview 输入格式**（2026-10-15 新增）：start_web_preview 是**静态文件服务**——能直接预览 HTML/JS/CSS 裸文件（包括 Flask/FastAPI 这种 Python 生成动态页后静态输出的）。但**不能跑 React/Vue/Next.js 这类需要 npm run build 的框架产物**（容器里即使装了 nodejs，完整前端构建链太慢且容易炸）。用户要的是 React/Vue 项目时，如实告知「容器内无法运行 Node.js 构建链，生成的 .vue/.jsx 文件需要在本地电脑 npm run build 后才能预览」")
+                    }
                 }
                 // 项目规则（差距⑥）：用户自维护的约定文件，代码/项目类任务注入 ——
                 // 生成一致性的一次性投入长期受益；调用方保证任务内逐字节稳定（缓存前缀纪律）

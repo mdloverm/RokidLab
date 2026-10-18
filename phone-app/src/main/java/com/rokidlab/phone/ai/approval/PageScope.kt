@@ -113,7 +113,15 @@ internal object PageScope {
     fun domainOf(toolName: String): String? =
         ToolRegistry.toolList.firstOrNull { it.name == toolName }?.group
 
-    /** 生产路径的默认 `knownTools`：真实工具注册表（伪工具不在其中，符合"不开放给页面"） */
+    /**
+     * 生产路径的默认 `knownTools`：页面可调用的真实工具名。
+     *
+     * ⚠️ 口径 = [com.rokidlab.phone.ai.ToolRegistry.pageCallableToolNames]（页面路径唯一口径，
+     * 判据 `!(hidden && !pageOnly)`），与 `ToolGateway.listAllowed`（能力发现）同一份 ——
+     * 2026-10-17 审计修：此前这里返回**全量** toolList，页面「清单里看不见 hidden 工具
+     * （自诊断/日志/任务清除）却调得动」，准入比发现更宽。伪工具不在其中
+     * （符合"不开放给页面"）；`hidden + pageOnly` 的工具（get_cover_image）保留可调。
+     */
     fun pageVisibleTools(): Set<String> =
-        ToolRegistry.toolList.map { it.name }.toSet()
+        ToolRegistry.pageCallableToolNames
 }

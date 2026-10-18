@@ -27,4 +27,6 @@
     <!-- Chart fullscreen viewer -->
     <string name="chart_viewer_hint">Swipe to switch · Tap to resend · Double-tap to exit</string>
     <string name="chart_viewer_index">%1$d/%2$d</string>
+    <!-- AI mode switch -->
+    <string name="ai_mode_official_toast">Switched to official mode: replies come from official Leqie</string>
 </resources>

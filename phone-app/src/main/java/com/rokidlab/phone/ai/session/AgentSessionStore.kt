@@ -108,7 +108,21 @@ internal companion object {
         fun refine(turns: List<Pair<String, String>>, budgetChars: Int): String?
     }
 
-    /** 已加载的记录（懒加载；本实例是唯一写者，所以只需在 append 时增量维护） */
+    /**
+     * 状态锁（2026-10-17 并发修复）——护住 [records] / [loaded] / [cachedProjection] 三个字段。
+     *
+     * ★ 原注释断言「本实例是唯一写者，所以只需在 append 时增量维护」——这个假设**已被打破**：
+     *   生成线程在轮中 append（含工具授权留痕 `SideEffectIntent`），而 UI 线程随时会读
+     *   （轨迹页 `traceItems`、调试 `SessionDump`、切会话时的 `historyForRequest`）。
+     *   ArrayList 结构性修改与非同步遍历并发 = 读到撕裂状态或 CME；`loaded` 无 happens-before
+     *   则另一个线程会重入懒加载分支，`records.addAll(log.read())` 把**整份历史重复加载**一遍。
+     *
+     * 读路径的统一形态：锁内 `toList()` 快照，锁外遍历 —— 代价是每次读拷一份引用列表
+     * （≤[MAX_LOADED_RECORDS] 条，微秒级），换来所有迭代天然免疫并发修改。
+     */
+    private val stateLock = Any()
+
+    /** 已加载的记录（懒加载；**所有访问必须在 [stateLock] 内**，读方拿 [toList] 快照） */
     private val records = ArrayList<SessionRecord>()
 
     /**
@@ -122,10 +136,16 @@ internal companion object {
 
     private var loaded = false
 
-    /** 投影缓存（任何 append 都会失效） */
+    /** 投影缓存（任何 append 都会失效；访问受 [stateLock] 约束） */
     private var cachedProjection: SessionProjection? = null
 
-    /** 压缩引擎：策略变化时整体替换（引擎无状态，替换成本可忽略，见 [BasicCompactionEngine]） */
+    /**
+     * 压缩引擎：策略变化时整体替换（引擎无状态，替换成本可忽略，见 [BasicCompactionEngine]）。
+     *
+     * ⚠️ `@Volatile`：替换发生在策略切换线程，读取发生在生成线程 —— 引擎无状态，
+     * 用可见性保证就够，不值得为它上锁。
+     */
+    @Volatile
     private var engine: CompactionEngine = BasicCompactionEngine(CompactionPolicy.DEFAULT, onTrim)
 
     /** 当前压缩策略 */
@@ -136,7 +156,14 @@ internal companion object {
 
     // ═══════════════════════ 读 ═══════════════════════
 
-    private fun allRecords(): List<SessionRecord> {
+    /**
+     * 懒加载（**必须在 [stateLock] 内调用**）。
+     *
+     * 修复要点：加载判定与 `loaded = true` 同在一个临界区 ⇒ 两个线程同时进读路径时，
+     * 只有第一个会真正执行 `log.read()`，第二个在锁上排队后看到 `loaded = true` 直接返回
+     * —— 消除「整份历史被重复 addAll 一遍」的竞态。
+     */
+    private fun ensureLoadedLocked() {
         if (!loaded) {
             records.addAll(log.read())
             // 重开一个超长会话时会一次读入全部历史 ⇒ 加载路径同样要裁，
@@ -145,13 +172,67 @@ internal companion object {
             if (records.size > maxLoadedRecords) {
                 records.subList(0, records.size - maxLoadedRecords).clear()
             }
+            // 先置位再修复：修复走 append()，append 会再进 ensureLoadedLocked ——
+            // 若 loaded 仍为 false 会无限递归（monitor 锁可重入挡不住递归判定）。
             loaded = true
+            repairDanglingTurnsLocked()
         }
-        return records
     }
 
-    private fun projection(): SessionProjection =
-        cachedProjection ?: SessionProjection(allRecords().toList()).also { cachedProjection = it }
+    /**
+     * 加载期修复：进程被杀于轮中留下的**悬空轮**（2026-10-17 二轮审计修）。
+     *
+     * 进程在「已落 [UserMessage]、未落 [AssistantMessage] 与 [TurnEnd]」时被杀，
+     * 事件流里就剩半轮 —— 投影后历史以 user 结尾，下一轮拼接出**两条连续 user**，
+     * 部分服务端直接 400（`isTurnBalanced` 只在压缩后告警，拦不住这条路径）。
+     *
+     * 修复 = 补记与**进程内被打断完全同形**的三条事件（见 [finishTurn] 的 INTERRUPTED 分支）：
+     * [TurnEnd]（INTERRUPTED）+ 占位 [AssistantMessage]（partial）+ [cutToolNoise]。
+     * 语义上「进程死了」与「被用户打断」对这轮的定性没有区别：用户原话保留（「继续」
+     * 有指代对象），工具轨迹作废（死轮的孤儿调用不与下一轮的混在一条轨迹里）。
+     *
+     * 判据刻意**要求有 [UserMessage]**：只有 TurnStart 没有用户消息的轮不碰 ——
+     * TurnStart 本就不进模型历史，给它补 assistant 反而会造出「连续 assistant」。
+     * 已有 [AssistantMessage] 但缺 [TurnEnd] 的轮也不碰：历史仍然成对（无损），
+     * 只留下 turnStats 缺口的装饰性问题，不值得为它改写历史。
+     */
+    private fun repairDanglingTurnsLocked() {
+        val ended = HashSet<Int>()
+        val hasAssistant = HashSet<Int>()
+        val dangling = LinkedHashSet<Int>()
+        for (r in records) {
+            when (val e = r.event) {
+                is TurnEnd -> ended.add(e.turn)
+                is AssistantMessage -> hasAssistant.add(e.turn)
+                is UserMessage -> if (e.turn > 0) dangling.add(e.turn)
+                else -> Unit
+            }
+        }
+        dangling.removeAll(ended)
+        dangling.removeAll(hasAssistant)
+        for (t in dangling) {
+            append(TurnEnd(turn = t, reason = TurnEndReason.INTERRUPTED, detail = "进程中断，加载时补记"))
+            append(AssistantMessage(turn = t, text = INTERRUPTED_PLACEHOLDER, partial = true))
+            cutToolNoise(t)
+            onTrim("repaired dangling turn $t (process died mid-turn)")
+        }
+    }
+
+    /**
+     * 全部记录的**快照**（锁内拷贝，锁外随便遍历）。
+     *
+     * 返回的是副本而非活引用 ⇒ 调用方的 `filter` / `lastOrNull` / `any` / `size`
+     * 都不会再与生成线程的 append 并发碰同一个 ArrayList。
+     */
+    private fun allRecords(): List<SessionRecord> = synchronized(stateLock) {
+        ensureLoadedLocked()
+        records.toList()
+    }
+
+    private fun projection(): SessionProjection = synchronized(stateLock) {
+        ensureLoadedLocked()
+        cachedProjection ?: SessionProjection(records.toList()).also { cachedProjection = it }
+    }
 
     /** 模型可见历史（= 下一轮请求注入的 messages） */
     fun history(): List<ChatMessage> = projection().history()
@@ -194,7 +275,7 @@ internal companion object {
 
     /** 结构化轨迹（方案 §4.3.5，界面用；与 [SessionDump] 同源不同形状） */
     fun traceItems(limit: Int = 300): List<SessionTrace.Item> =
-        SessionTrace.items(allRecords().toList(), limit)
+        SessionTrace.items(allRecords(), limit)
 
     /** 轨迹规模摘要（轨迹视图顶部一行） */
     fun traceSummary(): SessionTrace.Summary = SessionTrace.summary(allRecords())
@@ -215,13 +296,19 @@ internal companion object {
      *   写这类事件的测试时误用 visible 入口会得到"记录丢了"的假象 ——
      *   本轮就踩过一次（两条测试先红，原因是查询口径错而不是实现错）。
      */
-    internal fun allRecordsForTest(): List<SessionRecord> = allRecords().toList()
+    internal fun allRecordsForTest(): List<SessionRecord> = allRecords()
 
     // ═══════════════════════ 写 ═══════════════════════
 
-    /** 追加一个事件（唯一写入口径；分配 seq/ts 由 [SessionLog] 负责） */
-    private fun append(event: SessionEvent): SessionRecord {
-        allRecords() // 先确保历史已加载，否则会把"新记录"当成全部
+    /** 追加一个事件（唯一写入口径；分配 seq/ts 由 [SessionLog] 负责）。
+     *
+     * ⚠️ 整个「确保已加载 → 落盘 → 进内存 → 裁旧 → 失效投影」序列在 [stateLock] 内原子完成：
+     * append 现在不仅来自生成线程（轮中事件、授权留痕），UI 线程的读路径也依赖
+     * 「append 之后 projection 缓存立即失效」这个顺序 —— 两步不在同一临界区就会出现
+     * 读到旧投影却少了新记录的中间态。
+     */
+    private fun append(event: SessionEvent): SessionRecord = synchronized(stateLock) {
+        ensureLoadedLocked() // 先确保历史已加载，否则会把"新记录"当成全部
         val r = log.append(event)
         records.add(r)
         // 内存有界：只在**新增时**裁一次最旧，且不碰投影缓存之外的任何状态。
@@ -230,7 +317,7 @@ internal companion object {
             records.subList(0, records.size - maxLoadedRecords).clear()
         }
         cachedProjection = null
-        return r
+        r
     }
 
     /** 分配下一个轮号（= 已有最大轮号 + 1） */
@@ -477,10 +564,12 @@ internal companion object {
 
     /** 真正删除事件流文件（用户显式清空 / 会话被删除）。调用后 seq 从 1 重新开始 */
     fun wipe() {
-        log.clear()
-        records.clear()
-        loaded = true
-        cachedProjection = null
+        synchronized(stateLock) {
+            log.clear()
+            records.clear()
+            loaded = true
+            cachedProjection = null
+        }
     }
 
     /** 把某一轮的全部事件声明为"不算数"（保留摘要）。

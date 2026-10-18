@@ -754,7 +754,7 @@ ToolGateway.call(context, name, arguments)
 | `RokidLink/src/main/java/.../AsrPushServer.kt` | `CTRL_TOOL_CALL = "__LAB_TOOL__"` 工具调用前缀常量 |
 | `phone-app/src/main/java/.../ai/ToolGateway.kt` | 手机端统一工具网关，单一入口调度 `ToolRegistry.execute`（执行前先过 `ApprovalGate.preExecute(AIUI_PAGE, …)`） |
 | `phone-app/src/main/java/.../ai/approval/ApprovalGate.kt` | **工具调用唯一审批入口**：合成 guard → 解析 Ask → 审计（详见 §8.2）。原 `ToolPolicy.kt` 已并入此类 |
-| `phone-app/src/main/java/.../ai/approval/ToolGuards.kt` | 5 个内置策略源：页面准入 / 未知名 / per-source 限流 / 本机模式眼镜依赖 / 风险确认 |
+| `phone-app/src/main/java/.../ai/approval/ToolGuards.kt` | 9 个内置策略源（顺序 = 求值顺序）：页面准入 → 未知名 → 工具开关 → 无人值守白名单 → per-source 限流 → 页面 elevated 域确认 → 本机模式眼镜依赖 → Shell 分阶段审批 → 风险确认 |
 | `phone-app/src/main/java/.../glasses/AsrBridgeCoordinator.kt` | `__LAB_TOOL__` 前缀分流到 `onToolCall` 回调 |
 | `phone-app/src/main/java/.../glasses/CxrLHiRokidSession.kt` | `handleAiuiToolCall(payload)` 委派 ToolGateway，结果经 `sendAiuiHostMessage` 下发 |
 
@@ -763,13 +763,20 @@ ToolGateway.call(context, name, arguments)
 ```js
 // 必须写 globalThis.Lab 或 window.Lab —— ink 沙箱页面 realm 不走 globalThis 解析裸标识符，
 // 直接写 Lab.callTool 会 ReferenceError。
-const text = await globalThis.Lab.callTool('play_song', { songName: '西厢' });
+// ⚠️ 回调式，不是 Promise：ink 沙箱的 QuickJS 不驱动事件循环，await/.then/setTimeout
+// 全部不执行（2026-09-17 真机实测），写成 await 会当场卡死、零报错。
+globalThis.Lab.callTool('control_music', { songName: '西厢' }, function (result, error) {
+  // 成功：error 为 null、result 是工具返回的文本；失败：result 为 null、error 是错误描述
+});
+// 能力发现（回调式）：onDone(toolsArray, error)，tools 形如 [{name, description}]
+globalThis.Lab.listTools(function (tools, error) { /* … */ });
+// ⚠️ 页面必须在 onMessage 里调用 globalThis.Lab.onHostMessage(e)，否则永远收不到结果
 ```
 
-**四条硬性要求**（生成方模型必须遵守，见 `lab-runtime.md` 第 8 章）：
+**四条硬性要求**（生成方模型必须遵守，见 `lab-runtime.md` 第 9 章）：
 
-1. **必须 try/catch**：官方渲染环境（`Sys_AIUI_Start` / `AgentStore`）没有 JS bridge，`callTool` 会直接 reject。页面必须能降级，不能白屏或卡死
-2. **必须有 loading 态**：一次调用含蓝牙往返 + 可能的网络请求，通常 1~3 秒，最长 20 秒超时。调用前 `setData` 置 loading，成功和失败都要清除
+1. **必须 try/catch**：官方渲染环境（`Sys_AIUI_Start` / `AgentStore`）没有 JS bridge，`callTool` 的桥不可用（页面必须能降级，不能白屏或卡死；桥自身对空名/无 fetch 会同步回 `onDone(null, error)`）
+2. **必须有 loading 态**：一次调用含蓝牙往返 + 可能的网络请求，通常 1~3 秒。调用前 `setData` 置 loading，成功和失败都要清除（⚠️ 页面桥**没有超时机制**，loading 只能靠回调清除；手机侧下行失败会补发短错误帧兜底）
 3. **结果是字符串**：要什么格式自己解析；超长结果不要整段铺满屏幕
 4. **一次只做一件事**：蓝牙通道是串行的，不要并发发起多个 `callTool`
 
@@ -787,8 +794,10 @@ const text = await globalThis.Lab.callTool('play_song', { songName: '西厢' });
 export default {
   data: { song: '', loading: false },
   onMessage(e) {
-    // ⚠️ Lab 自托管 ink 宿主把真实 payload 放在 e.data（JSON 字符串），
-    // 不是直接放在 e.type/e.params。必须 JSON.parse(e.data)。
+    // ⚠️ 真机实测（2026-09-17）：ink 派发到页面的消息形态是 { data: <payload 对象> }——
+    //    e.data 是**对象、不是 JSON 字符串**（日志实证：'' + e.data 得到 "[object Object]"）。
+    //    所以字符串与对象都要接受；**不要**对 e.data 无条件 JSON.parse（会抛错，
+    //    被 catch 吞掉后结果丢弃 ⇒ pending 永挂）。写法见 lab-page-bridge.js onHostMessage。
     const msg = (typeof e.data === 'string') ? JSON.parse(e.data) : (e.data || e);
     if (msg.type !== 'launch') return;
     const p = msg.params || {};
@@ -804,11 +813,11 @@ export default {
 `ToolGateway.kt` 是 AIUI 页面调用手机端工具的唯一入口，**改代码前请先读以下约束**：
 
 1. **域白名单按 DOMAIN 继承而非逐工具配置** — 后期加工具只改 `ToolRegistry` 一行注册，网关 / 协议 / JS / skill 全不动。逐工具配会破坏这个性质。
-2. **域白名单基线是全开放**（用户 2026-09-09 拍板），当前**唯一例外是 `shell` 域**
-   （2026-09-22 摘除；2026-09-23 追加：该域现有 `run_shell` 与 `install_packages` 两个能力原语，
-   加上脚本库四件套 `save_script`/`list_scripts`/`run_script`/`delete_script` ——
-   后者等价于"把任意命令存下来再跑"，同样是侧门，一并摘除）。
-   保留 `ALLOWED_DOMAINS` 就是为了收窄时只改一处。
+2. **域白名单基线是全开放**（用户 2026-09-09 拍板，2026-10-01 起恢复全量）：`PageScope.ALLOWED_DOMAINS = DOMAIN_ALL`。
+   `shell` / `screen` 域不再整域摘除，改为**带闸门开放**——页面路径的每次调用都被
+   `PageElevatedDomainGuard` 拦下要用户确认（fail-closed：问不到就拒）。摘域的代价是
+   AIUI 页面路径整体断链（眼镜上"能说不能做"），故用知情同意替代禁入。
+   收窄时只改 `PageScope.ALLOWED_DOMAINS` 一处。
 3. **`DENY_TOOLS` 只放会造成技术故障的工具**（自指递归），不放「危险」工具 — 安全边界由 `isEnabled` 总开关负责，不做逐工具安全判断；按「危险」收窄要落**域**白名单（见第 2 条），不加进这张表。
 4. **本类是同步阻塞 API**，调用方必须在非主线程调用。`AsrBridgeCoordinator` 已切到后台线程。
 5. **结果截断 8000 字符**：RFCOMM 单帧上限 64KB，且页面也渲染不下超长文本。
@@ -820,7 +829,7 @@ export default {
 
 - **WebView 未开启远程调试**：页面 / 宿主的 `console.log` 在 logcat 里看不到，全部走 `window.Android.log(msg)` → `AiuiLinkActivity.bridge.log()` → logcat（tag=`AiuiLink`）
 - **`host.js` 主 realm vs 页面 realm**：ink 沙箱页面 realm 看不到主 realm 的 `window.Lab` / `window.Android`（实测 `typeof=undefined`），必须靠 `lab-page-bridge.js` 注入到 `app.js` 前置
-- **同步 vs 异步**：`__lab/tool_call_sync` 同步阻塞 fetch 拿结果（页面侧无需轮询），`__lab/tool_call` 异步 fetch 返回 202 + 后续 `onMessage` 回传（兼容旧桥，新代码不用）
+- **同步 vs 异步**：现行 `lab-page-bridge.js` 走 `__lab/tool_call` 异步 fetch（fire-and-forget，不等结果）+ `onMessage` 回传按 cbId 兑现回调（ink 沙箱不跑 Promise/定时器，同步阻塞 fetch 对页面不可用）；`__lab/tool_call_sync` 同步阻塞端点在手机演示宿主（`AiuiWebHost`）保留，超时（25s）时双路补发错误（textResponse + deliverToolResult）
 - **`toolResult` 双路径下发**：手机端执行完既走 `CMD_AIUI_MSG` → `dispatchHostMessage`，又写入 `toolResults` 缓存（页面 realm 桥可 `fetch('/__lab/tool_result?cbId=...')` 轮询拉取，30s TTL）
 
 ---
@@ -960,7 +969,7 @@ L0  platform/                       能力与 hook 适配（CapabilityProbe / Sd
 **执行（`ai/tools/`）**：`ToolRegistry.execute` 解析参数后按 `toolNames` 路由到 20 个**静态** `ToolProvider` 之一（Info / Knowledge / Glasses / Timer / Media / Display / Web / Files / **Shell** / Aiui / Phone / Status / Subagent / Vision / **Motion** / Script / ScreenOp / WebPreview / Hearing / **Browser**；接口 `ToolProvider.kt` + schema `ToolSchemas.kt`），外加 1 个**动态** provider（`McpToolProvider`，工具集运行期才知道，见 §8.2.1）。
 **新增工具 = 在对应 Provider 的 `tools()` 里加一条 `ToolEntry` + 在 `execute` 加一个分支**（风险档/副作用/要眼镜/过程文案都在那条声明里，六张表由它派生）；网关 / 协议 / JS / skill 全不动。
 ⚠️ 但**模型可见文案仍是手工同步的**：`OpenAiService` 系统提示词、其他 schema 的交叉引用、`assets/skills/aiui-dev/lab-runtime.md`。漏了这些不会编译错，只会让模型不知道该在什么时候用这个工具。
-⚠️ **改完必跑** `skills/rokidlab-chat-standalone-mode/scripts/check_tool_wiring.py`：它守住「每个 provider 的 `toolNames` ↔ `tools()` 双向相等」「声明必带 risk/schema/statusText」「字符串资源存在」等自洽性。工具名支持三种写法（字面量 / `接收者.常量` / 同 object 内**裸常量名**）。
+⚠️ **改完必跑** `python scripts/check_tool_wiring.py .`：它守住「每个 provider 的 `toolNames` ↔ `tools()` 双向相等」「声明必带 risk/schema/statusText」「字符串资源存在」等自洽性。工具名支持三种写法（字面量 / `接收者.常量` / 同 object 内**裸常量名**）。⚠️ 该脚本 2026-10-18 起**随仓库分发**（`scripts/`，477 行），并挂 `preBuild` 的 `checkToolWiring` 自动执行 —— 本地每次构建都会跑，漏跑的可能性只剩"没构建"。
 
 **2026-09-20 补齐的三块对话能力**（此前是缺口，不是配置问题）：
 - **`look_at_view`（`vision` 域）**：把眼镜相机暴露成模型可主动调用的工具 —— 此前模型对「看看面前有什么」**无工具可调**，只能编出「没有相机权限」。出图两条路径：确认模型支持看图 ⇒ base64 暂存 `ThreadLocal`，由**对话主循环**补一条带 `image_url` 的 user 消息交给主模型；否则兜底本地 OCR 转文字。⚠️ **不可**在工具内回调 `sendAiTextMessage`（`aiSendLock` 非重入 ⇒ 死锁）。
@@ -1043,7 +1052,10 @@ L0  platform/                       能力与 hook 适配（CapabilityProbe / Sd
 
 - **构建期守护**：`phone-app/build.gradle.kts` 注册 `checkProtocolSynced`，校验 `LinkProtocol.kt` + `AiChannel.kt` 两端同源，并**禁止业务文件出现裸协议字面量**，挂在 `preBuild` 上（手机端构建即拦截）。眼镜端独立构建，不参与该校验 —— 改协议常量后务必手动同步两端。
 - **另一道 preBuild 门禁**：`checkI18nKeysSynced`，校验 phone-app 与 RokidLink 两模块 `values/` ↔ `values-en/` 的 `<string name>` 集合完全相等（见 §1.1 多语言）。
-- **第四道 preBuild 门禁**：`checkNoBareCatch`，扫描双端 `src/main` 全量空 catch，未带 `// catch-ok: <原因>` 标注的数量以 `bareCatchBudget = 47` 为**棘轮预算**（只降不升，新增即失败，见 `RULES.md` §12.14）。**四道门禁都挂在 `preBuild`**，本地构建即拦截；出 release 包另有两道 `packageRelease` 发布闸门（详见 §8.5 末）。
+- **第四道 preBuild 门禁**：`checkNoBareCatch`，扫描双端 `src/main` 全量空 catch，未带 `// catch-ok: <原因>` 标注的数量以 `bareCatchBudget = 41` 为**棘轮预算**（只降不升，新增即失败，见 `RULES.md` §12.14）。
+- **第五道 preBuild 门禁**：`checkToolWiring`（2026-10-18 新增），跑 `scripts/check_tool_wiring.py` 体检工具三表（provider `toolNames` ↔ `tools()` 声明 ↔ `execute` 分支）、派生表聚合、字符串资源、外部副作用工具的 fail-open。⚠️ 脚本**随仓库分发**，不再只活在开发机技能目录（防线不在仓库里＝没有防线）；找不到解释器时**构建失败**而非静默跳过。CI 另有同名快速失败步（检出后先跑，构建前归因）。
+- **第六道 preBuild 门禁**：`checkNoHardcodedSecrets`（2026-10-18 新增，S1），扫双端源集里「像凭据的标识符被赋了长字面量」——判据是**形态**（`TOKEN/SECRET/PASSWORD/API_KEY/ACCESS_KEY` 类标识符 + ≥16 字纯字面量），与具体值无关，所以新令牌自动纳入。三令牌（Gitee / 爱发电 / 酷我）已改为 `buildConfigField` 构建期注入，值放不入库的 `gradle.properties`（或 `ORG_GRADLE_PROJECT_*` 环境变量），模板见 `gradle.properties.example`。⚠️ 判据必须锚在**赋值语句**上——扫「行里有凭据名 + 行里有长串」会误报 URL 模板（`"...?access_token=$GITEE_TOKEN"`），而**误报的门禁会被直接关掉，等于没有门禁**。
+- **六道门禁都挂在 `preBuild`**，本地构建即拦截；出 release 包另有两道 `packageRelease` 发布闸门（详见 §8.5 末）。
 - **常量**：频道名 `CXR_CHANNEL_AI / SYS / WIFI / JSAI / AI_RENDER`；标记 `MARKER_MUSIC_STOP` / `MARKER_ABORT_AI` / `MARKER_PHOTO_ASK` / `MARKER_TOOL_CALL`(`"__LAB_TOOL__"`) / `MARKER_ASR_READY`；握手 topic `TOPIC_HELLO` / `TOPIC_HELLO_REQ`；确认 topic `TOPIC_TOOL_CONFIRM` / `TOPIC_TOOL_CONFIRM_RESULT`
 - **能力位 `Cap`**：`TOOL_CONFIRM` / `LYRIC_OVERLAY` / `AIUI_HOST` / `SELF_HEAL_PING` / `SHOW_IMAGE` / `OPEN_APP`，`PROTOCOL_VERSION = 2`（v1 为无能力协商的旧眼镜端），`Cap.ALL` 为当前版本默认能力全集
 
@@ -1090,11 +1102,11 @@ $env:JAVA_HOME = "C:\Program Files\Eclipse Adoptium\jdk-17.0.11.9-hotspot"
 > ⇒ `Looper.myLooper()` 与 `getMainLooper()` 同为 null、`runOnMain` 走内联分支；`appContext` 为 null ⇒ 落盘静默跳过。
 > 写这类测试要在 `@Before`/`@After` 清 `messages` 并 `finishTrace()` 释放锚点（单例跨用例复用）。
 
-**构建期门禁（四道，挂 `preBuild`，本地构建即触发）**：`checkProtocolSynced`（双端协议同源 + 禁裸协议字面量）、`checkI18nKeysSynced`（两模块 zh↔en key 集合相等）、`checkKeyPathEmptyCatch`（6 个关键链路文件空 catch 零容忍）、`checkNoBareCatch`（全仓空 catch 棘轮预算 47，只降不升）。
+**构建期门禁（五道，挂 `preBuild`，本地构建即触发）**：`checkProtocolSynced`（双端协议同源 + 禁裸协议字面量）、`checkI18nKeysSynced`（两模块 zh↔en key 集合相等）、`checkKeyPathEmptyCatch`（6 个关键链路文件空 catch 零容忍）、`checkNoBareCatch`（全仓空 catch 棘轮预算 41，只降不升）、`checkToolWiring`（工具三表接线 + 派生表 + 字符串 + fail-open 体检，脚本随仓库分发）。
 
 **发布闸门（两道，挂 `packageRelease`，双端共用 `gradle/local-gates.gradle.kts`）**：`checkGitClean`（`git status --porcelain` 必须为空，否则出包即失败；临时验证可 `-PallowDirtyWorktree=true`）+ `packageRelease` 依赖 `testDebugUnitTest`（单测没绿出不了包）。
 
-> **为何不建托管 CI**（#10 结论）：四道门禁已挂在 `preBuild`，本地每次构建都会跑，托管 CI 属重复执行；且 Android CI 需复刻 SDK/NDK/16KB 校验环境、Gitee Go 免费额度有限，而本项目是单作者、唯一发布路径就是本地构建 —— 收益为负。真正缺的「出包必跑测试 / 脏工作区不许出包」用两道 Gradle 闸门即可闭合。
+> **为何不建托管 CI**（#10 结论，2026-10-18 微调）：五道门禁已挂在 `preBuild`，本地每次构建都会跑；托管 CI 的**边际价值只在"接线体检"这一项**——它是纯静态扫描、秒级、不需要 SDK/NDK 环境，所以单独在 `.github/workflows/ci.yml` 里加了快速失败步（检出后先跑），其余构建/测试仍留在本地（Android CI 需复刻 SDK/NDK/16KB 校验环境、免费额度有限，而本项目是单作者、唯一发布路径就是本地构建）。真正缺的「出包必跑测试 / 脏工作区不许出包」用两道 Gradle 闸门即可闭合。
 
 ### 8.6 聊天历史落盘与线程模型
 

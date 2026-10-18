@@ -326,8 +326,15 @@ object LocalOllamaManager {
         val supportsVision: Boolean get() = capabilities.contains("vision")
     }
 
-    /** 能力缓存：`listModels()` / [refreshCapabilities] 时写入；供上层免网络、可在主线程读取 */
-    private val capsCache = mutableMapOf<String, OllamaCapabilities>()
+    /**
+     * 能力缓存：`listModels()` / [refreshCapabilities] 时写入；供上层免网络、可在主线程读取。
+     *
+     * ⚠️ 必须是 ConcurrentHashMap（2026-10-17 审计修）：写入方在 IO 线程（listModels /
+     * refreshCapabilities 都是阻塞网络方法），读取方却可能在主线程（设置页 Compose 重组
+     * 经 [cachedCapabilitiesOf]）—— HashMap 跨线程读写没有 happens-before，
+     * 极端情况下读到损坏的桶结构。
+     */
+    private val capsCache = java.util.concurrent.ConcurrentHashMap<String, OllamaCapabilities>()
 
     /**
      * 读**已缓存**的自报能力（**绝不发网络请求**，因此可在主线程调用）。
@@ -396,8 +403,10 @@ object LocalOllamaManager {
     /**
      * 思考能力缓存：listModels() 时写入；供对话层免查询快速判断模型能否传 think 参数。
      * （与 [capsCache] 同源，[supportsThinking] 只是它的一个便捷视图）
+     *
+     * ⚠️ 同 [capsCache]：写方在 IO 线程、读方在对话线程，用 ConcurrentHashMap（2026-10-17 审计修）。
      */
-    private val thinkingCache = mutableMapOf<String, Boolean>()
+    private val thinkingCache = java.util.concurrent.ConcurrentHashMap<String, Boolean>()
 
     /**
      * 模型名是否支持深度思考（think 参数是否可下发）。

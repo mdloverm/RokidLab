@@ -59,21 +59,60 @@ object InternalMarkerGuard {
         return stripped == NO_TOOLS || stripped == PICK_TOOLS
     }
 
+    /** 标记的任意位置匹配（[stripMarkers] 专用；判定仍走更严的 [isMarkerOnly]） */
+    private val MARKER_RE =
+        Regex("\\[\\s*(?:NEED[\\s_\\-]*TOOLS|TOOLS)\\s*]", RegexOption.IGNORE_CASE)
+
+    /** 行首/行尾判定时视为"不算内容"的标点（模型偶尔写 `[NEED_TOOLS]。`） */
+    private fun isPunctOnly(s: String): Boolean =
+        s.isEmpty() || s.all { !it.isLetterOrDigit() }
+
     /**
      * 从任意文本里**剥掉**内部标记（用于清洗，不用于判定）。
      *
      * 场景：模型可能写"我看看…\n[NEED_TOOLS]"（带一句前缀）。判定走 [isMarkerOnly]（严格），
      * 而**清洗**走本方法（宽）—— 两者分工不同：判定要防误伤，清洗要防漏。
      * 剥完若什么都不剩，调用方按"空回复"处理。
+     *
+     * ## 逐行判定（2026-10-17 审计修，收紧任意位置版）
+     *
+     * 旧版直接 `replace(标记, "")` 删**全文任意位置** —— 用户问「[TOOLS] 是什么」时
+     * 模型正常解释，标记却被从句子中间挖掉，答案是断的（误伤）。收紧后的判据按行：
+     *  - 整行就是标记（前后只有空白/标点）→ 删整行（逃生舱约定的标准形态）；
+     *  - 标记贴着行首**或行尾**（另一侧才有正文）→ 只删标记本身，正文保留
+     *    （"我看看…[NEED_TOOLS]" / "[NEED_TOOLS] 工具不够，需要全量" 这类 sloppy 逃生形态）；
+     *  - 标记**夹在句中**（两侧都有实词）→ **原样保留** —— 那几乎总是模型在
+     *    讨论标记本身（用户问它是什么），不是逃生舱调用，删了只会把答案截断。
+     *
+     * 每行**循环处理全部匹配**（2026-10-18 复审修）：旧版只取 find 的第一个匹配，
+     * 同行第二个标记（如整行 `[NEED_TOOLS] [TOOLS]`）会残留并展示给用户。
+     * 句中保留的标记要**越过它继续向后扫**，防止同一匹配死循环。
      */
     fun stripMarkers(text: String?): String {
         val t = text ?: return ""
-        // 整行就是标记 → 删整行；行内出现的 → 只删标记本身
-        var out = t.replace(Regex("(?im)^[ \\t]*\\[\\s*NEED[\\s_\\-]*TOOLS\\s*]\\s*$"), "")
-        out = out.replace(Regex("(?im)^[ \\t]*\\[\\s*TOOLS\\s*]\\s*$"), "")
-        out = out.replace(Regex("\\[\\s*NEED[\\s_\\-]*TOOLS\\s*]", RegexOption.IGNORE_CASE), "")
-        out = out.replace(Regex("\\[\\s*TOOLS\\s*]", RegexOption.IGNORE_CASE), "")
-        return out.trim()
+        return t.lines().joinToString("\n") { line ->
+            var cur = line
+            var from = 0
+            while (true) {
+                val m = MARKER_RE.find(cur, from) ?: break
+                val head = cur.substring(0, m.range.first)
+                val tail = cur.substring(m.range.last + 1)
+                val replaced = when {
+                    isPunctOnly(head.trim()) && isPunctOnly(tail.trim()) -> ""
+                    isPunctOnly(head.trim()) -> tail.trim()
+                    isPunctOnly(tail.trim()) -> head.trim()
+                    // 标记两侧都是实词：句中讨论，不动 —— 越过它继续扫后续标记
+                    else -> null
+                }
+                if (replaced == null) {
+                    from = m.range.last + 1
+                } else {
+                    cur = replaced
+                    from = 0
+                }
+            }
+            cur
+        }.trim()
     }
 
     /** 覆盖说明的幂等标记（出现它就说明已经撤过旧指令，不再重复追加） */

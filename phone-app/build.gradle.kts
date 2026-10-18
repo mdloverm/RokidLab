@@ -1,3 +1,5 @@
+import java.util.Properties
+
 plugins {
     alias(libs.plugins.android.application)
     kotlin("android")
@@ -110,6 +112,28 @@ android {
         ndk {
             abiFilters += listOf("arm64-v8a")
         }
+
+        // ── 第三方服务令牌（构建期注入，**不入库**）──
+        // 2026-10-18 审计 S1：三个令牌此前是 `const val …TOKEN = "明文"` 写在 main 源集里，
+        // 既进了 git 远端历史（RULES §10 明令禁止，规则被违反两次），又会随 release APK 派发。
+        // 注入方式复用签名参数的 `optionalSigningProperty`（gradle.properties / 环境变量
+        // ORG_GRADLE_PROJECT_* / ~/.gradle/gradle.properties 都可，二者互不冲突）。
+        //
+        // ⚠️ 缺值**不硬失败**，而是编成空串：三个令牌各自都有优雅降级路径
+        // （Gitee 提交页报「未配置」、爱发电赞助列表空、酷我搜索返回 null），
+        // 硬失败会连带打不出 debug 包、挡住日常开发。
+        // ⚠️ 空串不等于「安全」——真要生效仍须在不入库的位置配好，且**旧令牌必须去后台作废轮换**
+        // （已泄露进远端历史，改注入方式不改变这一点）。
+        // ⚠️ 必须转义后再拼：值里若含 `"` 或 `\`，直接内插会生成语法错误的 BuildConfig.java，
+        // 报错指向生成物而不是这里，排查成本极高。不能假设输入干净。
+        fun secretBuildConfigValue(name: String): String {
+            val raw = optionalSigningProperty(name) ?: ""
+            val escaped = raw.replace("\\", "\\\\").replace("\"", "\\\"")
+            return "\"$escaped\""
+        }
+        buildConfigField("String", "GITEE_TOKEN", secretBuildConfigValue("GITEE_TOKEN"))
+        buildConfigField("String", "IFDIAN_TOKEN", secretBuildConfigValue("IFDIAN_TOKEN"))
+        buildConfigField("String", "KUWO_API_TOKEN", secretBuildConfigValue("KUWO_API_TOKEN"))
     }
 
     signingConfigs {
@@ -522,6 +546,185 @@ val checkNoBareCatch by tasks.registering {
 }
 tasks.matching { it.name == "preBuild" }.configureEach {
     dependsOn(checkNoBareCatch)
+}
+
+// ── 工具接线下体体检（M13，2026-10-18 随仓库分发）──
+// scripts/check_tool_wiring.py 是「加了工具却调不到」的唯一机械防线：toolNames ↔
+// tools() 声明 ↔ execute 分支三表一致 + 派生表聚合自洽 + 字符串资源存在性 +
+// 确认策略 fail-open 白名单。它此前只存在于开发机技能目录（~/.workbuddy/skills/），
+// 新人克隆仓库后该防线不存在、只能靠人肉记得跑 —— 现随仓库分发并挂 preBuild
+// （debug/release 都跑；纯静态扫描、秒级、无外部依赖；CI 的 assembleDebug 自动覆盖）。
+// 2026-10-18 实测（新版脚本）：23 provider / 113 工具 / 18 眼镜依赖，全绿。
+val checkToolWiring by tasks.registering {
+    group = "verification"
+    description = "工具接线下体体检：scripts/check_tool_wiring.py 三表一致 + 派生表自洽（加工具后必跑）"
+    doLast {
+        // ★ 2026-10-18 复审修：不能只用 rootProject.file —— 本模块经工作区级
+        //   settings.gradle.kts（:cxrl:RokidLab:phone-app）引入时 rootProject 是工作区根
+        //   （d:\rokidapp），不是 RokidLab 仓库根，脚本会解析到不存在的路径，构建必炸。
+        //   脚本随 RokidLab 仓库分发（scripts/ 与 phone-app/ 平级），沿 projectDir 上溯定位。
+        val script = generateSequence(projectDir) { it.parentFile }
+            .map { it.resolve("scripts/check_tool_wiring.py") }
+            .firstOrNull { it.exists() }
+            ?: rootProject.file("scripts/check_tool_wiring.py")
+        if (!script.exists()) {
+            error("checkToolWiring: 缺少 ${script.path} —— 脚本应随仓库分发，勿删（见 RULES §工具接缝化）")
+        }
+        // 解释器候选（2026-10-18 复审修）：local.properties 的 python.exe（机器私有路径，
+        // 本机 PATH 上没有 Python）→ PATH 上的 python / python3 / py -3。
+        // ⚠️ 一个都找不到时**必须构建失败**——闸门静默跳过 = 没有闸门（M13 的教训
+        // 就是防线只活在个人机器上）；同时说清怎么补，别让人对着报错猜。
+        val localProps = Properties().apply {
+            // 工作区级（rootProject）与 RokidLab 仓库级两处 local.properties 都认：
+            // 机器私有配置放哪一层都行
+            sequenceOf(rootProject.file("local.properties"), projectDir.parentFile.resolve("local.properties"))
+                .filter { it.exists() }
+                .forEach { f -> f.inputStream().use { load(it) } }
+        }
+        val candidates = buildList {
+            localProps.getProperty("python.exe")?.trim()?.takeIf { it.isNotEmpty() }?.let {
+                add(it to listOf(it)) // 绝对路径整体作为一个命令，不做空格切分
+            }
+            listOf("python", "python3", "py -3").forEach { add(it to it.split(" ")) }
+        }
+        // 脚本根参数必须是 RokidLab 仓库根（scripts/ 的上一级）——传 rootProject 会把
+        // 工作区根传过去，脚本在工作区根找不到 phone-app/src/main，闸门误报或空转。
+        val repoRoot = script.parentFile.parentFile.absolutePath
+        for ((label, parts) in candidates) {
+            // project.exec：子进程 stdout/stderr 实时继承到构建输出——违规清单直接可见，
+            // 不用先捕获再回显（capture 反而要处理 ExecOutput/ExecResult 两套 API）。
+            val exit = runCatching {
+                project.exec {
+                    commandLine(parts + listOf(script.absolutePath, repoRoot))
+                    isIgnoreExitValue = true
+                }.exitValue
+            }.getOrNull() ?: continue // 解释器不存在（ExecException）→ 试下一个候选
+            if (exit == 0) {
+                logger.lifecycle("checkToolWiring: 接线完整 ✅（$label）")
+                return@doLast
+            }
+            // 解释器存在但体检不过 ⇒ 直接失败，不换解释器重试（同样的代码同样的结果）。
+            // 违规清单已实时打在各方输出里，这里只说清修法与命令。
+            error(
+                "checkToolWiring: 工具接线体检未通过（$label exit=$exit，违规清单见上方输出）。\n" +
+                    "修法：对齐三表（provider toolNames / tools() 声明 / execute 分支），" +
+                    "改完重跑 python scripts/check_tool_wiring.py .（RULES §工具接缝化）",
+            )
+        }
+        error(
+            "checkToolWiring: 找不到可用的 Python 解释器（试过：${candidates.joinToString("、") { it.first }}）。\n" +
+                "修法：local.properties 加一行 python.exe=<Python 绝对路径>，或把 Python 3 装进 PATH。",
+        )
+    }
+}
+tasks.matching { it.name == "preBuild" }.configureEach {
+    dependsOn(checkToolWiring)
+}
+
+// ── 第六道门禁：禁止明文密钥入库（RULES §10，2026-10-18 审计 S1 补齐）──
+// 背景：Gitee / 爱发电 / 酷我三个令牌曾以 `const val …TOKEN = "明文"` 提交进仓库，
+// 既进了 git 远端历史（RULES §10 明令禁止，规则被违反两次），又随 release APK 派发
+// 可反编译提取。三者现已改为 buildConfigField 构建期注入（见上方 buildConfig 块）。
+// 本任务防第三次。
+//
+// 为什么不用「扫已知令牌字面量」：那只能防同三个值复用，**新增一个令牌照样漏过去**。
+// 判据改成**形态**——「看起来像凭据的标识符被赋了一个看起来像凭据的字面量」，
+// 与具体值无关，新令牌自动纳入。
+val secretNamePattern = Regex(
+    """\b[A-Za-z_][A-Za-z0-9_]*(TOKEN|SECRET|PASSWORD|PASSWD|APIKEY|API_KEY|ACCESS_KEY)\b""",
+    RegexOption.IGNORE_CASE,
+)
+// ⚠️ 必须**锚在赋值语句上**（`val NAME = "字面量"`），不能扫「行里出现凭据名 + 行里有长串」。
+// 2026-10-18 首版就栽在这：`val fileUrl = "…/apps.v1.json?access_token=$GITEE_TOKEN"`
+// 是 URL 模板（凭据来自变量），却被判成明文密钥 —— 误报的门禁会被直接关掉，等于没有门禁。
+// 所以：名字必须是**被赋值的那个标识符**（不是出现在值里），且值必须是纯字面量
+// （含 `$` 说明是模板插值，含 `(` 说明是构造调用，都不是"写死在源码里的凭据"）。
+val secretAssignmentPattern = Regex(
+    """\b(?:const\s+|private\s+|internal\s+|public\s+)*val\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?::[^=]+)?=\s*"([^"$(){}]{16,})"""",
+)
+val secretPlaceholders = setOf(
+    "YOUR_GITEE_TOKEN_HERE", "YOUR_TOKEN_HERE", "TODO", "CHANGEME", "PLACEHOLDER",
+)
+val checkNoHardcodedSecrets by tasks.registering {
+    group = "verification"
+    description = "禁止明文密钥入库：形如 TOKEN/SECRET/PASSWORD/API_KEY 的常量不得被赋长字面量"
+    doLast {
+        // 只剥**字符串字面量之外**的行注释（2026-10-18 复审修）：值里含 URL
+        // （"https://…"）时 substringBefore("//") 会把赋值行截断成无闭合引号 → 漏检。
+        // 块注释行（/* … */ 起始行与 * … 续行）整体跳过：注释里的示例赋值会误报阻断构建。
+        fun stripLineComment(line: String): String {
+            var inStr = false
+            var i = 0
+            while (i < line.length) {
+                val c = line[i]
+                when {
+                    c == '"' -> inStr = !inStr
+                    c == '\\' && inStr -> i++
+                    !inStr && c == '/' && i + 1 < line.length && line[i + 1] == '/' ->
+                        return line.substring(0, i)
+                }
+                i++
+            }
+            return line
+        }
+        val roots = listOf(
+            "phone-app" to file("src/main/java"),
+            "phone-app-assets" to file("src/main/assets"),
+            "RokidLink" to rokidLinkProject.projectDir.resolve("src/main/java"),
+        )
+        val violations = mutableListOf<String>()
+        var scanned = 0
+        for ((module, root) in roots) {
+            if (!root.exists()) continue
+            root.walkTopDown()
+                .filter { it.isFile && (it.extension == "kt" || it.extension == "java") }
+                .forEach { f ->
+                    scanned++
+                    f.useLines { lines ->
+                        var inBlockComment = false
+                        lines.forEachIndexed { idx, line ->
+                            val trimmed = line.trim()
+                            if (inBlockComment) {
+                                if (trimmed.contains("*/")) inBlockComment = false
+                                return@forEachIndexed
+                            }
+                            if (trimmed.startsWith("/*")) {
+                                if (!trimmed.contains("*/")) inBlockComment = true
+                                return@forEachIndexed
+                            }
+                            val code = stripLineComment(line)
+                            val m = secretAssignmentPattern.find(code) ?: return@forEachIndexed
+                            val name = m.groupValues[1]
+                            val value = m.groupValues[2]
+                            if (!secretNamePattern.containsMatchIn(name)) return@forEachIndexed
+                            if (value in secretPlaceholders) return@forEachIndexed
+                            violations.add(
+                                "  $module/${f.relativeTo(root).path}:${idx + 1}  ${line.trim()}",
+                            )
+                        }
+                    }
+                }
+        }
+        if (violations.isNotEmpty()) {
+            error(
+                buildString {
+                    append("源码里出现疑似明文密钥（$scanned 个文件已扫）：\n")
+                    append(violations.joinToString("\n"))
+                    append("\n处理方式：\n")
+                    append("  a) 构建期注入：在 phone-app/build.gradle.kts 加 buildConfigField，")
+                    append("值从不入库的 gradle.properties（或环境变量 ORG_GRADLE_PROJECT_XXX_TOKEN）取，")
+                    append("模板见 gradle.properties.example；\n")
+                    append("  b) 确属占位符：把值加进本任务的 secretPlaceholders 白名单并注明理由；\n")
+                    append("  c) 确非凭据（如 flag 名带 TOKEN 的普通字符串）：改个不触发的名字。")
+                    append("另：已泄露的旧令牌必须去属主后台作废轮换，改注入方式不改变泄露事实。")
+                },
+            )
+        }
+        logger.lifecycle("checkNoHardcodedSecrets: $scanned 个源文件，0 处明文密钥")
+    }
+}
+tasks.matching { it.name == "preBuild" }.configureEach {
+    dependsOn(checkNoHardcodedSecrets)
 }
 
 // 在合并 assets 前先同步 RokidLink APK

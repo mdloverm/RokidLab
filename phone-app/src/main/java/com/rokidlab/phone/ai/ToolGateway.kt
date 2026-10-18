@@ -27,8 +27,11 @@ import java.util.concurrent.atomic.AtomicReference
  * 设计约束（改代码前请先读）：
  * 1. 域白名单按 DOMAIN 继承而非逐工具配置 —— 后期加工具只改 ToolRegistry 一行注册，
  *    网关/协议/JS/skill 全不动。逐工具配会破坏这个性质。
- * 2. 域白名单**基线是全开放**（用户 2026-09-09 拍板），当前仅摘掉 `shell` 域
- *    （本机执行 = 任意命令执行，不给第三方页面）。收窄时只改 [PageScope.ALLOWED_DOMAINS] 一处；
+ * 2. 域白名单**基线是全开放**（用户 2026-09-09 拍板，2026-10-01 起恢复全量）：
+ *    [PageScope.ALLOWED_DOMAINS] = DOMAIN_ALL。shell/screen 域不再整域摘除，改为
+ *    页面路径每次调用都由 [PageElevatedDomainGuard] 逐次要用户确认（fail-closed：
+ *    问不到就拒）—— 摘域的代价是 AIUI 页面路径整体断链（眼镜上"能说不能做"）。
+ *    收窄时只改 [PageScope.ALLOWED_DOMAINS] 一处；
  *    **准入判定的逻辑与文案也只在 [PageScope]**（本类的 [precheckToolCall] 与审批链共用它）。
  * 3. 黑名单只放会造成技术故障的工具（自指递归），不放"危险"工具 ——
  *    安全边界由 [isEnabled] 总开关负责，不做逐工具安全判断；
@@ -191,9 +194,12 @@ object ToolGateway {
     fun listAllowed(context: Context): List<ToolBrief> =
         ToolRegistry.toolList
             .filter { it.group in ALLOWED_DOMAINS && it.name !in DENY_TOOLS }
-            // hidden 口径与设置页（visibleTools）对齐（R10）：系统性工具（自诊断/日志/会话读）
-            // 是给**对话模型**用的自我认知工具，页面（第三方 .ink）没有资格看见与调用
-            .filterNot { it.hidden }
+            // hidden/pageOnly 口径与调用准入（PageScope.pageVisibleTools）同一份
+            // （ToolRegistry.pageCallableToolNames，2026-10-17 审计修）：
+            //  · hidden 且非 pageOnly 的自我认知工具（自诊断/日志/任务清除）页面无资格看见与调用；
+            //  · hidden + pageOnly（get_cover_image）专为页面而生，必须在清单里 ——
+            //    此前被一刀切滤掉，页面「清单里没有却调得动」，发现与准入互相矛盾。
+            .filterNot { it.hidden && !it.pageOnly }
             .map { ToolBrief(it.name, it.description(context), it.group) }
 
     /**
@@ -245,16 +251,18 @@ object ToolGateway {
         arguments: String,
         allowedDomains: Set<String> = ALLOWED_DOMAINS,
         denyTools: Set<String> = DENY_TOOLS,
-        knownTools: Set<String> = ToolRegistry.toolList.map { it.name }.toSet(),
-        toolDomain: (String) -> String? = { n -> ToolRegistry.toolList.firstOrNull { it.name == n }?.group },
+        knownTools: Set<String> = PageScope.pageVisibleTools(),
+        toolDomain: (String) -> String? = PageScope::domainOf,
     ): Precheck {
         if (toolName.isEmpty()) {
             return Precheck.Reject("empty tool name")
         }
         // 准入域判定（黑名单 → 未知工具 → 域白名单）：逻辑与文案的唯一产地是 [PageScope]，
         // 审批链里的 PageScopeGuard 用的是同一份 —— 「页面安全边界」只有一处可改。
-        // 这里保留调用是为了让网关入口仍能挡住非法请求（避免白白跑一次 dedupe/审批）；
-        // 不传 allowedDomains/denyTools 的默认参数时会与审批链完全一致。
+        // 这里保留调用是为了让网关入口仍能挡住非法请求（避免白白跑一次 dedupe/审批）。
+        // 默认参数（knownTools/toolDomain/allowedDomains/denyTools）与审批链逐字同源
+        // （2026-10-18 修：此前 knownTools 默认取全量 toolList，准入比审批链宽一截
+        // —— hidden 工具「清单里看不见却调得动」，与 listAllowed 能力发现也不一致）。
         PageScope.rejectReason(
             toolName = toolName,
             knownTools = knownTools,

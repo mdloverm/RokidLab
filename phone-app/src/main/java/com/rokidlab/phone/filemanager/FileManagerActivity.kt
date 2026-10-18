@@ -13,11 +13,11 @@ import com.rokidlab.phone.settings.*
 import com.rokidlab.phone.store.*
 import com.rokidlab.phone.util.AppConfig
 import com.rokidlab.phone.util.LogCollector
+import com.rokidlab.phone.util.decodeSampledBitmap
 import com.rokidlab.phone.R
 import android.content.Intent
 import android.content.ActivityNotFoundException
 import android.content.SharedPreferences
-import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Bundle
 import android.provider.OpenableColumns
@@ -218,8 +218,11 @@ fun PreviewDialog(fileName: String, content: String?, isLoading: Boolean, onDism
 @Composable
 internal fun ImagePreview(imagePath: String) {
     val ctx = LocalContext.current
+    // 采样解码（M12，2026-10-18）：预览区只有 400dp 高，但用户目录里的图可能是
+    // 相机原图（4000×3000 ≈48MB）——全量解码直接 OOM 风险。1600 上限在
+    // 平板/大屏上放大看仍清晰，内存降到 1/6 以下。
     val bitmap = remember {
-        BitmapFactory.decodeFile(imagePath)
+        decodeSampledBitmap(java.io.File(imagePath), 1600)
     }
     
     if (bitmap != null) {

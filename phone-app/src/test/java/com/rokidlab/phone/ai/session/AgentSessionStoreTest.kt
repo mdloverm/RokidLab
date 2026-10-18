@@ -863,4 +863,94 @@ class AgentSessionStoreTest {
         )
         assertEquals("user", roles.first())
     }
+
+    // ═══════════════════ 并发读写（2026-10-17 修复：读写同步）═══════════════════
+
+    @Test
+    fun `多线程读写并发不炸且事件不丢`() {
+        // 锁定两条不变式：
+        //  1. 生成线程 append 与 UI 线程读（traceItems/history/loadedRecordCount）并发时，
+        //     读方拿到的是快照 —— 不允许 CME / 撕裂状态冒出来（修复前是裸 ArrayList）；
+        //  2. 懒加载判定在锁内 —— 并发首个读者不会把整份历史 addAll 两遍（修复前
+        //     `loaded` 无 happens-before，重复加载 = 历史双份）。
+        val store = newStore()
+        val errors = java.util.concurrent.atomic.AtomicInteger()
+
+        val readers = List(4) {
+            Thread {
+                try {
+                    repeat(300) {
+                        store.traceItems()
+                        store.loadedRecordCount()
+                        store.history()
+                        store.traceSummary()
+                    }
+                } catch (t: Throwable) {
+                    errors.incrementAndGet()
+                }
+            }
+        }
+        val writers = (0 until 4).map { w ->
+            Thread {
+                try {
+                    repeat(15) { i -> recordTurn(store, "u-$w-$i", "a-$w-$i") }
+                } catch (t: Throwable) {
+                    errors.incrementAndGet()
+                }
+            }
+        }
+        (readers + writers).forEach { it.start() }
+        (readers + writers).forEach { it.join(30_000) }
+        readers.forEach { assertFalse("读线程不应存活超时", it.isAlive) }
+
+        assertEquals("并发期间不允许任何异常（CME / 撕裂 / 重复加载的下游炸裂）", 0, errors.get())
+        // 60 轮 × 每轮 3 条（TurnStart 不进全量口径的话至少 user+assistant 在）——
+        // 全量口径下 UserMessage 必须恰好 60 条：少了 = 事件丢，多了 = 重复加载。
+        assertEquals(60, store.allRecordsForTest().count { it.event is UserMessage })
+    }
+
+    // ═══════════════════ 加载期修复：悬空轮（2026-10-17 二轮审计修）═══════════════════
+
+    @Test
+    fun `进程杀于轮中时重开自动补占位 assistant`() {
+        // 进程在「已落 UserMessage、未落 TurnEnd/AssistantMessage」时被杀：
+        // 重开后历史绝不能以 user 结尾 —— 否则下一轮拼接出连续 user，部分服务端 400。
+        val dead = newStore()
+        now += 1
+        val t = dead.beginTurn(MessageSource.TEXT)
+        dead.appendUserMessage(t, "帮我查天气", MessageSource.TEXT)
+        dead.appendToolCall(t, "c1", "get_weather", "{}") // 孤儿工具调用（无结果）
+        // 不 finishTurn —— 相当于进程死在这一刻
+
+        val reopened = newStore()
+        val h = reopened.history()
+        assertEquals("补占位后 user/assistant 必须成对", 2, h.size)
+        assertEquals("user", h[0].role)
+        assertEquals("assistant", h[h.lastIndex].role)
+        // 补记 = TurnEnd(INTERRUPTED) + 占位 assistant + 工具轨迹作废：重开一次不重复补（幂等）
+        val again = newStore()
+        assertEquals("重开第二次不得再补一条占位", h.size, again.history().size)
+        assertEquals(1, again.allRecordsForTest().count { it.event is AssistantMessage })
+        val endReason = again.allRecordsForTest()
+            .lastOrNull { it.event is TurnEnd }?.let { (it.event as TurnEnd).reason }
+        assertEquals("补记的轮必须按 INTERRUPTED 收尾", TurnEndReason.INTERRUPTED, endReason)
+    }
+
+    @Test
+    fun `有 assistant 但缺 turnEnd 的轮不被修复改写`() {
+        // 历史已成对（user+assistant），缺 TurnEnd 只影响 turnStats 的装饰性缺口 ——
+        // 修复若给它再补一条 assistant 反而会造出连续 assistant。用 SessionLog 直写
+        // 构造这个形态（store 的公开 API 都会把 TurnEnd 一起写掉）。
+        val log = SessionLog(file) { now }
+        now += 1
+        log.append(TurnStart(1, source = MessageSource.TEXT))
+        log.append(UserMessage(1, text = "你好", source = MessageSource.TEXT))
+        log.append(AssistantMessage(1, text = "你好，有什么可以帮你"))
+        // 刻意不落 TurnEnd
+
+        val reopened = newStore()
+        assertEquals("历史保持原样", 2, reopened.history().size)
+        assertEquals(1, reopened.allRecordsForTest().count { it.event is AssistantMessage })
+        assertFalse("不得追加占位/轮尾", reopened.allRecordsForTest().any { it.event is TurnEnd })
+    }
 }

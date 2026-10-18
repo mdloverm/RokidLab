@@ -5,6 +5,8 @@ import com.rokidlab.phone.ai.ToolConfirmPolicy
 import com.rokidlab.phone.ai.ToolRisk
 
 import android.content.Context
+import android.content.Intent
+import android.app.Activity
 import android.util.Log
 import com.rokidlab.phone.ai.AiuiAppRegistry
 import com.rokidlab.phone.ai.AiuiProject
@@ -24,9 +26,14 @@ import com.rokidlab.phone.app.LabApplication
 import com.rokidlab.phone.adb.ui.TimerAction
 import com.rokidlab.phone.adb.ui.TimerSchedule
 import com.rokidlab.phone.adb.ui.TimerTask
+import com.rokidlab.phone.mirror.PhoneMirrorService
+import com.rokidlab.phone.mirror.ScreenCaptureBroker
 import com.rokidlab.phone.permission.AppPermission
 import com.rokidlab.phone.permission.PermissionBridge
+import com.rokidlab.phone.proactive.NotificationDigest
 import org.json.JSONObject
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
@@ -60,6 +67,8 @@ internal object PhoneToolProvider : ToolProvider {
         "set_flashlight",
         "get_step_count",
         "find_phone",
+        "read_notifications",
+        "screen_mirror",
     )
 
     override fun tools(): List<ToolEntry> = listOf(
@@ -91,7 +100,12 @@ internal object PhoneToolProvider : ToolProvider {
             sideEffect = true,
             statusText = "正在拨号…",
             summarize = { args ->
-                            val who = args.optString("name").takeIf { it.isNotBlank() }
+                // ★ 2026-10-17 审计修：schema 的参数名是 **contact**（见下方 parameters），
+                //   summarize 原先却读 name/number/phone_number —— 三个都不存在，
+                //   过程卡片永远只显示「拨打电话」，不知道打给谁。
+                //   以 contact 为准，旧键名保留兜底（防历史页面对照旧 schema 传参）。
+                            val who = args.optString("contact").takeIf { it.isNotBlank() }
+                                ?: args.optString("name").takeIf { it.isNotBlank() }
                                 ?: args.optString("number").takeIf { it.isNotBlank() }
                                 ?: args.optString("phone_number").takeIf { it.isNotBlank() }
                             if (!who.isNullOrBlank()) "拨打电话给 $who" else "拨打电话"
@@ -298,6 +312,46 @@ internal object PhoneToolProvider : ToolProvider {
                 parameters = mapOf(
                     "type" to "object",
                     "properties" to mapOf<String, Any>(),
+                ),
+            ),
+        ),
+        ToolEntry(
+            name = "read_notifications",
+            group = ToolRegistry.DOMAIN_PHONE,
+            displayNameRes = R.string.ai_tool_read_notifications_name,
+            descriptionRes = R.string.ai_tool_read_notifications_desc,
+            risk = ToolRisk.READ_ONLY,
+            statusText = "正在读取通知…",
+            schema = toolSchema(
+                name = "read_notifications",
+                description = "读取手机最近收到的、还没被摘要播报的通知（应用名 + 正文）。当用户问「我刚收到什么通知」「有没有人找我」「看下通知」时调用。" +
+                    "⚠️ 只能看到通知使用权开启之后新收到的通知，历史通知读不到；查询本身不清空通知（之后的摘要播报不受影响）。",
+                parameters = mapOf(
+                    "type" to "object",
+                    "properties" to mapOf<String, Any>(),
+                ),
+            ),
+        ),
+        // 投屏启停：start 自带 MediaProjection 系统授权框（它本身就是用户闸门），
+        // 所以工具档保持 LOCAL_SIDE_EFFECT 不再叠加一次确认 —— 弹两次框反而教会用户无脑点允许。
+        ToolEntry(
+            name = "screen_mirror",
+            group = ToolRegistry.DOMAIN_PHONE,
+            displayNameRes = R.string.ai_tool_screen_mirror_name,
+            descriptionRes = R.string.ai_tool_screen_mirror_desc,
+            risk = ToolRisk.LOCAL_SIDE_EFFECT,
+            sideEffect = true,
+            statusText = "正在处理投屏…",
+            summarize = { args -> if (args.optString("action").equals("stop", true)) "停止屏幕投屏" else "开始屏幕投屏" },
+            schema = toolSchema(
+                name = "screen_mirror",
+                description = "开始或停止「把手机屏幕实时投到眼镜上」。action=\"start\"：先拉起眼镜端接收页，再弹录屏授权框（⚠️ 授权框只能由手机乐奇 App 主界面弹出，App 不在前台时会如实告知）。action=\"stop\"：停止投屏并关闭眼镜端画面。用户说「把屏幕投到眼镜上」「停止投屏」「别投了」时调用。",
+                parameters = mapOf(
+                    "type" to "object",
+                    "properties" to mapOf(
+                        "action" to mapOf("type" to "string", "enum" to listOf("start", "stop"), "description" to "start=开始投屏；stop=停止投屏"),
+                    ),
+                    "required" to listOf("action"),
                 ),
             ),
         ),
@@ -591,6 +645,84 @@ internal object PhoneToolProvider : ToolProvider {
             )
 
             "get_phone_status" -> PhoneTools.getPhoneStatus(context)
+
+            // 通知读取（2026-10-17 二轮审计补）：实现（Listener+缓冲）一直在，缺的就是这个出口。
+            // 只读、不清缓冲 —— 取走/回填归主动播报链管，查询不能有副作用。
+            "read_notifications" -> {
+                val digest = NotificationDigest.get(context)
+                when {
+                    !digest.hasListenerPermission() ->
+                        "通知使用权没有开启，读不到任何通知。请用户在系统设置里给本应用开启「通知使用权」后重试"
+                    !digest.isEnabled() ->
+                        "「消息摘要」开关没有开启，当前没有在收集通知；开启后收到的新通知才能被读取"
+                    else -> {
+                        val recent = digest.recentForTool()
+                        if (recent.isEmpty()) "最近没有待处理的通知（缓冲为空或已全部过期）"
+                        else "当前待处理的通知 ${recent.size} 条：\n" +
+                            recent.mapIndexed { i, (label, text) -> "${i + 1}. [$label] $text" }
+                                .joinToString("\n")
+                    }
+                }
+            }
+
+            // 投屏启停（2026-10-17 二轮审计补）。start/stop 显式分支 ——
+            // control_music 的教训：else 兜底会吞掉非法 action 让模型以为成功。
+            "screen_mirror" -> {
+                val app = context.applicationContext as? LabApplication ?: return "应用上下文异常"
+                when (args.optString("action").trim().lowercase()) {
+                    "stop" -> {
+                        if (!PhoneMirrorService.isRunning()) {
+                            "当前没有在进行手机投屏"
+                        } else {
+                            context.stopService(Intent(context, PhoneMirrorService::class.java))
+                            // 与 MainActivity.stopPhoneMirror 同款：下发眼镜端关页帧，
+                            // 否则最后一帧残留在眼镜上（该页设计为断连后保持前台等重连）
+                            app.cxrL.stopPhoneMirrorOnGlasses()
+                            "已停止手机投屏，眼镜端画面已关闭"
+                        }
+                    }
+                    "start" -> {
+                        if (PhoneMirrorService.isRunning()) {
+                            return "手机投屏已在进行中，无需重复开启（要停止请用 action=stop）"
+                        }
+                        val missing = AppPermission.missing(app, listOf(AppPermission.OVERLAY))
+                        if (missing.isNotEmpty()) {
+                            return "缺少悬浮窗权限（投屏需要它保持连接状态），请先在权限引导里开启"
+                        }
+                        if (!ScreenCaptureBroker.canRequestMirrorConsent()) {
+                            return "发起投屏需要在手机上弹出录屏授权框：请先打开乐奇 App 主界面，再让我开始投屏"
+                        }
+                        // 与 MainActivity.startPhoneMirror 同序：先拉起眼镜端接收页，再弹录屏授权。
+                        // launchApp 是异步回调 → 闩锁桥接成同步（GlassesToolProvider.awaitDeviceResult 同款手法）
+                        val latch = CountDownLatch(1)
+                        var launched = false
+                        app.cxrL.launchApp("com.rokidlab.rokidlink", activityClass = ".PhoneMirrorActivity") { ok ->
+                            launched = ok
+                            latch.countDown()
+                        }
+                        val got = runCatching { latch.await(15, TimeUnit.SECONDS) }.getOrDefault(false)
+                        if (!got || !launched) {
+                            return "眼镜端投屏接收页拉起失败（眼镜未连接或未就绪），请检查连接后重试"
+                        }
+                        val consent = ScreenCaptureBroker.requestMirrorConsent(35_000L)
+                            ?: return "没有完成录屏授权（用户取消或超时），投屏未开始"
+                        if (consent.first != Activity.RESULT_OK) {
+                            return "用户拒绝了录屏授权，投屏未开始"
+                        }
+                        // 授权回调（MainActivity）会自行解析路由并启动 PhoneMirrorService；
+                        // 这里轮询确认真的出帧了，绝不把「授权了」说成「投上了」
+                        val deadline = System.currentTimeMillis() + 10_000L
+                        while (System.currentTimeMillis() < deadline) {
+                            if (PhoneMirrorService.isRunning()) {
+                                return "手机投屏已开始，画面正在投到眼镜上"
+                            }
+                            Thread.sleep(300)
+                        }
+                        "录屏授权已同意，但投屏未能建立（眼镜端可能未就绪）。请稍后在 App 的投屏页重试"
+                    }
+                    else -> "action 只支持 \"start\" 或 \"stop\"（收到「${args.optString("action")}」）：开始投屏给 action=start，停止投屏给 action=stop"
+                }
+            }
 
             // schema 虽标 volume 必填，但闸门不校验 required：模型漏传/传错类型时
             // optInt 默认值会静默把音量设成 50% —— 必须显式拒绝而非猜一个默认值

@@ -266,7 +266,8 @@ internal object FilesToolProvider : ToolProvider {
                     "此时请多带几行上下文；③找不到或找到多处时工具**不会瞎改**，会如实报错并告诉你下一步，" +
                     "这时先 read_text_file 确认当前内容再改。\n" +
                     "⚠️ 每次应用前会自动备份原内容，改坏了可以用「恢复文件」退回。" +
-                    "新建文件用 operation=create（整份内容都用 + 写），删文件用 operation=delete。",
+                    "新建文件用 operation=create（整份内容都用 + 写）。\n" +
+                    "⚠️ 本工具**不支持删除**文件：删除请用 delete_file（它带确认闸门，防误删）。",
                 parameters = mapOf(
                     "type" to "object",
                     "properties" to mapOf(
@@ -274,8 +275,8 @@ internal object FilesToolProvider : ToolProvider {
                         "path" to mapOf("type" to "string", "description" to "文件相对路径，如 pages/index/index.ink"),
                         "operation" to mapOf(
                             "type" to "string",
-                            "enum" to listOf("update", "create", "delete"),
-                            "description" to "update=改已有文件（默认）；create=新建文件；delete=删除文件",
+                            "enum" to listOf("update", "create"),
+                            "description" to "update=改已有文件（默认）；create=新建文件。删除请用 delete_file",
                         ),
                         "patch" to mapOf(
                             "type" to "string",
@@ -349,7 +350,9 @@ internal object FilesToolProvider : ToolProvider {
                 description = "删除文件或目录。scope=\"project\" 删项目工程目录里的文件/目录——**path 留空并传 project = 删除整个项目**" +
                     "（会同时删掉下载目录里的公开副本；该项目若已安装/演示过，还会连带注销登记、删本地 .aix 包并尽力删除眼镜端副本——" +
                     "眼镜未连接时会注明，可让它连接后再到 AI 应用管理页删）；scope=\"downloads\" 从系统下载目录删文件。" +
-                    "⚠️ 删除不可恢复。用户只说「清理一下」「不要了」这类含糊表达时，**先用 list_files 确认清单**，" +
+                    "⚠️ project 作用域**单文件**删除会先自动备份原内容（可用「恢复文件」找回）；" +
+                    "目录、整个项目、下载目录的删除**不可恢复**。" +
+                    "用户只说「清理一下」「不要了」这类含糊表达时，**先用 list_files 确认清单**，" +
                     "并明确告知将删除哪些文件，得到确认后再调用；不要自行扩大删除范围。",
                 parameters = mapOf(
                     "type" to "object",

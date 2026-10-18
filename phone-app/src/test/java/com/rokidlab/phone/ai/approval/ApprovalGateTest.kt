@@ -907,6 +907,27 @@ class ApprovalGateTest {
     }
 
     @Test
+    fun `H5b 页面调不到 hidden 自认知工具，但 hidden+pageOnly 的保留可调`() {
+        // 2026-10-17 审计修：pageVisibleTools 此前返回全量，页面对清单里看不见的
+        // 自诊断/日志工具照样调得动（准入比发现宽）。现在与发现路径同源：
+        //  · hidden 且非 pageOnly（get_agent_status / read_recent_logs / clear_agent_task）
+        //    = 对话模型的自我认知工具 ⇒ 页面调不到（unknown tool 文案，与伪工具同形）；
+        //  · hidden + pageOnly（get_cover_image）专为页面而生 ⇒ 必须可调，
+        //    否则播放器页面取封面链路断链。
+        for (name in listOf("get_agent_status", "read_recent_logs", "clear_agent_task")) {
+            assertEquals(
+                "hidden 自认知工具必须对页面按 unknown tool 拒绝",
+                "unknown tool: $name",
+                PageScope.rejectReason(name, PageScope.pageVisibleTools(), PageScope::domainOf),
+            )
+        }
+        assertNull(
+            "get_cover_image 是 hidden+pageOnly，必须保留页面可调（封面链路依赖它）",
+            PageScope.rejectReason("get_cover_image", PageScope.pageVisibleTools(), PageScope::domainOf),
+        )
+    }
+
+    @Test
     fun `H6 run_shell 对页面开放但必须 fail-closed 确认`() {
         // 2026-10-01 政策：域回到页面白名单（"带闸门开放"），边界从"能力形态摘除"
         // 换成"知情同意"——shell/screen 域的**每一次页面调用**都要过
@@ -963,6 +984,28 @@ class ApprovalGateTest {
         val order = ToolGuards.default().map { it.id }
         assertTrue("未知工具必须先于开关闸门", order.indexOf("unknown-tool") < order.indexOf("tool-disabled"))
         assertTrue("开关闸门必须早于限流", order.indexOf("tool-disabled") < order.indexOf("rate-limit"))
+    }
+
+    @Test
+    fun `I3b guard 全序逐字锁定（9 道一个不少一个不错）`() {
+        // 为什么不能只做 pairwise indexOf（I3 那种）：两两比较挡不住「在中间插入新 guard」——
+        // 比如有人往 4 和 5 之间插一个 deny 型 guard，pairwise 全绿，但限流与纯判定的
+        // 相对语义已经被破坏（新 guard 拒掉的调用会白扣配额）。全量 assertEquals 让任何
+        // 增/删/换位都显式失败，逼得改顺序的人先回来读 ToolGuards 的顺序论证。
+        assertEquals(
+            listOf(
+                "page-scope",            // 1 页面准入面最外层（只对 AIUI_PAGE）
+                "unknown-tool",          // 2 名字压根不存在（真实 ∪ 伪工具）
+                "tool-disabled",         // 3 用户在设置页关掉了它
+                "unattended-scope",      // 4 无人值守下的只读∪媒体白名单（只对 CONVERSATION）
+                "rate-limit",            // 5 限流（有状态，排在纯判定之后：被拒的不扣配额）
+                "page-elevated-domain",  // 6 页面调 shell/screen 域强制确认（fail-closed）
+                "glasses-required",      // 7 本机模式下的眼镜依赖（只对 CONVERSATION）
+                "shell-stage",           // 8 run_shell 分阶段审批（更具体的判定优先）
+                "risk-confirmation",     // 9 外部副作用 → 用户确认
+            ),
+            ToolGuards.default().map { it.id },
+        )
     }
 
     // ════════════════════════════════════════════════════════════════════

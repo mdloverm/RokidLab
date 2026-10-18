@@ -83,6 +83,20 @@ internal class SessionLog(
 
         private const val KEY_VERSION = "v"
         private const val KEY_SEQ = "seq"
+
+        /**
+         * 行首 seq 快速读取（2026-10-18，[read] 的增量预筛用）。
+         *
+         * ⚠️ **不能依赖字段顺序**：`JSONObject` 的键输出顺序没有契约 —— Android 的实现
+         *   用 LinkedHashMap（保插入序，真机上是 `{"v":…,"seq":…,"ts":…}`），而 JVM 单测用的
+         *   `org.json:json` 用 HashMap（**顺序由哈希决定**）。锚定 `{"v":N,"seq":M,` 的首版
+         *   在真机上能命中、在单测里永远 MISS —— 更糟的是**它是静默的**：预筛是优化，
+         *   退化不改变任何返回值，只有断言「增量读 == 全量读后过滤」的测试能抓到。
+         *
+         * 所以判据改成**顺序无关**：`"seq":` 出现在**结构位置**（其前一个非空白字符是
+         * `{` 或 `,`，即它是个键而不是某个字符串值里被转义的同名字面量）。
+         */
+        private val seqKeyPattern = Regex("""[{,]\s*"seq":\s*(\d+)""")
         private const val KEY_TS = "ts"
         private const val KEY_TYPE = "type"
         private const val KEY_TURN = "turn"
@@ -150,6 +164,15 @@ internal class SessionLog(
      *
      * seq 由本方法分配（调用方**无法**指定），因此"单调递增且唯一"不需要调用方配合。
      * 落盘失败（磁盘满/无权限）时抛异常 —— 静默吞掉会让调用方以为自己记下来了。
+     *
+     * ⚠️ **刻意每次 `appendText` 开写关，不持 BufferedWriter**（2026-10-18 审计复核）：
+     *   审计建议「一轮数十次开关文件 ⇒ 持 writer」，前提是**长生命周期实例**。实测本类的
+     *   实例是一次性的 —— `StatusToolProvider` 每次工具调用 new 一个、`AgentSessionManager`
+     *   每个会话一个。持 writer 对前者收益为零，却对所有实例都引入两个新风险：
+     *   ① 未 flush 时进程被杀 ⇒ 尾部事件丢失，而事件流是**取证凭据**（授权/注入都要回查它）；
+     *   ② flush 时机成了新的正确性负担（clear 后句柄失效、崩溃恢复要处理半截行）。
+     *   一次 `appendText` 的开销是 open+write+close，对闪存日志完全够用。
+     *   真要优化写侧，先把实例生命周期改成长生命周期（配套 SessionStore 复用），再谈 writer。
      */
     fun append(event: SessionEvent): SessionRecord {
         synchronized(lock) {
@@ -173,10 +196,38 @@ internal class SessionLog(
      * @param from 只返回 `seq >= from` 的记录（增量读取用；0 = 全部）
      */
     fun read(from: Long = 0L): List<SessionRecord> {
-        val records = parse(readText())
-        // 注意 from 过滤放在解析之后：坏行跳过是**解析期**的事，
-        // 与"要读哪一段"无关 —— 否则 from 之后的第一条坏行会改变增量读的边界。
-        return if (from <= 0L) records else records.filter { it.seq >= from }
+        val text = readText()
+        // 注意 from 过滤与"坏行跳过"是**两件事**：
+        //   - 坏行是**解析期**的事（decode 返回 null），与"要读哪一段"无关 ——
+        //     先按行筛再解析不会让 from 之后的第一条坏行改变增量读的边界。
+        //   - 但可以**在解析前**用极廉价的行首扫描挑出明显不相关的行：
+        //     seq 由 [encode] 写在每行的第 2 个字段，读出来是十进制数字，
+        //     比整行 JSONObject 便宜两个数量级（几千行会话里省掉 99% 的解析）。
+        // ⚠️ 挑不出 seq 的行（坏行 / 未来格式）**照旧送进 decode** —— 由它按原规则跳过，
+        //    这里绝不自作主张丢行，否则「旧文件读得动」这条不变式就破了。
+        if (from <= 0L) return parse(text)
+        val out = ArrayList<SessionRecord>()
+        for (line in text.lineSequence()) {
+            val seq = peekSeq(line)
+            if (seq != null && seq < from) continue
+            decode(line)?.let { out.add(it) }
+        }
+        return out
+    }
+
+    /**
+     * 读出该行的 seq；读不出返回 null（调用方据此照旧走 [decode]）。
+     *
+     * ⚠️ 只认**第一个**出现在结构位置的 `"seq":`（正则的 [find] 语义）。
+     *   若一行里出现第二个结构位置的 `"seq":`（正常编码不可能发生：顶层对象的键唯一），
+     *   取第一个即可 —— 一旦猜错，最坏结果是**多解析一行**（浪费）或漏一行（静默）。
+     *   为把"漏行"这一侧彻底关掉，[seqKeyPattern] 要求 `"seq"` 前必须是 `{` 或 `,`，
+     *   也就是**顶层对象的键位置**；被转义进字符串值里的 `\"seq\":999` 前面是 `\` 或字母，
+     *   不会命中（见 SessionLogTest 的「正文里的 seq 字面量」用例）。
+     */
+    private fun peekSeq(line: String): Long? {
+        val m = seqKeyPattern.find(line) ?: return null
+        return m.groupValues[1].toLongOrNull()
     }
 
     /** 文件中是否还没有任何可解析的事件 */

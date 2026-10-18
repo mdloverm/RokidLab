@@ -212,4 +212,74 @@ class ShellStageAnalyzerTest {
         assertTrue("真实文件 => 拦", needsReview("rm -rf /mnt/lab/x"))
         assertFalse("碰真实目录但只是读 => 放", needsReview("ls /mnt/lab"))
     }
+
+    // ══════════════════════════════════════════════════════════════════
+    // E. 包装绕过（2026-10-18 审计 S2）—— 三条真实绕过路径各一颗钉
+    // ══════════════════════════════════════════════════════════════════
+    //
+    // 背景：`python3`/`node`/`jq` 在只读白名单里，`bash -c` 的 argv[0] 又是 bash，
+    // 三条路径都能绕过"按 argv[0] + 路径字面量"的判定，静默删掉手机真实文件。
+    // 这组用例是 S2 的回归防线 —— 删掉实现里的 DESTRUCTIVE_IN_TEXT / PASSTHROUGH 会红。
+
+    @Test
+    fun `E1 解释器包装不得绕过 解释器加代码串`() {
+        assertTrue(
+            "Python 里删真实目录",
+            needsReview("python3 -c \"import shutil; shutil.rmtree('/mnt/lab/old')\""),
+        )
+        assertTrue(
+            "shell 里删真实文件",
+            needsReview("bash -c \"rm -rf /mnt/lab/old\""),
+        )
+        assertTrue("sh -c 同理", needsReview("sh -c \"rm -rf /mnt/lab/old\""))
+        assertTrue(
+            "os.remove 也是删除",
+            needsReview("python3 -c \"import os; os.remove('/mnt/lab/a.txt')\""),
+        )
+        val s = stages("bash -c \"rm -rf /mnt/lab/old\"")
+        assertEquals(
+            "命中真实挂载点 ⇒ 判危险（不是「看不透」）",
+            StageResolution.REVIEW_DANGEROUS,
+            s[0].resolution,
+        )
+    }
+
+    @Test
+    fun `E2 解释器里的容器内清理不拦`() {
+        // ★ 防误伤：run_shell 的 schema 自己就推荐 python3 -c 这种形态
+        //（ShellToolProvider 的 description 示例），把"解释器 + -c"整体拦掉
+        // 会废掉官方推荐用法。判据必须落在"删的是谁的数据"上。
+        assertFalse("容器内 rm", needsReview("bash -c \"rm -rf /tmp/build\""))
+        assertFalse("容器内 rmtree", needsReview("python3 -c \"import shutil; shutil.rmtree('/tmp/x')\""))
+        assertFalse("打印一行不是删除", needsReview("python3 -c \"print(sum(range(10)))\""))
+        assertFalse("只读解释器用法", needsReview("python3 -c \"print(open('/mnt/lab/a.txt').read())\""))
+        assertFalse("shell 只读", needsReview("bash -c \"ls /mnt/lab\""))
+    }
+
+    @Test
+    fun `E3 参数穿透不得绕过`() {
+        // ★ 最隐蔽的一条：目标路径从管道流进来，argv 里根本没有 /mnt/lab 字样。
+        //   按"有没有路径字面量"判的实现在这里会得出"容器内操作"的结论。
+        assertTrue(needsReview("echo /mnt/lab/x | xargs rm -rf"))
+        assertTrue(needsReview("cat /mnt/lab/list.txt | xargs rm -rf"))
+        assertTrue("env 转发同理", needsReview("find /mnt/lab -name '*.tmp' | env xargs rm -rf"))
+        assertTrue("sudo 转发同理", needsReview("echo /mnt/lab/x | sudo xargs rm -f"))
+        assertTrue("eval 直接展开", needsReview("eval rm -rf /mnt/lab/x"))
+        val s = stages("echo /mnt/lab/x | xargs rm -rf")
+        assertEquals(2, s.size)
+        assertEquals(
+            "第二阶段必须被判看不透",
+            StageResolution.REVIEW_UNRESOLVED,
+            s[1].resolution,
+        )
+    }
+
+    @Test
+    fun `E4 参数穿透的日常用法不拦`() {
+        assertFalse("容器内 xargs 拷贝", needsReview("cat /tmp/a.txt | xargs cp -t /tmp/b"))
+        assertFalse("env 跑解释器", needsReview("env python3 app.py"))
+        assertFalse("timeout 包只读命令", needsReview("timeout 30 cat /mnt/lab/a.txt"))
+        assertFalse("nohup 起服务不删东西", needsReview("nohup python3 -m http.server 8080"))
+        assertFalse("sudo 也存在但只读", needsReview("sudo apt-get update"))
+    }
 }

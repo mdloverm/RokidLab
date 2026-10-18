@@ -174,19 +174,24 @@ page { width: 450px; height: 360px; background-color: #000000FF; overflow: hidde
 | --- | --- | --- |
 | ① **宿主侧能力** | IMU 传感器、画布、按键/触摸、音频播放 | **跟着页面所在的宿主走**：眼镜页用眼镜 IMU；手机预览用手机 IMU |
 | ② **普通工具**（`Lab.callTool` 的绝大多数） | 位置/天气/音乐/文件/搜索/提醒/知识库… | **永远在手机执行** |
-| ③ **眼镜专属工具**（下表 18 个） | 眼镜状态/应用/文件/相机/麦克风/头姿/歌词 | 执行体仍在**手机**，**动作代理到眼镜**；眼镜离线即失败 |
+| ③ **眼镜专属工具**（下表 20 个） | 眼镜状态/应用/文件/相机/麦克风/头姿/歌词/投屏 | 执行体仍在**手机**，**动作代理到眼镜**；眼镜离线即失败（`stop_aiui_app` 除外，见下） |
 
 **两条推论（务必记住）**：
 1. **页面里不存在"调用眼镜端能力"这种调用方式** ——"双端"只是工具选择不同。
 2. ⚠️ **眼镜页面调 `get_location`，拿到的也是手机的 GPS**（没有"眼镜侧定位工具"）。
    所以**不要**写「手机预览读手机 GPS、推到眼镜后读眼镜定位」这类话 —— 两端拿的都是手机的位置。
 
-**③ 眼镜专属工具全清单（18 个，页面同样可调）**：
+**③ 眼镜专属工具全清单（20 个，页面同样可调）**：
 - 眼镜状态/应用/文件（7）：`get_glasses_status`、`list_glasses_apps`、`launch_glasses_app`、`manage_glasses_app`、`list_glasses_files`、`read_glasses_file`、`download_glasses_file`
 - 眼镜 AIUI 应用（4）：`install_aiui_project`、`list_my_aiui_apps`、`pull_official_aiui`、`stop_aiui_app`
 - 头部姿态（4）：`get_head_pose`、`get_motion_history`、`set_motion_rule`、`remove_motion_rule`
 - 眼镜麦克风（1）：`listen_ambient`　· 眼镜摄像头（1）：`look_at_view`
 - 眼镜歌词/TTS（2）：`show_lyrics`、`stop_tts`
+- 眼镜投屏（1）：`screen_mirror_glasses`（action=start/stop/status，把**眼镜画面投到手机**；
+  ⚠️ 与 `screen_mirror` **方向相反**——那个是把**手机**画面投到眼镜）
+- ⚠️ `stop_aiui_app` 是表中唯一 `requiresGlasses=false` 的：它关的是**手机侧发起的 AIUI 演示会话**，
+  眼镜离线时 `target=phone` 仍可用（手机预览宿主同样要能关）——所以代码里 `GLASSES_REQUIRED_TOOLS`
+  是 19 个，本表按"语义归属眼镜"列 20 个。两者都不是 bug，别互相"对账"改来改去。
 
 ⇒ **想让页面用眼镜的相机/麦克风/头姿，就调上面这些工具**（很多页面压根没想到它们可用）。
 ⚠️ 判"能不能用"看 `Lab.listTools()` 的**实时清单**，不要按"我在哪端"来分支 —— 双端差异不该渗进每个页面。

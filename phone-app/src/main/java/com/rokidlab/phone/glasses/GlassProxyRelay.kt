@@ -176,6 +176,9 @@ class GlassProxyRelay(private val send: (Caps) -> Int) {
         } catch (e: Exception) {
             Log.w(TAG, "sendData failed sid=$sessionId bytes=${bytes?.size ?: 0}", e)
             ack(type, fromScene, requestId, sessionId, "sendData", STATUS_FAIL)
+            // socket 已写失败 = 会话不可用，同样要摘表（与读线程 finally 同理，
+            // 否则留下死 session，后续 sendData 反复命中它而不是走「会话不存在」分支）
+            sessions.remove(sessionId, session)
             closeQuiet(session, pushNotify = false)
         }
     }
@@ -229,6 +232,12 @@ class GlassProxyRelay(private val send: (Caps) -> Int) {
                 // 下载完整性由 HTTP Content-Length 保证：EOF 后静默关闭，
                 // 不主动推 disconnect，避免打断眼镜端读取缓冲
                 Log.i(TAG, "reader eof sid=${session.sessionId}")
+                // ★ 2026-10-17 修复：EOF/读异常结束后必须把 session 从表里摘掉，
+                // 否则 map 里留下一个已关闭的死 session —— 后续 sendData 会查到它，
+                // 对已关 socket 写失败，用户看到的是莫名其妙的 sendData FAIL，
+                // 而不是「会话不存在」。用两参 remove(key, value)：只在表里**还是这个**
+                // session 时才摘 —— 同 sessionId 已被重连替换成新 session 时绝不能误删。
+                sessions.remove(session.sessionId, session)
                 closeQuiet(session, pushNotify = false)
             }
         }

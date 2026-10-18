@@ -418,6 +418,13 @@ internal class AiuiWebHost(
                     val result = queue.poll(SYNC_TOOL_TIMEOUT_MS, TimeUnit.MILLISECONDS)
                     if (result == null) {
                         Log.w(TAG, "tool_call_sync timeout cbId=$cbId")
+                        // ⚠️ 本响应在页面 Lab 桥下**没有消费者**（fire-and-forget fetch，
+                        // 绝不 await/.then —— 见 lab-page-bridge.js 头部），只回 textResponse
+                        // 页面永远收不到 ⇒ pending[cbId] 永挂、loading 永转（闭环审计 R8）。
+                        // 错误必须同时经 dispatchHostMessage 派发进 onMessage 通道
+                        // （deliverToolResult 顺带写入轮询缓存，兼容旧轮询桥）
+                        // —— 与眼镜端 AiuiLinkActivity 双路一致（2026-10-18 低危 12）。
+                        deliverToolResult(cbId, false, null, "tool timed out")
                         textResponse(toolResultJson(cbId, false, null, "tool timed out"))
                     } else {
                         textResponse(result)

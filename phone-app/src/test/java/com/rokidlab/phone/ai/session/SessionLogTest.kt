@@ -86,6 +86,86 @@ class SessionLogTest {
         assertEquals(listOf(5L, 6L, 7L, 8L), tail.map { it.seq })
     }
 
+    // ── 行首 seq 预筛（2026-10-18 M15 优化）──
+    // 预筛是"解析前用行首 seq 跳过不相关行"，它最危险的失败模式是**漏行**
+    // （少看到一条事件 ⇒ 看起来像记录丢了，且不报错）。下面三条按危险程度排。
+
+    /**
+     * 边界坏行：预筛前后的行为必须一致。
+     *
+     * 旧实现是"全量 parse → filter"，坏行在 parse 阶段被跳过；
+     * 新实现在 parse 前先按行首 seq 跳过。**若预筛把坏行当成"该跳过的旧行"提前丢掉，
+     * 或者反过来把该留的坏行留下再交给 decode，两条路径的最终结果必须完全一样。**
+     */
+    @Test
+    fun `read from 在坏行存在时与全量解析结果一致`() {
+        val log = newLog()
+        appendTurn(log, 1, "甲", "壹")
+        appendTurn(log, 2, "乙", "贰")
+
+        // 在 seq=5（增量读的起点）**前面**插一条彻底坏掉的行，
+        // 再在 seq=5 后面插一条未来格式的行（v 大于 FORMAT_VERSION）。
+        val original = file.readText().lines().filter { it.isNotBlank() }
+        val polluted = buildList {
+            add(original[0])
+            add("{ this is not json at all")
+            addAll(original.drop(1))
+            add("""{"v":9999,"seq":9,"ts":1,"type":"turn_start","turn":1}""")
+            add("") // 末尾空行
+        }
+        file.writeText(polluted.joinToString("\n"))
+
+        val incremental = SessionLog(file).read(from = 5L)
+        val full = SessionLog(file).read().filter { it.seq >= 5L }
+        assertEquals(
+            "增量读必须等于「全量读后过滤」——预筛只是省掉解析，不许改变结果",
+            full.map { it.seq },
+            incremental.map { it.seq },
+        )
+        assertEquals(listOf(5L, 6L, 7L, 8L), incremental.map { it.seq })
+    }
+
+    /**
+     * 正文里含 `\"seq\":<更大的数>` 的行**不能**被误判跳过。
+     *
+     * 这是预筛最阴的坑：工具返回值原文进事件流后，行里除了自己的 seq 还可能出现
+     * 被转义的同名字面量。全行 `indexOf("\"seq\":")` 会抓到后面那个 ⇒ 拿它当 seq 过滤
+     * ⇒ 这行被当成"旧行"丢掉 ⇒ **一条工具调用凭空消失**。
+     */
+    @Test
+    fun `read from 不会因正文里的 seq 字面量而漏行`() {
+        val log = newLog()
+        appendTurn(log, 1, "甲", "壹") // seq 1..4
+        // seq=5 这条事件的正文里塞一个更大的 seq 字面量（JSON 里会被转义成 \"seq\":999999）
+        log.append(
+            ToolResult(
+                turn = 2,
+                callId = "c1",
+                name = "control_music",
+                content = """工具返回了 {"seq":999999} 这样的内容""",
+            ),
+        ) // seq 5
+        log.append(TurnEnd(2, reason = TurnEndReason.COMPLETED)) // seq 6
+
+        val tail = SessionLog(file).read(from = 5L)
+        assertEquals(
+            "含 seq 字面量的正文行必须仍然可见（seq=5 这条不能被 999999 挤掉）",
+            listOf(5L, 6L),
+            tail.map { it.seq },
+        )
+    }
+
+    /** 预筛是纯优化：from=0 的全量读必须与优化前逐条一致（含 write 出来的原样） */
+    @Test
+    fun `read 全量不受预筛影响`() {
+        val log = newLog()
+        appendTurn(log, 1, "甲", "壹")
+        appendTurn(log, 2, "乙", "贰")
+
+        assertEquals(listOf(1L, 2L, 3L, 4L, 5L, 6L, 7L, 8L), SessionLog(file).read().map { it.seq })
+        assertEquals(SessionLog(file).read().size, SessionLog(file).read(from = 1L).size)
+    }
+
     /**
      * 模拟重启：新建一个 [SessionLog] 指向同一个文件，seq 必须接着分配。
      *

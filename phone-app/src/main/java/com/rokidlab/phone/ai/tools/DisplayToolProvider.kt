@@ -5,7 +5,6 @@ import com.rokidlab.phone.ai.ToolRisk
 
 import android.content.Context
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.os.Handler
 import android.os.Looper
 import android.util.Base64
@@ -19,6 +18,7 @@ import com.rokidlab.phone.glasses.ChartGlassPush
 import com.rokidlab.phone.glasses.GlassesHandshake
 import com.rokidlab.phone.glasses.LinkProtocol
 import com.rokidlab.phone.store.ChatStateHolder
+import com.rokidlab.phone.util.decodeSampledBitmap
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.net.HttpURLConnection
@@ -237,7 +237,11 @@ internal object DisplayToolProvider : ToolProvider {
                 connectTimeout = 6000
                 readTimeout = 10000
             }
-            conn.inputStream.use { BitmapFactory.decodeStream(it) }
+            // 采样解码（M12）：下游 compressToBase64 最大只缩到 480（超限再降 320），
+            // 全量解码远端大图（可能是几 MB 的原图）纯浪费；1024 上限下幂二采样
+            // 实际落在 [512,1024]，缩到 480 质量无损。流先读字节供 bounds 探测。
+            val bytes = conn.inputStream.use { it.readBytes() }
+            decodeSampledBitmap(bytes, 1024)
         }.onFailure { Log.w(TAG, "glasses image download failed: ${it.message}") }.getOrNull()
             ?: return null
         var out = compressToBase64(raw, 480, 80)

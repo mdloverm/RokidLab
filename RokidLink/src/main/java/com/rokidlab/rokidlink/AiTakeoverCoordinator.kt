@@ -280,22 +280,45 @@ internal class AiTakeoverCoordinator(
      * 必须落盘才能保证手机端可靠读到。每行格式：[epochMs] text
      * 在后台线程执行：该函数由 CXR 订阅回调线程触发，全量读写文件会阻塞回调链路。
      */
+    /**
+     * ASR 日志的**单写线程**（2026-10-17 审计修）：本方法原先每次回调都 `Thread{...}.start()`，
+     * 连续两句 ASR 就是两个线程同时写同一文件 —— 线程 A 正在截断（writeText("")）时
+     * 线程 B 在追加，轻则丢行、重则半行交错，手机端读到的 ASR 文本缺字/乱序。
+     * 改为单线程 executor：所有写在同一个线程上串行，天然免锁。
+     */
+    private val asrLogExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+        Thread(r, "ai-asr-file").apply { isDaemon = true }
+    }
+
     private fun appendAiAsrToFile(text: String) {
-        Thread {
+        asrLogExecutor.execute {
             try {
-                val dir = service.getExternalFilesDir(null) ?: return@Thread
+                val dir = service.getExternalFilesDir(null) ?: return@execute
                 val f = File(dir, "ai_asr.log")
                 // 截断防膨胀：超过 64KB 时只保留最近 5 行（蓝牙传输带宽有限，避免每次 cat 过慢）
                 if (f.exists() && f.length() > 64 * 1024) {
                     val last = f.readLines().takeLast(5)
-                    f.writeText("")
-                    if (last.isNotEmpty()) f.appendText(last.joinToString("\n") + "\n")
+                    val kept = if (last.isEmpty()) "" else last.joinToString("\n") + "\n"
+                    // 原子截断：先写临时文件再 rename 覆盖 —— 旧实现 writeText("") 与回填
+                    // 之间存在「文件为空」的窗口，手机端恰好此刻 cat 会读到空文件，
+                    // 误判「没有新 ASR」丢一轮输入。rename 失败退回就地写，不比旧行为差。
+                    val tmp = File(dir, "ai_asr.log.tmp")
+                    runCatching {
+                        tmp.writeText(kept)
+                        if (!tmp.renameTo(f)) {
+                            f.writeText(kept)
+                            tmp.delete()
+                        }
+                    }.onFailure {
+                        tmp.delete()
+                        f.writeText(kept)
+                    }
                 }
                 f.appendText("[${System.currentTimeMillis()}] $text\n")
             } catch (e: Exception) {
                 Log.e(TAG, "appendAiAsrToFile error", e)
             }
-        }.apply { name = "ai-asr-file"; start() }
+        }
     }
 
     /**

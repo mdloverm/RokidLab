@@ -345,7 +345,7 @@ adb/
 | 新工具必登风险表 | 新增工具后 `ToolRiskMap.unregisteredTools()` 必须为空（§12.10） |
 | 测试状态复位 | 用例 `@After` 必须复位被测单例的全局状态，避免用例间污染 |
 | 不迁就测试改行为 | 测试与生产语义冲突时登记现象待评估，不得为让测试变绿而改生产行为 |
-| 门禁必过 | `checkProtocolSynced` / `checkI18nKeysSynced` / `checkKeyPathEmptyCatch` / `checkNoBareCatch` **四道**均挂 `preBuild`，构建通过即视为已过（`checkNoBareCatch` 为棘轮预算，见 §12.14） |
+| 门禁必过 | `checkProtocolSynced` / `checkI18nKeysSynced` / `checkKeyPathEmptyCatch` / `checkNoBareCatch` / `checkToolWiring` / `checkNoHardcodedSecrets` **六道**均挂 `preBuild`，构建通过即视为已过（`checkNoBareCatch` 为棘轮预算，见 §12.14；`checkToolWiring` 跑 `scripts/check_tool_wiring.py`，脚本随仓库分发，**解释器缺失即构建失败**——静默跳过等于没有门禁；`checkNoHardcodedSecrets` 见 §10 令牌条） |
 | 发布闸门必过 | 出 release 包额外受 `checkGitClean` + `testDebugUnitTest` 约束（挂在 `packageRelease`），见 §12.13 |
 
 ## 十、App 更新发布流程
@@ -437,7 +437,7 @@ adb/
 | 自更新检查 | `Models.kt` → `BrewIndex.checkSelfUpdate()` → `SELF_UPDATE_URL` |
 | 更新对话框 UI | `UpdateDialog.kt` → `UpdateDialog` Composable |
 | 下载安装逻辑 | `MainActivity.kt` → `performSelfUpdate()` |
-| Gitee API token | `${GITEE_TOKEN}`（占位符，**禁止明文入库**；从环境变量 / 不入库的 `local.properties` 注入。2026-09-12 移除了此前明文写入的旧 token，旧 token 需到 Gitee 后台撤销轮换） |
+| Gitee API token | `${GITEE_TOKEN}`（**构建期注入**，禁止明文入库；从不入库的 `gradle.properties` / 环境变量 `ORG_GRADLE_PROJECT_GITEE_TOKEN` 取。**2026-09-12** 移除过一次明文、**2026-10-18 又发现被重新提交**（规则被违反两次）⇒ 已加 `checkNoHardcodedSecrets` 门禁防第三次。⚠️ **旧 token 仍须去 Gitee 后台撤销轮换**） |
 | Gitee 推送认证 | `git remote set-url origin https://dlover1314:{TOKEN}@gitee.com/dlover1314/RokidLab`（临时，推送完恢复为不需要 token 的 URL） |
 
 ## 十一、部署规范
@@ -483,7 +483,7 @@ adb/
 - **结果截断 8000 字符**：RFCOMM 单帧上限 64KB，且页面渲染不下超长文本
 - **15s 超时后不 interrupt**：工具可能持有文件/网络资源，强中断留下半写状态，让线程自己跑完（daemon 线程不阻塞进程退出）
 - **AIUI 页面侧必须用 `globalThis.Lab.callTool(...)` 或 `window.Lab.callTool(...)`**，不能写裸 `Lab.callTool` —— ink 沙箱页面 realm 不走 globalThis 解析裸标识符，会 ReferenceError
-- **生成的 AIUI 代码必须 try/catch + loading 态**（见 `lab-runtime.md` 第 8 章）
+- **生成的 AIUI 代码必须 try/catch + loading 态**（见 `lab-runtime.md` 第 9 章）
 - **`__LAB_TOOL__` 复用现有 ASR 推送 RFCOMM 通道**，不新开通道 —— 眼镜端同一时刻只允许一条 RFCOMM（adb 隧道已占满）
 - **`AsrBridgeCoordinator` 必须把 `__LAB_TOOL__` 前缀分流到 `onToolCall`**，绝不能当成 ASR 文字送进对话链路
 
@@ -493,7 +493,7 @@ adb/
 - **非法 JSON 直接丢弃**（`parseLaunchParams` 返回 null），绝不把脏串下发到页面 —— 页面侧无法容错
 - 启动参数必须在 `open` 时一起下发，**不能在 open 之后补一条 msg** —— 页面此刻尚未解包渲染，`hostMessage` 会被 host.js 的 `if (!view) return` 静默丢弃
 - 同一包再次打开换参数时**不重启宿主**，直接更新 `launchParamsJson` 并在已 boot 后 `deliverLaunchParams()` 下发新参数
-- 页面在 `onMessage` 接收（**不能在 `onLoad` 里拿**），且 `e.data` 是 JSON 字符串，必须 `JSON.parse(e.data)`
+- 页面在 `onMessage` 接收（**不能在 `onLoad` 里拿**），且 `e.data` 的真机实测形态是**对象**（`'' + e.data` 得到 `"[object Object]"`，2026-09-17 实证）——**不要无条件 `JSON.parse(e.data)`**（会抛错、被 catch 吞掉后结果丢弃 ⇒ pending 永挂）；字符串与对象都要接受，权威写法见 `lab-page-bridge.js` 的 `onHostMessage`
 
 ### 12.4 ASR 防抖与补读约束
 
@@ -548,7 +548,7 @@ adb/
    全部写在这一个结构体里（接缝化后的**唯一登记面**，不再有六张表需要手工对齐）
 2. 风险档（`ToolEntry.risk`）必须显式声明是 `READ_ONLY` / `LOCAL_SIDE_EFFECT` / `EXTERNAL_SIDE_EFFECT` 中的哪一档。
    `EXTERNAL_SIDE_EFFECT` = 触达第三方且不可撤销 → 会走眼镜端确认闸门（`ai/approval/ApprovalGate`）
-3. 改完必须跑 `skills/rokidlab-chat-standalone-mode/scripts/check_tool_wiring.py` 双向核对
+3. 改完必须跑 `python scripts/check_tool_wiring.py .` 双向核对（⚠️ 2026-10-18 起脚本**随仓库分发**，此前只活在开发机技能目录 —— 防线不在仓库里就等于没有防线；也已挂 `preBuild` 的 `checkToolWiring` 自动执行）
    （六张派生表 vs 各 provider 的声明；**禁止再出现手写 `toolList` 字面量**）；
    `ToolRegistry.unregisteredTools()` 自检必须为空（接缝化后结构上恒成立，用作防回退断言）
 4. **动态工具集（外部 MCP）不走上面三步**：它由 `ai/mcp/McpRegistry` 在运行期注册，
@@ -622,6 +622,9 @@ adb/
   - 闸门挂 `packageRelease` 而非 `preReleaseBuild`：只堵「把脏工作区打成包」，不连带堵死 `compileReleaseKotlin` 这类纯编译校验
   - ⚠️ 该脚本由两个模块各自 `apply`，因此 `:cxrl:RokidLab:RokidLink:assembleRelease` 单跑同样受约束（不同于 §12.12 里 `checkProtocolSynced` 只挂 phone-app 的历史局限）
 - 密钥（Gitee token、签名口令、API Key）**禁止明文入库**，一律走环境变量或不入库的 `local.properties`
+  - **业务令牌注入口径（2026-10-18 落地，S1）**：Gitee / 爱发电 / 酷我三个令牌改 `buildConfigField` 构建期注入（值从不入库的 `gradle.properties`、环境变量 `ORG_GRADLE_PROJECT_*` 或 `~/.gradle/gradle.properties` 取），模板见 `gradle.properties.example`。⚠️ **缺值编成空串不硬失败**——三者各有优雅降级路径，硬失败会连带打不出 debug 包；⚠️ 值入库前必须转义 `"` 与 `\`（不能假设本地文件里的值干净）。
+  - ⚠️ **改注入方式 ≠ 止损**：三个旧令牌已在远端历史里，**仍须去各自后台作废轮换**，这一步只有令牌属主（用户）能做。
+  - **机器门禁**：`checkNoHardcodedSecrets`（挂 `preBuild`，第六道）扫「像凭据的标识符被赋长字面量」，判据是形态而非已知值 ⇒ 新令牌自动纳入。⚠️ 判据必须锚在**赋值语句**上：扫「行里有凭据名 + 行里有长串」会误报 URL 模板（`"…?access_token=$GITEE_TOKEN"`），而**误报的门禁会被直接关掉，等于没有门禁**。
   - **签名材料具体口径（2026-09-18 落地）**：`release.keystore` / `*.jks` / `keystore.properties` 在 `.gitignore` 中永久排除；`gradle.properties` 已 `git rm --cached` 移出索引（⚠️ 它此前**确实被跟踪过**，明文口令 2026-06-16 起进入历史并推送至 Gitee —— 仅改文件不清理历史无法真正止损）
   - 两端 `signingConfigs.release` 已去掉 `orElse("rokid123")` 明文回退：**缺失即中止构建**，绝不静默产出「签名看似正确」的包
   - ⚠️ **校验必须挂在任务图上，不能挂在 `preBuild` / 配置阶段**（2026-09-18 踩坑修正）：
@@ -649,8 +652,8 @@ adb/
 - **关键链路强制落 `LogCollector`**：ASR 补读（`AsrBridgeCoordinator` / `AsrPushClient`）、RFCOMM 隧道（`ConnectionRouteManager` / `AdbTransport`）、ADB sync（`AdbFileManagerClient`）、AIUI 工具网关（`ToolGateway`）**四类链路的 catch 分支必须落日志面板**，且**必须带异常对象**（`LogCollector.e(tag, msg, e)` / `LogCollector.w(tag, msg, e)`）—— 只记 `e.message` 无法区分「对端未启动」与「RFCOMM 被栈拒绝」
 - **级别选择**：预期内的高频失败（链路断开、退避重连、ping 失败）用 `LogCollector.w`（不进「仅错误日志」导出）；用户操作失败、不可预期异常用 `LogCollector.e`
 - **机器门禁（关键链路零容忍）**：`phone-app/build.gradle.kts` 的 `checkKeyPathEmptyCatch` 任务（挂 `preBuild`）扫描上述 6 个关键链路文件，空 catch 必须带 `// catch-ok: <原因>` 标注，否则**构建失败**；`LogCollector.w(tag, message, throwable)` 重载即为此新增（保留 W 级别同时带堆栈）
-- **机器门禁（全仓棘轮预算）**：`checkNoBareCatch`（挂 `preBuild`）扫描双端 `src/main` 全量，未标注的空 catch 数**只允许下降不允许上升**（基线 `bareCatchBudget = 47`，实测 67 处 / 已标注 20 处）。新增一处未标注空 catch 即构建失败；存量随改动顺手收敛后须同步下调基线
-- ⚠️ 仍无 `androidTest`；**不建托管 CI**（单作者、唯一发布路径是本地构建，托管 CI 属重复执行），门禁全部落在 Gradle 任务上——见 §12.15
+- **机器门禁（全仓棘轮预算）**：`checkNoBareCatch`（挂 `preBuild`）扫描双端 `src/main` 全量，未标注的空 catch 数**只允许下降不允许上升**（基线 `bareCatchBudget = 41`，2026-09-18 由 42 收敛）。新增一处未标注空 catch 即构建失败；存量随改动顺手收敛后须同步下调基线
+- ⚠️ 仍无 `androidTest`；**托管 CI 只做一件事**——跑 `scripts/check_tool_wiring.py`（纯静态、秒级、不需 SDK/NDK），其余构建/测试留在本地（单作者、唯一发布路径是本地构建，全量托管 CI 属重复执行），门禁主体全部落在 Gradle 任务上——见 §12.15
 
 ### 12.15 回归测试约束
 
@@ -666,7 +669,7 @@ adb/
 - **改字节必须改测试**：任何改动 HID 描述符字节 / sync 帧格式 / 跨端载荷格式 / 聊天历史落盘格式的提交，**必须同步更新对应测试并真机回归**；不得只按注释里的长度或格式假设行事（#8 实测推翻了 `buildQtiCompatibleDescriptor` 注释声称的「≤64 字节」，实为 67 / 121 字节）
 - **行为记录 ≠ 契约**：测试发现生产代码语义不一致时，先以注释登记现象并指向评估文档待办，**不得为了让测试变绿而修改生产行为**。确需变更语义时必须拿到明确授权，并把锁行为的测试一并翻面（先例：`pullFile` 遇 CLSE 返回 true 与 `downloadFile` 返回 false 的分歧，已于 2026-09-13 按用户要求收敛为「按远端字节数对账」，测试同步改为断言 false；见 `CODE_AUDIT.md` C7 与 `ENGINEERING_ASSESSMENT_2026-09-12.md` §[P1-11]）
 - **状态复位**：测试必须复位被测单例的全局状态（`@After` 中 `BtHidCompat.setManualMode(null)` / `ApprovalGate.resetForTest()` 等），避免用例间污染
-- ⚠️ 仍无 `androidTest`；**不建托管 CI**（#10 评估结论：门禁已挂 `preBuild`、本地构建即触发，托管 CI 属重复执行且需复刻 SDK/NDK 环境）；`KeyButtonService` / `CxrLHiRokidSession` 仍无测试。
+- ⚠️ 仍无 `androidTest`；**托管 CI 只跑接线体检**（2026-10-18 起 `.github/workflows/ci.yml` 加一步 `python3 scripts/check_tool_wiring.py .`，纯静态秒级、不需 SDK/NDK；构建与测试仍留本地 —— #10 评估结论：门禁已挂 `preBuild`、全量托管 CI 属重复执行且需复刻 SDK/NDK 环境）；`KeyButtonService` / `CxrLHiRokidSession` 仍无测试。
   ⚠️ `ChatStateHolder` **本体可测**（2026-09-20 起，见 `ChatStateHolderTraceTest`）：`unitTests.isReturnDefaultValues = true` ⇒ `Looper.myLooper()` 与 `getMainLooper()` 同为 null，`runOnMain` 走内联分支；`appContext` 为 null ⇒ 落盘静默跳过。写这类测试时**必须**在 `@Before`/`@After` 清 `messages` 并 `finishTrace()` 释放锚点（单例跨用例复用）
 
 ### 12.16 聊天历史落盘约束（`ChatStateHolder` / `ChatHistoryStore`）
@@ -884,6 +887,28 @@ proot 容器里的命令（`curl` / `wget` / `apt` / `pip` …）以 **App 自�
   ③ `readStatus` 那次 `probeCommands` 的探测命令（**三个组件合成一条**，别各起一次 proot）；
   ④ 中英 strings（`local_exec_<组件>_*`）；⑤ `run_shell` schema 里"可用组件"那句话
   （模型据此判断该自己 `install_packages` 还是指引用户去设置页）。
+
+---
+
+### 12.22 刻意不暴露的能力登记（2026-10-18 拍板）
+
+底层现成、但**刻意不给 AI 工具出口**的能力。登记于此的依据是 §13.6「取舍记账」：
+沉默债会让后续每轮审计重新猜一遍，而猜错方向比不做更贵。
+
+⚠️ **本表不是「暂未实现」清单**——每项都写明了判据与重开条件；无判据的「不做」等于漏做。
+
+| # | 能力 | 底层在哪 | 判据（为什么不暴露） | 重开条件 |
+|---|---|---|---|---|
+| S3 | **眼镜文件写操作整域**（delete / rename / mkdir / 上传） | `adb/AdbFileManagerClient.kt` `deleteFile:558` `copyFile:617` `renameFile:672` `createFolder:726` `uploadFile:888`；UI 侧 `filemanager/FileManagerActivity.kt:279-298` 五操作俱全 | ① **不可恢复**：眼镜侧删除无回收站、无备份层（手机侧 `files` 域的删除有 `delete_knowledge_doc` 那套备份先例），而眼镜上放的多是现场采集素材；② **传输选路未收敛**：R3 闭环特意「走共享 ADB 会话跑 shell」，与 `AdbFileManagerClient` 的宿主特化通道是两条路，先落地会把 proot/会话生命周期耦合进审批链（见 §12.11 租约约束）；③ 闭环文档 `AGENT-CLOSEDLOOP-TODO.md:39` 把眼镜文件域**裁成只读**是有意的范围裁剪，不是遗漏 | 传输选路定稿 + 眼镜侧删除有备份/回收站层（否则删了不可恢复）⇒ 再按 `manage_glasses_file`(EXTERNAL+BLOCK) / `upload_glasses_file`(LOCAL) 两件套落地 |
+| M9-1 | **RokidLink 重装** | `AiuiLinkActivity` 推送链路 / 应用管理 | 自伤性运维：会卸掉眼镜端本地数据（含用户装的应用、下载的文件）。AI 误判一次就不可逆，且**恢复手段不在手机上** | 用户明确要求「让 AI 帮我重装眼镜端」，且需先实现装机前的备份+确认双闸 |
+| M9-2 | **HID 输入通道**（AI 操作眼镜上的游戏/外部应用） | `HidReport` / `AdbScreenMirrorClient` 同族 HID 描述符链路 | ① 产品定位未定：Lab 是「Rokid 系统能力的延伸」还是「通用遥控器」是未决问题；② 输入注入无视觉反馈闭环，注入失败/注入到错误窗口用户看不见也拦不住 | 产品侧确认「AI 代操作外部应用」是预期能力，且补上「注入前展示将要操作的目标」确认层 |
+| M9-3 | **持续环境音** | `listen_ambient` 已在工具面（**一次性**录音） | 一次性录音与持续收音的隐私面差一个量级：后者等价于「长时间打开麦克风」，且无自然结束点。维持顶栏手动按钮 = 用户自己按下、自己掌握时长 | 做出「可见且用户可随时掐断」的持续收音 UI（悬浮指示 + 一键停止），再考虑工具化 |
+| M9-4 | **眼镜系统导航（回桌面等）** | 眼镜端 am 启动/按键注入链路 | 「回桌面」是对**用户当前视觉焦点**的直接抢占：AI 在用户正看着某应用时把它切走，用户会丢失上下文。与 `launch_glasses_app`（用户明确说"打开 X"）不同，系统导航是**无参抢占** | 做成显式确认（问「要回到桌面吗」），确认后放行；或限定只在 AIUI 页面全屏时生效 |
+| M9-5 | **眼镜 app disable / extract**（停用 / 导出 APK） | `manage_glasses_app` 的 action 扩展位 | ① disable 会让用户「装过的应用凭空消失」，无回收站；② extract 导出的是第三方应用的可执行文件，版权与安全面都不干净 | disable 补可逆性（能再 enable 且有 UI 入口）；extract 删掉 |
+
+⚠️ **不要用「危险」当判据往工具面加名字**——判据是「不可恢复」与「产品定位未定」这两类。
+本工程已有反例警戒：`DENY_TOOLS` 里的 6 项不是因为危险才禁，而是「一次调用 → 多次模型调用」
+的不可取消性、以及防止批量导出历史（见 §12.2）。
 
 ---
 

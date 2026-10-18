@@ -73,12 +73,18 @@ internal object SessionTrace {
      *
      * 取"最后 N 条"而不是"前 N 条"：用户点开轨迹视图时想看的是**刚刚发生了什么**，
      * 一个几千条事件的会话从第一天开始列没有任何意义。
+     *
+     * ⚠️ [toItem] 只对**尾段**做（2026-10-18 优化）：它内部要跑 `oneLine` / 截断到
+     * [DETAIL_CLIP]=4000 字符，是对记录最重的加工；而 [elapsedByTurn] 里的
+     * `turnStats()` 必须扫全量（轮耗时是跨轮首尾相减的，裁了就错）——**两者代价不在一处**，
+     * 所以只裁前者。改前是 `records.map{…}` 之后再 `subList`，limit=300 而记录 2000 时
+     * 白做 1700 次重量加工。
      */
     fun items(records: List<SessionRecord>, limit: Int = 300): List<Item> {
         if (records.isEmpty()) return emptyList()
         val elapsedByTurn = records.let { SessionProjection(it).turnStats().associateBy({ s -> s.turn }, { s -> s }) }
-        val out = records.map { r -> toItem(r, elapsedByTurn[r.event.turn ?: -1]) }
-        return if (out.size <= limit) out else out.subList(out.size - limit, out.size)
+        val tail = if (records.size <= limit) records else records.subList(records.size - limit, records.size)
+        return tail.map { r -> toItem(r, elapsedByTurn[r.event.turn ?: -1]) }
     }
 
     /** 规模摘要（一眼看出"这次对话有多重"） */

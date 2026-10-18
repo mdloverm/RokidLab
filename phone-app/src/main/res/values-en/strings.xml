@@ -100,6 +100,7 @@
     <string name="contributors">Contributors</string>
     <string name="contributors_desc">Community contributions</string>
     <string name="contributors_ft_desc">Android 10 compatibility fixes</string>
+    <string name="contributors_yueyue_desc">Bug magnet — numerous bug submissions</string>
     <string name="notif_perm_title">Enable notifications</string>
     <string name="notif_perm_message">Notifications power the status-bar music player, on-glasses lyrics, and scheduled reminders. Music still plays without it, but the player card and glasses lyrics won\'t be available.</string>
     <string name="notif_perm_enable">Enable</string>
@@ -556,6 +557,7 @@
     <string name="chat_trace_artifact_delete">Deleted</string>
     <string name="chat_trace_artifact_move">Moved</string>
     <string name="chat_trace_artifact_touch">Touched</string>
+    <string name="chat_trace_artifact_restore">Restore</string>
     <string name="chat_artifact_preview_title">File preview</string>
     <string name="chat_artifact_close">Close preview</string>
     <string name="chat_artifact_too_large">File is large, showing the first %1$d lines</string>
@@ -1157,6 +1159,7 @@
     <string name="ai_tool_list_skills_name">List Skills</string>
     <string name="ai_tool_delete_skill_name">Delete Skill</string>
     <string name="ai_tool_update_plan_name">Plan Task</string>
+    <string name="ai_tool_ask_user_name">Ask for Your Pick</string>
     <string name="ai_tool_manage_memory_name">Remember Preference</string>
     <string name="ai_tool_open_aiui_app_name">Open Agent App</string>
     <string name="ai_tool_open_aiui_app_desc">Demo on phone or open on glasses</string>
@@ -1213,6 +1216,12 @@
     <string name="ai_tool_read_recent_logs_desc">Read runtime logs for diagnosis</string>
     <string name="ai_tool_clear_agent_task_name">Discard Pending Task</string>
     <string name="ai_tool_clear_agent_task_desc">Drop the pending task resume record</string>
+    <string name="ai_tool_read_notifications_name">Read Notifications</string>
+    <string name="ai_tool_read_notifications_desc">See recent phone notifications</string>
+    <string name="ai_tool_screen_mirror_name">Screen Mirror</string>
+    <string name="ai_tool_screen_mirror_desc">Mirror the phone screen to the glasses, or stop mirroring</string>
+    <string name="ai_tool_screen_mirror_glasses_name">Glasses Mirror</string>
+    <string name="ai_tool_screen_mirror_glasses_desc">Mirror the glasses screen to the phone, stop it, or check its status</string>
     <string name="ai_tool_search_past_conversations_name">Search Past Chats</string>
     <string name="ai_tool_search_past_conversations_desc">Search past chat history</string>
     <string name="ai_tool_list_sessions_name">List Past Chats</string>
@@ -1361,6 +1370,8 @@
     <string name="ai_tool_browser_scroll_desc">Scroll the page up or down</string>
     <string name="ai_tool_browser_back_name">Page Back</string>
     <string name="ai_tool_browser_back_desc">Go back to the previous page</string>
+    <string name="ai_tool_browser_close_name">Close Browser</string>
+    <string name="ai_tool_browser_close_desc">Close the in-app browser page</string>
     <!-- Screen control: drive any app on the phone via accessibility (read screen -> tap/type/swipe/key).
          Requires the user to enable this app's accessibility service in system settings. -->
     <string name="ai_tool_read_screen_name">Read Screen</string>
@@ -1967,7 +1978,7 @@
     <string name="developer_error_package_name">Please enter the APK Package Name</string>
     <string name="developer_error_apk_url">Please enter the APK URL</string>
     <string name="developer_error_url_format">APK URL must start with http:// or https://</string>
-    <string name="developer_error_no_token">❌ Gitee Token not configured. Contact the developer to set it in the code and rebuild</string>
+    <string name="developer_error_no_token">❌ No Gitee Token in this build; rebuild required</string>
     <string name="developer_error_duplicate_id">❌ App ID \"%s\" already exists. Please use a different ID</string>
 
     <string name="vivo_limit_title">vivo background limit</string>

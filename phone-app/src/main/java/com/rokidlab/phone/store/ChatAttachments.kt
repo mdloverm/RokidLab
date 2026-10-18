@@ -102,6 +102,28 @@ internal object ChatAttachments {
     /** 附件落盘目录（应用私有，不需要任何存储权限） */
     private fun dir(ctx: Context): File = File(ctx.filesDir, "chat_attachments")
 
+    /**
+     * 回收**不再被任何会话引用**的附件（2026-10-17 审计修）。
+     *
+     * chat_attachments 此前只写不回收（历史 JSONL 存 `file://` 绝对路径，
+     * 不能无脑按时间删）。调用方（删除会话时）先扫全部存活 JSONL 收集仍被
+     * 引用的路径；这里只删**目录内且未被引用**的文件 —— 双重保险：只动本
+     * 目录、不碰目录外路径，误判的最坏结果也只是下次用到时重新生成。
+     *
+     * @param referencedPaths 仍被引用的附件路径（可含 `file://` 前缀）
+     */
+    fun pruneUnreferenced(ctx: Context, referencedPaths: Set<String>) {
+        val files = dir(ctx).listFiles() ?: return
+        val live = referencedPaths.mapTo(HashSet()) { it.removePrefix("file://") }
+        var freed = 0
+        files.forEach { f ->
+            if (f.isFile && f.absolutePath !in live) {
+                if (f.delete()) freed++ else Log.w(TAG, "pruneUnreferenced: delete failed ${f.name}")
+            }
+        }
+        if (freed > 0) Log.i(TAG, "pruneUnreferenced: freed $freed orphan attachment(s)")
+    }
+
     /** 取出 SAF 给出的原始文件名（拿不到就退回 uri 末段） */
     fun displayName(ctx: Context, uri: Uri): String {
         runCatching {

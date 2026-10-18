@@ -100,6 +100,7 @@
     <string name="contributors">贡献者</string>
     <string name="contributors_desc">社区贡献</string>
     <string name="contributors_ft_desc">安卓 10 兼容性修复</string>
+    <string name="contributors_yueyue_desc">BUG圣体，诸多 BUG 提交</string>
     <string name="notif_perm_title">开启通知权限</string>
     <string name="notif_perm_message">通知权限用于：状态栏音乐播放控制、眼镜歌词同步显示、定时提醒推送。未授权时音乐仍可播放，但播放器卡片和眼镜歌词将无法显示。</string>
     <string name="notif_perm_enable">去开启</string>
@@ -559,6 +560,7 @@
     <string name="chat_trace_artifact_delete">删除</string>
     <string name="chat_trace_artifact_move">移动</string>
     <string name="chat_trace_artifact_touch">涉及</string>
+    <string name="chat_trace_artifact_restore">恢复</string>
     <string name="chat_artifact_preview_title">文件预览</string>
     <string name="chat_artifact_close">关闭预览</string>
     <string name="chat_artifact_too_large">文件较大，仅显示前 %1$d 行</string>
@@ -1166,6 +1168,7 @@
     <string name="ai_tool_list_skills_name">查看技能清单</string>
     <string name="ai_tool_delete_skill_name">删除技能</string>
     <string name="ai_tool_update_plan_name">制定任务计划</string>
+    <string name="ai_tool_ask_user_name">请你拍板</string>
     <string name="ai_tool_manage_memory_name">记住偏好</string>
     <string name="ai_tool_open_aiui_app_name">打开智能体应用</string>
     <string name="ai_tool_open_aiui_app_desc">在手机上演示或送到眼镜打开</string>
@@ -1222,6 +1225,12 @@
     <string name="ai_tool_read_recent_logs_desc">读运行日志排查异常</string>
     <string name="ai_tool_clear_agent_task_name">放弃未完成任务</string>
     <string name="ai_tool_clear_agent_task_desc">放弃未完成任务的续做记录</string>
+    <string name="ai_tool_read_notifications_name">读取通知</string>
+    <string name="ai_tool_read_notifications_desc">查看手机最近收到的通知</string>
+    <string name="ai_tool_screen_mirror_name">屏幕投屏</string>
+    <string name="ai_tool_screen_mirror_desc">把手机屏幕实时投到眼镜上或停止投屏</string>
+    <string name="ai_tool_screen_mirror_glasses_name">眼镜投屏</string>
+    <string name="ai_tool_screen_mirror_glasses_desc">把眼镜屏幕实时投到手机上，或停止、查看眼镜投屏状态</string>
     <string name="ai_tool_search_past_conversations_name">检索历史对话</string>
     <string name="ai_tool_search_past_conversations_desc">在历史聊天记录里检索</string>
     <string name="ai_tool_list_sessions_name">列出历史对话</string>
@@ -1370,6 +1379,8 @@
     <string name="ai_tool_browser_scroll_desc">上下滚动网页</string>
     <string name="ai_tool_browser_back_name">网页后退</string>
     <string name="ai_tool_browser_back_desc">返回网页上一页</string>
+    <string name="ai_tool_browser_close_name">关闭浏览器</string>
+    <string name="ai_tool_browser_close_desc">关闭手机浏览器页面</string>
     <!-- 屏幕操作：用无障碍在手机任意界面上替用户动手（读屏 → 点击/输入/滑动/按键）。
          前提是用户在系统「设置 → 无障碍」里开过本 App 的服务，缺它时这些工具会现场引导。 -->
     <string name="ai_tool_read_screen_name">读取手机界面</string>
@@ -1976,7 +1987,7 @@
     <string name="developer_error_package_name">请输入 APK 包名</string>
     <string name="developer_error_apk_url">请输入 APK 下载地址</string>
     <string name="developer_error_url_format">APK 地址必须以 http:// 或 https:// 开头</string>
-    <string name="developer_error_no_token">❌ 打包时未配置 Gitee Token，请联系开发者在代码中填入 Token 后重打包</string>
+    <string name="developer_error_no_token">❌ 未配置 Gitee Token，需重新出包</string>
     <string name="developer_error_duplicate_id">❌ 应用 ID \"%s\" 已存在，请使用其他 ID</string>
 
     <string name="vivo_limit_title">vivo 后台限制</string>

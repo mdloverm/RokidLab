@@ -82,6 +82,10 @@ class ScreenMirrorActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
+        // 向工具层登记本页（弱引用，见 GlassesMirrorSession）——「AI 说别投了」的出口。
+        // ⚠️ 必须早于 init()：工具可能在 init 完成前就来问 status，登记晚一步就会答"没开"。
+        GlassesMirrorSession.onPageCreated(this)
+
         // 不在此处一次性读取眼镜 IP：可能晚于本 Activity 创建到达，
         // 在 onCreate 缓存会拿到默认值导致首次连接必败（改在真正连接时读最新值）。
         mirrorSession.init()
@@ -118,6 +122,8 @@ class ScreenMirrorActivity : ComponentActivity() {
 
     override fun onDestroy() {
         mirrorSession.onActivityDestroy()
+        // 先撤登记再销毁资源：工具若在销毁途中来问 status，不该看到"还开着"的假阳性
+        GlassesMirrorSession.onPageDestroyed(this)
         super.onDestroy()
     }
 }

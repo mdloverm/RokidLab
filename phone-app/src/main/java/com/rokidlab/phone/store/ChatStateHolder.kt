@@ -128,6 +128,7 @@ internal object ChatStateHolder {
      * 不属于它的步骤与回复。⇒ 生成期间禁掉会话结构变更。
      *
      * 由 [ChatScreen] 在 `sending` 变化时同步（[setGenerating]）；只在主线程读写。
+     * 第二个来源是拍照答题（[photoQuizActiveProvider]，App 级，不随页面组合销毁）。
      */
     private var generating = false
 
@@ -136,8 +137,27 @@ internal object ChatStateHolder {
         generating = value
     }
 
-    /** 生成期间禁止任何会话结构变更（新建 / 切换）；返回 true 表示已被拦下 */
-    private fun blockedByGenerating(): Boolean = generating
+    /**
+     * 拍照答题进行中查询（2026-10-17 由 [com.rokidlab.phone.domain.PhotoQuizService] 注册）。
+     *
+     * 生成门禁的**第二个来源**：答题是 App 级流程（镜腿按键可在非聊天页触发），
+     * 在途状态不能依赖聊天页的 photoAsking 镜像 —— 组合一销毁镜像就丢，门禁跟着
+     * 失效，在途那一轮会把答案写进用户新切到的会话里（H1 要防的就是这件事）。
+     */
+    var photoQuizActiveProvider: (() -> Boolean)? = null
+
+    /** 生成期间禁止任何会话结构变更（新建 / 切换 / 删除 / 清空 / 删消息 / 截断）；
+     *  返回 true 表示已被拦下。2026-10-17 审计修：覆盖面从 new/switch 扩到全部结构变更。 */
+    private fun blockedByGenerating(): Boolean = generating || photoQuizActiveProvider?.invoke() == true
+
+    /**
+     * 生成/答题是否进行中（UI 侧置灰判据，2026-10-17 审计修）。
+     *
+     * 与 [blockedByGenerating] 同源：权威闸门在 ChatStateHolder（返回即无效），
+     * 这里给 UI 一个查询入口 —— 否则用户点了被拦下的按钮没有任何反馈，
+     * 只会以为界面卡了（`newSession` 旧注释声称"UI 侧已置灰入口"，实际没有）。
+     */
+    fun isGenerating(): Boolean = blockedByGenerating()
 
     /**
      * 把一组过程步骤里仍处于「进行中」的置为终态。
@@ -149,13 +169,25 @@ internal object ChatStateHolder {
      *
      * @return 有改动时返回新列表；**本来就没有进行中步骤时返回 null**（调用方据此跳过落盘）
      */
-    private fun settledSteps(steps: List<AgentStep>, failed: Boolean): List<AgentStep>? {
+    /**
+     * @param includeStatus false = **不碰流程状态行**（[AgentStep.STATUS_STEP_KEY]，
+     *   目前唯一产地是拍照答题的 onStage）。它的终态只由显式路径管：
+     *   onStage terminal → [finishStatusTrace]、正常交付 → [finalizeTraceReply]
+     *   （后者用 includeStatus=true）—— 见 [finishTraceOnMain] 2026-10-17 的根因注释。
+     */
+    private fun settledSteps(
+        steps: List<AgentStep>,
+        failed: Boolean,
+        includeStatus: Boolean = true,
+    ): List<AgentStep>? {
         fun isPending(state: AgentStep.State) =
             state == AgentStep.State.RUNNING || state == AgentStep.State.AWAITING_CONFIRM
+        fun needsSettle(step: AgentStep) =
+            isPending(step.state) && (includeStatus || step.key != AgentStep.STATUS_STEP_KEY)
 
-        if (steps.none { isPending(it.state) }) return null
+        if (steps.none { needsSettle(it) }) return null
         return steps.map {
-            if (!isPending(it.state)) it
+            if (!needsSettle(it)) it
             else it.copy(state = if (failed) AgentStep.State.FAILED else AgentStep.State.OK)
         }
     }
@@ -430,7 +462,8 @@ internal object ChatStateHolder {
     /** 新建会话并切过去（标题随后由首条用户消息派生） */
     fun newSession(): String {
         // ★ H1（2026-10-12）：生成期间禁止新建 —— 在途那一轮会把过程/正文写进新会话。
-        //   UI 侧已置灰入口，这里是防绕过（如 deleteSession 的内部补位路径）。
+        //   UI 侧入口已置灰（ChatSessionsDialog 的 busy 参数），这里是防绕过
+        //   （如 deleteSession 的内部补位路径、斜杠指令）。
         if (blockedByGenerating()) return currentSessionId
         val ctx = appContext
         val id = newSessionId()
@@ -476,10 +509,34 @@ internal object ChatStateHolder {
     fun deleteSession(id: String) {
         val idx = sessions.indexOfFirst { it.id == id }
         if (idx < 0) return
+        // ★ H1（2026-10-17 审计修）：生成期间禁止删除 —— 与 new/switch 同口径。
+        //   漏这道闸的两条故障路径：① 删**当前**会话 ⇒ 下方 loadSessionMessages
+        //   清空 messages，在途轮的过程/答案落进别的会话（正是 H1 要防的事），
+        //   且被删的 jsonl 会被在途轮的 append 重新写出、成为索引外僵尸文件；
+        //   ② 删**最后一个**会话 ⇒ 下方 newSession() 被门禁静默拦下 ⇒
+        //   sessions 空 + persistIndex 把空索引写盘 ⇒ 重启后磁盘上的 jsonl
+        //   全部变成索引外孤儿，历史在 UI 上不可见（用户视角=数据被清空）。
+        if (blockedByGenerating()) return
         val ctx = appContext
         sessions.removeAt(idx)
         if (ctx != null) {
             submit("delete session") { sessionFile(ctx, id).delete() }
+            // ★ 2026-10-17 审计修：回收附件 —— chat_attachments 只写不回收，
+            //   删会话后该会话的图片/文本附件就成了永久的孤儿（每张 200-500KB）。
+            //   判据 = 其余全部会话的 JSONL 里仍被引用的路径；目录内未引用的才删
+            //   （见 ChatAttachments.pruneUnreferenced 的双重保险）。
+            submit("prune attachments") {
+                val referenced = HashSet<String>()
+                sessions.forEach { s ->
+                    runCatching {
+                        ChatHistoryStore.readHistory(sessionFile(ctx, s.id))
+                    }.getOrNull().orEmpty().forEach { m ->
+                        m.imageUrl?.let(referenced::add)
+                        m.filePath?.let(referenced::add)
+                    }
+                }
+                ChatAttachments.pruneUnreferenced(ctx, referenced)
+            }
             // 事件流一并删除：会话都没了，AI 记忆留着没有意义（也不该被"审计留痕"绑架）
             AgentSessionManager.forgetSession(ctx, id)
         }
@@ -534,6 +591,10 @@ internal object ChatStateHolder {
 
     /** 清空当前会话的全部消息（内存 + 落盘，否则重启后历史复活） */
     fun clear() {
+        // ★ H1（2026-10-17 审计修）：生成期间禁止清空 —— 屏幕清了，几秒后在途轮的
+        //   过程卡与回复会原样长回来（用户视角"清了没生效"）；且 clearAgentHistory
+        //   与在途轮竞态会把该轮 turn 从 1 重算，UI 与事件流永久对不上。
+        if (blockedByGenerating()) return
         val ctx = appContext ?: return
         val id = currentSessionId
         forgetTraceAnchor()
@@ -574,6 +635,12 @@ internal object ChatStateHolder {
     fun deleteMessage(id: Long) = runOnMain {
         val idx = messages.indexOfFirst { it.id == id }
         if (idx < 0) return@runOnMain
+        // ★ H1（2026-10-17 审计修）：生成期间禁止删消息 —— 删掉的若正是在途那一轮，
+        //   dropFromTurn 会把**还在跑**的轮次一起作废（UI 可见、模型上下文里没有），
+        //   且锚点被删会悬空（本轮后续步骤另起一张过程卡，一轮两卡）。
+        if (blockedByGenerating()) return@runOnMain
+        // ★ 2026-10-17 审计修：被删消息正是本轮锚点时一并作废（防悬空锚点）。
+        if (messages.getOrNull(idx)?.id == traceAnchorId) forgetTraceAnchor()
         // ★ 2026-10-09：删消息要**同步作废事件流里对应的那一轮**，否则"删了它还记得" ——
         //   界面少了这条，模型上下文里还留着，下一轮照着它回答。
         //   判据取被删消息自己的轮号（ChatMsg.turn 就是事件流的轮号，写入时一一对应），
@@ -596,6 +663,14 @@ internal object ChatStateHolder {
     fun truncateFrom(id: Long) = runOnMain {
         val idx = messages.indexOfFirst { it.id == id }
         if (idx < 0) return@runOnMain
+        // ★ H1（2026-10-17 审计修）：同 [deleteMessage] —— 生成期间禁止截断
+        //   （编辑重发/重新生成会砍掉在途轮的消息，dropFromTurn 波及仍在跑的轮次）。
+        if (blockedByGenerating()) return@runOnMain
+        // ★ 2026-10-17 审计修：截断范围**覆盖**锚点时一并作废（防悬空锚点）。
+        //   判据用 any 不用 none：锚点在截断范围外（更早的位置）时必须保留。
+        if (traceAnchorId != 0L && messages.drop(idx).any { it.id == traceAnchorId }) {
+            forgetTraceAnchor()
+        }
         // ⚠️ 2026-10-09：与 [deleteMessage] 同款同步。这里砍掉的是"从该条起**全部**"，
         //   而事件流侧的 `dropLastTurn` 只切**最后一轮** —— 口径不一致会让被砍掉的那些轮
         //   仍然进模型上下文（编辑靠前的一条消息时，后面若干轮模型照旧引用）。
@@ -838,9 +913,22 @@ internal object ChatStateHolder {
      * @param ok false ⇒ 画成 FAILED。**不能一律画成功**：拍照失败显示绿勾会让用户
      *   以为照片已处理完（这是**撒谎**，比不显示更糟）。
      */
-    fun finishStatusTrace(text: String, ok: Boolean = true) = upsertTrace(
-        AgentStep.statusDone(text, ok),
-    )
+    fun finishStatusTrace(text: String, ok: Boolean = true) = runOnMain {
+        upsertTraceOnMain(AgentStep.statusDone(text, ok))
+        // ★ 2026-10-17 审计修：终态落定后按"整条消息再无待终态步骤"作废锚点
+        //   （与 [finishTraceOnMain] 收紧后的口径一致）。
+        //   改造前这里不清锚点 ⇒ OCR 空 / 拍照失败 / native 不可用这些
+        //   **不经 onReply** 的终止轮会把锚点留在那条失败消息上，下一轮答题的
+        //   过程/答案全部并进它（旧失败文案被同 key 覆盖消失，答案气泡还排在
+        //   问题气泡之前 —— 历史记录错乱、失败证据被抹）。
+        val at = traceAnchorIndex()
+        if (at >= 0) {
+            val stillPending = messages[at].trace.any {
+                it.state == AgentStep.State.RUNNING || it.state == AgentStep.State.AWAITING_CONFIRM
+            }
+            if (!stillPending) traceAnchorId = 0L
+        }
+    }
 
     // ═══════════ 运行卡片（本地交互式程序，见 InteractiveRunManager） ═══════════
 
@@ -877,6 +965,10 @@ internal object ChatStateHolder {
         upsertDetachedTrace(AgentStep.runStarted(label, runId))
         messages.add(msg)
         runMeta[runId] = label
+        // ★ 2026-10-17 审计修：runMeta 只写不删 ⇒ 随手动跑程序的次数只增不减。
+        //   回收判据 = 消息列表里已无该 runId 的卡片（卡片没了，标题也没人要看）。
+        //   放在 add 之后：新卡片一定在列表里，不会被误删。
+        runMeta.keys.retainAll(messages.mapNotNull { it.runId }.toSet())
         return msg
     }
 
@@ -1112,16 +1204,34 @@ internal object ChatStateHolder {
         // "这里为什么会有残留"一起抹掉。历史消息里若真有残留，它应该被看见、被查，
         // 而不是被顺手改成绿色的。锚点制让"残留"在结构上不再产生，收尾就不需要兜底。
         val at = traceAnchorIndex()
-        if (at >= 0) {
-            val old = messages[at]
-            // ★ 同 [finalizeTraceReplyOnMain]：没有 RUNNING 残留也要落盘，否则这一轮攒下的
-            //    步骤（[upsertTraceOnMain] 合并不落盘）会随进程一起丢掉。
-            val updated = settledSteps(old.trace, failed)?.let { old.copy(trace = it) } ?: old
-            messages[at] = updated
-            persist(updated)
+        if (at < 0) return
+        val old = messages[at]
+        // ★ 2026-10-17（用户报「过程还显示正在生成答案」）：**不碰流程状态行**。
+        //
+        //   根因链：拍照答题在调 sendAiQuestion **之前几毫秒**刚通过 onStage 建立了
+        //   状态行（"正在生成答案..."，RUNNING）并锚定；而 sendAiTextMessage 入口
+        //   无条件 traceFinishSink(true)（"替上一轮收尾"，AiConversationService.kt:508）——
+        //   两条都经主线程 FIFO，收尾排在那条状态行之后执行，把它误打 FAILED
+        //   并清掉锚点。随后 onReply 的 finalizeTraceReply 因无锚点跳过收尾，
+        //   答案也退化成独立消息 —— 过程卡上那行"正在生成答案"从此没有任何路径
+        //   能翻正，永留卡上（onReply 被页面 scope 吞掉的旧包同理，且更看不到答案）。
+        //
+        //   状态行的终态只归显式路径管：onStage terminal → finishStatusTrace；
+        //   正常交付 → finalizeTraceReply 的 settledSteps（includeStatus=true）。
+        //   Agent 轮自己的步骤（思考/工具/计划/运行/框架）仍在这里收，语义不变。
+        val updated = settledSteps(old.trace, failed, includeStatus = false)?.let { old.copy(trace = it) }
+        val after = updated ?: old
+        if (after != old) messages[at] = after
+        // ★ 同 [finalizeTraceReplyOnMain]：没有残留也要落盘 —— 这一轮攒下的步骤
+        //   （[upsertTraceOnMain] 合并不落盘）全靠这两处收尾时持久化。
+        persist(after)
+        // 锚点作废条件收紧：整条消息**再无待终态步骤**才作废。只剩状态行时不清 ——
+        // 那说明本轮还在早期（状态行马上会被 onReply 翻正、正文会并进这条消息），
+        // 清了锚点就会重演"答案与过程卡分离 + 状态行永不翻正"。
+        val stillPending = after.trace.any {
+            it.state == AgentStep.State.RUNNING || it.state == AgentStep.State.AWAITING_CONFIRM
         }
-        // 本轮到此结束：锚点失效，下一轮的过程必须落到它自己那条消息上
-        traceAnchorId = 0L
+        if (!stillPending) traceAnchorId = 0L
     }
 
     /**
@@ -1131,9 +1241,13 @@ internal object ChatStateHolder {
      * ⚠️ 只认**正文气泡**（[isReplyText]），不认过程消息 / 文件气泡：
      * 过程消息带 trace、文件气泡带 filePath，正文若流进去就会解析错位置 ——
      * 前者让正文渲染在文件上方（顺序错 + 文件跳动），后者把正文塞进文件卡的 caption。
+     *
+     * ★ 2026-10-17 审计修：内部 [runOnMain]。改造前调用方（ChatScreen 打字路径）
+     *   用 `scope.launch` 切主线程 —— 页面组合一销毁 scope 即取消，launch 静默
+     *   永不执行，流式气泡整条消失（且不落盘，进程一死历史里也没有）。
      */
-    fun appendAiDelta(delta: String) {
-        if (delta.isEmpty()) return
+    fun appendAiDelta(delta: String) = runOnMain {
+        if (delta.isEmpty()) return@runOnMain
         val last = messages.lastOrNull()
         if (last != null && last.isReplyText()) {
             messages[messages.size - 1] = last.copy(content = last.content + delta)
@@ -1155,14 +1269,17 @@ internal object ChatStateHolder {
      * 模型流式打出的半截（"好的，我在帮你查…"）—— 整段覆盖等于**把用户正在读的字抹掉**，
      * 且事件流侧同时补了 partial 半截，两边对不上。
      * 改为追加在原文之后，失败原因仍然可见，但不销毁已有内容。
+     *
+     * ★ 2026-10-17 审计修：内部 [runOnMain]（同 [appendAiDelta]）—— 调用方不再
+     *   需要页面级 scope 切主线程，答案投递与页面生命周期解钩。
      */
-    fun finalizeLastAi(fullContent: String, usage: MsgUsage? = null, turn: Int? = null) {
+    fun finalizeLastAi(fullContent: String, usage: MsgUsage? = null, turn: Int? = null) = runOnMain {
         val anchorAt = traceAnchorIndex()
         if (anchorAt >= 0) {
             // 正文落点统一走 placeReply（2026-10-10）：本轮有文件气泡时正文排到它们之后，
             // 否则仍并进过程气泡 —— 这里不再直接写锚点。
             placeReply(fullContent, usage, turn, anchorAt)
-            return
+            return@runOnMain
         }
         for (i in messages.size - 1 downTo 0) {
             val m = messages[i]
@@ -1178,7 +1295,7 @@ internal object ChatStateHolder {
                 messages[i] = updated
                 persist(updated)
                 touchSession()
-                return
+                return@runOnMain
             }
         }
         add(false, fullContent, usage = usage, turn = turn)

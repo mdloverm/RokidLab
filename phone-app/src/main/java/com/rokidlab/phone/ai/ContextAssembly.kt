@@ -85,23 +85,27 @@ object ContextAssembly {
      *
      * 旧行为是触顶后静默截断 —— 模型和用户都不知道为什么任务只做了一半。
      *
-     * @param contextWindow 模型上下文窗口；**≤0 表示未知** ⇒ token 上限整句省略
-     *   （给一个猜的数反而会让模型按错误假设分配步骤；口径与 forWindow 一致）
+     * @param budget 本轮的 token 预算实例（**执行收尾判定的同一个对象**）。
+     *   文案直接读 [TokenBudget.totalCap] / [TokenBudget.perRoundCap]，
+     *   不再自己按窗口推算 —— 大窗口下总量会被 MAX_TOTAL 钳到 400k，
+     *   两处各算一遍就会出现"模型按 800k 规划、实际 400k 收尾"的分裂。
+     *   两个上限都为 0（窗口未知）时 token 相关整句省略：给一个猜的数
+     *   反而会让模型按错误假设分配步骤（口径与 forWindow 一致）。
      */
-    fun budgetNote(
+    internal fun budgetNote(
         maxTotalRounds: Int,
         maxReadonlyRounds: Int,
         maxActionRounds: Int,
         maxAutoContinues: Int,
-        contextWindow: Int,
+        budget: com.rokidlab.phone.ai.compaction.TokenBudget,
     ): String = buildString {
         append("【本次回答的运行预算】最多进行 $maxTotalRounds 轮工具调用，其中只读类（查询/检索/读取）")
         append("累计不超过 $maxReadonlyRounds 轮、含动作类（落盘/装机/拨号/发消息等）不超过 $maxActionRounds 轮；")
         append("触顶后平台会**自动追加一段额度**（$maxAutoContinues 次），所以你不需要为了省额度而跳过必要步骤，")
         append("更不要在中途停下来让用户说「继续」。接近上限时请优先完成关键步骤并给出阶段性结论；")
         append("若确实做不完，请如实说明还剩哪些步骤没做，并提示用户说「继续」以便下次接着完成。")
-        if (contextWindow > 0) {
-            append("此外本次回答的总消耗以约 ${contextWindow * 4} token 为上限（按 ${contextWindow / 4} token/轮估算），")
+        if (budget.totalCap > 0) {
+            append("此外本次回答的总消耗上限约 ${budget.totalCap} token（单轮不超过约 ${budget.perRoundCap} token），")
             append("超出会提前进入收尾：别在前面几轮就写超长的中间产物，把篇幅留给最后的结论。")
         }
     }

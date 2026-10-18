@@ -30,6 +30,8 @@ package com.rokidlab.phone.ai.approval
  * | 情况 | 结论 |
  * |---|---|
  * | 破坏性动词（rm/rmdir/shred/truncate/dd/mv）作用于 `/mnt/lab` | [StageResolution.REVIEW_DANGEROUS] |
+ * | 破坏性痕迹藏在**代码串**里且触及 `/mnt/lab`（`bash -c "rm -rf /mnt/lab/x"`） | [StageResolution.REVIEW_DANGEROUS] |
+ * | 破坏性动作经**参数穿透型**转发（`… | xargs rm -rf`） | [StageResolution.REVIEW_UNRESOLVED] |
  * | 前序阶段 `cd` 进过 `/mnt/lab`，本阶段有破坏性动词（如 `rm -rf *`） | [StageResolution.REVIEW_UNRESOLVED] |
  * | 命令里有命令替换 / 变量前缀 / 无法静态展开的构造 | [StageResolution.REVIEW_UNRESOLVED] |
  * | 其余（纯容器内操作、只读命令、往 `/mnt/lab` **新建**文件） | [StageResolution.AUTO_SAFE] |
@@ -37,6 +39,25 @@ package com.rokidlab.phone.ai.approval
  * ⚠️ **写 `/mnt/lab` 不拦**（只有删除类动词才拦）：往那里写正是本项目的主力用法
  *   （生成的项目落到「下载/Lab」，用户在文件管理器里能直接拿到）。把所有写都拦下来
  *   会把功能废掉 —— 这是**有意的取舍**，不是遗漏。
+ *
+ * ## 为什么"痕迹取样"要从 argv 扩大到整段原文（2026-10-18 审计 S2）
+ *
+ * 原实现只按 `argv[0]` 取样，于是两层包装能把它完全绕过：
+ *
+ * ```
+ * python3 -c "import shutil; shutil.rmtree('/mnt/lab/x')"
+ *   ⇒ argv[0]=python3 ∈ READ_ONLY ⇒「python3 只读」自动放行（实际在删用户文件）
+ * bash -c "rm -rf /mnt/lab/x"
+ *   ⇒ argv[0]=bash ∉ 任何表，但 touchesRealFs=true 且不破坏 ⇒「触及但不删除」自动放行
+ * echo /mnt/lab/x | xargs rm -rf
+ *   ⇒ stage1 echo 自动放行；stage2 的 argv 里**没有** /mnt/lab 字样 ⇒「容器内操作」
+ * ```
+ *
+ * 三条都违反类注释 L43-45 自己写的保守原则（"静态看不透 ⇒ 绝不自动放行"）。
+ * 修法不是把整条命令拦下来（那会误伤 `run_shell` schema **自己在推荐**的
+ * `python3 -c "print(...)"` 这类日常用法），而是**把痕迹取样范围补齐**：
+ * 判据仍是"破坏性 × 真实文件系统"，只是痕迹可以出现在引号里、动词可以不在 argv[0] 上。
+ * 见 [DESTRUCTIVE_IN_TEXT] 与 [PASSTHROUGH]。
  *
  * ## 保守原则（唯一不能妥协的一条）
  *
@@ -122,6 +143,48 @@ internal object ShellStageAnalyzer {
         "git" to setOf("clean", "reset", "checkout"),
         "tar" to setOf("-x", "--extract", "xf", "xzf"),
         "unzip" to setOf("-o", "-d"),
+    )
+
+    /**
+     * **代码串里的破坏性痕迹**（argv 看不到的那部分，2026-10-18 S2 修）。
+     *
+     * 为什么要单列一张表：`bash -c "rm -rf /mnt/lab/x"` 的 `rm` 只是**一个带引号的参数**，
+     * [DESTRUCTIVE] 按 argv[0] 匹配看不到它，而 shell 会把它当命令执行 ——
+     * 于是整个 guard 被一层引号完全绕过。同理 `python3 -c "…shutil.rmtree(…)"`：
+     * [READ_ONLY] 里的 `python3` 直接判「只读」，而它正在删用户真实文件。
+     *
+     * 📌 分类与 [DESTRUCTIVE] 一一对应，只是**按文本子串**找而不是按 argv 位置：
+     *  1. 破坏性动词 [DESTRUCTIVE] 全集 —— 加词边界防误命中标识符（`mvcmd` 不是 `mv`）；
+     *  2. 破坏性开关 `-delete` / `-exec`（[DESTRUCTIVE_FLAGS] 依赖 argv 配对，代码串里拿不到）；
+     *  3. 脚本语言的删除 API（`shutil.rmtree` / `os.remove` / `fs.rm` / `unlinkSync`…）——
+     *     这些在 shell 层根本不存在，不补就会漏掉最常见的「用 Python 清理目录」形态。
+     *
+     * ⚠️ **有意接受误伤**：`grep -r "rm -rf" /mnt/lab`（搜索这个字符串）也会被问一次。
+     *   判据见类注释的保守原则 —— 多问一次的代价远小于放过一次真实删除。
+     */
+    private val DESTRUCTIVE_IN_TEXT = Regex(
+        "(?<![A-Za-z0-9_])(?:-delete|-exec\\b|rm\\b|rmdir\\b|shred\\b|unlink\\b|truncate\\b|dd\\b|mv\\b" +
+            "|rmtree\\b|removedirs\\b|remove\\b|unlinkSync\\b|rmSync\\b|rmdirSync\\b|deleteSync\\b" +
+            "|os\\.(?:remove|unlink|rmdir|removedirs|truncate)\\b|shutil\\.rmtree\\b" +
+            "|fs\\.(?:rm|unlink|rmdir|rm)\\b|truncateSync\\b)(?![A-Za-z0-9_])",
+    )
+
+    /**
+     * **参数穿透型**命令（2026-10-18 S2 修）：自己不是命令，只是把后面的参数
+     * 交给**别的**命令执行 —— 目标路径因此可能来自管道输入，我们看不见。
+     *
+     * 典型绕过：`echo /mnt/lab/x | xargs rm -rf` —— `xargs` 的 argv 里根本没有 `/mnt/lab`，
+     * 按字面路径判会得出「容器内操作」的结论，而它确实在删真实文件。
+     *
+     * 📌 `eval` / `exec` / `source` 也在表里：它们属于**代码串**形态（参数直接当命令执行），
+     *   与解释器 `-c` 同源，不补就是同一个洞。
+     *
+     * ⚠️ 刻意**不收** `cd` / `test` / `time`：它们不改语义，只是改变位置或计时，
+     *   `cd` 已由 [analyze] 的 `inRealFs` 跟踪单独处理（见 B3 用例）。
+     */
+    private val PASSTHROUGH = setOf(
+        "xargs", "env", "nohup", "timeout", "sudo", "nice", "ionice", "stdbuf",
+        "setsid", "watch", "doas", "eval", "exec", "source",
     )
 
     /**
@@ -247,6 +310,40 @@ internal object ShellStageAnalyzer {
             )
         }
 
+        // ── 2026-10-18 S2：代码串 / 参数穿透两类绕过 ──────────────────────────
+        // 位置很关键：**必须在下面的 `cmd in READ_ONLY` 之前**。
+        // `python3` / `node` / `jq` 都在只读白名单里，`bash` 不在，但 `bash -c` 的
+        // argv[0] 仍是 bash ⇒ 只读分支与"非只读但不碰真实挂载"分支都会把它放行。
+        //
+        // 判据与本类其余部分同源：**破坏性痕迹 × 真实文件系统**，只是痕迹的取样范围
+        // 从 argv 扩大到整段原文（代码串藏在引号里，argv 看不到）。
+        //
+        // ⚠️ 刻意**不**加「代码串里有删除动作就问」这条更粗的规则：
+        //   `bash -c "rm -rf /tmp/build"`（容器内清理，模型日常会生成）会被它误伤，
+        //   而删容器 rootfs 正是 [TOOL_RUN] 定 LOCAL 档的**原判据**（见 A2 用例）。
+        //   路径在代码串里是**字面可见**的，所以「同现即危险」已经够用。
+        if (DESTRUCTIVE_IN_TEXT.containsMatchIn(raw) && touchesRealFs) {
+            return Stage(
+                raw,
+                argv = argv,
+                argvComplete = false,
+                resolution = StageResolution.REVIEW_DANGEROUS,
+                reason = "命令串里含删除动作并触及 $REAL_FS_MOUNT（$cmd 只是外壳，真实命令藏在参数里）",
+            )
+        }
+
+        // 参数穿透型（`… | xargs rm -rf`）：argv 里没有目标路径，删除动词却确实在。
+        // ⚠️ 判据不能是「有没有路径字面量」—— 路径恰恰是从管道流进来的。
+        if (cmd in PASSTHROUGH && argvHasDestructiveVerb(argv)) {
+            return Stage(
+                raw,
+                argv = argv,
+                argvComplete = false,
+                resolution = StageResolution.REVIEW_UNRESOLVED,
+                reason = "$cmd 会把参数交给别的命令执行，删除目标可能来自管道输入",
+            )
+        }
+
         // 重定向写真实挂载点：**不拦**（生成项目的主力用法，见类注释的取舍），
         // 但覆写只读挂载点要提一句 —— 那不是"写不进去"的问题，是意图可疑
         if (raw.contains(">") && raw.contains(READONLY_MOUNT)) {
@@ -296,6 +393,16 @@ internal object ShellStageAnalyzer {
         val args = argv.drop(1).map { it.lowercase() }
         return args.any { a -> flags.any { f -> a == f || a.startsWith("$f=") } }
     }
+
+    /**
+     * argv 里**任意位置**出现破坏性动词（不看 argv[0]）。
+     *
+     * 与 [isDestructive] 的区别：后者判"这条命令本身是不是破坏性的"，
+     * 这里判"这条命令会不会**转手**执行一个破坏性动作" ——
+     * `xargs rm -rf` 的 argv[0] 是 xargs（无害），危险动词在第 2 位。
+     */
+    private fun argvHasDestructiveVerb(argv: List<String>): Boolean =
+        argv.drop(1).any { it.substringAfterLast('/').lowercase() in DESTRUCTIVE }
 
     /** 变量赋值前缀：`X=value cmd` / `export X=…` */
     private val VARIABLE_PREFIX = Regex("^\\s*(export\\s+)?[A-Za-z_][A-Za-z0-9_]*=")

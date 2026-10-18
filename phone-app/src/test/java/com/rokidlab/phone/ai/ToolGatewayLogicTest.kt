@@ -139,6 +139,26 @@ class ToolGatewayLogicTest {
         )
     }
 
+    // ── 默认口径与审批链同源（2026-10-18 M2） ──
+
+    @Test
+    fun `hidden 非 pageOnly 工具默认口径下被拒（准入不再比发现宽）`() {
+        // get_agent_status：hidden=true 且 pageOnly=false ⇒ 不在 list_tools 能力发现里，
+        // 此前网关默认 knownTools 取全量 toolList，页面「清单里看不见却调得动」。
+        // 修复后默认口径 = PageScope.pageVisibleTools()，与审批链 PageScopeGuard 逐字同源。
+        assertEquals(
+            ToolGateway.Precheck.Reject("unknown tool: get_agent_status"),
+            ToolGateway.precheckToolCall("get_agent_status", "{}"),
+        )
+    }
+
+    @Test
+    fun `hidden 且 pageOnly 工具默认口径下仍可调（get_cover_image 不误伤）`() {
+        // get_cover_image：hidden=true 但 pageOnly=true ⇒ 专为页面而生，准入保留
+        val r = ToolGateway.precheckToolCall("get_cover_image", "{}")
+        assertTrue("hidden+pageOnly 是页面合法能力，不应被拒", r is ToolGateway.Precheck.Ok)
+    }
+
     // ── truncateResult ──
 
     private val MARK = "…(truncated)"

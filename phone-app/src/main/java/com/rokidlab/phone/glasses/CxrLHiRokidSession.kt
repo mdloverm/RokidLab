@@ -387,14 +387,36 @@ class CxrLHiRokidSession(
                 return
             }
             // 下行返回值必须检查：sendAiuiHostMessage 走 CXR 通道，链路断开时返回 -2/-1，
-            // 原先丢弃返回值会让「工具已执行但结果发不出去」完全无声（页面只能等到超时，
+            // 原先丢弃返回值会让「工具已执行但结果发不出去」完全无声（页面侧零报错，
             // 排查时也看不到任何失败记录）。
             val sent = aiuiHost.sendAiuiHostMessage(out.toString())
             if (sent != 0) {
-                // 只 Log.w 在 logcat 里，App 内日志面板（LogCollector）看不到 —— 排查
-                // 「页面 pending 永挂」时这里是无声的（闭环审计 R8）。必须双写。
-                LogCollector.w(TAG, "AIUI 工具结果下行失败 ret=$sent name=$name cbId=$cbId（页面将等到超时）")
+                // 双写日志：只 Log.w 在 logcat 里，App 内日志面板（LogCollector）看不到 ——
+                // 排查「页面 pending 永挂」时这里是无声的（闭环审计 R8）。
+                LogCollector.w(TAG, "AIUI 工具结果下行失败 ret=$sent name=$name cbId=$cbId（页面 pending 将永挂）")
                 Log.w(TAG, "handleAiuiToolCall: result send failed (ret=$sent) name=$name cbId=$cbId")
+                // ⚠️ 页面桥**没有超时机制**：ink 沙箱不跑定时器，pending[cbId] 只能靠
+                // onHostMessage → finish 解除（lab-page-bridge.js 文件头钉死别改回去）。
+                // 结果帧发不出去 ⇒ 页面回调永远不 firing：loading 永转、pending 条目
+                // 累积、零用户可见报错 —— 链路抖一次页面就静默死亡（2026-10-18 M1）。
+                // 尽力补发一条短错误帧：链路真断时它同样送不出去（如实再记一条），
+                // 但瞬断 / 大帧被传输层拒的场景下，它是页面唯一的解脱路径。
+                runCatching {
+                    val slim = JSONObject()
+                        .put("type", "toolResult")
+                        .put("cbId", cbId)
+                        .put("ok", false)
+                        .put("error", "tool '$name' result downlink failed (ret=$sent)")
+                    val slimRet = aiuiHost.sendAiuiHostMessage(slim.toString())
+                    if (slimRet != 0) {
+                        LogCollector.w(
+                            TAG,
+                            "AIUI 错误兜底下行也失败 ret=$slimRet name=$name cbId=$cbId" +
+                                "（页面 pending 将永挂，只能等页面重载或链路恢复）",
+                        )
+                        Log.w(TAG, "handleAiuiToolCall: slim error send failed (ret=$slimRet) cbId=$cbId")
+                    }
+                }
             }
         } catch (e: Exception) {
             Log.e(TAG, "handleAiuiToolCall failed", e)
@@ -433,6 +455,9 @@ class CxrLHiRokidSession(
         onReply: (String) -> Unit,
         onStageText: (String) -> Unit = {},
     ) = photoQuizService.setPhotoAskUiCallbacks(onStage, onText, onReply, onStageText)
+
+    /** 还原「拍照问 AI」的 App 级默认回调（乐奇聊天界面离开时调用，见 PhotoQuizService） */
+    fun resetPhotoAskUiCallbacks() = photoQuizService.resetPhotoAskUiCallbacks()
 
 
     /**
@@ -534,9 +559,17 @@ class CxrLHiRokidSession(
         imageBase64: String? = null,
         /** 本会话的附加提示词（null = 没设），语义见 [com.rokidlab.phone.domain.AiConversationService.sendAiTextMessage] */
         sessionPrompt: String? = null,
-    ) = aiConversation.sendAiTextMessage(text, onResult, onReply, contextText, interruptOfficialFirst, skipTtsAudioFinished, showAsrResult, localTakeover, instruction, recordHistory, onDelta, onTrace, readOnlyTools, imageBase64, sessionPrompt)
+        /** 代际回调（抢占代际号分配后同步回调），语义见 [com.rokidlab.phone.domain.AiConversationService.sendAiTextMessage] */
+        onGeneration: ((Long) -> Unit)? = null,
+    ) = aiConversation.sendAiTextMessage(text, onResult, onReply, contextText, interruptOfficialFirst, skipTtsAudioFinished, showAsrResult, localTakeover, instruction, recordHistory, onDelta, onTrace, readOnlyTools, imageBase64, sessionPrompt, onGeneration)
 
     fun abortCurrentAi() = aiConversation.abortCurrentAi()
+
+    /** 当前 AI 代际（拍照答题回退 OCR 前的"我是否还是最新请求"判据） */
+    fun currentAiGeneration(): Long = aiConversation.currentAiGeneration()
+
+    /** 是否有生成正在进行（拍照答题入口互斥：两轮并发会共用同一个过程锚点） */
+    fun isAiBusy(): Boolean = aiConversation.isAiBusy()
 
     /**
      * 连续对话续听：眼镜端 Lab 回复 TTS 播完后推标记上来，由本方法经 CXR `Ai` 频道

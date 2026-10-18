@@ -78,7 +78,7 @@ Rokid 眼镜配套手机应用，提供应用商店、乐奇 AI 聊天、乐奇�
 - **本地 OCR**：完全离线识别（PP-OCRv4 模型 + ONNX Runtime 推理），无网络、无 GMS 依赖，16KB 页面设备兼容
 - **本地知识库**：支持导入 txt 文档，自动分块入库（SQLite）并关键词检索，为 AI 提供参考资料（RAG）
 - **按键答题开关**：开启后短按镜腿按键直接触发拍照问 AI，覆盖原自定义按键短按，长按不受影响
-- **AI 工具（语音 + 手机能力，103 个）**：覆盖 17 个工具域（info / knowledge / glasses / timer / media / display / web / files / aiui / phone / research / vision / hearing / shell / mcp / browser / screen），v3.5 起的手机域只是其中一部分（另有独立 `manage_memory` 长期记忆通道，不计入工具表）：
+- **AI 工具（语音 + 手机能力，113 个）**：覆盖 18 个工具域（info / knowledge / glasses / timer / goal / media / display / web / files / aiui / phone / research / vision / hearing / shell / mcp / browser / screen），v3.5 起的手机域只是其中一部分（另有独立 `manage_memory` 长期记忆通道，不计入工具表）：
   - **打开应用**：`launch_glasses_app`（自动名称匹配已装应用）
   - **定时任务**：`set_timer` / `list_timers` / `cancel_timer` ——「5分钟后提醒我喝水」「明早8点叫我」「17点打开小智」（到点眼镜语音播报，可同时打开应用）
   - **查询类**：眼镜电量、系统信息、存储空间、已装应用、当前时间、知识库检索、**天气（Open-Meteo，免 API Key）**、**手机状态**、**日历查询**
@@ -119,26 +119,30 @@ v3.4 全新功能 / v3.5 大幅增强 —— 与乐奇对话，直接在眼镜�
 - **退出 AIUI**：支持主动退出正在运行的 AIUI 程序（stop_aiui_app 工具），而非仅能退出已启动的程序
 - **内容指纹版本控制**：VERSION 字段使用内容指纹，代码有变化时眼镜端自动重新解压渲染，无需手动清缓存
 
-#### v3.5 新增：Lab 工具桥（AIUI 页面可调手机端 97 个工具）
-AIUI 页面（`.ink` 智能体）运行在眼镜端 ink 沙箱里，原本只能渲染不能调用外部能力。v3.5 新增 Lab 工具桥，让页面通过 `await globalThis.Lab.callTool(name, args)` 调用手机端工具。当前口径是**全域白名单 + 6 项黑名单**：`ToolRegistry` 全量 103 个工具、17 个域全部开放，仅排除 6 个（`open_aiui_app` 防自指递归 / 会话查询三件套 `list_sessions`·`read_session`·`session_trace` 防批量导出历史 / 子代理二件套 `research_subtask`·`execute_subtask` 因一次调用会触发多次模型调用且页面侧无取消通道），即 97 个，涵盖音乐 / 天气 / 搜索 / 提醒 / 设备信息 / 电话 / 日历 / 屏幕操作 / 本机执行 等，与外部世界交互：
+#### v3.5 新增：Lab 工具桥（AIUI 页面可调手机端工具）
+AIUI 页面（`.ink` 智能体）运行在眼镜端 ink 沙箱里，原本只能渲染不能调用外部能力。v3.5 新增 Lab 工具桥，让页面调用手机端工具。当前口径是**全域白名单 + 6 项黑名单 + hidden 过滤**：`ToolRegistry` 全量 114 个工具、18 个域全部开放；页面可见口径 111 个（3 个 hidden 自认知工具——自诊断/日志/任务清除——清单里看不见也调不到）；再排除 6 项黑名单 ⇒ **页面可调 105 个**，涵盖音乐 / 天气 / 搜索 / 提醒 / 设备信息 / 电话 / 日历 / 屏幕操作 / 本机执行 等，与外部世界交互：
 
-- **页面侧 API**：
+- **页面侧 API**（⚠️ **回调式，不是 Promise**——ink 沙箱的 QuickJS 不驱动事件循环，`await`/`.then`/`setTimeout` 全部不执行，基于 Promise 的桥会永久卡死，2026-09-17 真机实测定案）：
   ```js
-  // 返回 Promise<string>，结果是工具返回的文本
-  const text = await globalThis.Lab.callTool('play_song', { songName: '西厢' });
-  // 能力发现：返回 [{name, description}]
-  const tools = await globalThis.Lab.listTools();
+  // 回调式：结果经页面 onMessage → Lab.onHostMessage 同步兑现，error 为 null 即成功
+  globalThis.Lab.callTool('control_music', { songName: '西厢' }, function (result, error) {
+    if (error) { /* 失败 */ } else { /* result 是工具返回的文本 */ }
+  });
+  // 能力发现：回调式返回 [{name, description}]
+  globalThis.Lab.listTools(function (tools, error) { /* … */ });
   ```
   ⚠️ 必须写 `globalThis.Lab` 或 `window.Lab`——ink 沙箱页面 realm 不走 globalThis 解析裸标识符，直接写 `Lab.callTool` 会 ReferenceError
-- **协议链路**：页面 → `__lab/tool_call_sync` fetch 拦截 → `AiuiLinkActivity` 后台线程 → `AsrPushServer.pushControl(__LAB_TOOL__ + JSON)` 上行 RFCOMM → `AsrBridgeCoordinator` 分流 → `CxrLHiRokidSession.handleAiuiToolCall` → `ToolGateway.call` → `ToolRegistry.execute`，结果按原路回传兑现 Promise（同步阻塞 ≤15s 超时，结果截断 8000 字符）
-- **双桥冗余**：`host.js` 主 realm 提供 `window.Lab`（适配可访问 window 的页面），`lab-page-bridge.js` 自动注入到 `app.js` 前置（解决 ink 沙箱页面 realm 隔离看不到主 realm `window.Lab` 的问题，靠 fetch 拦截同步阻塞）
+  ⚠️ 页面必须在 `onMessage` 里调用 `globalThis.Lab.onHostMessage(e)`，否则永远收不到结果；`e.data` 是**对象不是字符串**，不要无条件 `JSON.parse`（真机实测）
+- **协议链路**：页面 → `__lab/tool_call` fetch（fire-and-forget，不等结果）→ `AiuiLinkActivity` 拦截 → `AsrPushServer.pushControl(__LAB_TOOL__ + JSON)` 上行 RFCOMM → `AsrBridgeCoordinator` 分流 → `CxrLHiRokidSession.handleAiuiToolCall` → `ToolGateway.call` → `ToolRegistry.execute` → 结果经 CMD_AIUI_MSG 下行 → `dispatchMessageToActive`（先缓存 + 唤醒同步队列，再投 WebView）→ 页面 `onMessage` → `Lab.onHostMessage` 按 cbId 兑现回调。⚠️ 页面桥**没有超时机制**：下行失败时手机侧会补发短错误帧（M1），链路真断才只能等页面重载
+- **cbId 幂等**：页面超时重试会带同一个 cbId 回来，网关据此去重，避免重复拨号/重复安装这类真实副作用
+- **双桥冗余**：`host.js` 主 realm 提供 `window.Lab`（适配可访问 window 的页面），`lab-page-bridge.js` 自动注入到 `app.js` 前置（解决 ink 沙箱页面 realm 隔离看不到主 realm `window.Lab` 的问题，靠 fetch 拦截 + onMessage 回传）
 - **启动参数下发**：用户说「用 AIUI 播放西厢」时，`open_aiui_app` 工具的 `params` 字段携带 `{"songName":"西厢"}` 经 CXR 下发到眼镜端，页面 boot 完成后作为首条 `hostMessage` (`type=launch`) 投递，页面在 `onMessage` 里接收
 - **安全约束**（⚠️ 下面第 1、2 条已随后续版本收窄，括号内为当前状态）：
   - `DENY_TOOLS`（v3.5 时仅 `open_aiui_app`）现为 6 项：`open_aiui_app`（防自指递归启动）+ 会话查询三件套（`list_sessions` / `read_session` / `session_trace`，防批量导出历史）+ 子代理二件套（`research_subtask` / `execute_subtask`，防不可取消的多轮模型调用；后者还能写本机状态）。⚠️ 判据是「一次调用 → 多次模型调用」的不可取消性，**不是**"危险所以禁"——因此不能因为"某工具危险"就往这张表里加名字
   - `ALLOWED_DOMAINS` **已从"摘除 shell 域"改为全域白名单**（2026-10-01「带闸门开放」政策）：域回到 `DOMAIN_ALL`，页面工具清单可见可调，但页面路径的每次 `shell` / `screen` 调用都被 `PageElevatedDomainGuard` 拦下要用户确认（**fail-closed：问不到就拒**）。对话路径（用户本人在场）不受影响，维持原有静默/确认语义
     - 判据是「能力形态」边界：`run_shell` 是任意命令执行原语、`tap_screen` 是整机触摸注入原语，都不该交第三方页面静默使用；而摘域的代价是 AIUI 页面路径整体断链（眼镜上"能说不能做"），故改用知情同意而非禁入
   - `isEnabled` 总开关作为唯一安全兜底（默认开启）
-- **生成方模型须知**：lab-runtime.md 第 8 章约束生成的 AIUI 代码——必须 try/catch、必须有 loading 态、结果按字符串解析、一次只调一个工具（蓝牙通道串行）
+- **生成方模型须知**：lab-runtime.md 第 9 章约束生成的 AIUI 代码——必须 try/catch、必须有 loading 态、结果按字符串解析、一次只调一个工具（蓝牙通道串行）
 
 ### 屏幕镜像
 - 将眼镜屏幕实时显示在手机上（ADB over TCP 自定义实现）
@@ -210,7 +214,7 @@ AIUI 页面（`.ink` 智能体）运行在眼镜端 ink 沙箱里，原本只能
   - 蓝牙隧道（RFCOMM 转发）与 WiFi 直连双线路，`ConnectionRouteManager` 统一路由管理；同设备同 SCN 单通道约束由 `ChannelArbiter` 按优先级租约仲裁
 - **AI**:
   - OpenAI 兼容协议客户端（`OpenAiService`，可切换任意服务商；SSE 重连指数退避 + 远程重试 3 次）
-  - 工具注册与执行（`ToolRegistry` **103 个工具 / 17 个域**，执行分支按域拆到 `ai/tools/`：**20 个 `ToolProvider`** + `ToolProvider` 接口 + `ToolEntry` 声明结构体；新增工具只需在对应 provider 的 `tools()` 与 `execute()` 各加一条，名单全部派生、无需手工同步）
+  - 工具注册与执行（`ToolRegistry` **114 个工具 / 18 个域**，执行分支按域拆到 `ai/tools/`：**23 个 `ToolProvider`** + `ToolProvider` 接口 + `ToolEntry` 声明结构体；新增工具只需在对应 provider 的 `tools()` 与 `execute()` 各加一条，名单全部派生、无需手工同步。数字口径以 `scripts/check_tool_wiring.py` 实跑为准）
   - 工具审批闸门（`ai/approval/`：`ApprovalGate` 唯一入口 + **8 个 `ToolGuard`** 策略源，按序合成：页面准入 → 未知工具 → 工具开关 → 无人值守范围 → 来源限流 → 页面高权限域 → 眼镜依赖 → 风险确认；语义为 **Deny 短路 / 首个 Ask 胜出 / null ≠ 表态**。READ_ONLY / LOCAL_SIDE_EFFECT / EXTERNAL_SIDE_EFFECT 三档风险 + per-source 限流 + 双确认通道（眼镜端 `GlassToolConfirmChannel` 优先 / 手机端 `PhoneToolConfirmChannel` 兜底）+ 审计日志）
   - 模型能力接缝（`ai/llm/`：`LlmRegistry` 能力解析 + 客户端构造）与上下文压缩接缝（`ai/compaction/`：`CompactionEngine` + `BasicCompactionEngine`）
   - Agent 会话层（`AgentSessionManager`：滚动摘要 ≤800 字 pinned system message；`LongTermMemoryManager`：SQLite + 评分淘汰 + 词法/向量混合检索（RRF k=60）；`KnowledgeBase`：BM25 + 向量语义双路召回 + 命中 provenance）
@@ -347,8 +351,8 @@ RokidLab/
 │   │   │   │   └── ScreenMirrorStateHolder.kt 屏幕镜像状态
 │   │   │   ├── ai/          AI 能力（L4 agent）
 │   │   │   │   ├── OpenAiService.kt        OpenAI 兼容服务（可切换任意服务商；SSE 重连指数退避 + 远程重试 3 次）
-│   │   │   │   ├── ToolRegistry.kt         AI 工具注册表（103 个工具 / 17 个域：info / knowledge / glasses / timer / media / display / web / files / aiui / phone / research / vision / hearing / shell / mcp / browser / screen；execute 按 toolNames 路由到 tools/ 的 20 个 Provider；工具清单由各 Provider 的 tools() 聚合派生，新增工具无需改本文件）
-│   │   │   │   ├── tools/                  工具域提供者（20 个 Provider，Phase 4 拆分巨型 when）
+│   │   │   │   ├── ToolRegistry.kt         AI 工具注册表（114 个工具 / 18 个域：info / knowledge / glasses / timer / goal / media / display / web / files / aiui / phone / research / vision / hearing / shell / mcp / browser / screen；execute 按 toolNames 路由到 tools/ 的 23 个 Provider；工具清单由各 Provider 的 tools() 聚合派生，新增工具无需改本文件）
+│   │   │   │   ├── tools/                  工具域提供者（23 个 Provider，Phase 4 拆分巨型 when；数字以 scripts/check_tool_wiring.py 为准）
 │   │   │   │   │   ├── ToolProvider.kt             提供者接口（toolNames + execute）
 │   │   │   │   │   ├── ToolEntry.kt                工具声明结构体（元数据 + schema + 风险档 + 文案）
 │   │   │   │   │   ├── ToolSchemas.kt              工具 JSON Schema 声明
@@ -563,24 +567,26 @@ $env:JAVA_HOME = "C:\Program Files\Eclipse Adoptium\jdk-17.0.11.9-hotspot"
 ### 单元测试
 
 ```powershell
-# 双端 JVM 单测（当前 60 个测试类 / 666 个用例）
+# 双端 JVM 单测（当前 phone-app 90 个测试类 / 1122 个用例；眼镜端 2 类 / 20 条）
 .\gradlew.bat :phone-app:testDebugUnitTest :RokidLink:testDebugUnitTest
 ```
 
-覆盖 ADB sync 协议帧、`pullFile` FAIL 分支、HID 描述符字节与 `normalize`、`AiChannel` 跨端载荷矩阵、工具风险档完整性、审批闸门 8 个 guard 的判定合成、上下文压缩策略、会话事件流落盘、长期记忆评分淘汰与 RRF 融合、知识库分块与向量编解码、屏幕操作域确认策略、子代理槽位、MCP OAuth 核心、主动陪伴闸门策略、头动规则等。
+覆盖 ADB sync 协议帧、`pullFile` FAIL 分支、HID 描述符字节与 `normalize`、`AiChannel` 跨端载荷矩阵、工具风险档完整性、审批闸门 9 个 guard 的判定合成、上下文压缩策略、会话事件流落盘、长期记忆评分淘汰与 RRF 融合、知识库分块与向量编解码、屏幕操作域确认策略、子代理槽位、MCP OAuth 核心、主动陪伴闸门策略、头动规则等。
 
 > ℹ️ 门禁与签名闸门写在 `gradle/local-gates.gradle.kts`（两模块各自 `apply`）与各模块 `build.gradle.kts`，对上述**两种布局等价生效**。
 
 ### 构建期门禁与发布闸门
 
-四道门禁挂在 `preBuild`（本地每次构建即触发，无需 CI）：
+六道门禁挂在 `preBuild`（本地每次构建即触发，无需 CI）：
 
 | 任务 | 位置 | 拦住什么 |
 |---|---|---|
 | `checkProtocolSynced` | `phone-app/build.gradle.kts` | 双端 `AiChannel.kt` / `LinkProtocol.kt` 不同源；裸协议字面量（CXR 频道名 / `__LAB_*`） |
-| `checkI18nKeysSynced` | `phone-app/build.gradle.kts` | 两模块 zh↔en key 集合不一致（phone-app 1754 / RokidLink 22） |
+| `checkI18nKeysSynced` | `phone-app/build.gradle.kts` | 两模块 zh↔en key 集合不一致（phone-app 1892 / RokidLink 24） |
 | `checkKeyPathEmptyCatch` | `phone-app/build.gradle.kts` | 6 个关键链路文件出现未标注的空 `catch` |
-| `checkNoBareCatch` | `phone-app/build.gradle.kts` | 全仓未标注空 `catch` 超出棘轮预算（基线 42，只降不升；2026-09-18 由 47 收敛） |
+| `checkNoBareCatch` | `phone-app/build.gradle.kts` | 全仓未标注空 `catch` 超出棘轮预算（基线 41，只降不升；2026-09-18 由 47 收敛） |
+| `checkToolWiring` | `phone-app/build.gradle.kts` | 工具三表不一致（provider `toolNames` ↔ `tools()` 声明 ↔ `execute` 分支）、派生表失聚、字符串资源缺失、外部副作用工具被写成 fail-open（`scripts/check_tool_wiring.py`，2026-10-18 随仓库分发；CI 另有快速失败步） |
+| `checkNoHardcodedSecrets` | `phone-app/build.gradle.kts` | 源码里出现明文密钥（Gitee / 爱发电 / 酷我三令牌已改 `buildConfigField` 构建期注入，值放不入库的 `gradle.properties`；判据按形态而非已知值，新令牌自动纳入） |
 
 出 release 包另有**两道发布闸门**（`gradle/local-gates.gradle.kts`，双端各自 `apply`，挂在 `packageRelease`）：
 
@@ -597,7 +603,7 @@ $env:JAVA_HOME = "C:\Program Files\Eclipse Adoptium\jdk-17.0.11.9-hotspot"
 ### 手机应用
 ```powershell
 # 产物名带版本号：RokidLab-v<versionName>-<buildType>.apk
-adb install phone-app/build/outputs/apk/debug/RokidLab-v4.4-debug.apk
+adb install phone-app/build/outputs/apk/debug/RokidLab-v4.7-debug.apk
 ```
 
 > ⚠️ `adb install -r` 会先 force-stop 旧进程；装完是否拉起、何时拉起由你决定。
@@ -654,7 +660,7 @@ adb install RokidLink/build/outputs/apk/debug/RokidLink-debug.apk
   - `ChatSettingsDialog` 本地模型 LaunchedEffect 不再误覆盖在线选择
   - `saveAiConfig` 切在线时清掉残留 `ai_local_model`
   - `sendKeyQuizConfig` 链路就绪时复用现有连接直接 `sendCustomCmd`，不再走 `cleanup()` 全链路重建
-- **新测试**：v3.5 当时为 14 个测试类 / 155 个 `@Test`，**现已增长到 60 个测试类 / 666 个用例**（v3.5 新增 `GoldenAgentEvalTest` 20 个 golden case 覆盖 SSE 重放语义 / 工具声明完整性 / prompt 路由；2026-09-12 补两批回归测试：`AdbSyncProtocolTest` / `AdbFileManagerSyncTest` / `HidReportTest` / `ToolRiskMapTest` / `ChatHistoryStoreTest`，并扩 `AiChannelTest` / `RokidLink/AiChannelProtocolTest`，详见「构建 → 单元测试」）
+- **新测试**：v3.5 当时为 14 个测试类 / 155 个 `@Test`，**现已增长到 phone-app 90 个测试类 / 1122 个用例**（眼镜端 2 类 / 20 条 —— 2026-10-18 起不再只有 `AiChannelProtocolTest`，新增 `AiuiHostBridgeTest` 覆盖 JS 注入转义与工具结果缓存；v3.5 新增 `GoldenAgentEvalTest` 20 个 golden case 覆盖 SSE 重放语义 / 工具声明完整性 / prompt 路由；2026-09-12 补两批回归测试：`AdbSyncProtocolTest` / `AdbFileManagerSyncTest` / `HidReportTest` / `ToolRiskMapTest` / `ChatHistoryStoreTest`，并扩 `AiChannelTest` / `RokidLink/AiChannelProtocolTest`，详见「构建 → 单元测试」）
 
 ## v3.9 更新总览
 
@@ -767,6 +773,47 @@ adb install RokidLink/build/outputs/apk/debug/RokidLink-debug.apk
   - 移除无引用的 sherpa aar；内置商店列表 brewVersion 同步 29（v4.4）
 - **眼镜端（RokidLink 4.4）**：`AiuiLinkActivity` / `AsrPushServer` / `CxrBridgeCoordinator` 配套增强，ink `host.js` 调整，新增 `PhoneMirrorActivity` 与 `ToolConfirmController`
 - **版本**：手机端 4.4（versionCode 29）/ 眼镜端 RokidLink 4.4（versionCode 22），内嵌眼镜端为 R8 混淆 release 包
+
+## v4.5 更新总览
+
+- **主动式陪伴批次**（Goal 目标对象 + 记忆联想 + 消息摘要 + AI 基建加固）：
+  - **Goal 目标对象**：`GoalStore`（JSON 原子写）/ `GoalPolicy`（纯判定，17 项单测）/ `GoalCheck` 检查点宿主挂 30 分钟自检链；`create_goal` / `update_goal` / `list_goals` 三工具进 `DOMAIN_GOAL`；显式检查点消费 + 截止窗口 4h 限频 + `onSkip` 回退
+  - **记忆联想**：`ProactiveRecall` 时间锚注入，接入 `IdleGreeter` / `RitualGreeting` / `CalendarBriefing`
+  - **重要性分级**：`admitFreeProactive` 按 `Importance` 调节同类间隔与免打扰事件处置
+  - **消息摘要**：`LabNotificationListenerService` 事件源 + 白名单多选面板，默认关
+  - **AI 基建**：工具防重复、内部标记护栏、会话追踪/投影加固、无进展检测、日期解析单测
+- **工具授权写前日志 + Shell 分阶段审批 + 提示词防护栏**：
+  - `ApprovalGate` 新增 `authorizationSink` 留痕出口：放行记 `USER_APPROVED`，fail-open 放行记 `POLICY` 并注明原因；**拒绝路径不留痕**（反向不变式）
+  - `ShellStageAnalyzer`：Shell 命令分阶段解析，审批文案只列需点头的阶段，审计记录全量判定（`rm -rf /mnt/lab/…` 删真实文件才问）
+  - `PromptGuardrails`：提示词注入/越权模式防护；`ApprovalGate` 收为 `internal`（纯判定层不外泄）
+- **乐奇工具页双端录像**：眼镜 + 手机拼屏成片
+- **聊天贴底跟随**：判据从 `canScrollForward`（跟随钉底后误判用户上翻、永久失效）改为 `pinnedToBottom` 状态（仅用户滚动手势结束时的位置改写）；过程卡增长（`msg.trace`）纳入跟随
+- **打断轮半截正文落事件流** + 无槽位续做提示 + 若干归因修正；Agent 全链路评估修复 + 眼镜端图表推送
+- 修复：备份名同毫秒撞车导致覆盖丢失备份
+- **版本**：手机端 4.5（versionCode 30）/ 眼镜端 RokidLink 4.5（versionCode 23），内嵌眼镜端为 R8 混淆 release 包
+
+## v4.6 更新总览
+
+- **`ask_user` 伪工具**：模型需要拍板时手机弹选项卡（单选/多选/自定义输入），轮内阻塞回填，眼镜 TTS 提醒看手机
+- **本机网页预览**：`WebPreviewActivity` 独立轻量窗承载 WebView（挂 Compose 树进不了渲染管线），`WebPreviewProbe` 探活
+- **工具产物回报 `ProducedFileSink`**：`zip_files` / `save_summary_txt` 等参数不含路径的工具落盘后回报真实产物路径
+- **聊天页体验重构**：欢迎建议词（可自定义）、回到底部、上下文占用条改图标、过程卡实时 token 与等待秒数、计划空态
+- **审批链**：过期确认框操作提示（如实告知不作数）、Shell 超时结果结构化
+- **AI 基建加固**：`AiConversationService` / `OpenAiService` / `AgentTaskStore` / `SessionTrace` / `WriteSubagent` 增强
+- **版本**：手机端 4.6（versionCode 31）/ 眼镜端 RokidLink 4.6（versionCode 24），内嵌眼镜端为 R8 混淆 release 包
+
+## v4.7 更新总览
+
+- **眼镜自定义图**：AI 设置页选图，打开眼镜助手页时显示在屏幕上方（`AssistantPageWatcher` 监听助手页）
+- **查找手机**：新增 `find_phone` 工具，眼镜喊话让手机响铃，聊天发送键停止
+- **过程时间线上眼镜**（本版主体，多轮真机反馈迭代）：
+  - `AgentStep` 步骤流 overlay：单步聚焦条 → 不透明圆角面板 + 卡片式行 → **步点轨**（本轮每步一个圆点：完成的暗/当前的亮且呼吸脉冲/失败暗圆环，手机端 6 步眼镜就是 6 个点，等量同源）
+  - 卡片几何三连修：44% 屏宽坐官方对话页底部提示行上方 → 再缩至 36% 屏宽；⚠️ 顺手修掉「所谓半屏卡实际占 83% 屏宽」的真 bug（旧 `coerceAtLeast(dp(200f))` 在密度 240 的眼镜上 = 400px，宽度改纯屏宽像素比例）
+  - 全出口门禁旧进度帧：`sendGlassesProcessLine`（`Cap.PROCESS_TIMELINE != true` 才发），5 个发出点全走它
+  - 过程标题与手机端同源：`labelOf` 改取 phone-app `R.string.chat_trace_*`；detail 精选不再透传思维链/工具结果原文
+  - 隐形占位帧去掉正文里的「→ 正在思考…」残留（占位内容改全角空格，抢文本位使命保留）
+- **「/」快捷菜单 + 「@」空库反馈**；内置注册表 apps.json 更新至 v4.7（32）发布信息
+- **版本**：手机端 4.7（versionCode 32）/ 眼镜端 RokidLink 4.7（versionCode 25），内嵌眼镜端为 R8 混淆 release 包
 
 ## 使用指南
 

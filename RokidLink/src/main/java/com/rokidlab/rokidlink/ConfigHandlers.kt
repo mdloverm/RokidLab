@@ -57,6 +57,7 @@ internal class ConfigHandlers(
                 return
             }
             val prefs = service.getSharedPreferences(KeyButtonService.PREFS_NAME, 0)
+            val prevMode = prefs.getString(KeyButtonService.KEY_AI_MODE, AiChannel.AI_MODE_CUSTOM)
             prefs.edit()
                 .putString(KeyButtonService.KEY_AI_BASE_URL, cfg.baseUrl)
                 .putString(KeyButtonService.KEY_AI_MODEL, cfg.model)
@@ -66,6 +67,22 @@ internal class ConfigHandlers(
             SecretStore.put(prefs, KeyButtonService.KEY_AI_API_KEY, cfg.apiKey)
             Log.i(TAG, "AI config saved: baseUrl=${cfg.baseUrl} model=${cfg.model} " +
                 "keyLen=${cfg.apiKey.length} mode=${cfg.mode}")
+            // ★ 2026-10-17 二轮审计修：官方档的 ASR 设计性放行（AiTakeoverCoordinator 不拦截、
+            //   手机 Lab 收不到文字）—— 这是预期行为，但用户侧此前零提示，眼镜语音"乐奇不回"
+            //   看起来像坏了。模式**真实切换**到官方档时提示一次（重复下发同配置不弹）。
+            if (cfg.mode != AiChannel.AI_MODE_CUSTOM && prevMode != cfg.mode) {
+                android.os.Handler(android.os.Looper.getMainLooper()).post {
+                    runCatching {
+                        android.widget.Toast.makeText(
+                            service,
+                            // ★ 2026-10-18 复审修：迁入字符串资源（RokidLink 有 values-en，
+                            //  硬编码中文违反双语纪律），文案按「精简」规范收敛。
+                            service.getString(R.string.ai_mode_official_toast),
+                            android.widget.Toast.LENGTH_LONG,
+                        ).show()
+                    }.onFailure { Log.w(TAG, "mode toast failed: ${it.message}") }
+                }
+            }
         } catch (e: Exception) {
             Log.e(TAG, "handleAiConfig error", e)
         }

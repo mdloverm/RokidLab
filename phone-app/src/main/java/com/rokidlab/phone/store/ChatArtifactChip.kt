@@ -28,6 +28,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -52,7 +53,12 @@ import com.rokidlab.phone.design.BrewMuted
 import com.rokidlab.phone.design.BrewPanel
 import com.rokidlab.phone.design.BrewSuccess
 import com.rokidlab.phone.design.BrewText
+import android.widget.Toast
+import androidx.compose.ui.platform.LocalContext
+import com.rokidlab.phone.ai.FileWorkspace
+import com.rokidlab.phone.util.LogCollector
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 
@@ -144,6 +150,12 @@ private fun ArtifactRow(a: AgentStep.Artifact, onClick: () -> Unit) {
             AgentStep.Action.TOUCH -> R.string.chat_trace_artifact_touch
         }
     )
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    // 从绝对路径反推 project + relPath：项目根固定在 filesDir/aiui_projects/<name>/
+    val pathAnalysis = analyzeProjectPath(a.path)
+    // 有备份可恢复的动作 + 能解析出 project 的绝对路径时才显示恢复按钮
+    val canRestore = a.action in RESTORABLE_ACTIONS && pathAnalysis != null
     Row(
         verticalAlignment = Alignment.Top,
         modifier = Modifier
@@ -171,8 +183,67 @@ private fun ArtifactRow(a: AgentStep.Artifact, onClick: () -> Unit) {
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.weight(1f),
         )
+        if (canRestore) {
+            val restoreLabel = stringResource(R.string.chat_trace_artifact_restore)
+            TextButton(
+                onClick = {
+                    scope.launch(Dispatchers.IO) {
+                        LogCollector.i(
+                            "ArtifactRestore",
+                            "user-requested restore: project=${pathAnalysis.project} path=${pathAnalysis.relPath}",
+                        )
+                        val result = FileWorkspace.restoreFile(
+                            context, pathAnalysis.project, pathAnalysis.relPath, backupName = "",
+                        )
+                        LogCollector.i(
+                            "ArtifactRestore",
+                            "restore result: ${result.take(200)}",
+                        )
+                        withContext(Dispatchers.Main) {
+                            Toast.makeText(context, result, Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                },
+                modifier = Modifier,
+            ) {
+                Text(
+                    text = restoreLabel,
+                    color = BrewMuted,
+                    fontSize = 10.sp,
+                )
+            }
+        }
     }
 }
+
+/**
+ * 从 [AgentStep.Artifact.path]（绝对路径）反推项目名 + 相对路径。
+ *
+ * 项目根固定为 `filesDir/aiui_projects/<projectName>/`，所以在绝对路径里找
+ * `aiui_projects/` 这段之后的第一个路径段就是项目名，剩余的就是项目内相对路径。
+ * 路径不含 `aiui_projects/`（如下载目录的文件）→ 返回 null（不走 FileWorkspace）。
+ */
+private fun analyzeProjectPath(path: String): ProjectPath? {
+    val marker = "aiui_projects/"
+    val idx = path.indexOf(marker)
+    if (idx < 0) return null
+    val after = path.substring(idx + marker.length)
+    val slash = after.indexOf('/')
+    if (slash <= 0) return null
+    val project = after.substring(0, slash)
+    val relPath = after.substring(slash + 1).trim('/')
+    if (project.isBlank() || relPath.isBlank()) return null
+    return ProjectPath(project, relPath)
+}
+
+private data class ProjectPath(val project: String, val relPath: String)
+
+/** 有备份可恢复的动作：WRITE（改了文件）、DELETE（删了文件）、MOVE（移动了文件，源有备份） */
+private val RESTORABLE_ACTIONS = setOf(
+    AgentStep.Action.WRITE,
+    AgentStep.Action.DELETE,
+    AgentStep.Action.MOVE,
+)
 
 /** 预览框最多渲染这么多行（再多就提示用户去文件管理器看） */
 private const val PREVIEW_MAX_LINES = 400

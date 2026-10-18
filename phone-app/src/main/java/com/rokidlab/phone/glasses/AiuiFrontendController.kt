@@ -261,6 +261,11 @@ internal class AiuiFrontendController(
         }
         val name = aixFile.name
         val body = aixFile.readBytes()
+        // ★ 2026-10-17 二轮审计修：.aix 是眼镜端 AIUI 应用的唯一载体，损坏包的下游表现是
+        //   「宿主拉不起/页面白屏」且无错误回传。两条通道都带 md5：run-as 落盘后用
+        //   md5sum 复核；socket 帧尾追加 32 字节 hex（尾随式，旧版接收端读满 fileLen
+        //   字节即回 ack，多余的 32 字节不读也不受影响——向后兼容）。
+        val expectedMd5 = md5Hex(body)
 
         // Android 12+ 后台启动限制(BAL)：RokidLink 常驻前台服务，拉起 AiuiLinkActivity 会被系统
         // 以 allowBackgroundActivityStart=false 静默拒绝（用户侧=「眼镜没权限 / 没反应」）。
@@ -281,8 +286,14 @@ internal class AiuiFrontendController(
                 is com.rokidlab.phone.platform.Capability.Available -> {
                     // 落盘成功 ≠ 拉起成功：拉起失败必须如实上报，避免上层把「点了没反应」
                     // 显示成「打开成功」（旧实现无条件 return "OK"）。
-                    val opened = !openAfter || openHostBestEffort(name, launchParams, balExempt)
-                    return if (opened) "OK" else PUSHED_OPEN_FAILED
+                    // 先 md5 复核：写坏不报错的 base64 分块在历史上真实发生过，坏包直接落座
+                    // 会把宿主带进白屏。复核失败降级 socket 通道重推，不返回假成功。
+                    if (!verifyRunAsMd5(client, name, expectedMd5)) {
+                        Log.w(TAG, "pushAixToRokidLinkHost($name): run-as md5 mismatch, fallback socket push...")
+                    } else {
+                        val opened = !openAfter || openHostBestEffort(name, launchParams, balExempt)
+                        return if (opened) "OK" else PUSHED_OPEN_FAILED
+                    }
                 }
                 is com.rokidlab.phone.platform.Capability.Unavailable ->
                     Log.w(TAG, "pushAixToRokidLinkHost($name): run-as write failed (${push.reason}), fallback socket push...")
@@ -293,12 +304,14 @@ internal class AiuiFrontendController(
         // 由于 AiuiPackageServer(7658) 在 RokidLink 内按需启动，WiFi 上可能 ECONNREFUSED，故任何
         // 连接异常都必须降级到蓝牙隧道重试，而不是直接判定失败（否则表现就是「切了 WiFi 反而推不进去」）。
         val nameB = name.toByteArray(Charsets.UTF_8)
-        val frame = java.io.ByteArrayOutputStream(body.size + nameB.size + 6).apply {
+        val frame = java.io.ByteArrayOutputStream(body.size + nameB.size + 6 + 32).apply {
             write((nameB.size shr 8) and 0xFF); write(nameB.size and 0xFF)
             write(nameB)
             write((body.size ushr 24) and 0xFF); write((body.size ushr 16) and 0xFF)
             write((body.size ushr 8) and 0xFF); write(body.size and 0xFF)
             write(body)
+            // md5 尾（32 字节小写 hex）：新接收端校验，旧接收端读满 fileLen 即止不受影响
+            write(expectedMd5.toByteArray(Charsets.US_ASCII))
         }.toByteArray()
         var ack: String? = null
         // 2a. WiFi 直连
@@ -330,6 +343,25 @@ internal class AiuiFrontendController(
             return PUSHED_OPEN_FAILED
         }
         return ack
+    }
+
+    /** .aix 内容的 md5（小写 hex）；两条推送通道共用的完整性基准 */
+    private fun md5Hex(bytes: ByteArray): String =
+        java.security.MessageDigest.getInstance("MD5").digest(bytes)
+            .joinToString("") { "%02x".format(it) }
+
+    /** run-as 落盘后的 md5 复核（读眼镜端 `md5sum` 输出比对）；client 不可用/命令失败视为未过 */
+    private fun verifyRunAsMd5(
+        client: com.rokidlab.phone.adb.AdbShellClient?,
+        name: String,
+        expected: String,
+    ): Boolean {
+        if (client == null) return false
+        val out = runCatching {
+            client.executeShellCommand("run-as $GLASSES_PKG md5sum files/aiui_host/$name 2>/dev/null")
+        }.getOrNull().orEmpty()
+        val actual = out.trim().split(Regex("\\s+")).firstOrNull()?.lowercase().orEmpty()
+        return actual.isNotEmpty() && actual == expected.lowercase()
     }
 
     /**

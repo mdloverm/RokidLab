@@ -27,4 +27,6 @@
     <!-- Chart fullscreen viewer -->
     <string name="chart_viewer_hint">滑动切换 · 单击重发 · 双击退出</string>
     <string name="chart_viewer_index">%1$d/%2$d</string>
+    <!-- AI 模式切换 -->
+    <string name="ai_mode_official_toast">已切换到官方档，语音由官方乐奇回复</string>
 </resources>

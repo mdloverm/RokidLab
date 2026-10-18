@@ -207,8 +207,14 @@ internal object StatusToolProvider : ToolProvider {
             ),
         ),
         // 主动行为开关（R6）：用户说「别再主动跟我打招呼」时，模型此前只能说
-        // "请自己去面板点"。只碰 ProactivePanel 的六个用户开关，不碰决策门内部的
+        // "请自己去面板点"。只碰 ProactivePanel 的七个用户开关，不碰决策门内部的
         // 免打扰/冷却/额度判定（那是运行期策略，不是用户开关）。
+        // ⚠️ 2026-10-18 审计修：schema enum 原先只有六个，漏了 notify（消息摘要）——
+        //   面板与执行侧（ProactiveFeature.entries）都是七格，唯独给模型看的清单缺一个，
+        //   于是「把消息摘要关了」AI 做不到；而 read_notifications 恰依赖此开关，
+        //   会演成「AI 让用户开、用户让 AI 开」的死循环。加枚举时必须与执行侧
+        //   ProactiveGatePolicy.ProactiveFeature.entries 逐一对照（D45：给模型看的文本
+        //   与执行侧判定必须是同一份）。
         ToolEntry(
             name = "manage_proactive",
             group = ToolRegistry.DOMAIN_INFO,
@@ -224,12 +230,12 @@ internal object StatusToolProvider : ToolProvider {
             },
             schema = toolSchema(
                 name = "manage_proactive",
-                description = "查看或切换「主动性」面板的六个功能开关（与聊天输入栏 Bolt 面板同一组开关）。action=\"list\"：看当前场景与各开关状态。action=\"toggle\"：切换单个开关，feature 取 ritual（早晚安）/ briefing（日程简报）/ care（关怀提醒）/ followup（主动回访）/ idle_chat（空闲闲聊）/ vision（走走拍拍），on 传 true/false。当用户说「别再主动跟我打招呼了」（关 idle_chat，或按用户意思关整组）、「把日程简报打开」时调用。免打扰时段、闲聊频率等细项仍请用户到面板里调。",
+                description = "查看或切换「主动性」面板的七个功能开关（与聊天输入栏 Bolt 面板同一组开关）。action=\"list\"：看当前场景与各开关状态。action=\"toggle\"：切换单个开关，feature 取 ritual（早晚安）/ briefing（日程简报）/ care（关怀提醒）/ followup（主动回访）/ idle_chat（空闲闲聊）/ vision（走走拍拍）/ notify（消息摘要），on 传 true/false。当用户说「别再主动跟我打招呼了」（关 idle_chat，或按用户意思关整组）、「把日程简报打开」「把消息摘要关了」时调用。免打扰时段、闲聊频率等细项仍请用户到面板里调。",
                 parameters = mapOf(
                     "type" to "object",
                     "properties" to mapOf(
                         "action" to mapOf("type" to "string", "enum" to listOf("list", "toggle"), "description" to "list=查看当前状态；toggle=切换开关"),
-                        "feature" to mapOf("type" to "string", "enum" to listOf("ritual", "briefing", "care", "followup", "idle_chat", "vision"), "description" to "action=toggle 时必填：要切换的功能"),
+                        "feature" to mapOf("type" to "string", "enum" to listOf("ritual", "briefing", "care", "followup", "idle_chat", "vision", "notify"), "description" to "action=toggle 时必填：要切换的功能"),
                         "on" to mapOf("type" to "boolean", "description" to "action=toggle 时必填：true=开启，false=关闭"),
                     ),
                     "required" to listOf("action"),

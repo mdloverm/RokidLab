@@ -335,7 +335,10 @@ object AiuiProject {
         runCatching {
             val json = org.json.JSONObject()
             names.forEach { (id, name) -> json.put(id, name) }
-            officialListFile(context).writeText(json.toString())
+            // 原子写（2026-10-17 审计修，走同包的 [writeTextFileAtomically]）：
+            // 裸 writeText 在写入中途被杀会留下**半截 JSON** —— loadOfficialList 解析失败
+            // 按 emptyMap 兜底，整份官方清单**静默清零**，registry 被删后重建能力随之失效。
+            writeTextFileAtomically(officialListFile(context), json.toString())
         }
     }
 

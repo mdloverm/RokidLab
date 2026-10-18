@@ -237,6 +237,17 @@ class MotionEdgeGate {
 
     /** 清空全部状态（引擎停止时调用：下次启动从「未命中」重新开始） */
     fun clear() = active.clear()
+
+    /** 清空单条规则的状态（规则被删除 / 被同 matchKey 新规则替换时调用）。
+     *
+     * 不清的后果是**慢性泄漏**：每条规则的 id 都是新建时生成的 UUID，删除后如果
+     * edgeGate / lastFired 里还留着它的条目，这两个 map 就只增不减 —— 一天创建
+     * 几十条临时规则的使用模式下会稳定增长。功能上死 id 的状态无害，但「清理
+     * 必须跟删除走」是资源归属的基本纪律。
+     */
+    fun clear(ruleId: String) {
+        active.remove(ruleId)
+    }
 }
 
 /**

@@ -51,13 +51,25 @@ import java.io.IOException
  * 覆盖写不丢原文件（无 delete 窗口）」四条。
  */
 internal fun writeTextFileAtomically(target: File, content: String) {
+    writeBytesAtomically(target, content.toByteArray(Charsets.UTF_8))
+}
+
+/**
+ * 字节级原子写：与 [writeTextFileAtomically] 同一套 tmp+rename 纪律，但内容**原样搬运**
+ * （不解码不重编码）。
+ *
+ * 存在的理由（2026-10-17 审计修）：删除前备份需要**逐字节**保住原文件 ——
+ * 文本路径的 `readText(UTF_8)` 对非 UTF-8 文件（GBK 等）是有损转换，
+ * 拿它当备份源会在恢复时悄悄改掉编码。备份必须与原件同字节，这是"后路"的最低要求。
+ */
+internal fun writeBytesAtomically(target: File, bytes: ByteArray) {
     val dir = target.absoluteFile.parentFile
         ?: throw IOException("无法确定目标文件所在目录：${target.path}")
     // 临时名带 nanoTime 后缀：同目录下并发写同一文件不会互相踩
     //（AI 同一轮里两次 edit 同一路径是有可能的）
     val tmp = File(dir, ".${target.name}.${System.nanoTime()}.tmp")
     try {
-        tmp.writeText(content, Charsets.UTF_8)
+        tmp.writeBytes(bytes)
         if (!replaceAtomically(tmp, target)) {
             throw IOException("临时文件无法重命名为目标文件")
         }
@@ -218,6 +230,32 @@ internal fun pruneBackups(dir: File, originalName: String, keep: Int) {
         .sortedBy { it.name }
     if (backups.size <= keep) return
     backups.take(backups.size - keep).forEach { runCatching { it.delete() } }
+}
+
+/**
+ * **删除前**备份：把 [target] 的当前内容逐字节复制成 `.名字.时间戳.bak`（不碰 target 本身）。
+ *
+ * ## 为什么删除也要备份（2026-10-17 审计修）
+ * `delete_file` 的风险档是 EXTERNAL + `confirmPolicy=PROCEED` —— **问不到用户时照删**。
+ * 在那条路径上"删除不可恢复"是一个没有后路的承诺：AI 判错一个文件，用户就永久少一个文件。
+ * 而单文件删除留后路的成本只是几 KB（与修改前备份同一套 `.bak` 约定，
+ * `restore_file` 不用改就能退回来）—— 这是整个删除语义里唯一能便宜地留后路的形态。
+ *
+ * ⚠️ 只用于**单文件**。目录删除不备份：整棵子树的备份会引入"备份目录何时清理"的
+ * 新生命周期问题，而删目录几乎总是用户明确要清空一块（确认文案也一直说不可恢复）。
+ *
+ * @return 备份文件名（不含目录）；null = 原文件不存在（没什么可备份）
+ * @throws IOException 备份失败必须抛 —— 静默跳过备份等于把后路悄悄丢掉
+ */
+internal fun backupFileBeforeDelete(target: File): String? {
+    if (!target.isFile) return null
+    val dir = target.absoluteFile.parentFile
+        ?: throw IOException("无法确定目标文件所在目录：${target.path}")
+    // 加 isTaken 查重：同毫秒内的连续操作不会撞名互相覆盖（同 writeTextFileWithBackup）
+    val name = FileBackupNaming.backupName(target.name, System.currentTimeMillis()) { File(dir, it).exists() }
+    writeBytesAtomically(File(dir, name), target.readBytes())
+    pruneBackups(dir, target.name, keep = MAX_BACKUPS_PER_FILE)
+    return name
 }
 
 /** 列出某个文件的所有备份（时间戳**新 → 旧**），供 `restore_file` 与单测使用 */

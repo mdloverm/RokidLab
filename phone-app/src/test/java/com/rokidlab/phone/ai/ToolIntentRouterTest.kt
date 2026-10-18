@@ -69,6 +69,35 @@ class ToolIntentRouterTest {
         assertTrue(ToolIntentRouter.route("我今天日程有什么")!!.contains("manage_calendar"))
     }
 
+    // ── 短关键词消噪（2026-10-18 审计修）─────────────────────────────────
+    //
+    // music 的裸「歌」与 timer 的「叫我」是两张最短关键词：中文子串匹配对否定句
+    // 天然无感（「别放歌了」「别叫我」都会命中）。修法不是删关键词（会丢
+    // 「7 点叫我」这类核心召回），而是 music 换高置信说法、timer 加否定后向断言。
+    // 误放只多带几个 Schema（三层保险内），但这些用例钉住「不再误放」。
+
+    @Test
+    fun `bare single-char keyword no longer matches any sentence containing it`() {
+        // 裸「歌」已删：含"歌"但不是点歌意图的句子不再命中 music
+        assertNull(ToolIntentRouter.route("这首歌真好听"))
+        assertNull(ToolIntentRouter.route("别放歌了"))
+        // 主流点歌说法仍命中（召回不丢）
+        assertTrue(ToolIntentRouter.route("唱首歌")!!.contains("control_music"))
+        assertTrue(ToolIntentRouter.route("点歌春天里")!!.contains("control_music"))
+        assertTrue(ToolIntentRouter.route("放一首晴天")!!.contains("control_music"))
+    }
+
+    @Test
+    fun `timer wake-me keyword keeps recall but ignores negations`() {
+        // 核心说法不丢：「叫我」是「7 点叫我起床」的载体，不能连坐删掉
+        assertTrue(ToolIntentRouter.route("明早七点叫我起床")!!.contains("set_phone_alarm"))
+        assertTrue(ToolIntentRouter.route("十分钟后叫我")!!.contains("manage_timer"))
+        // 否定句不再命中（固定宽度后向断言挡掉别/不用/不要/甭）
+        assertNull(ToolIntentRouter.route("别叫我"))
+        assertNull(ToolIntentRouter.route("不用叫我"))
+        assertNull(ToolIntentRouter.route("不要叫我"))
+    }
+
     // ── 多意图并集 ────────────────────────────────────────────────────────
 
     @Test

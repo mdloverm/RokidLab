@@ -90,6 +90,31 @@ class InternalMarkerGuardTest {
         assertEquals("项目已改好，屏幕上看一下", InternalMarkerGuard.stripMarkers("项目已改好，屏幕上看一下"))
     }
 
+    /**
+     * 2026-10-17 审计修（收紧任意位置版）：标记**夹在句中**（两侧都是实词）时
+     * 几乎总是模型在讨论标记本身（用户问「[TOOLS] 是什么」），旧版会把它从句子
+     * 中间挖掉，答案是断的 —— 现在原样保留。贴行首/行尾的形态仍然剥（逃生舱）。
+     */
+    @Test
+    fun `B4 句中讨论的标记保留，行首行尾的仍剥掉`() {
+        // 句中：两侧都有实词 → 保留
+        val explained = "方括号里的 [NEED_TOOLS] 是框架的内部约定，你不用关心它。"
+        assertEquals(
+            "句中讨论的标记不能被挖掉（否则答案残缺）",
+            explained,
+            InternalMarkerGuard.stripMarkers(explained),
+        )
+        // 行尾：剥标记、留正文
+        assertEquals(
+            "我看看…",
+            InternalMarkerGuard.stripMarkers("我看看…[NEED_TOOLS]"),
+        )
+        // 行首：剥标记、留正文（逃生舱 sloppy 形态）
+        val out = InternalMarkerGuard.stripMarkers("[NEED_TOOLS] 手头工具不够，需要全量")
+        assertFalse("标记不该残留", out.contains("NEED_TOOLS"))
+        assertTrue("正文要保留", out.contains("手头工具不够"))
+    }
+
     // ═══════════ neutralizeMenuInstruction：撤掉已失效的旧指令 ═══════════
 
     @Test

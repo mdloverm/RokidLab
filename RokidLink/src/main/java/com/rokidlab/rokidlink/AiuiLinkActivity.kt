@@ -735,8 +735,9 @@ class AiuiLinkActivity : Activity() {
         // 原来在这里做缓存时，缓存逻辑整块被包在「字符串 contains type=toolResult」判断里，
         // 且只在前台宿主实例上执行 —— 两条都可能让结果静默丢失，页面只能等到超时。
         // U+2028/U+2029 是合法 JSON 字符但 JSONObject.toString() 不转义，而它们在 JS 源码里
-        // 是行终止符：直接内插会让 evaluateJavascript 语法错误静默失败（页面 Promise 挂到超时）
-        val safeJson = json.replace("\u2028", "\\u2028").replace("\u2029", "\\u2029")
+        // 是行终止符：直接内插会让 evaluateJavascript 语法错误静默失败（页面 Promise 挂到超时）。
+        // 消毒逻辑在 companion 的 [sanitizeForJs]（与 dispatchMessageToActive 兜底通道共用一份）。
+        val safeJson = sanitizeForJs(json)
         val js = "window.__aiuiHost && window.__aiuiHost.hostMessage($safeJson)"
         runOnUiThread { webView?.evaluateJavascript(js, null) }
     }
@@ -854,6 +855,39 @@ class AiuiLinkActivity : Activity() {
             context.startActivity(i)
         }
 
+        /**
+         * 注入 JS 源码前的 JSON 消毒：转义 U+2028 / U+2029。
+         *
+         * 这两个字符是**合法 JSON 字符**（`JSONObject.toString()` 不转义它们），但在 JS 源码里
+         * 是行终止符：直接内插进 `evaluateJavascript` 的字符串会让整段脚本语法错误，
+         * 且失败是**静默**的（页面侧表现为调用永远没有回调，零报错）。中文排版文本与歌词
+         * （含 U+2028 单行分隔符的排版习惯）走到这条路的概率不低。
+         *
+         * ⚠️ 两个投递通道都必须过它：实例通道 [dispatchHostMessage] 与静态兜底通道
+         * [dispatchMessageToActive] 第二分支。2026-10-18 审计（M3）前只有前者有消毒 ——
+         * 兜底通道裸插值，`activeActivity==null`（真机出现过，见该方法注释）时踩中即静默失败。
+         *
+         * ⚠️ 可见性是 internal 而非 private：这是眼镜端**独有**的纯逻辑（phone-app 的
+         * AiuiLink 同源副本里没有这段），且失败模式是零报错的静默挂起 ——
+         * 必须有单测钉住，见 `AiuiHostBridgeTest`。
+         */
+        internal fun sanitizeForJs(json: String): String =
+            json.replace("\u2028", "\\u2028").replace("\u2029", "\\u2029")
+
+        /** 仅供单测探针：把 json 按真实投递路径消毒（与 [sanitizeForJs] 同一实现，不复制逻辑） */
+        internal fun sanitizeForJsForTest(json: String): String = sanitizeForJs(json)
+
+        /** 仅供单测探针：结果是否会被某个 cbId 的同步等待者取走（不触碰 Android 依赖） */
+        internal fun cachedToolResultForTest(cbId: String): String? = takeCachedToolResult(cbId)
+
+        /**
+         * 仅供单测探针：走真实的 [deliverToolResultIfAny] 判定 + [cacheToolResult] 落缓存。
+         *
+         * ⚠️ 刻意**暴露这一层而不是直接写缓存** —— 页面能否拿到结果取决于
+         * 「type 字段判定」与「cbId 非空」两道前置，绕过它们测缓存等于测了个不存在的东西。
+         */
+        internal fun deliverToolResultForTest(json: String) = deliverToolResultIfAny(json)
+
         /** 若宿主在前台，向其转发手机侧 host 消息（页面 onMessage 协议） */
         @JvmStatic
         fun dispatchMessageToActive(json: String) {
@@ -873,7 +907,9 @@ class AiuiLinkActivity : Activity() {
             when {
                 a != null -> a.dispatchHostMessage(json)
                 wv != null -> {
-                    val js = "window.__aiuiHost && window.__aiuiHost.hostMessage($json)"
+                    // 兜底通道同样要过 sanitizeForJs（U+2028/2029 是合法 JSON、JS 行终止符，
+                    // 裸插值会让 evaluateJavascript 静默语法失败）—— 与实例通道同源，M3。
+                    val js = "window.__aiuiHost && window.__aiuiHost.hostMessage(${sanitizeForJs(json)})"
                     wv.post { runCatching { wv.evaluateJavascript(js, null) } }
                 }
                 else -> Log.w(TAG, "dispatchMessageToActive: no host, message cached only")

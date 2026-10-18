@@ -66,7 +66,10 @@ object ReplySanitizer {
     private val FENCE_LINE = Regex("^\\s*(```|~~~)")
     private val INLINE_CODE = Regex("`([^`\n]+)`")
     private val BOLD = Regex("\\*\\*([^*]+)\\*\\*|__([^_]+)__")
-    private val ITALIC = Regex("(?<!\\*)\\*([^*\n]+)\\*(?!\\*)")
+    // 斜体（2026-10-17 审计修，防误伤乘号）：按 Markdown 惯例要求开头的 `*` **不后随空白**、
+    // 结尾的 `*` **不前随空白** —— `3 * 4 * 5` 这类数学乘法（`*` 两侧有空格）不再被当成
+    // `* 4 *` 斜体挖掉星号。真斜体 `*重点*` 不受影响。
+    private val ITALIC = Regex("(?<!\\*)\\*(?!\\s)([^*\n]+?)(?<!\\s)\\*(?!\\*)")
     private val LINK = Regex("\\[([^]]+)]\\([^)\\s]+\\)")
     private val HEADING_LEAD = Regex("^\\s*#{1,6}\\s+")
     private val BULLET_LEAD = Regex("^\\s*[-*+]\\s+")

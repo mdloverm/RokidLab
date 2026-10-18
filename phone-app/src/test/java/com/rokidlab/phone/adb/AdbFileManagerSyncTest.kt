@@ -17,11 +17,15 @@ import java.util.Locale
 /**
  * `AdbFileManagerClient` 的 sync 子流协议 + `drainStalePackets` 回归测试。
  *
- * 覆盖两个历史上只能真机复现的坑：
+ * 覆盖三个历史上只能真机复现的坑：
  *  1. **陈旧 CLSE 被误读成本次响应**：上一条命令残留的 CLSE 会撞进新命令的读取序列，
  *     表现为「刚下载就报失败」/「随机命令失败」。修复是每条命令前先 `drainStalePackets`
  *     把陈旧包排空（收到 CLSE 要回一个交换过 arg0/arg1 的 CLSE 才算干净关闭）。
  *  2. **FAIL 被当成成功**：远端回 FAIL（文件不存在 / 无权限）时必须失败，而不是留个空文件。
+ *  3. **截断被当成成功**（2026-10-18 补测）：字节数与远端不符仍报 true，
+ *     事故形态是「8.7MB 的 APK 只落 64KB，却告诉用户已保存」。修复是落盘后对账、
+ *     不符即删半成品。⚠️ 该修复早已在 HEAD，但此前**零测试覆盖** ——
+ *     测了「成功」与「FAIL」两条路，独独没测事故本体那条（见类内注释）。
  *
  * 脚本分段语义见 [ScriptedPeer]：段间读超时 —— drainStalePackets 正是靠读超时退出的，
  * 所以第一段用来喂「陈旧包」（空段即「一读就超时」）。
@@ -123,6 +127,63 @@ class AdbFileManagerSyncTest {
         assertEquals("排空陈旧 CLSE 时必须以 CLSE 应答", AdbTestProto.CMD_CLSE, first.command)
         assertEquals("关闭陈旧流要交换 arg0/arg1（arg0=对方的 localId）", 77, first.arg0)
         assertEquals(99, first.arg1)
+    }
+
+    // ── 落盘大小对账（事故：「8.7MB APK 只落 64KB 却报已保存」）──
+    //
+    // 📌 这组测的是**已落地但零覆盖**的 `reconcileDownloadedSize`：
+    // 该修复在 HEAD 里，但 AdbFileManagerSyncTest 只测了「正常下载成功」与「远端 FAIL」，
+    // 从没测过"下载成功但字节数不符"这条分支 —— 而它恰恰是事故本体。
+    // 契约（与 AdbShellClient.pullFile 同源）：
+    //   expectedSize >= 0 且实际 != 期望 ⇒ 判失败 + **删掉半成品** + 落 LogCollector。
+    // 半成品必须删：留在 cache 里会被后续预览/分享当完整文件用（这比报错更糟）。
+
+    @Test
+    fun `downloadFile 字节数不符：判失败并删除半成品`() {
+        val client = clientFor(
+            ByteArray(0),
+            syncOpen(
+                deviceFrame("DATA", "abc".toByteArray()), // 实际只落 3 字节
+                deviceFrame("DONE"),
+            ),
+        )
+        val target = File(newTarget())
+
+        val ok = client.downloadFile("/sdcard/a.bin", target.absolutePath, expectedSize = 8_700_000L)
+
+        assertFalse("字节数与远端不符必须判失败，不能报已保存", ok)
+        assertFalse("截断的半成品必须删除，否则会被当完整文件用", target.exists())
+        assertTrue(
+            "截断必须落 LogCollector（此前完全不可见）",
+            LogCollector.getErrorLogText().contains("截断"),
+        )
+    }
+
+    @Test
+    fun `downloadFile 字节数相符：正常成功且保留文件`() {
+        val client = clientFor(
+            ByteArray(0),
+            syncOpen(deviceFrame("DATA", "abcdef".toByteArray()), deviceFrame("DONE")),
+        )
+        val target = File(newTarget())
+
+        assertTrue(client.downloadFile("/sdcard/a.bin", target.absolutePath, expectedSize = 6L))
+        assertTrue("字节数相符时文件必须留下", target.exists())
+        assertEquals("abcdef", target.readText())
+    }
+
+    @Test
+    fun `downloadFile 未提供远端大小：跳过对账保持旧行为`() {
+        // expectedSize = -1 是「拿不到远端大小」的合法情形（如从别的入口调用），
+        // 此时跳过对账而不是误判失败 —— 否则会把正常下载全部打掉。
+        val client = clientFor(
+            ByteArray(0),
+            syncOpen(deviceFrame("DATA", "abc".toByteArray()), deviceFrame("DONE")),
+        )
+        val target = File(newTarget())
+
+        assertTrue(client.downloadFile("/sdcard/a.bin", target.absolutePath))
+        assertEquals("未提供大小时不做对账", "abc", target.readText())
     }
 
     // ── parseDateTime（ls -la 时间列解析）──

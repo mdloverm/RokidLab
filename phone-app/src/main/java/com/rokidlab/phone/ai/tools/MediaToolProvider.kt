@@ -157,12 +157,12 @@ internal object MediaToolProvider : ToolProvider {
         return when (name) {
             // 播放 / 停止二合一（原 play_song + stop_music）：同一能力域，
             // 合并后模型不必在「用户说别放了」时去另一个工具里找停止动作。
-            "control_music" -> when (args.optString("action").trim().lowercase()) {
+            "control_music" -> when (val action = args.optString("action").trim().lowercase()) {
                 "stop" -> {
                     MusicPlayerController.stop()
                     "已停止播放音乐"
                 }
-                else -> {
+                "play" -> {
                     val songName = args.optString("songName").trim()
                     if (songName.isEmpty()) return "请告诉我要播放哪首歌（action=play 需要 songName）"
                     val artist = args.optString("artist").trim()
@@ -178,6 +178,13 @@ internal object MediaToolProvider : ToolProvider {
                         album = song.album, cover = song.cover,
                     )
                 }
+                // ★ 显式拒绝（2026-10-17 审计修）：原先 play 藏在 else 里 —— 模型传
+                //   action="pause"（想暂停，schema 里没有这个值）或任何拼错的值都会
+                //   落进播放分支，用户说「暂停一下」结果开始放一首新歌。schema 枚举
+                //   只有 play/stop，其余一律按参数错误如实拒绝，让模型重传正确的 action。
+                else ->
+                    return "action 只支持 \"play\" 或 \"stop\"（收到「$action」）：" +
+                        "播放给 action=play 且带 songName，停止播放给 action=stop"
             }
 
             // 打断眼镜端正在进行的语音播报（原 `tts.stop` 动作的能力，现在是一条普通工具：

@@ -1,14 +1,15 @@
 package com.rokidlab.phone.settings
 
 import com.rokidlab.phone.R
+import com.rokidlab.phone.BuildConfig
 import com.rokidlab.phone.app.LabApplication
 import com.rokidlab.phone.design.*
 import com.rokidlab.phone.design.theme.BrewTheme
 import com.rokidlab.phone.design.theme.BrewThemeManager
 import com.rokidlab.phone.store.*
 import com.rokidlab.phone.util.LocalizationManager
+import com.rokidlab.phone.util.decodeSampledBitmap
 import android.content.Intent
-import android.graphics.BitmapFactory
 import android.net.Uri
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
@@ -266,6 +267,7 @@ private fun ContributorsDialog(onDismiss: () -> Unit) {
     val contributors = remember {
         listOf(
             Contributor("ft", ctx.getString(R.string.contributors_ft_desc)),
+            Contributor("雨宮月見", ctx.getString(R.string.contributors_yueyue_desc)),
         )
     }
 
@@ -600,9 +602,25 @@ private data class SponsorUser(
 )
 
 private const val IFDIAN_USER_ID = "76a44eda67c011f1854952540025c377"
-private const val IFDIAN_TOKEN = "Vd7nJXymva9s5xDujfHGCqc4bQW6YEUM"
+
+/**
+ * 爱发电开放平台 token（用于 [fetchSponsors] 的 MD5 签名）。
+ *
+ * ⚠️ **构建期注入，不是明文常量**（2026-10-18 审计 S1）：原为 `const val` 明文写在
+ * 本文件里，既进了 git 远端历史（RULES §10 明令禁止）、又随 release APK 派发。
+ * 现在由 `phone-app/build.gradle.kts` 的 `buildConfigField` 从 gradle.properties /
+ * 环境变量 `ORG_GRADLE_PROJECT_IFDIAN_TOKEN` 注入，见 `gradle.properties.example`。
+ *
+ * 未配置时为空串 ⇒ [fetchSponsors] 提前返回空列表，赞助弹窗显示空态（不影响其他功能）。
+ * 旧令牌已泄露进远端历史，**必须去爱发电后台作废轮换**。
+ */
+private val IFDIAN_TOKEN: String get() = BuildConfig.IFDIAN_TOKEN
 
 private fun fetchSponsors(): List<SponsorUser> {
+    if (IFDIAN_TOKEN.isBlank()) {
+        // 未注入令牌时不要白发一次请求（签名必错、拿回来是 API error），直接空态。
+        return emptyList()
+    }
     val params = """{"page":1}"""
     val ts = System.currentTimeMillis() / 1000L
     val signStr = IFDIAN_TOKEN + "params" + params + "ts" + ts + "user_id" + IFDIAN_USER_ID
@@ -673,7 +691,9 @@ private fun SponsorAvatar(
                         input.copyTo(baos)
                         baos.toByteArray()
                     }
-                    val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                    // 赞助方头像：远端图可能很大，采样解码到 256（M12）——
+                    // 圆形头像显示尺寸只有几十 dp，全量解码纯浪费内存
+                    val bmp = decodeSampledBitmap(bytes, 256)
                     if (bmp != null) bitmap = bmp.asImageBitmap()
                 } finally {
                     conn.disconnect()

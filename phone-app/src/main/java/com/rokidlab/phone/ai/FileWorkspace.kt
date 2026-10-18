@@ -609,7 +609,7 @@ object FileWorkspace {
         val all = listBackups(dir, file.name)
         if (all.isEmpty()) {
             return "恢复失败：「$projName/${path.trim('/')}」没有任何备份。" +
-                "备份只在文件被**修改前**自动创建（修改 / 增量编辑），新建文件不产生备份。" +
+                "备份在文件被**修改前**与**删除前**自动创建（修改 / 增量编辑 / 单文件删除），新建文件不产生备份。" +
                 "如果文件已被改坏且没有备份，只能用 edit_text_file 以 mode=overwrite 重写完整内容。"
         }
         val chosen = if (backupName.isBlank()) {
@@ -651,7 +651,9 @@ object FileWorkspace {
      *   整份覆盖要先读全文（吃上下文）、再生成全量（吃输出、有截断风险）。
      * 所以两者分工：**新文件走覆盖，已有文件走补丁**。
      *
-     * @param operation `update`（改已有文件，默认）/ `create`（新建，文件必须不存在）/ `delete`（删文件）
+     * @param operation `update`（改已有文件，默认）/ `create`（新建，文件必须不存在）。
+     *   ⚠️ **不接受 `delete`**（2026-10-17 起）：删除请走 [deleteEntry]/`delete_file`，
+     *   那条通道带确认闸门（见下方 delete 分支的说明）。
      */
     fun applyPatch(
         context: Context,
@@ -675,11 +677,19 @@ object FileWorkspace {
         val op = operation.trim().lowercase().ifEmpty { "update" }
 
         if (op == "delete") {
-            if (!file.exists()) return "补丁失败：「$label」不存在，无需删除"
-            return runCatching {
-                if (file.delete()) "已删除「$label」（不可恢复）"
-                else "补丁失败：删除「$label」未成功"
-            }.getOrElse { "补丁失败：${it.message}" }
+            // ★ 2026-10-17 审计修：apply_patch **不再支持删除**。
+            //
+            // 理由是一条不变式：**同一个语义动作只能有一条通道**。删除的专属通道是
+            // `delete_file`，它声明 EXTERNAL_SIDE_EFFECT（要过 RiskApprovalGuard 的
+            // 确认闸门）而 apply_patch 是 LOCAL_SIDE_EFFECT（对话路径静默执行）——
+            // 于是"删同一个文件"存在两条风险档不同的路径，模型随手挑一条就绕过了闸门。
+            // 审计实测：apply_patch(operation=delete) 的 `file.delete()` 无备份、
+            // 无确认、无留痕，与 delete_file 的 Ask/PROCEED 语义完全不是一回事。
+            //
+            // 这里保留分支而不是静默按 update 处理：模型可能凭历史/记忆仍传 delete，
+            // 明确拒绝 + 指路才能让它下一次就走对通道。
+            return "补丁失败：apply_patch 不支持删除操作。删除文件请改用 delete_file" +
+                "（它会先向你确认要删的内容）。本次没有改动任何内容。"
         }
 
         if (op == "create") {
@@ -702,7 +712,8 @@ object FileWorkspace {
         }
 
         if (op != "update") {
-            return "补丁失败：operation 只能是 update / create / delete（收到「$operation」）"
+            return "补丁失败：operation 只能是 update / create（收到「$operation」）；" +
+                "删除文件请用 delete_file"
         }
         if (!file.isFile) {
             return "补丁失败：「$label」不存在。⚠️ 新建文件请用 operation=create，或先用「保存代码文件」。"
@@ -783,9 +794,27 @@ object FileWorkspace {
             ?: return "删除失败：路径不合法或越出项目目录（$path）"
         if (!target.exists()) return "删除失败：「$name/${path.trim('/')}」不存在"
         val label = "$name/${path.trim('/')}"
-        val ok = if (target.isDirectory) runCatching { target.deleteRecursively() }.getOrDefault(false)
-        else runCatching { target.delete() }.getOrDefault(false)
-        return if (ok) "已删除「$label」，不可恢复" else "删除「$label」失败"
+        if (target.isDirectory) {
+            // 目录删除不备份：整棵子树的备份会引入"备份目录何时清理"的新生命周期问题，
+            // 且删目录几乎总是用户明确要清空一块（确认文案也一直说不可恢复）。
+            val ok = runCatching { target.deleteRecursively() }.getOrDefault(false)
+            return if (ok) "已删除「$label」（目录），不可恢复" else "删除「$label」失败"
+        }
+        // ★ 单文件删除先备份（2026-10-17 审计修）：delete_file 是 EXTERNAL + PROCEED ——
+        //   问不到用户时照删。在那条路径上"不可恢复"是没有后路的承诺，AI 判错一个文件
+        //   用户就永久少一个文件。单文件留后路的成本只是几 KB，且与修改前备份同一套
+        //   `.bak` 约定 —— restore_file 不用改就能退回来。备份失败**不删**（宁可拒删，
+        //   也不能在没有后路时静默执行不可逆动作）。
+        val backupName = runCatching { backupFileBeforeDelete(target) }
+            .getOrElse { return "删除失败：删除前备份出错（${it.message}），本次未删除任何内容" }
+        val ok = runCatching { target.delete() }.getOrDefault(false)
+        return if (ok) {
+            val undo = backupName?.let { "原内容已备份为 $it，需要找回可用「恢复文件」工具退回。" }
+                ?: ""
+            "已删除「$label」。$undo"
+        } else {
+            "删除「$label」失败"
+        }
     }
 
     /**

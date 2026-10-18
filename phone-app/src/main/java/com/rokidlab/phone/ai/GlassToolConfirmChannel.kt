@@ -206,6 +206,11 @@ internal class GlassToolConfirmChannel : ApprovalGate.ConfirmResolver {
             ApprovalGate.ConfirmOutcome.ABORTED
         } finally {
             pending.remove(id)
+            // ★ 2026-10-17 二轮审计补：审批结算（应答/超时/叫停）即清 armed 戳。
+            //   armed 的语义是「挡住触发这次审批的那次手势」，审批结束就该作废 ——
+            //   残留的旧戳会过滤掉时间戳更早的新手势；对话路径的审批不经 fire() 重设，
+            //   眼镜端时间轴一旦重置（重启）旧戳就会把全部新手势滤成"永远漏判"。
+            MotionRuleEngine.clearGestureArming()
         }
     }
 
@@ -289,6 +294,11 @@ internal class GlassToolConfirmChannel : ApprovalGate.ConfirmResolver {
      */
     fun abortAll(aborted: Boolean = false) {
         val n = pending.size
+        // ★ 2026-10-17 二轮审计补：叫停/抢占/清理也要通知眼镜端关掉确认悬浮层 ——
+        //   手势应答路径有 notifyGlassesClose（respond 成功时），本函数原先不通知，
+        //   眼镜端悬浮层要挂满 30s 超时才消失（视觉残留）。旧端未订阅此 topic →
+        //   发送失败静默，仍有眼镜端 30s 超时兜底，无风险。
+        pending.keys.forEach { notifyGlassesClose(it) }
         pending.values.forEach {
             it.cancelled = false
             it.aborted = aborted

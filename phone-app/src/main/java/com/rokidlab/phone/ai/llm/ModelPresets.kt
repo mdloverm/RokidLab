@@ -91,19 +91,30 @@ internal object ModelPresets {
         ),
 
         // ── 火山方舟 doubao：seed/thinking 系是深度思考模型（默认开思考），与 DeepSeek
-        //    共用 thinking:{"type":"disabled"} 关思考语法 → 必须排在通用 doubao 规则前；
-        //    seed 系是多模态融合架构（吃图按"未知、允许尝试"处理，失败自动回退 OCR）。
-        //    与 supportsThinkingDisabled 的按名分支保持同一口径（family 内部分歧时
-        //    各写一条，见该函数 KDoc 的 2026-09-29 扩展说明）。
+        //    共用 thinking:{"type":"disabled"} 关思考语法 → 必须排在通用 doubao 规则前。
+        //    ★ 2026-10-17 image 改为 true（原为 null）：方舟官方口径 Seed 系列**全线多模态**
+        //    （"Doubao-Seed-2.1 系列支持图片、视频、文本理解"，模型广场输入模态 text+image）。
+        //    原先按"未知"处理时，探测一旦误判（已修复的限流/审核报错误读）就把开关关死。
+        //    写 true 的代价：若个别 seed 模型真不吃图，发图失败自动回退 OCR —— 与未知尝试同价。
+        //    与 supportsThinkingDisabled 的按名分支保持同一口径（family 内部分歧时各写一条）。
         Preset(
             match = { m -> m.contains("doubao") && (m.contains("seed") || m.contains("thinking")) },
             family = "doubao-thinking",
             contextWindow = 256000,
-            image = null,
+            image = true,
             tools = true,
             thinkingDisable = true,
         ),
-        // 老 doubao（pro/lite 纯文本）：无思考能力可言，关思考字段不下发
+        // doubao-vision 系（doubao-1.5-vision-lite / doubao-vision-pro-32k）：名字里带 vision
+        // 却会被下面的通用 doubao 规则截走 —— 违反本表"视觉家族排在通用前缀之前"的自家约定，
+        // 必须排在通用规则前（2026-10-17 横扫同成因时补上）。
+        Preset(
+            match = { m -> m.contains("doubao") && m.contains("vision") },
+            family = "doubao-vision",
+            contextWindow = 32768,
+            image = true,
+        ),
+        // 老 doubao（pro/lite 纯文本）：无思考能力可言，关思考字段不下发；图像能力未知
         Preset(
             match = { m -> m.contains("doubao") },
             family = "doubao",

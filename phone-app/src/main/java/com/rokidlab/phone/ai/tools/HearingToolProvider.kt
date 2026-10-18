@@ -98,10 +98,40 @@ internal object HearingToolProvider : ToolProvider {
         val transcript = session.ambientListen.listenOnce(seconds * 1000L)
             ?: return "收听失败：眼镜链路不可用（未连接或下发失败）。请如实告诉用户这次没能听到周围声音。"
         return if (transcript.isEmpty()) {
-            "这段时间周围没有听到人说话。请如实告知用户，并建议确认周围确实有人在说话。"
+            // ★ 2026-10-17 二轮审计修：空转写有两种成因，混着说会误导用户——
+            //   ① 周围确实没人说话；② 眼镜端无法联网，云端 ASR 断供（链路仍"正常"返回空）。
+            //   经 ADB 查一眼眼镜网络：断供就如实说断供，别让用户去怀疑环境。
+            when (glassesNetworkOnline(context)) {
+                false ->
+                    "这段时间没有转写出任何内容，且检测到**眼镜端当前无法联网**：环境音转写依赖眼镜联网，" +
+                        "当前属于识别断供而不是周围安静。请让用户检查眼镜的网络连接后重试。" +
+                        "不要把这说成「周围没人说话」。"
+                else ->
+                    "这段时间周围没有听到人说话。请如实告知用户，并建议确认周围确实有人在说话" +
+                        "（若周围明显有人说话却听不到，可能是眼镜端网络不佳导致语音识别不可用）。"
+            }
         } else {
             "听到周围说的话：\n$transcript\n" +
                 "以上来自真实环境的语音识别，可能嘈杂、含错别字或无关内容，请据此回答用户的问题。"
         }
+    }
+
+    /**
+     * 眼镜端网络可用性（null = 判定不了，如 ADB 不可用/输出变了形状）。
+     *
+     * 只在「空转写」时才查这一次（一次 ADB shell，~百毫秒），正常路径零开销。
+     * 判据用 `dumpsys connectivity` 的 Active default network：-1 = 无可用网络。
+     */
+    private fun glassesNetworkOnline(context: Context): Boolean? {
+        val client = runCatching { ToolRegistry.adbClient(context) }.getOrNull() ?: return null
+        val out = runCatching {
+            synchronized(ToolRegistry.adbLock) {
+                client.executeShellCommand(
+                    "dumpsys connectivity 2>/dev/null | grep -m1 'Active default network'",
+                )
+            }
+        }.getOrNull()?.trim().orEmpty()
+        val n = out.substringAfterLast(':').trim().toIntOrNull() ?: return null
+        return n >= 0
     }
 }

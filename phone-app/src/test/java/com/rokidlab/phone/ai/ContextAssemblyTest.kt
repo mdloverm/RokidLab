@@ -109,7 +109,7 @@ class ContextAssemblyTest {
             maxReadonlyRounds = 10,
             maxActionRounds = 12,
             maxAutoContinues = 2,
-            contextWindow = 0,
+            budget = com.rokidlab.phone.ai.compaction.TokenBudget.forWindow(0),
         )
         assertTrue("总轮", out.contains("22"))
         assertTrue("只读轮", out.contains("10"))
@@ -125,11 +125,40 @@ class ContextAssemblyTest {
     @Test
     fun `token ceiling is omitted when the window is unknown`() {
         // 📌 窗口未知时**不给** token 上限：给一个猜的数会让模型按错误假设分配步骤。
-        // 口径与 TokenBudget.forWindow 一致（>0 才给）。
-        val unknown = ContextAssembly.budgetNote(22, 10, 12, 2, contextWindow = 0)
-        assertFalse("窗口未知时不得出现 token 上限", unknown.contains("token 为上限"))
-        val known = ContextAssembly.budgetNote(22, 10, 12, 2, contextWindow = 64000)
-        assertTrue("窗口已知时必须给 token 上限", known.contains("token 为上限"))
+        // 口径与 TokenBudget.forWindow 一致（两档都是 0 才不给）。
+        val unknown = ContextAssembly.budgetNote(
+            22, 10, 12, 2,
+            budget = com.rokidlab.phone.ai.compaction.TokenBudget.forWindow(0),
+        )
+        assertFalse("窗口未知时不得出现 token 上限", unknown.contains("上限约"))
+        val known = ContextAssembly.budgetNote(
+            22, 10, 12, 2,
+            budget = com.rokidlab.phone.ai.compaction.TokenBudget.forWindow(64000),
+        )
+        // 实际注入文案：「总消耗上限约 N token（单轮不超过约 M token）」
+        assertTrue("窗口已知时必须给总消耗上限", known.contains("总消耗上限约"))
+        assertTrue("窗口已知时必须给单轮上限", known.contains("单轮不超过约"))
+    }
+
+    @Test
+    fun `token ceiling reads the enforcing budget instance not a re-derivation`() {
+        // 📌 2026-10-17 审计修：文案必须读**执行收尾判定的同一个实例**。
+        // 大窗口（200k）下总量被 MAX_TOTAL 钳到 400k —— 文案若自己按 窗口×4 算会写成
+        // 800k，模型按 800k 规划、实际 400k 就收尾，两边对不上。
+        val budget = com.rokidlab.phone.ai.compaction.TokenBudget.forWindow(200_000)
+        val out = ContextAssembly.budgetNote(22, 10, 12, 2, budget = budget)
+        assertTrue(
+            "总上限必须来自实例（被 MAX_TOTAL 钳到 400000），实际文案：$out",
+            out.contains("400000"),
+        )
+        assertFalse(
+            "不得出现按窗口×4 现算的 800000",
+            out.contains("800000"),
+        )
+        assertTrue(
+            "单轮上限必须来自实例（100000）",
+            out.contains("100000"),
+        )
     }
 
     @Test

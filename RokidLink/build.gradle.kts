@@ -169,4 +169,8 @@ dependencies {
 
     // ── JVM 单元测试 ──
     testImplementation("junit:junit:4.13.2")
+    // org.json 的 JVM 替身：Android SDK 自带的 org.json 在纯 JVM 测试里是 stub（抛"not mocked"）。
+    // 与 phone-app 的 testImplementation 取同一版本，双端解析语义一致（避免同一段 JSON
+    // 在两端测试里解析出不同结果 —— 那是最难查的一类测试假绿）。
+    testImplementation("org.json:json:20231013")
 }

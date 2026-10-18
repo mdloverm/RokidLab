@@ -79,10 +79,11 @@ enum class AppPermission(
         onboardingCritical = false,
     ),
 
-    /** 日历读：`query_calendar` */
+    /** 日历读：`manage_calendar`（action=query，旧名 `query_calendar` 已不存在） */
     CALENDAR_READ(Manifest.permission.READ_CALENDAR, R.string.permission_label_calendar_read),
 
-    /** 日历写：`add_calendar_event` */
+    /** 日历写：`manage_calendar`（action=add）/`update_calendar_event`/`delete_calendar_event`
+     * （旧名 `add_calendar_event` 已不存在，别按旧名找代码） */
     CALENDAR_WRITE(Manifest.permission.WRITE_CALENDAR, R.string.permission_label_calendar_write),
 
     /** 位置：`get_location`（WIFI 扫描同样依赖它） */

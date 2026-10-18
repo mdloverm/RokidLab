@@ -212,4 +212,20 @@ class NotificationDigest private constructor(private val appContext: Context) {
     ): List<Triple<String, String, Long>> = synchronized(buffer) {
         buffer.map { Triple(it.pkg, it.text, nowMs - it.at) }
     }
+
+    /**
+     * **工具出口**（`read_notifications`，2026-10-17 二轮审计补）：当前缓冲的**只读**视图。
+     *
+     * 与 [bufferSnapshot] 的差别：①返回的是「用户看得懂的应用名 + 正文」而不是包名；
+     * ②已滤掉过期项（用户问"刚收到什么通知"时，过期条目答出来就是"说过期的事"）。
+     *
+     * ⚠️ **刻意不清缓冲**：缓冲的取走/回填生命周期归 [onTick] 的主动播报链管，
+     * 查询不该有副作用 —— 否则一次「看下通知」会把正要播报的内容吃掉。
+     */
+    fun recentForTool(
+        nowMs: Long = System.currentTimeMillis(),
+    ): List<Pair<String, String>> = synchronized(buffer) {
+        buffer.filter { !NotificationDigestPolicy.isStale(it.at, nowMs) }
+            .map { appLabel(appContext, it.pkg) to it.text }
+    }
 }

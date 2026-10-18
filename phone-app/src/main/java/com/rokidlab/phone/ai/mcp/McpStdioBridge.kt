@@ -66,10 +66,30 @@ internal object McpStdioBridge {
     /**
      * 确保 [config] 的桥在跑，返回回环端口。**阻塞调用**（内含健康检查），须在 IO 线程调。
      *
+     * ⚠️ 同一 server 的并发调用会**串行**（2026-10-17 审计修）：本方法原先是
+     * 「查 [sessions] → 没有就拉进程 → 成功后写回 [sessions]」的裸 check-then-act ——
+     * McpRegistry 的刷新与用户手动重连同时到达时，两个线程都会看到"没在跑"而**各拉一个
+     * proot 桥进程**，后写的会覆盖先写的条目，先起的进程从此脱管（端口被占、进程泄漏，
+     * 只能靠 [sweepOrphans] 在下次冷启动时补杀）。现在按 serverId 取互斥锁并在锁内复查。
+     * 不同 server 之间仍并行（各用各的锁，互不阻塞）。
+     *
      * @return 成功 = 端口；失败 = 面向用户的可读原因（McpRegistry 会记进 ServerState 展示）
      */
     fun ensureStarted(ctx: Context, config: McpServerConfig): Result<Int> {
         sessions[config.id]?.let { return Result.success(it.port) }
+        val lock = startLocks.computeIfAbsent(config.id) { Any() }
+        synchronized(lock) {
+            // 双重检查：进锁前可能已被并发调用拉起（典型 check-then-act 修复）
+            sessions[config.id]?.let { return Result.success(it.port) }
+            return doEnsureStarted(ctx, config)
+        }
+    }
+
+    /** 每 serverId 一把锁（[ensureStarted] 的串行化粒度）；server 删除后残留几个空锁无害 */
+    private val startLocks = java.util.concurrent.ConcurrentHashMap<String, Any>()
+
+    /** [ensureStarted] 的实体（调用方已持该 server 的锁并完成在跑复查） */
+    private fun doEnsureStarted(ctx: Context, config: McpServerConfig): Result<Int> {
         if (!ProotShell.rootfsReady(ctx)) {
             return Result.failure(
                 IllegalStateException(

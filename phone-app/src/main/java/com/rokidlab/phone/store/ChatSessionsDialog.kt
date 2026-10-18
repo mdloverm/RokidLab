@@ -90,6 +90,13 @@ internal fun ChatSessionsDialog(
     onOpenRecords: (ChatSessionMeta) -> Unit = {},
     /** 编辑该会话的附加提示词（见 [ChatSessionMeta.systemPrompt]） */
     onEditPrompt: (ChatSessionMeta) -> Unit = {},
+    /**
+     * 生成/答题进行中（2026-10-17 审计修）：置灰会话结构操作。
+     *
+     * ChatStateHolder 侧的 `blockedByGenerating` 是权威闸门（返回即无效），
+     * 这里补 UI 反馈 —— 否则用户点了没反应，只会以为界面卡了。
+     */
+    busy: Boolean = false,
 ) {
     val sessions = ChatStateHolder.sessions
     val currentId = ChatStateHolder.currentSessionId
@@ -122,7 +129,10 @@ internal fun ChatSessionsDialog(
                     fontWeight = FontWeight.Bold,
                     modifier = Modifier.weight(1f),
                 )
-                TextButton(onClick = { ChatStateHolder.newSession() }) {
+                TextButton(
+                    onClick = { ChatStateHolder.newSession() },
+                    enabled = !busy,
+                ) {
                     Icon(
                         imageVector = Icons.Filled.Add,
                         contentDescription = null,
@@ -174,6 +184,7 @@ internal fun ChatSessionsDialog(
                         SessionRow(
                             meta = s,
                             active = s.id == currentId,
+                            enabled = !busy,
                             onOpen = {
                                 ChatStateHolder.switchTo(s.id)
                                 onDismiss()
@@ -217,6 +228,7 @@ internal fun ChatSessionsDialog(
                         ChatStateHolder.deleteSession(target.id)
                         deleting = null
                     },
+                    enabled = !busy,
                     colors = ButtonDefaults.buttonColors(
                         containerColor = BrewRed,
                         contentColor = BrewBg,
@@ -239,6 +251,7 @@ internal fun ChatSessionsDialog(
 private fun SessionRow(
     meta: ChatSessionMeta,
     active: Boolean,
+    enabled: Boolean = true,
     onOpen: () -> Unit,
     onRename: () -> Unit,
     onDelete: () -> Unit,
@@ -257,7 +270,7 @@ private fun SessionRow(
                 color = if (active) BrewChat.copy(alpha = 0.55f) else BrewBorder,
                 shape = RoundedCornerShape(12.dp),
             )
-            .clickable { onOpen() }
+            .clickable(enabled = enabled) { onOpen() }
             .padding(start = 12.dp, end = 4.dp, top = 10.dp, bottom = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -309,7 +322,7 @@ private fun SessionRow(
                 modifier = Modifier.size(18.dp),
             )
         }
-        IconButton(onClick = onDelete, modifier = Modifier.size(38.dp)) {
+        IconButton(onClick = onDelete, enabled = enabled, modifier = Modifier.size(38.dp)) {
             Icon(
                 imageVector = Icons.Filled.Delete,
                 contentDescription = stringResource(R.string.chat_sessions_delete),

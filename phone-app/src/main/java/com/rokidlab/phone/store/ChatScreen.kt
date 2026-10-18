@@ -116,6 +116,7 @@ import com.rokidlab.phone.ai.SkillRegistry
 import com.rokidlab.phone.aiui.AiuiDemoCard
 import com.rokidlab.phone.aiui.AiuiDemoController
 import com.rokidlab.phone.app.LabApplication
+import com.rokidlab.phone.util.decodeSampledBitmap
 import androidx.compose.material.icons.outlined.Summarize
 import androidx.compose.material.icons.outlined.Terminal
 import com.rokidlab.phone.design.BrewBg
@@ -130,6 +131,7 @@ import com.rokidlab.phone.design.BrewSuccess
 import com.rokidlab.phone.design.BrewText
 import com.rokidlab.phone.design.BrewTextBright
 import com.rokidlab.phone.glasses.CxrLHiRokidSession
+import com.rokidlab.phone.glasses.PhotoQuizFlow
 import com.rokidlab.phone.platform.InteractiveRunManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -138,6 +140,10 @@ import kotlinx.coroutines.withContext
 
 private const val TAG = "ChatScreen"
 private const val CHAT_PREFS = "chat_prefs"
+/** 待发送图片缩略图的采样解码上限（M12，2026-10-18）：原图 4000×3000 全量解码 ≈48MB，
+ *  正是 ChatImageCache 在华为 P20 上 OOM 的同款路径；1024 对气泡缩略图绰绰有余，
+ *  上传前 ChatAttachments 还会另做压缩，画质损失为零。 */
+private const val CHAT_THUMB_MAX_PX = 1024
 private const val KEY_DEEPSEEK = "deepseek_key"
 /** 与 CxrLHiRokidSession.KEY_AI_THINKING 同键（shared 存储 chat_prefs），UI 直接持久化，无需等会话初始化 */
 private const val KEY_AI_THINKING = "ai_thinking"
@@ -628,7 +634,13 @@ internal fun ChatModule(app: LabApplication) {
                 pendingImage = picked
                 pendingImageThumb = withContext(Dispatchers.IO) {
                     runCatching {
-                        android.graphics.BitmapFactory.decodeFile(picked.fileUrl.removePrefix("file://"))
+                        // 缩略图走采样解码（M12）：用户选图/拍照原图可能是 4000×3000（≈48MB
+                        // ARGB_8888），全量解码正是华为 P20 上 ChatImageCache OOM 的同款路径；
+                        // 1024 上限对气泡缩略图绰绰有余（ChatAttachments 上传前另做压缩）。
+                        decodeSampledBitmap(
+                            java.io.File(picked.fileUrl.removePrefix("file://")),
+                            CHAT_THUMB_MAX_PX,
+                        )
                     }.getOrNull()
                 }
             }
@@ -659,7 +671,13 @@ internal fun ChatModule(app: LabApplication) {
                 pendingImage = picked
                 pendingImageThumb = withContext(Dispatchers.IO) {
                     runCatching {
-                        android.graphics.BitmapFactory.decodeFile(picked.fileUrl.removePrefix("file://"))
+                        // 缩略图走采样解码（M12）：用户选图/拍照原图可能是 4000×3000（≈48MB
+                        // ARGB_8888），全量解码正是华为 P20 上 ChatImageCache OOM 的同款路径；
+                        // 1024 上限对气泡缩略图绰绰有余（ChatAttachments 上传前另做压缩）。
+                        decodeSampledBitmap(
+                            java.io.File(picked.fileUrl.removePrefix("file://")),
+                            CHAT_THUMB_MAX_PX,
+                        )
                     }.getOrNull()
                 }
             }
@@ -837,7 +855,9 @@ internal fun ChatModule(app: LabApplication) {
         /** 多模态图片（JPEG base64，不带 data: 前缀） */
         imageBase64: String? = null,
     ) {
-        if (sending) return
+        // ★ 2026-10-18 复审修：门禁与各入口同源 —— 只查 sending 挡不住拍照答题期
+        //   （photoQuizActive）的并发派发，重演 H1。isGenerating() = generating || 答题中。
+        if (sending || ChatStateHolder.isGenerating()) return
         sending = true
         val session = try {
             app.cxrL
@@ -879,12 +899,15 @@ internal fun ChatModule(app: LabApplication) {
                         // 流式 onDelta 已边生成边显示，此处用完整回复修正最后一条 AI 消息并落盘；
                         // 若流式未触发（如兜底路径）则 finalizeLastAi 内部会新增一条。
                         // 用量与轮号一起落在这条消息上（onReply 在子线程，读事件流缓存投影即可）
+                        // ★ 2026-10-17 审计修：去掉 scope.launch —— 页面组合一销毁 scope 即
+                        //   取消，launch 静默永不执行（答案蒸发同族缺陷）。finalizeLastAi
+                        //   内部 runOnMain 自行切主线程。
                         val stamp = currentTurnStamp(turnBefore)
-                        scope.launch { ChatStateHolder.finalizeLastAi(reply, stamp?.usage, stamp?.turn) }
+                        ChatStateHolder.finalizeLastAi(reply, stamp?.usage, stamp?.turn)
                     },
                     onDelta = { delta ->
-                        // 流式增量：边生成边显示（切主线程，SnapshotStateList 写入需 Compose 快照线程）
-                        scope.launch { ChatStateHolder.appendAiDelta(delta) }
+                        // 流式增量：边生成边显示（appendAiDelta 内部 runOnMain 切主线程）
+                        ChatStateHolder.appendAiDelta(delta)
                     },
                     // 不传 onTrace：「过程」（思考中 / 调用了哪个工具 / 结果如何）走 App 级全局
                     // 汇聚点（LabApplication.setCxrL 里注册），与眼镜语音/拍照答题共用同一条通路。
@@ -918,7 +941,8 @@ internal fun ChatModule(app: LabApplication) {
      * （同文件里 `send` 要调它、它又要调 `dispatchAi`，所以只能排在 `dispatchAi` 和 `send` 之间）。
      */
     fun resendEdited(target: ChatMsg, newText: String) {
-        if (sending) return
+        // ★ 2026-10-18 复审修：截断/改轮号前先挡住答题期，防止半套变更落盘（同 dispatchAi 门禁）
+        if (sending || ChatStateHolder.isGenerating()) return
         val text = newText.trim()
         if (text.isBlank()) return
         // 轮号同样要在做任何改动**之前**取（它必须反映"派发前的状态"）
@@ -945,7 +969,8 @@ internal fun ChatModule(app: LabApplication) {
      * ⚠️ 必须声明在 [send] **之前**（Kotlin 局部函数不能前向引用）。
      */
     fun sendWithAttachments() {
-        if (sending) return
+        // ★ 2026-10-18 复审修：加气泡/清附件状态前先挡住答题期（同 dispatchAi 门禁）
+        if (sending || ChatStateHolder.isGenerating()) return
         val img = pendingImage
         val file = pendingFile
         val quote = quoted
@@ -1080,7 +1105,7 @@ internal fun ChatModule(app: LabApplication) {
             input = ""
             return
         }
-        if (sending) return
+        if (sending || ChatStateHolder.isGenerating()) return
         // ── 「/」快捷指令：输入**精确等于**指令名时直接执行（底部菜单点选的同义路径）──
         // 只认精确匹配：用户真要发以 / 开头的普通消息（如「/usr/bin 是什么」）不会被误拦。
         // ⚠️ 放在 programMode 分流**之后**：程序模式下输入归运行中的程序，斜杠指令不抢。
@@ -1126,14 +1151,23 @@ internal fun ChatModule(app: LabApplication) {
      * 结果要么照抄要么刻意绕开，都不是"重新生成"该有的行为。
      */
     fun regenerate(msg: ChatMsg) {
-        if (sending) return
+        // ★ 2026-10-18 复审修：先挡住答题期 —— 否则 deleteMessage 被门禁静默拦下后，
+        //   setMessageTurn 仍会照改轮号并落盘、dispatchAi 又放行，重演 H1（审计遗留缺口）。
+        if (sending || ChatStateHolder.isGenerating()) return
         val list = ChatStateHolder.messages
         val idx = list.indexOfFirst { it.id == msg.id }
         if (idx < 0) return
         val ask = list.take(idx).lastOrNull { it.isUser && !it.isStatus } ?: return
         val turnBefore = AgentSessionManager.currentTurn()
+        // ★ 2026-10-17 二轮审计修：事件流作废**只由 deleteMessage 负责**，这里的
+        //   dropLastTurn() 整个删掉。两个理由：
+        //   ① 已记录轮：deleteMessage 已按被删消息自己的轮号 dropFromTurn(msg.turn)
+        //      （含其后的全部轮）—— 再 dropLastTurn 是对同一轮的重复作废，
+        //      白落一条冗余 VisibilityCut（轨迹噪音）。
+        //   ② 未记录回复（拍照答题等 turn=null）：deleteMessage 对事件流什么都不动
+        //      （本来就没记），而 dropLastTurn 会按"最后一条 AssistantMessage 的轮"
+        //      **误切更早的无关轮** —— 模型凭空忘掉上一段对话。
         ChatStateHolder.deleteMessage(msg.id)
-        AgentSessionManager.dropLastTurn()
         // 复用原来那条用户消息 ⇒ 把它的轮号改成新的一轮：不然记录图里这一轮的用户消息
         // 永远找不到（它的旧轮号已作废），"编辑/删除"会退化到只给复制。
         ChatStateHolder.setMessageTurn(ask.id, turnBefore + 1)
@@ -1197,12 +1231,12 @@ internal fun ChatModule(app: LabApplication) {
             return
         }
         photoAsking = true
-        session.startPhotoAsk(
+        val started = session.startPhotoAsk(
             onStage = { resId ->
                 // ★ 流程状态进「过程」面板（2026-10-10），不再是对话气泡 ——
                 //   它回答的是"App 正在做什么"，不该占对话流的位置。
                 val text = ctx.getString(resId)
-                val terminal = resId == R.string.chat_photo_failed || resId == R.string.chat_ocr_empty
+                val terminal = PhotoQuizFlow.isTerminalStage(resId)
                 if (terminal) {
                     // 终态显式结清那颗转圈点，否则它会留到本轮收尾才消失。
                     // ⚠️ 失败要画成 FAILED：绿勾会让用户以为照片处理好了（撒谎比不显示更糟）
@@ -1214,30 +1248,32 @@ internal fun ChatModule(app: LabApplication) {
             },
             onText = { text -> appendMsg(true, text) },
             onReply = { reply ->
-                // startPhotoAsk 内部在后台线程回调，需切回主线程更新 Compose 状态
-                scope.launch {
-                    photoAsking = false
-                    // ★ 状态行已归位到过程面板（2026-10-10）：这里**不再**需要
-                    //   clearStatusLines —— 它原先是"必须排在 finalizeTraceReply 之前"
-                    //   的顺序依赖（靠调用顺序才能被清掉），现在流程状态由
-                    //   finishTrace/finalizeTraceReply 统一结清，不再有那条脆弱配套。
-                    //   与眼镜语音同理：本轮若产生了「过程」就合并到同一条消息，否则新起一条
-                    ChatStateHolder.finalizeTraceReply(reply)
-                }
+                // ★ App 级落地（2026-10-17 修「过程走完但没回复」主根因）：
+                //   旧写法 scope.launch{ … } 把答案绑死在聊天页生命周期上 —— 切走
+                //   Tab 即取消，launch 静默永不执行；而过程卡由 App 级 trace sink
+                //   收尾，于是只剩过程、没有答案。finalizeTraceReply 内部 runOnMain
+                //   自行切主线程，不再需要（也不能再依赖）页面级 scope。
+                photoAsking = false
+                ChatStateHolder.finalizeTraceReply(reply)
             },
             onStageText = { text -> ChatStateHolder.updateStatusTrace(text) },
         )
+        // ★ 2026-10-17 审计修：start 被让位（AI 忙 / 已在答题中）时**不会调用任何回调**，
+        //   photoAsking 必须自行复位 —— 改造前这里永真，按钮从此被
+        //   `if (photoAsking) return` 静默吞掉（镜腿在别的 Tab 触发过答题后，
+        //   聊天页按钮就点不动了，且 UI 上没有任何视觉态）。
+        if (!started) photoAsking = false
     }
 
     // 注册「拍照问 AI」默认 UI 回调：镜腿按键触发的 startPhotoAsk（无显式回调）
     // 也展示流程气泡、识别文字与最终答案到聊天界面。
-    LaunchedEffect(Unit) {
+    DisposableEffect(Unit) {
         try {
             app.cxrL.setPhotoAskUiCallbacks(
                 onStage = { resId ->
                     // 同手机按钮入口：流程状态进过程面板（见上）
                     val text = ctx.getString(resId)
-                    val terminal = resId == R.string.chat_photo_failed || resId == R.string.chat_ocr_empty
+                    val terminal = PhotoQuizFlow.isTerminalStage(resId)
                     if (terminal) {
                         ChatStateHolder.finishStatusTrace(text, ok = false)
                         photoAsking = false
@@ -1247,16 +1283,25 @@ internal fun ChatModule(app: LabApplication) {
                 },
                 onText = { text -> appendMsg(true, text) },
                 onReply = { reply ->
-                    scope.launch {
-                        photoAsking = false
-                        // 状态行已归位到过程面板，不再需要 clearStatusLines 的顺序配套
-                        ChatStateHolder.finalizeTraceReply(reply)
-                    }
+                    // 同手机按钮入口：App 级落地，不依赖页面 scope（见上）
+                    photoAsking = false
+                    ChatStateHolder.finalizeTraceReply(reply)
                 },
                 onStageText = { text -> ChatStateHolder.updateStatusTrace(text) },
             )
         } catch (e: Exception) {
             Log.e(TAG, "cxrL not ready", e)
+        }
+        // ★ 2026-10-17 审计修：离开页面时**还原** App 级默认回调。增强回调捕获了
+        //   Activity 与组合状态，不还原就会成为"最后一任"回调 —— 既泄漏一个
+        //   Activity，也让"页面级覆盖 App 级"这个结构残留（今天修掉的答案
+        //   蒸发 bug 正是这个结构的极端形态）。
+        onDispose {
+            try {
+                app.cxrL.resetPhotoAskUiCallbacks()
+            } catch (e: Exception) {
+                Log.e(TAG, "resetPhotoAskUiCallbacks failed", e)
+            }
         }
     }
 
@@ -2301,8 +2346,10 @@ internal fun ChatModule(app: LabApplication) {
                         scope.launch {
                             pendingImageThumb = withContext(Dispatchers.IO) {
                                 runCatching {
-                                    android.graphics.BitmapFactory.decodeFile(
-                                        lastImage!!.fileUrl.removePrefix("file://"),
+                                    // 同 cameraLauncher/picker：缩略图采样解码（M12），防大图 OOM
+                                    decodeSampledBitmap(
+                                        java.io.File(lastImage!!.fileUrl.removePrefix("file://")),
+                                        CHAT_THUMB_MAX_PX,
                                     )
                                 }.getOrNull()
                             }
@@ -2354,6 +2401,9 @@ internal fun ChatModule(app: LabApplication) {
             onDismiss = { showSessions = false },
             onOpenRecords = { recordsTarget = it },
             onEditPrompt = { promptTarget = it },
+            // 生成/答题进行中置灰会话结构操作（2026-10-17 审计修）：
+            // ChatStateHolder 侧的 blockedByGenerating 是权威闸门，这里补 UI 反馈
+            busy = sending || ChatStateHolder.isGenerating(),
         )
     }
 

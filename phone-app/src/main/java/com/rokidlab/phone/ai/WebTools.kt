@@ -607,10 +607,16 @@ object WebTools {
             }
         }
         // 私有目录镜像：build_aiui_app 打包 .aix 时从 filesDir/aiui_projects/<project>/ 读取全部生成文件
-        runCatching {
+        // ★ 2026-10-17 审计修：镜像写失败**必须如实上报**，不能再 runCatching 空吞 ——
+        //   旧代码镜像写失败时工具照样回「已生成」，模型以为落盘成功就继续下一步，
+        //   等用户要 build_aiui_app 打包时才发现工程镜像缺文件，且从结果文本反推不出
+        //   「写入那一瞬间就失败了」。公开副本与镜像是两份存储，公开写成功 ≠ 镜像写成功。
+        //   处理方式：不判整体失败（公开副本可能已落成），在成功文案里追加显式警告，
+        //   让模型告知用户「打包会用不到这个文件」，并建议重试一次。
+        val mirrorErr = runCatching {
             val mirror = File(context.filesDir, "aiui_projects/$proj/$rel").apply { parentFile?.mkdirs() }
             writeTextFileAtomically(mirror, content)
-        }
+        }.exceptionOrNull()?.message
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val relPath = (listOf(Environment.DIRECTORY_DOWNLOADS, proj) + subDir).joinToString("/")
             // 覆盖式生成：先清掉同路径同名旧文件，避免 MediaStore 自动改名堆积重复文件
@@ -641,14 +647,27 @@ object WebTools {
             //   白屏旧版还躺在 Lab/snake-game/，用户点开旧的就是白屏。这里把同名旧副本
             //   扫出来塞进工具结果，让模型在最终回复里如实告知（模型可自行选择清理）。
             val stale = findStaleCopies(context, proj, fileName)
-            return "已生成 $proj/$rel（${content.length} 字符）。项目目录：手机存储/Download/$proj/$stale"
+            return "已生成 $proj/$rel（${content.length} 字符）。项目目录：手机存储/Download/$proj/$stale" +
+                mirrorWarning(mirrorErr)
         }
         // API < 29：写入应用专属目录兜底（内容完整，路径对用户不可见）
         val base = context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: context.filesDir
         val file = File(base, "$proj/$rel").apply { parentFile?.mkdirs() }
         writeTextFileAtomically(file, content)
-        return "已生成 $proj/$rel（${content.length} 字符）。项目目录：$file"
+        return "已生成 $proj/$rel（${content.length} 字符）。项目目录：$file" +
+            mirrorWarning(mirrorErr)
     }
+
+    /**
+     * 镜像写失败的警告尾串（2026-10-17 审计修）：成功文案必须如实告知工程镜像没落上，
+     * 否则模型会继续按"文件已就位"推进（build_aiui_app 打包时才发现缺文件）。
+     * 措辞指向**后果**（打包读不到）而不是存储细节，模型能转述、能决定重试。
+     */
+    private fun mirrorWarning(err: String?): String =
+        if (err == null) "" else
+            "\n⚠️ 工程镜像写入失败（$err）：本文件只落到了下载目录，" +
+                "打包 AIUI 应用（build_aiui_app）时会读不到它。建议重试保存一次；" +
+                "若再次失败，请在回复里如实告知用户该文件无法参与打包。"
 
     /**
      * 扫描「下载目录/其它项目/」里与本文件**同名**的旧副本（[writeProjectFile] 落盘成功后调用）。

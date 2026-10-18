@@ -58,6 +58,19 @@ internal class TokenBudget(
         private set
 
     /**
+     * 本次回答的 token 总上限（0 = 不限）。
+     *
+     * 存在的理由（2026-10-17 审计修）：提示词里的「预算自感知」文案原先自己按
+     * `窗口 × 4` 推算，而**真正执行收尾判定**的是这里 —— 大窗口下总量会被
+     * [MAX_TOTAL] 钳到 400k，两处数字对不上，模型按 800k 规划、实际 400k 就收尾。
+     * 现在文案与判定都读同一个实例，从结构上消除"说的"与"做的"不一致。
+     */
+    val totalCap: Int get() = totalLimit
+
+    /** 单轮 token 上限（0 = 不限）。同 [totalCap]：文案与判定同源。 */
+    val perRoundCap: Int get() = perRoundLimit
+
+    /**
      * 记一轮的消耗。
      *
      * @param usage 服务端真实用量；null = 端点没给

@@ -89,6 +89,35 @@ internal class AgentTurn internal constructor(
         }
     }
 
+    /**
+     * 记一次**已授权的副作用**（写前日志，见 [AgentSessionStore.appendSideEffectIntent]）。
+     *
+     * ★ 为什么留痕必须走本句柄而不是 `AgentSessionManager.appendSideEffectIntent`
+     *   （后者内部按 `currentTurn()` 找会话）：`currentTurn()` 取的是**当前绑定的会话**
+     *   的最大轮号 —— 生成到一半用户切到别的会话，本轮后续的授权就会写进**新会话**的
+     *   时间线（轮号、callId 全是另一个会话的）。句柄在创建瞬间就抓住了本轮的会话，
+     *   所以「这轮的授权记到哪」与「这轮的事件记到哪」是同一个答案。
+     *
+     * 调用时机由 [com.rokidlab.phone.ai.approval.ApprovalGate] 保证（放行前）；
+     * 拒绝路径不调用（未授权的副作用不产生记录，反向不变式）。
+     *
+     * @return 落盘记录的 seq（供上层断言"授权 seq < 结果 seq"）
+     */
+    fun appendSideEffectIntent(
+        name: String,
+        source: AuthorizationSource,
+        callId: String? = null,
+        summary: String? = null,
+        stageEvidence: List<String> = emptyList(),
+    ): Long = store.appendSideEffectIntent(
+        turn = turn,
+        name = name,
+        source = source,
+        callId = callId,
+        summary = summary,
+        stageEvidence = stageEvidence,
+    )
+
     /** 请求装配用的历史（**不含**本轮 —— 本轮用户消息要单独构造，多模态时是分片数组） */
     fun historyForRequest(): List<ChatMessage> = store.historyForRequest(turn)
 

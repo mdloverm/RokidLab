@@ -73,4 +73,24 @@ class ReplySanitizerTest {
     fun `块后还有正文时不丢字`() {
         assertEquals("正文 尾巴", ReplySanitizer.sanitize("<answer>正文</answer>尾巴"))
     }
+
+    // ═══════════ sanitizeForGlass：眼镜通道的 Markdown 剥离 ═══════════
+
+    @Test
+    fun `眼镜通道真斜体仍然剥掉星号`() {
+        assertEquals(
+            "这是重点内容",
+            ReplySanitizer.sanitizeForGlass("这是*重点*内容"),
+        )
+    }
+
+    @Test
+    fun `眼镜通道乘号星号不被当斜体误伤`() {
+        // 2026-10-17 审计修：`3 * 4 * 5` 的星号是数学乘号（两侧有空格），
+        // 旧 ITALIC 正则会把「* 4 *」当斜体挖掉星号，念出来变成"3 4 5"。
+        assertEquals(
+            "计算结果是 3 * 4 * 5 = 60",
+            ReplySanitizer.sanitizeForGlass("计算结果是 3 * 4 * 5 = 60"),
+        )
+    }
 }

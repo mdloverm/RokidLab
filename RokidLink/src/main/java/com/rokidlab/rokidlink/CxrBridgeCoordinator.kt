@@ -128,6 +128,20 @@ internal class CxrBridgeCoordinator(
                     core.bridgeConnected = false
                     // IMU 数据流随链路一起停：手机不在时上行必失败，继续采样纯属耗电
                     runCatching { service.headImu.stop() }
+                    // 🔴 清掉所有 overlay UI —— 手机端强制停止时不会发 process_done / close 指令，
+                    // 过程卡片、确认面板、图片层、图表全屏查看器会永远挂在眼镜上（用户反馈 bug）
+                    // ⚠️ 必须切主线程（2026-10-17 审计修）：onDisconnected 跑在 **binder/回调线程**，
+                    //   而 release/clear 的实质是 WindowManager.removeView / View 树操作 ——
+                    //   非主线程触碰 View 树随时抛 CalledFromWrongThreadException；抛在断线路径上
+                    //   会让后面 4 个 release 一个都不执行，残影全挂住（本修的就是这个 bug 的因）。
+                    //   与本文件 :222（toolConfirm.clear）/:345（hideImage）的既有约定对齐。
+                    core.mainHandler.post {
+                        runCatching { processTimeline.release() }
+                        runCatching { toolConfirm.clear() }
+                        runCatching { overlays.release() }
+                        runCatching { chartViewer.release() }
+                        Log.i(TAG, "CXR disconnected — all overlays released")
+                    }
                     // 断线期不做路由判定：取消观察并武装，待重连成功后重新启动观察
                     reconnectArmed = true
                     cancelSelfHealCheck()
@@ -650,11 +664,17 @@ internal class CxrBridgeCoordinator(
      * 已有图 / 刚要过 ⇒ 什么都不做：重复要图等于重复发几十 KB Base64。
      */
     private fun requestCustomImageIfNotVisible() {
-        if (overlays.isImageVisible()) return
-        val now = System.currentTimeMillis()
-        if (now - lastCustomImgReqAt < CUSTOM_IMG_REQ_THROTTLE_MS) return
-        lastCustomImgReqAt = now
-        requestCustomImage()
+        // ★ 2026-10-17 二轮审计修：isImageVisible 读的是 View 状态，而本方法由 AI/TTS
+        //   回调线程直调 —— 与「回调不碰 View 树」纪律对齐，把判定整个挪到主线程
+        //   （发送本身线程安全，见 requestCustomImage 的自起线程）。
+        //   顺带 lastCustomImgReqAt 从此只在主线程读写，节流判定也免了并发竞争。
+        core.mainHandler.post {
+            if (overlays.isImageVisible()) return@post
+            val now = System.currentTimeMillis()
+            if (now - lastCustomImgReqAt < CUSTOM_IMG_REQ_THROTTLE_MS) return@post
+            lastCustomImgReqAt = now
+            requestCustomImage()
+        }
     }
 
     /** 服务销毁：断开 CXR 连接并清空桥接 */

@@ -18,10 +18,13 @@ import com.rokidlab.phone.ai.KuwoMusicApi
 import com.rokidlab.phone.ai.LocationTools
 import com.rokidlab.phone.ai.MusicPlayerController
 import com.rokidlab.phone.ai.PhoneTools
+import com.rokidlab.phone.ai.ProducedFileSink
 import com.rokidlab.phone.ai.ToolRegistry
 import com.rokidlab.phone.ai.WeatherTools
 import com.rokidlab.phone.ai.WebTools
 import com.rokidlab.phone.app.LabApplication
+import com.rokidlab.phone.mirror.GlassesMirrorSession
+import com.rokidlab.phone.permission.AppForegroundTracker
 import com.rokidlab.phone.adb.ui.TimerAction
 import com.rokidlab.phone.adb.ui.TimerSchedule
 import com.rokidlab.phone.adb.ui.TimerTask
@@ -53,6 +56,14 @@ internal object GlassesToolProvider : ToolProvider {
     /** 眼镜文件下载上限：蓝牙 ADB 链路速度有限，base64 膨胀 4/3 后仍要秒级~十秒级完成 */
     private const val MAX_DOWNLOAD_BYTES = 8L * 1024 * 1024
 
+    /**
+     * 眼镜端接收页拉起的等待上限（[screen_mirror_glasses] start 分支）。
+     *
+     * 比 [SIMPLE_OP_TIMEOUT_MS]（45s）短得多：这里只是发一条 `am start`，
+     * 不传数据。45s 是给「装/卸包要跑 shell」准备的，用在这里会让失败路径干等一分半。
+     */
+    private const val GLASSES_MIRROR_LAUNCH_TIMEOUT_MS = 15_000L
+
     override val toolNames = setOf(
         "get_glasses_status",
         "list_glasses_apps",
@@ -61,6 +72,7 @@ internal object GlassesToolProvider : ToolProvider {
         "list_glasses_files",
         "read_glasses_file",
         "download_glasses_file",
+        "screen_mirror_glasses",
     )
 
     override fun tools(): List<ToolEntry> = listOf(
@@ -245,6 +257,49 @@ internal object GlassesToolProvider : ToolProvider {
                         "fileName" to mapOf("type" to "string", "description" to "可选：保存到手机时的文件名，默认沿用原文件名"),
                     ),
                     "required" to listOf("path"),
+                ),
+            ),
+        ),
+        ToolEntry(
+            name = "screen_mirror_glasses",
+            group = ToolRegistry.DOMAIN_GLASSES,
+            displayNameRes = R.string.ai_tool_screen_mirror_glasses_name,
+            descriptionRes = R.string.ai_tool_screen_mirror_glasses_desc,
+            // ⚠️ 与 phone 域的 `screen_mirror`（手机→眼镜）是**两个方向**，别混：
+            //   screen_mirror        = 把手机画面投到眼镜（MediaProjection 授权）
+            //   screen_mirror_glasses = 把眼镜画面投到手机（ADB scrcpy 通道，无授权障碍）
+            // LOCAL_SIDE_EFFECT + sideEffect：它会占住一条长期 ADB 会话（LONG_LIVED 租约）
+            // 且在手机上开一个全屏 Activity —— 本机可撤销、不外发 ⇒ LOCAL 档（判据同 screen_mirror）。
+            risk = ToolRisk.LOCAL_SIDE_EFFECT,
+            sideEffect = true,
+            requiresGlasses = true,
+            statusText = "正在处理眼镜投屏…",
+            summarize = { args ->
+                when (args.optString("action").lowercase()) {
+                    "stop" -> "停止眼镜投屏"
+                    "status" -> "查询眼镜投屏状态"
+                    else -> "开始眼镜投屏"
+                }
+            },
+            schema = toolSchema(
+                name = "screen_mirror_glasses",
+                description = "把 Rokid **眼镜**屏幕实时投到**手机**上（或停止、查状态）。" +
+                    "action=\"start\"：手机上会打开投屏页并连眼镜（⚠️ 首次连接约需 5~15 秒，" +
+                    "App 不在前台时会失败并如实告知）。action=\"stop\"：断开并关闭手机上的投屏页。" +
+                    "action=\"status\"：只报当前状态，不改变任何东西。" +
+                    "用户说「把眼镜画面投到手机上」「眼镜投屏」「别投了」时调用。" +
+                    "⚠️ 与 `screen_mirror` 方向相反（那个是把**手机**画面投到**眼镜**）——" +
+                    "用户**没说清哪一端时先问一句**「是把眼镜画面投到手机，还是把手机画面投到眼镜？」",
+                parameters = mapOf(
+                    "type" to "object",
+                    "properties" to mapOf(
+                        "action" to mapOf(
+                            "type" to "string",
+                            "enum" to listOf("start", "stop", "status"),
+                            "description" to "start=开始把眼镜画面投到手机；stop=停止；status=只看当前状态",
+                        ),
+                    ),
+                    "required" to listOf("action"),
                 ),
             ),
         ),
@@ -446,10 +501,101 @@ internal object GlassesToolProvider : ToolProvider {
                         Log.w(TAG, "download_glasses_file save failed: ${it.message}")
                         return "保存到手机下载目录失败（${it.message}），请稍后重试"
                     }
+                // ★ 产物回报（2026-10-17 二轮审计修）：产物在下载目录，路径不出现在参数里
+                //   （文件名经 sanitize / MediaStore 改名）⇒ ARTIFACT_SPECS 推不出来，
+                //   由这里在**写成功之后**回报真实绝对路径，过程行才会出现可点芯片
+                //   （与 zip_files / save_summary_txt 同一通道，同一线程前提见 ProducedFileSink）。
+                ProducedFileSink.record(saved, saved.substringAfterLast('/'))
                 "已把眼镜上的 ${bytes.size / 1024}KB 文件下载到手机「下载」目录：$saved"
             }
 
+            // ── 眼镜 → 手机 实时投屏（2026-10-18 审计 M5 落地）──
+            // 与 phone 域 `screen_mirror`（手机→眼镜）方向相反、无 MediaProjection 授权问题。
+            // 三条前置按「能不能做到」如实说，不假装成功（判据同 screen_mirror 的 start 分支：
+            // 「授权了」不等于「投上了」，所以这里也轮询确认而不是拉起即报成功）。
+            "screen_mirror_glasses" -> runGlassesMirror(context, args.optString("action").trim().lowercase())
+
         else -> throw IllegalArgumentException("未知工具: $name")
+        }
+    }
+
+    /**
+     * `screen_mirror_glasses` 的执行体（start / stop / status）。
+     *
+     * ⚠️ 为什么不直接把 `MainActivity.startScreenMirror()` 拿来用：它是 **Activity 的成员方法**，
+     *   依赖 `cxrL`（MainActivity 在 onCreate 里 lateinit 初始化的会话对象）与自身的 state，
+     *   而工具跑在任意后台线程上、拿不到 MainActivity 实例。所以这里走
+     *   `LabApplication.cxrL`（同 PhoneToolProvider.screen_mirror 的做法）+
+     *   `FLAG_ACTIVITY_NEW_TASK` 自行拉起投屏页。
+     *
+     * ⚠️ 状态查询是**只读快照**：镜像页的状态机 [com.rokidlab.phone.feature.ScreenMirrorStateHolder]
+     *   是 **Activity-handle 模式**（每个 Activity 一份），工具侧拿不到实例 ⇒
+     *   这里改为「镜像页是否在任务栈里」这一**弱信号**，并在文案里说清它只是"页面开着"，
+     *   不等于"正在串流"（连接可能已失败而页面还在）。**宁可少报也不谎报。**
+     */
+    private fun runGlassesMirror(context: Context, action: String): String {
+        val app = context.applicationContext
+        // ⚠️ 必须转 LabApplication 才拿得到 cxrL：它是 Application 上的 lateinit 会话对象
+        // （MainActivity 另有一份自己的，那是 Activity 作用域、工具拿不到）。
+        val lab = app as? LabApplication ?: return "应用上下文异常（不是 LabApplication），无法处理投屏"
+        // ⚠️ 用 `return when` + 分支内裸 `return`（非局部返回）而不是表达式式 `when`：
+        //   start 分支有 4 处「前置不满足就如实说明并退出」，用表达式写会变成
+        //   `if/else if` 链或 `?: let`，可读性反而更差。这里的 return 直接从本函数返回，
+        //   语义与 phone 域 `screen_mirror` 的分支写法一致（便于两处对照）。
+        return when (action) {
+            "status" -> {
+                val running = GlassesMirrorSession.isPageOpen()
+                return if (running) {
+                    "眼镜投屏页当前是打开状态。（这只能说明页面在、串流可能已经中断——" +
+                        "画面黑屏或停在错误页时请让用户点一下重试。）"
+                } else {
+                    "眼镜投屏页当前没有打开。"
+                }
+            }
+
+            "stop" -> {
+                if (!GlassesMirrorSession.isPageOpen()) return "当前没有在进行眼镜投屏，无需停止"
+                return if (GlassesMirrorSession.requestClose(app)) {
+                    "已停止眼镜投屏，手机上的投屏页已关闭"
+                } else {
+                    "没能关闭投屏页：请让用户直接按手机上的返回键（投屏页在后台时系统可能拦了关闭请求）"
+                }
+            }
+
+            "start" -> {
+                if (GlassesMirrorSession.isPageOpen()) {
+                    return "眼镜投屏页已经在打开了，无需重复开启（要停止请用 action=stop）"
+                }
+                // ADB 可达性前置：页面自己会走 MirrorCoordinator 再解析一次路由（RULES §12.11 租约），
+                // 这里先探一次只为**别把页面打开后才黑屏** —— 打不开就直接如实说。
+                val reachable = runCatching { ToolRegistry.adbClient(context) }.getOrNull() != null
+                if (!reachable) {
+                    return "眼镜 ADB 连接失败，无法开始眼镜投屏：请先确认眼镜已连上手机"
+                }
+                // 前台约束：投屏页是全屏 Activity，从后台用 NEW_TASK 拉起在部分机型上会被系统拦。
+                // 与 screen_mirror 的 MediaProjection 分支同款做法：不能做就如实说，不硬拉。
+                if (!AppForegroundTracker.isForeground) {
+                    return "开始眼镜投屏需要在手机上打开投屏页：请先切到乐奇 App，我再重新开始"
+                }
+                val launched = awaitDeviceResult(GLASSES_MIRROR_LAUNCH_TIMEOUT_MS) { cb ->
+                    lab.cxrL.launchApp(
+                        "com.rokidlab.rokidlink",
+                        activityClass = ".ScreenMirrorIntentActivity",
+                        onLaunchResult = cb,
+                    )
+                }
+                if (!launched) {
+                    return "眼镜端接收页拉起失败（眼镜未连接或 RokidLink 版本过旧），投屏未开始"
+                }
+                // 眼镜端已就绪 → 拉起手机投屏页（它自己会解析路由、取 ADB 租约、解码）
+                return if (GlassesMirrorSession.launch(app)) {
+                    "眼镜投屏已开始，手机上打开了投屏页，首次连接约需 5~15 秒出画面"
+                } else {
+                    "眼镜端已就绪，但没能打开手机上的投屏页：请确认乐奇 App 在前台后重试"
+                }
+            }
+
+            else -> "action 只支持 \"start\"、\"stop\" 或 \"status\"（收到「${action.ifEmpty { "空" }}」）"
         }
     }
 
@@ -532,7 +678,19 @@ internal object GlassesToolProvider : ToolProvider {
                 null,
                 null,
             )
-            safeName
+            // ★ 2026-10-17 二轮审计修：回查**最终**显示名再拼绝对路径（与
+            //   FileWorkspace.downloadAbsPath 同一口径）。原先只返回 safeName ——
+            //   一是它不是路径（产物登记 requireAbsolute 会静默丢掉），
+            //   二是同名冲突时 MediaStore 会改名（"x (1).jpg"），不回查就登记错对象。
+            val finalName = context.contentResolver.query(
+                uri,
+                arrayOf(MediaStore.MediaColumns.DISPLAY_NAME),
+                null, null, null,
+            )?.use { c -> if (c.moveToFirst()) c.getString(0) else null } ?: safeName
+            File(
+                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
+                finalName,
+            ).absolutePath
         } else {
             val dir = context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
                 ?: context.filesDir

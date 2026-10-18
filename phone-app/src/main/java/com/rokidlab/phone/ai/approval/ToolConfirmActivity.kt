@@ -66,6 +66,10 @@ class ToolConfirmActivity : AppCompatActivity() {
                 .putExtra(EXTRA_REQUEST_ID, requestId)
                 .putExtra(EXTRA_TOOL, toolName)
                 .putExtra(EXTRA_PROMPT, prompt)
+                // ★ 2026-10-17 二轮审计修：timeoutMs 收了却没塞进 Intent，
+                //   onCreate 读 EXTRA_TIMEOUT 恒为 0 → scheduleExpiry 直接 return，
+                //   自关兜底整条失效（弹窗永久残留，晚点的"允许"只落 unknown id）。
+                .putExtra(EXTRA_TIMEOUT, timeoutMs)
                 .addFlags(
                     Intent.FLAG_ACTIVITY_NEW_TASK or
                         Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS or

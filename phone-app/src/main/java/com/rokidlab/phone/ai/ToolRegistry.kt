@@ -87,8 +87,12 @@ object ToolRegistry {
      * （文件域只能列/读/搜/改/删/移），用户想关掉它时的心智是「别在我手机上随便执行命令」，
      * 而不是「别动我的文件」。独立成域也让它可以整域从某些场景里摘掉。
      *
-     * ⚠️ 本域**不对 AIUI 页面开放**（见 `ai/approval/PageScope.ALLOWED_DOMAINS`）：
-     * 页面是第三方制品，把任意命令执行交给页面作者不是产品意图。
+     * ⚠️ 本域**对 AIUI 页面开放**（2026-10-01「带闸门开放」政策，见
+     * `ai/approval/PageScope.ALLOWED_DOMAINS`）：曾与 screen 域一起被整域摘除
+     * （判据：任意命令执行原语不该静默交给第三方页面），但摘域的真实代价是
+     * AIUI 页面路径执行断链。现在的边界是**知情同意**：页面可调，每一次调用都被
+     * [com.rokidlab.phone.ai.approval.PageElevatedDomainGuard] 拦下要用户确认
+     * （fail-closed：问不到就拒）。
      */
     const val DOMAIN_SHELL = "shell"
     /**
@@ -109,7 +113,8 @@ object ToolRegistry {
      * 「查点资料」和「让它替我在某个网站上操作」。想关掉"让它自己动网页"的人，
      * 不应该连搜索一起关掉。
      *
-     * ⚠️ 本域**对 AIUI 页面开放**（`PageScope.ALLOWED_DOMAINS` 只摘掉了 [DOMAIN_SHELL]）——
+     * ⚠️ 本域**对 AIUI 页面开放**（`PageScope.ALLOWED_DOMAINS` 自 2026-10-01 起为全域白名单，
+     * shell/screen 两域改走 `PageElevatedDomainGuard` 逐次确认）——
      * 这是 2026-09-23 的明确选择，别当成漏网顺手收窄。已知后果要清楚：`browser_click` /
      * `browser_type` 的"提交类先问用户"是**提示词级**约定（[BrowserGuard]），只在有模型
      * 在中间时成立；页面走 `Lab.callTool` 直连，可以无视那句提示直接传 `confirmed=true`。
@@ -127,8 +132,10 @@ object ToolRegistry {
      * 靠 UI 树 + 无障碍手势，最坏情况能点开系统设置、银行 App 的任意界面。
      * 用户想关掉"让它在别的 App 里乱点"时，不该连带关掉网页操作，反之亦然 —— 所以两个域。
      *
-     * ⚠️ 本域**不对 AIUI 页面开放**（[com.rokidlab.phone.ai.approval.PageScope.ALLOWED_DOMAINS] 里
-     * 与 `shell` 域一起被摘除）。判据是**能力形态**而不是"某个工具危险"：
+     * ⚠️ 本域**对 AIUI 页面开放**（2026-10-01 起与 shell 域同政策，见
+     * [com.rokidlab.phone.ai.approval.PageScope.ALLOWED_DOMAINS] 与
+     * [com.rokidlab.phone.ai.approval.PageElevatedDomainGuard]：每次页面调用都要用户确认，
+     * fail-closed）。判据是**能力形态**而不是"某个工具危险"：
      * `tap_screen` 是全表唯一的「在整台手机上注入任意触摸」原语，与 `run_shell` 同属
      * "把整机交给页面作者"的一类；页面的心智是「显示点东西」，不是"可以操作我的手机"。
      */
@@ -193,6 +200,39 @@ object ToolRegistry {
         DOMAIN_AIUI, DOMAIN_FILES, DOMAIN_INFO, DOMAIN_WEB, DOMAIN_KNOWLEDGE,
         DOMAIN_SHELL, DOMAIN_VISION,
     )
+
+    /**
+     * 观测域桶的**兜底域**（2026-10-15 Phase 1）：续做轮按上一轮实际用过的域装配时，
+     * 恒定叠加的只读输入侧能力（问时间 / 查本地知识库）。
+     *
+     * 与 [SESSION_AIUI_DOMAINS] 保留 INFO/WEB/KNOWLEDGE 同源（见其注释）：成本极低
+     * （个位数 Schema），但砍掉会让续做轮"顺手问个时间/翻下知识库"突然断供。
+     */
+    val OBSERVED_SEED_FALLBACK_DOMAINS: Set<String> = setOf(DOMAIN_INFO, DOMAIN_KNOWLEDGE)
+
+    /**
+     * 观测域桶的装配种子：上一轮**实际调用过**的工具所属的域并集 + [OBSERVED_SEED_FALLBACK_DOMAINS]。
+     *
+     * ## 为什么是"观测"而不是"关键词猜"
+     *
+     * 续做轮（「继续 / 重写 / 还是不行」，见 `ToolIntentRouter.isContinuation`）原先直接给
+     * 全量工具（见 AiConversationService 续说轮豁免）。改为按**上一轮真实动过手的域**装配：
+     * 数据驱动、无需维护两份域清单、比关键词分类更安全 —— 续做轮的默认预期恰恰就是
+     * "上一轮那批能力"。
+     *
+     * ## 返回 null 的语义：调用方**必须回退全量**
+     *
+     * [observed] 为空（上一轮只调了伪工具如 update_plan/ask_user，`domainOfOrNull` 对其返回
+     * null；或域被设置页禁用）时返回 null。调用方拿到 null ⇒ 按 [SESSION_AGENT_DOMAINS]
+     * 全量装配 —— **绝不**返回"只剩兜底域"的退化结果，否则会重演"能力凭空消失"
+     * （与路由子集空集兜底同款护栏）。
+     *
+     * 单测见 `ToolRegistryObservedSeedTest`。
+     */
+    internal fun observedSeedDomains(observed: Set<String>): Set<String>? {
+        if (observed.isEmpty()) return null
+        return observed + OBSERVED_SEED_FALLBACK_DOMAINS
+    }
 
     /** 代码/项目文件落盘工具名（把生成的文件写入手机下载目录的对应项目文件夹） */
     const val TOOL_CODE_FILE = "save_code_file"
@@ -270,11 +310,24 @@ object ToolRegistry {
      * 为什么需要缓存而不是每次现算：[entries] / [entryByName] 被设置页、风险闸门、子代理、
      * AIUI 网关在**每轮对话**里反复读取，现算会让 `flatMap { it.tools() }` 每次重组都跑一遍。
      * 静态工具场景下，版本不变 ⇒ 等价于改造前的「只算一次」。
+     *
+     * 2026-10-18 审计修（M14）：[toolList] / [SIDE_EFFECT_TOOLS] / [GLASSES_REQUIRED_TOOLS] /
+     * [pageCallableToolNames] 四个**热派生表**一并并入本缓存 —— 它们此前都是 `get()` 全量
+     * 现算，而审批链（`ToolGuard.requiresGlasses` / `PageScope.domainOf`）与每轮装配
+     * （`schemasFor`）反复读：每轮对话叠加每次工具执行约 3–6 次 × 全量工具重建，
+     * 纯浪费的对象分配。并入后**零行为变化**（版本号本就该在 entries 变更 / MCP 上报时
+     * bump，见 [refreshTools]）。
+     * ⚠️ **enabled 快照刻意不缓存**：设置页开关不 bump 版本，缓存它会踩
+     * 「关了却还发给模型」——开关仍由 [schemasFor] 每轮读 prefs 校验。
      */
     private class DerivedTables(
         val version: Int,
         val entries: List<com.rokidlab.phone.ai.tools.ToolEntry>,
         val byName: Map<String, com.rokidlab.phone.ai.tools.ToolEntry>,
+        val toolList: List<ToolMeta>,
+        val sideEffectTools: Set<String>,
+        val glassesRequiredTools: Set<String>,
+        val pageCallableToolNames: Set<String>,
     )
 
     @Volatile
@@ -283,8 +336,16 @@ object ToolRegistry {
     private fun derived(): DerivedTables =
         derivedCache?.takeIf { it.version == tableVersion } ?: run {
             val list = allProviders.flatMap { it.tools() }
-            DerivedTables(tableVersion, list, list.associateBy { it.name })
-                .also { derivedCache = it }
+            DerivedTables(
+                version = tableVersion,
+                entries = list,
+                byName = list.associateBy { it.name },
+                toolList = list.map { it.toMeta() },
+                sideEffectTools = list.filter { it.sideEffect }.mapTo(HashSet()) { it.name },
+                glassesRequiredTools = list.filter { it.requiresGlasses }.mapTo(HashSet()) { it.name },
+                pageCallableToolNames = list.filterNot { it.hidden && !it.pageOnly }
+                    .mapTo(HashSet()) { it.name },
+            ).also { derivedCache = it }
         }
 
     /**
@@ -295,6 +356,13 @@ object ToolRegistry {
      */
     internal fun refreshTools() {
         tableVersion++
+        // ★ 顺手清掉旧版本的 schema 缓存（2026-10-17 审计修，资源不变量）：
+        //   [schemaCache] 以 (domains, tableVersion) 为 key，版本一变旧条目就永远命不中了，
+        //   但不清的话它们**永远留在 map 里** —— MCP server 断连重连/工具清单刷新一次
+        //   就多一批（每批是整套 Schema 的 JSONObject，可能好几 MB）。
+        //   server 抖动重连几次就能把内存吃掉一大块，且没有任何上限兜底。
+        //   clear 是安全的：下一次 schemasFor 按新版本重建（构建成本一次性）。
+        schemaCache.clear()
     }
 
     /** 注册/替换动态 provider（MCP）。内部已调用 [refreshTools]，调用方不必再调一次。 */
@@ -369,8 +437,19 @@ object ToolRegistry {
         com.rokidlab.phone.ai.SkillRegistry.TOOL_LIST to R.string.ai_tool_list_skills_name,
         com.rokidlab.phone.ai.SkillRegistry.TOOL_DELETE to R.string.ai_tool_delete_skill_name,
         com.rokidlab.phone.ai.AgentPlan.TOOL_NAME to R.string.ai_tool_update_plan_name,
+        com.rokidlab.phone.ai.AskUser.TOOL_NAME to R.string.ai_tool_ask_user_name,
         com.rokidlab.phone.ai.LongTermMemoryManager.TOOL_NAME to R.string.ai_tool_manage_memory_name,
     )
+
+    /**
+     * [PSEUDO_DISPLAY_RES] 的键集合（仅供测试钉覆盖用）。
+     *
+     * 2026-10-18 审计修：`ask_user`（2026-10-12 新增的伪工具）漏登记显示名，
+     * 过程卡片会把它的 wire name 直接渲染给用户。本访问器让单测能断言
+     * 「[com.rokidlab.phone.ai.approval.PseudoTools.names] 全部有显示资源」——
+     * 没有它，这条不变式只能靠人眼review（而它已经漏过一次）。
+     */
+    internal fun pseudoDisplayResNames(): Set<String> = PSEUDO_DISPLAY_RES.keys
 
     /**
      * 模型实际调用的 wire name → **面向用户的显示名**（就是工具设置页里那一套名字）。
@@ -415,9 +494,10 @@ object ToolRegistry {
      *
      * ⚠️ 必须是 `get()` 而不能是 `val`：MCP 工具会在运行时报到，
      * 用 `val` 会在 object 初始化时就把集合固定住，之后新增的工具永远进不来。
+     * （2026-10-18 起由 [derived] 按版本缓存，版本不变时等价于只算一次。）
      */
     val SIDE_EFFECT_TOOLS: Set<String>
-        get() = entries.filter { it.sideEffect }.map { it.name }.toSet()
+        get() = derived().sideEffectTools
 
     /**
      * 设置页的**用户视角**分类（与内部 [group] 域不是一回事：域是装配用的，分类是给人看的）。
@@ -537,13 +617,36 @@ object ToolRegistry {
     val visibleTools: List<ToolMeta> get() = toolList.filterNot { it.hidden }
 
     /**
+     * 「AIUI 页面可调用」的工具名集合（2026-10-17 审计修，页面路径**唯一口径**）。
+     *
+     * 判据 = `!(hidden && !pageOnly)`，三个来源都必须用它：
+     *  - `PageScope.pageVisibleTools`（调用准入）：此前返回**全量** toolList，
+     *    页面对清单里看不见的自诊断/日志/任务清除工具照样调得动 ——
+     *    准入比发现更宽，hidden 对页面形同虚设；
+     *  - `ToolGateway.listAllowed`（能力发现）：与此同源后不再各自维护过滤条件。
+     *
+     * 为什么不能直接过滤 hidden：`get_cover_image` 是 `hidden + pageOnly` ——
+     * hidden 管的是"不进设置页/不进主模型 Schema"，pageOnly 才是"专为页面而生"，
+     * 一刀切会把播放器页面的取封面链路砍断。真正的"页面没资格调"的是
+     * **hidden 且非 pageOnly** 的自我认知工具（自诊断/日志/任务清除）。
+     */
+    val pageCallableToolNames: Set<String>
+        get() = derived().pageCallableToolNames
+
+    /**
      * **必须有眼镜端在线才能真正完成**的工具（乐奇聊天「本机模式」的排除名单）。
      *
-     * 为什么单独列一张表而不是直接按域切：需要眼镜的工具**跨了 3 个域** ——
-     * `glasses` 域 5 个（全部要）、`aiui` 域 4 个（生成/装/开/管 AIUI 应用都要落到眼镜上）、
-     * 以及 `media` 域的 `show_lyrics`（要把歌词推到眼镜并拉起眼镜系统音乐页）。
-     * 按域切要么漏（media 只该摘 1 个，不能整域摘掉 control_music）要么多。
+     * 为什么单独列一张表而不是直接按域切：需要眼镜的工具**跨了多个域** ——
+     * `glasses` 域 7 个（全部要）、`aiui` 域 3 个（生成/装/开 AIUI 应用都要落到眼镜上）、
+     * `media` 域 2 个（`stop_tts` 与 `show_lyrics`，都要下行眼镜）、motion 域 4 个
+     * （IMU 规则与头动判定都吃眼镜传感器）、vision / hearing 各 1 个（拍照/听音同理）。
+     * 按域切要么漏要么多（media 整域摘掉会连 control_music 一起没掉）。
      * 因此**显式登记**在工具自己的声明上（而不是按域推导）。
+     *
+     * ⚠️ 具体名单会随工具增删变化，**不要在这里维护数字**——数字只出现在注释里就会漂移
+     * （2026-10-17 二轮审计：本注释与实际名单已漂移过一次）。权威口径永远是
+     * `entries.filter { it.requiresGlasses }`（登记处 = 各 provider 的 tools()），
+     * 「要眼镜」这件事**跟着工具定义走**，改名/新增时会一起被带上，不会漏。
      *
      * ⚠️ 判定口径是「**没有眼镜就做不成**」，不是「和眼镜有关」。以下**故意不在名单里**，
      * 因为它们在手机侧独立完成、且眼镜不可用时已优雅降级（摘掉反而白白损失能力）：
@@ -553,12 +656,10 @@ object ToolRegistry {
      *  - `get_now_playing` / `get_cover_image`：读手机侧 MediaSession、在手机侧下载封面。
      *  - `save_code_file` / `read_code_file`：读写手机本地项目文件，离线可写代码。
      *
-     * 现在由 [ToolEntry.requiresGlasses] 派生（登记处 = 各 provider 的 tools()），
-     * 因此「要眼镜」这件事**跟着工具定义走**，改名/新增时会一起被带上，不会漏。
-     * ⚠️ 同样必须是 `get()`（理由见 [SIDE_EFFECT_TOOLS]）。
+     * ⚠️ 同样必须是 `get()`（理由见 [SIDE_EFFECT_TOOLS]；2026-10-18 起由 [derived] 按版本缓存）。
      */
     val GLASSES_REQUIRED_TOOLS: Set<String>
-        get() = entries.filter { it.requiresGlasses }.map { it.name }.toSet()
+        get() = derived().glassesRequiredTools
 
     /** 取 Schema 里的工具名（`{"function":{"name":…}}`）。解析失败返回空串（调用方按「不在名单」处理）。 */
     private fun functionNameOf(schema: JSONObject): String =
@@ -581,15 +682,18 @@ object ToolRegistry {
      *
      * ⚠️ 别用 `namesOf(listOf(schema)).firstOrNull()` 代替：那样每次调用要建
      * 1 个单元素 List + 1 个 mapNotNull 结果 List + 1 个 LinkedHashSet，
-     * 再把除首个外的全丢掉。装配侧是**每轮必经**的热路径（103 个工具 × 3 处），
+     * 再把除首个外的全丢掉。装配侧是**每轮必经**的热路径（全部工具 × 3 处，
+     * 具体数以 `scripts/check_tool_wiring.py` 为准 —— 本条注释曾把「103 个」
+     * 从 v4.3 一路带到 v4.7 而实际已是 112+，别再写死数字），
      * 纯浪费几百次临时对象分配。
      */
     internal fun nameOf(schema: JSONObject): String? =
         functionNameOf(schema).takeIf { it.isNotEmpty() }
 
-    /** 全部工具（含已禁用），按声明顺序。⚠️ 必须是 `get()`：MCP 工具会在运行时报到 */
+    /** 全部工具（含已禁用），按声明顺序。⚠️ 必须是 `get()`：MCP 工具会在运行时报到
+     * （2026-10-18 起由 [derived] 按版本缓存，热路径不再每次重建全量 ToolMeta） */
     val toolList: List<ToolMeta>
-        get() = entries.map { it.toMeta() }
+        get() = derived().toolList
 
     /**
      * 声明 → 设置页元数据。
@@ -772,10 +876,14 @@ object ToolRegistry {
     /**
      * 轻量「工具菜单」（2026-09-29，菜单探测轮专用）。
      *
-     * 每行「工具名：一句话用途」，不含参数定义 —— 全量 103 个完整 Schema ≈ 2 万 input token，
+     * 每行「工具名：一句话用途」，不含参数定义 —— 全量工具的完整 Schema ≈ 2 万 input token，
      * 这份菜单 ≈ 2k。主循环在**关键词路由没命中**的任务轮把它发给模型点名
      * （`ToolIntentRouter.TOOLS_PICK_MARKER` 约定），点中后再按名装配完整 Schema。
-     * 由此 103 个内置工具（另加 MCP 动态工具、设置页隐藏的系统性工具）**全部**进入按需装配。
+     * 由此全部内置工具（另加 MCP 动态工具、设置页隐藏的系统性工具）**全部**进入按需装配。
+     *
+     * ⚠️ 数字不写死在注释里：工具总数随版本增长（README 的口径也可能漂移），
+     * 权威数字以 `scripts/check_tool_wiring.py` 实跑为准（2026-10-18 审计修：
+     * 本条注释曾把「103 个」从 v4.3 一直带到 v4.7，而实际已是 112+）。
      *
      * 口径与 [schemasFor] 一致：设置页禁用的不进菜单；[excludeGlassesTools] 时摘掉
      * [GLASSES_REQUIRED_TOOLS]（本机模式）。
@@ -801,7 +909,8 @@ object ToolRegistry {
      *
      * 为什么不复用「按域装配」：多个域里混杂副作用工具 —— `glasses` 域含 `launch_glasses_app`、
      * `phone` 域含 `call_phone`/`set_phone_alarm`、`timer` 域含 `set_timer`、
-     * `media` 域含 `play_song`、`files` 域含 `save_code_file`。**按域切不干净，
+     * `media` 域含 `control_music`（旧名 `play_song`，v4.x 已改名，别在注释里复活它）、
+     * `files` 域含 `save_code_file`。**按域切不干净，
      * 只能按风险档切**。无人监管时跑错一次（半夜拨号/下单/装机）代价远高于「少做一点」，
      * 因此这里宁可只给查询能力：查时间/天气/网页/知识库/设备状态/自身状态/历史对话。
      *

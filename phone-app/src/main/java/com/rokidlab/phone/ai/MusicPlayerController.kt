@@ -2,7 +2,6 @@ package com.rokidlab.phone.ai
 
 import android.content.Context
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.media.AudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioManager
@@ -12,6 +11,7 @@ import android.os.Handler
 import android.os.Looper
 import android.util.Log
 import com.rokidlab.phone.platform.AvrcpLyricBridge
+import com.rokidlab.phone.util.decodeSampledBitmap
 import com.rokidlab.phone.util.namedThread
 import java.io.File
 import java.net.HttpURLConnection
@@ -320,7 +320,11 @@ object MusicPlayerController {
                 connectTimeout = 6_000
                 readTimeout = 10_000
             }
-            conn.inputStream.use { BitmapFactory.decodeStream(it) }
+            // 采样解码（M12）：封面下游只缩到 maxPx（默认 256），全量解码大图纯浪费；
+            // 取 2×maxPx 作上限（幂二采样后实际尺寸落在 [maxPx, 2×maxPx]），缩放质量无损。
+            // 流先读字节：bounds 探测需要可重入的数据源，编码图本身通常只有几百 KB。
+            val bytes = conn.inputStream.use { it.readBytes() }
+            decodeSampledBitmap(bytes, maxPx * 2)
         }.onFailure { Log.w(TAG, "cover fetch for page failed: ${it.message}") }.getOrNull() ?: return null
         return runCatching {
             if (raw.width <= maxPx && raw.height <= maxPx) raw
@@ -374,7 +378,11 @@ object MusicPlayerController {
                     connectTimeout = 6000
                     readTimeout = 10000
                 }
-                conn.inputStream.use { BitmapFactory.decodeStream(it) }
+                // 采样解码（M12）：下游限 320px（Binder ~1MB 事务上限，见下方注释），
+                // 取 640 上限——幂二采样后实际落在 [320,640]，再缩到 320 质量无损，
+                // 而 600px 原图全量解码（≈1.44MB）到 320 的路上纯浪费。
+                val bytes = conn.inputStream.use { it.readBytes() }
+                decodeSampledBitmap(bytes, 640)
             }.onFailure { Log.w(TAG, "cover download failed: ${it.message}") }.getOrNull() ?: return@namedThread
             // 限到 320px：Bitmap 会随 MediaMetadata 走 Binder 传给 SystemUI/Bluetooth 进程，
             // ARGB_8888 下 600px ≈ 1.44MB 已超 Binder 单事务 ~1MB 上限（会导致元数据/封面双双失效），

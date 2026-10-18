@@ -116,7 +116,33 @@ class ModelPresetsTest {
         assertEquals(true, ModelPresets.lookup("kimi-latest")!!.supportsImage)
     }
 
+    @Test
+    fun `B4 doubao 家族 seed 系全线多模态 vision 系不被通用规则截走`() {
+        // ★ 2026-10-17 回归：DOUBAO-SEED-2.1-LITE「检测不通过」——探测误判（限流/审核报错
+        //   带"image"字样被读成不支持）+ 内置表按未知处理。方舟官方口径 Seed 系列全线
+        //   多模态（支持图片、视频、文本理解）→ 直接内置 true；写错的代价是发图失败
+        //   回退 OCR，与未知尝试同价（见 ModelPresets VISION_MARKERS 的不对称论证）。
+        listOf(
+            "doubao-seed-2.1-lite", "DOUBAO-SEED-2.1-LITE", "doubao-seed-1.6-250615",
+            "doubao-seed-2-1-pro-260915", "doubao-1.5-thinking-pro",
+        ).forEach { name ->
+            assertEquals("$name 是 Seed 多模态系，应内置支持图像", true, ModelPresets.lookup(name)?.supportsImage)
+        }
+        // doubao-vision 系名字里带 vision，必须排在通用 doubao 规则前
+        //（视觉家族优先是本表自家约定，"doubao-vision-pro-32k"曾被通用规则截走按未知处理）
+        listOf("doubao-1.5-vision-lite", "doubao-vision-pro-32k", "doubao-vision-lite-32k").forEach { name ->
+            assertEquals("$name 应被识别为支持图像", true, ModelPresets.lookup(name)?.supportsImage)
+        }
+        // 老 pro/lite 纯文本系维持未知（不写死结论）+ 不下发关思考字段，不因上面改动漂移
+        val legacy = ModelPresets.lookup("doubao-pro-32k")!!
+        assertNull(legacy.supportsImage)
+        assertFalse(legacy.supportsThinkingDisable)
+        // seed 系的关思考字段口径保持不变
+        assertTrue(ModelPresets.lookup("doubao-seed-2.1-lite")!!.supportsThinkingDisable)
+    }
+
     // ═══════════ C. 失败方向：未知 ≠ 不支持 ═══════════
+
 
     @Test
     fun `C1 未收录的模型必须是图像能力未知，而不是不支持`() {
