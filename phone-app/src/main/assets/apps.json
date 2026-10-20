@@ -1,20 +1,21 @@
 {
     "schemaVersion":  1,
     "generatedAt":  "2026-10-15T00:00:00.000Z",
-    "brewVersion":  "4.7",
-    "brewVersionCode":  32,
+    "brewVersion":  "4.8",
+    "brewVersionCode":  33,
     "brewIconUrl":  "",
-    "brewApkUrl":  "https://gitee.com/dlover1314/RokidLab/releases/download/v4.7/RokidLab-v4.7-release.apk",
-    "brewReleaseUrl":  "https://gitee.com/dlover1314/RokidLab/releases/tag/v4.7",
-    "brewNotes":  "眼镜自定义图 + 查找手机 + 过程时间线上眼镜",
+    "brewApkUrl":  "https://gitee.com/dlover1314/RokidLab/releases/download/v4.8/RokidLab-v4.8-release.apk",
+    "brewReleaseUrl":  "https://gitee.com/dlover1314/RokidLab/releases/tag/v4.8",
+    "brewNotes":  "生成式 HUD 上眼镜 + hud_display 工具 + 主题管理",
     "brewChanges":  [
-                        "眼镜自定义图：AI 设置页选图，打开眼镜助手页时显示在屏幕上方",
-                        "查找手机：眼镜喊话让手机响铃定位，聊天发送键停止",
-                        "眼镜过程时间线：AI 执行步骤聚焦条上眼镜，思维链与工具原文精选展示",
-                        "聊天页「/」快捷菜单 + 「@」空库反馈",
-                        "过程帧全出口门禁旧进度帧，退出后不再残留",
-                        "眼镜隐形占位帧去掉正文「正在思考…」残留",
-                        "内嵌眼镜端更新为 4.7 release 包（需重装眼镜端生效）"
+                        "生成式 HUD：12 类图形原子 + text，bind 实时数据（电量/链路/AI 状态/计时器/下一日程/未读数）",
+                        "hud_display 工具：AI 可把工具结果直接上屏",
+                        "HUD 主题管理：保存/复用/分享/导入，「应用 ↔ 停止」一键切换",
+                        "聊天 HUD 预览卡：真动画实时预览，所见即眼镜所得",
+                        "群组工具作用域与审批闸门适配",
+                        "全链路审计修复 10 项（生成门禁/存储加锁/审批加固/线程纪律）",
+                        "知识库删除文档增加确认弹窗",
+                        "内嵌眼镜端更新为 4.8 release 包（需重装眼镜端生效）"
                     ],
     "apps":  [
                  {
