@@ -312,9 +312,16 @@ private fun CheckRow(label: String, checked: Boolean, onChange: (Boolean) -> Uni
 }
 
 @Composable
-internal fun ActionText(label: String, enabled: Boolean, onClick: () -> Unit) {
+internal fun ActionText(
+    label: String,
+    enabled: Boolean,
+    // 危险操作（停止/删除）传 BrewRed；缺省用全局聊天绿
+    color: androidx.compose.ui.graphics.Color? = null,
+    // ⚠️ onClick 必须是最后一个参数：Kotlin 尾 lambda 严格绑定末位，默认参数放末位会吃掉调用方的尾 lambda
+    onClick: () -> Unit,
+) {
     TextButton(onClick = onClick, enabled = enabled, contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 8.dp, vertical = 0.dp)) {
-        Text(label, color = if (enabled) BrewChat else BrewMuted, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+        Text(label, color = if (enabled) (color ?: BrewChat) else BrewMuted, fontSize = 13.sp, fontWeight = FontWeight.Medium)
     }
 }
 

@@ -57,6 +57,7 @@ import com.rokidlab.phone.design.BrewChat
 import com.rokidlab.phone.design.BrewMuted
 import com.rokidlab.phone.design.BrewPanel
 import com.rokidlab.phone.design.BrewPanelHi
+import com.rokidlab.phone.design.BrewRed
 import com.rokidlab.phone.design.BrewTextBright
 import com.rokidlab.phone.glasses.HudDsl
 import com.rokidlab.phone.glasses.HudSceneCanvas
@@ -84,6 +85,8 @@ internal fun HudThemeManagePage(
     var themes by remember { mutableStateOf(HudThemeStore.list(ctx)) }
     var busy by remember { mutableStateOf(false) }
     var pendingDelete by remember { mutableStateOf<HudThemeStore.Theme?>(null) }
+    // 眼镜端当前常驻的主题 id（HudThemeStore 持久化；该主题的「应用」切「停止」）
+    var activeId by remember { mutableStateOf(HudThemeStore.activeId(ctx)) }
     // 点缩略图 → 实时动画预览（复用 hud:// 路由的画布，非静态图）
     var previewing by remember { mutableStateOf<HudThemeStore.Theme?>(null) }
     val df = remember { SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault()) }
@@ -226,10 +229,28 @@ internal fun HudThemeManagePage(
                                 )
                                 Spacer(Modifier.height(8.dp))
                                 FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                                    ActionText(stringResource(R.string.hud_theme_apply), !busy) {
-                                        runOp {
-                                            val err = GlassHudToolProvider.applyDsl(ctx, t.dsl)
-                                            err ?: ctx.getString(R.string.hud_theme_apply_ok, t.name)
+                                    if (activeId == t.id) {
+                                        ActionText(stringResource(R.string.hud_theme_stop), !busy, color = BrewRed) {
+                                            runOp {
+                                                if (GlassHudToolProvider.hideHud(ctx)) {
+                                                    activeId = null
+                                                    ctx.getString(R.string.hud_theme_stop_ok)
+                                                } else {
+                                                    ctx.getString(R.string.hud_theme_stop_fail)
+                                                }
+                                            }
+                                        }
+                                    } else {
+                                        ActionText(stringResource(R.string.hud_theme_apply), !busy) {
+                                            runOp {
+                                                val err = GlassHudToolProvider.applyDsl(ctx, t.dsl, t.id)
+                                                if (err == null) {
+                                                    activeId = t.id
+                                                    ctx.getString(R.string.hud_theme_apply_ok, t.name)
+                                                } else {
+                                                    err
+                                                }
+                                            }
                                         }
                                     }
                                     ActionText(stringResource(R.string.hud_theme_share), !busy) {
@@ -267,6 +288,10 @@ internal fun HudThemeManagePage(
                     runOp {
                         val ok = HudThemeStore.delete(ctx, t.id)
                         themes = HudThemeStore.list(ctx)
+                        if (ok && activeId == t.id) { // 删的是常驻主题 → 无从「停止」，一并清状态
+                            HudThemeStore.setActiveId(ctx, null)
+                            activeId = null
+                        }
                         if (ok) ctx.getString(R.string.hud_theme_delete_ok)
                         else ctx.getString(R.string.hud_theme_delete_fail)
                     }

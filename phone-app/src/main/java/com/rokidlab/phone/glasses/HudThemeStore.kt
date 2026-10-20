@@ -29,6 +29,8 @@ internal object HudThemeStore {
     private const val TAG = "HudThemeStore"
     private const val FORMAT = "hudtheme"
     private const val FORMAT_V = 1
+    private const val PREFS = "hud_themes_prefs"
+    private const val K_ACTIVE_ID = "active_id"
 
     data class Theme(
         val id: String,
@@ -100,6 +102,21 @@ internal object HudThemeStore {
 
     fun find(context: android.content.Context, name: String): Theme? =
         list(context).firstOrNull { it.name.equals(name.trim(), ignoreCase = true) }
+
+    /**
+     * 眼镜端当前常驻的主题 id（最后经主题路径 apply 成功者）。管理页据此把「应用」
+     * 切成「停止」。眼镜上 HUD 由 RokidLink 进程持有，手机进程重启不丢 → 状态落 prefs。
+     * 对话 apply/try（非主题场景）与 hide 成功会清空 —— 眼镜上挂的不是本库主题时无「停止」语义。
+     */
+    fun activeId(context: android.content.Context): String? =
+        context.getSharedPreferences(PREFS, android.content.Context.MODE_PRIVATE)
+            .getString(K_ACTIVE_ID, null)
+
+    fun setActiveId(context: android.content.Context, id: String?) {
+        context.getSharedPreferences(PREFS, android.content.Context.MODE_PRIVATE).edit()
+            .putString(K_ACTIVE_ID, id)
+            .apply()
+    }
 
     fun previewBitmap(context: android.content.Context, id: String): Bitmap? =
         runCatching {

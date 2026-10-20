@@ -785,6 +785,7 @@
     <string name="chat_kb_import">Import Document</string>
     <string name="chat_kb_empty">Knowledge base is empty. Please import documents first.</string>
     <string name="chat_kb_delete">Delete</string>
+    <string name="chat_kb_delete_title">Delete document</string>
     <string name="chat_kb_import_failed">Import failed (txt/md/json only; content must not be empty)</string>
     <string name="chat_kb_imported">Imported %1$s</string>
     <string name="chat_kb_confirm_delete">Delete "%1$s"? This cannot be undone.</string>
@@ -1278,6 +1279,9 @@
     <string name="chat_settings_hud_theme_hint">Manage saved glasses HUD themes: apply, share, import</string>
     <string name="hud_theme_title">HUD Theme Manager</string>
     <string name="hud_theme_import_btn">Import theme pack (.hudtheme)</string>
+    <string name="hud_theme_stop">Stop</string>
+    <string name="hud_theme_stop_ok">Glasses HUD hidden</string>
+    <string name="hud_theme_stop_fail">Not delivered: glasses not connected or unsupported</string>
     <string name="hud_theme_empty">No themes yet.\nAsk Leqi to design a HUD in chat, then say \'Save as theme\' when satisfied</string>
     <string name="hud_theme_busy">Working…</string>
     <string name="hud_theme_apply">Apply</string>

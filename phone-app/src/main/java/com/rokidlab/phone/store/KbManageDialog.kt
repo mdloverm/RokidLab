@@ -51,6 +51,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.rokidlab.phone.R
+import com.rokidlab.phone.ai.KbDocInfo
 import com.rokidlab.phone.ai.KbDocText
 import com.rokidlab.phone.ai.KnowledgeBase
 import com.rokidlab.phone.design.BrewAmber
@@ -60,6 +61,7 @@ import com.rokidlab.phone.design.BrewChat
 import com.rokidlab.phone.design.BrewMuted
 import com.rokidlab.phone.design.BrewPanel
 import com.rokidlab.phone.design.BrewPanelHi
+import com.rokidlab.phone.design.BrewRed
 import com.rokidlab.phone.design.BrewTextBright
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -81,6 +83,8 @@ internal fun KbManageDialog(
     // 内容查看/编辑弹窗当前打开的文档（null = 未打开）
     var viewingId by remember { mutableStateOf<Long?>(null) }
     var viewingName by remember { mutableStateOf("") }
+    // 删除确认（点垃圾桶先进确认弹窗，确认后才真删 —— 文档删除不可恢复）
+    var pendingDelete by remember { mutableStateOf<KbDocInfo?>(null) }
 
     val importLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocument()
@@ -237,13 +241,7 @@ internal fun KbManageDialog(
                                 )
                             }
                             IconButton(
-                                onClick = {
-                                    scope.launch {
-                                        withContext(Dispatchers.IO) { KnowledgeBase.deleteDoc(ctx, doc.id) }
-                                        if (viewingId == doc.id) viewingId = null
-                                        docs = KnowledgeBase.listDocs(ctx)
-                                    }
-                                },
+                                onClick = { pendingDelete = doc },
                             ) {
                                 Icon(
                                     imageVector = Icons.Filled.Delete,
@@ -267,6 +265,30 @@ internal fun KbManageDialog(
                 }
             }
         }
+    }
+
+    // 删除确认（与 HUD 主题管理同款形态；正文不可恢复，必须二次确认）
+    pendingDelete?.let { doc ->
+        androidx.compose.material3.AlertDialog(
+            onDismissRequest = { pendingDelete = null },
+            title = { Text(stringResource(R.string.chat_kb_delete_title), color = BrewTextBright) },
+            text = { Text(stringResource(R.string.chat_kb_confirm_delete, doc.name), color = BrewMuted) },
+            confirmButton = {
+                TextButton(onClick = {
+                    pendingDelete = null
+                    scope.launch {
+                        withContext(Dispatchers.IO) { KnowledgeBase.deleteDoc(ctx, doc.id) }
+                        if (viewingId == doc.id) viewingId = null
+                        docs = KnowledgeBase.listDocs(ctx)
+                    }
+                }) { Text(stringResource(R.string.chat_kb_delete), color = BrewRed) }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingDelete = null }) {
+                    Text(stringResource(R.string.chat_key_dialog_cancel), color = BrewMuted)
+                }
+            },
+        )
     }
 
     // 查看/编辑：单独一个窗口叠在 sheet 之上（放在 sheet 外层组合，不嵌进 sheet 的 popup 里）。

@@ -159,9 +159,13 @@ anim：{"type":"spin|orbit|pulse|fade","period":秒,"reverse":bool,"orbitR":px}�
         // 对话里同步放一张实时预览卡（用户在手机上也能看到推了什么）
         postPreviewToChat(args.optString("scene"))
         return when (val r = sendToGlasses(context, action, args.optString("scene"))) {
-            GlassesPush.OK ->
+            GlassesPush.OK -> {
+                // try/apply 都会顶掉眼镜上常驻的主题（try 12s 后自动收起，原主题也不会回来）
+                // → 清 activeId，主题管理页的「停止」按钮随之退回「应用」
+                HudThemeStore.setActiveId(context, null)
                 if (action == "try") "已推到眼镜试戴（12 秒后自动收起）。满意就回复确认，我会用 apply 常驻。"
                 else "HUD 已常驻显示在眼镜上。"
+            }
             GlassesPush.NOT_CONNECTED ->
                 "手机端预览卡已生成；眼镜未连接，未能下发。请连接眼镜后重试。"
             GlassesPush.APP_NOT_READY ->
@@ -203,7 +207,10 @@ anim：{"type":"spin|orbit|pulse|fade","period":秒,"reverse":bool,"orbitR":px}�
             ?: return "没有叫「$name」的主题。用 action=list 查看已有主题，或先 action=save 保存。"
         postPreviewToChat(theme.dsl)
         return when (sendToGlasses(context, "apply", theme.dsl)) {
-            GlassesPush.OK -> "主题「${theme.name}」已常驻显示在眼镜上。"
+            GlassesPush.OK -> {
+                HudThemeStore.setActiveId(context, theme.id)
+                "主题「${theme.name}」已常驻显示在眼镜上。"
+            }
             GlassesPush.NOT_CONNECTED -> "眼镜未连接；预览卡已放到对话里，请连接眼镜后重试。"
             GlassesPush.APP_NOT_READY -> "眼镜端 RokidLink 未就绪，未能下发。"
             GlassesPush.UNSUPPORTED -> "眼镜端版本过旧不支持 HUD（缺 Cap.HUD）。"
@@ -212,6 +219,13 @@ anim：{"type":"spin|orbit|pulse|fade","period":秒,"reverse":bool,"orbitR":px}�
     }
 
     // ── hide ─────────────────────────────────────────────────────
+
+    /** 下发 hide 指令（工具 hide action 与 HUD 主题管理页共用）；true = 已送达 */
+    internal fun hideHud(context: Context): Boolean {
+        val ok = sendToGlasses(context, "hide", "") == GlassesPush.OK
+        if (ok) HudThemeStore.setActiveId(context, null)
+        return ok
+    }
 
     private fun hide(context: Context): String =
         when (sendToGlasses(context, "hide", "")) {
@@ -243,10 +257,14 @@ anim：{"type":"spin|orbit|pulse|fade","period":秒,"reverse":bool,"orbitR":px}�
     /**
      * 设置页「HUD 主题管理」的「应用」按钮复用：把主题 DSL 以 apply 常驻下发。
      * 返回 null = 成功；非 null = 用户可读的失败原因（toast 用）。
+     * [themeId] 非空 = 本次 apply 来自主题管理（成功后记为 active，管理页「应用」切「停止」）。
      */
-    internal fun applyDsl(context: Context, dslJson: String): String? =
+    internal fun applyDsl(context: Context, dslJson: String, themeId: String? = null): String? =
         when (sendToGlasses(context, "apply", dslJson)) {
-            GlassesPush.OK -> null
+            GlassesPush.OK -> {
+                HudThemeStore.setActiveId(context, themeId)
+                null
+            }
             GlassesPush.NOT_CONNECTED -> "眼镜未连接"
             GlassesPush.APP_NOT_READY -> "眼镜端 RokidLink 未就绪"
             GlassesPush.UNSUPPORTED -> "眼镜端版本过旧，不支持 HUD"

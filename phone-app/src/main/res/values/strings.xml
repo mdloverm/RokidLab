@@ -791,6 +791,7 @@
     <string name="chat_kb_import">导入文档</string>
     <string name="chat_kb_empty">知识库为空，请先导入文档</string>
     <string name="chat_kb_delete">删除</string>
+    <string name="chat_kb_delete_title">删除文档</string>
     <string name="chat_kb_import_failed">导入失败（仅支持 txt/md/json，内容不能为空）</string>
     <string name="chat_kb_imported">已导入 %1$s</string>
     <string name="chat_kb_confirm_delete">删除「%1$s」？删除后不可恢复</string>
@@ -1287,6 +1288,9 @@
     <string name="chat_settings_hud_theme_hint">管理已保存的眼镜 HUD 主题，可应用、分享、导入</string>
     <string name="hud_theme_title">HUD 主题管理</string>
     <string name="hud_theme_import_btn">导入主题包（.hudtheme）</string>
+    <string name="hud_theme_stop">停止</string>
+    <string name="hud_theme_stop_ok">已收起眼镜端 HUD</string>
+    <string name="hud_theme_stop_fail">未送达：眼镜未连接或暂不支持</string>
     <string name="hud_theme_empty">还没有主题。\n在对话里让乐奇设计一个 HUD，满意后说「保存为主题」</string>
     <string name="hud_theme_busy">处理中…</string>
     <string name="hud_theme_apply">应用</string>
