@@ -586,7 +586,7 @@ $env:JAVA_HOME = "C:\Program Files\Eclipse Adoptium\jdk-17.0.11.9-hotspot"
 | `checkKeyPathEmptyCatch` | `phone-app/build.gradle.kts` | 6 个关键链路文件出现未标注的空 `catch` |
 | `checkNoBareCatch` | `phone-app/build.gradle.kts` | 全仓未标注空 `catch` 超出棘轮预算（基线 41，只降不升；2026-09-18 由 47 收敛） |
 | `checkToolWiring` | `phone-app/build.gradle.kts` | 工具三表不一致（provider `toolNames` ↔ `tools()` 声明 ↔ `execute` 分支）、派生表失聚、字符串资源缺失、外部副作用工具被写成 fail-open（`scripts/check_tool_wiring.py`，2026-10-18 随仓库分发；CI 另有快速失败步） |
-| `checkNoHardcodedSecrets` | `phone-app/build.gradle.kts` | 源码里出现明文密钥（Gitee / 爱发电 / 酷我三令牌已改 `buildConfigField` 构建期注入，值放不入库的 `gradle.properties`；判据按形态而非已知值，新令牌自动纳入） |
+| `checkNoHardcodedSecrets` | `phone-app/build.gradle.kts` | 源码里出现明文密钥（Gitee / 爱发电 / 酷我三令牌属主确认官方允许明码，登记 `allowedPlaintextTokens` 豁免；判据按形态而非已知值，其余新令牌自动纳入） |
 
 出 release 包另有**两道发布闸门**（`gradle/local-gates.gradle.kts`，双端各自 `apply`，挂在 `packageRelease`）：
 

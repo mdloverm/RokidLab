@@ -130,6 +130,8 @@ internal fun ChatSettingsDialog(
     var showSkillsManage by remember { mutableStateOf(false) }
     // AIUI 应用管理子页面（对话生成/本地上传的智能体应用）
     var showAiuiManage by remember { mutableStateOf(false) }
+    // HUD 主题管理子页面（生成式 HUD 主题库，AIUI 同款形态）
+    var showHudThemeManage by remember { mutableStateOf(false) }
     // 联网搜索子页面（商用搜索 API 配置）
     // （2026-10-02 摘除）联网搜索商用 API 设置页：用户不买 key，UI 入口与页面已整体移除。
     // 本地模型管理子页面（Termux + Ollama 离线推理）
@@ -891,6 +893,34 @@ internal fun ChatSettingsDialog(
             }
 
             Spacer(Modifier.height(16.dp))
+            // HUD 主题管理入口（紧跟 AIUI 应用管理之后，2026-10-20 用户指定位置）
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(BrewPanelHi.copy(alpha = 0.5f))
+                    .border(1.dp, BrewBorder, RoundedCornerShape(12.dp))
+                    .clickable { showHudThemeManage = true }
+                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = stringResource(R.string.chat_settings_hud_theme),
+                        color = BrewTextBright,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
+                    Text(
+                        text = stringResource(R.string.chat_settings_hud_theme_hint),
+                        color = BrewMuted,
+                        fontSize = 11.sp,
+                    )
+                }
+                Text(text = "›", color = BrewMuted, fontSize = 20.sp)
+            }
+
+            Spacer(Modifier.height(16.dp))
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.End,
@@ -936,6 +966,10 @@ internal fun ChatSettingsDialog(
 
     if (showAiuiManage) {
         AiuiManagePage(app = app, onBack = { showAiuiManage = false })
+    }
+
+    if (showHudThemeManage) {
+        HudThemeManagePage(onBack = { showHudThemeManage = false })
     }
 
     if (showLocalModel) {

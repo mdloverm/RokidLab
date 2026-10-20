@@ -68,6 +68,12 @@ internal class ChartViewerController(
     val isActive: Boolean get() = container != null
 
     /**
+     * 查看器开/关回调（主线程）：true=全屏查看器打开、false=关闭。
+     * HUD 悬浮层据此挂起/恢复（全屏查看器必须独占画面，HUD 不得反盖其上）。
+     */
+    var onViewerVisibilityChanged: ((Boolean) -> Unit)? = null
+
+    /**
      * 手机端下发图表（[AiChannel.TOPIC_CHART_PUSH]）。CXR 回调线程进入，解码切主线程。
      * 同 chartId 重发 = 原位替换（单击重发/恢复场景），新 chartId = 入队并显示。
      */
@@ -160,6 +166,7 @@ internal class ChartViewerController(
             captionView = null
             indexView = null
             wm = null
+            onViewerVisibilityChanged?.invoke(false)
             Log.i(TAG, "chart viewer closed (deck=${slides.size})")
         }
     }
@@ -261,6 +268,7 @@ internal class ChartViewerController(
         captionView = tvCaption
         indexView = tvIndex
         container = box
+        onViewerVisibilityChanged?.invoke(true)
         Log.i(TAG, "chart viewer opened")
     }
 

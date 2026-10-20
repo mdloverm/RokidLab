@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.systemBarsPadding
@@ -21,29 +22,35 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.DriveFileMove
 import androidx.compose.material.icons.filled.AccountTree
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.CreateNewFolder
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -54,6 +61,9 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.rokidlab.phone.R
+import com.rokidlab.phone.ai.SkillRegistry
+import com.rokidlab.phone.ai.ToolRegistry
+import com.rokidlab.phone.ai.mcp.McpRegistry
 import com.rokidlab.phone.design.BrewAmber
 import com.rokidlab.phone.design.BrewBg
 import com.rokidlab.phone.design.BrewBorder
@@ -99,10 +109,15 @@ internal fun ChatSessionsDialog(
     busy: Boolean = false,
 ) {
     val sessions = ChatStateHolder.sessions
+    val groups = ChatStateHolder.groups
     val currentId = ChatStateHolder.currentSessionId
 
     var renaming by remember { mutableStateOf<ChatSessionMeta?>(null) }
     var deleting by remember { mutableStateOf<ChatSessionMeta?>(null) }
+    var moving by remember { mutableStateOf<ChatSessionMeta?>(null) }
+    var creatingGroup by remember { mutableStateOf(false) }
+    var editingGroup by remember { mutableStateOf<ChatGroupMeta?>(null) }
+    var deletingGroup by remember { mutableStateOf<ChatGroupMeta?>(null) }
 
     Dialog(
         onDismissRequest = onDismiss,
@@ -130,6 +145,8 @@ internal fun ChatSessionsDialog(
                     modifier = Modifier.weight(1f),
                 )
                 TextButton(
+                    // 无参 = 继承当前会话所在分组（三期起）：在「写小说」分组里新建，
+                    // 新对话就还在这个分组（人设与能力收窄跟着走）；未分组会话新建的仍落未分组
                     onClick = { ChatStateHolder.newSession() },
                     enabled = !busy,
                 ) {
@@ -142,6 +159,25 @@ internal fun ChatSessionsDialog(
                     Spacer(Modifier.width(4.dp))
                     Text(
                         text = stringResource(R.string.chat_sessions_new),
+                        color = BrewChat,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
+                }
+                // 「新分组」：分组 = 一套独立 agent 配置（人设/模型覆盖），分组间数据不互通。
+                // 分组操作不参与 busy 置灰 —— 它只改索引元数据，不碰在途轮要写的消息文件。
+                TextButton(
+                    onClick = { creatingGroup = true },
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.CreateNewFolder,
+                        contentDescription = null,
+                        tint = BrewChat,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Spacer(Modifier.width(4.dp))
+                    Text(
+                        text = stringResource(R.string.chat_groups_new),
                         color = BrewChat,
                         fontSize = 14.sp,
                         fontWeight = FontWeight.Medium,
@@ -180,21 +216,90 @@ internal fun ChatSessionsDialog(
                     ),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    items(sessions, key = { it.id }) { s ->
-                        SessionRow(
-                            meta = s,
-                            active = s.id == currentId,
-                            enabled = !busy,
-                            onOpen = {
-                                ChatStateHolder.switchTo(s.id)
-                                onDismiss()
-                            },
-                            onRename = { renaming = s },
-                            onDelete = { deleting = s },
-                            // 按用户要求加在「删除」**后面**（原来删除是最后一个）
-                            onOpenRecords = { onOpenRecords(s) },
-                            onEditPrompt = { onEditPrompt(s) },
-                        )
+                    val hasGroups = groups.isNotEmpty()
+                    if (!hasGroups) {
+                        // 无分组：与改造前完全一致的扁平列表 —— 分组是可选能力，
+                        // 一个分组都没建过的用户看到的界面与升级前逐像素一致。
+                        items(sessions, key = { it.id }) { s ->
+                            SessionRow(
+                                meta = s,
+                                active = s.id == currentId,
+                                enabled = !busy,
+                                onOpen = {
+                                    ChatStateHolder.switchTo(s.id)
+                                    onDismiss()
+                                },
+                                onRename = { renaming = s },
+                                onDelete = { deleting = s },
+                                // 按用户要求加在「删除」**后面**（原来删除是最后一个）
+                                onOpenRecords = { onOpenRecords(s) },
+                                onEditPrompt = { onEditPrompt(s) },
+                                onMove = null,
+                            )
+                        }
+                    } else {
+                        // 分组分区渲染：每个分组（按创建顺序）一段，最后「未分组」一段。
+                        // 会话在分区内的顺序沿用 sessions 的全局倒序（updatedAt），不再二次排序。
+                        val orderedGroups = ChatGroupStore.sorted(groups.toList())
+                        orderedGroups.forEach { g ->
+                            item(key = "group:${g.id}") {
+                                GroupHeaderRow(
+                                    group = g,
+                                    onAddSession = {
+                                        ChatStateHolder.newSession(g.id)
+                                        onDismiss()
+                                    },
+                                    onEdit = { editingGroup = g },
+                                    onDelete = { deletingGroup = g },
+                                )
+                            }
+                            val inGroup = sessions.filter { it.groupId == g.id }
+                            items(inGroup, key = { it.id }) { s ->
+                                SessionRow(
+                                    meta = s,
+                                    active = s.id == currentId,
+                                    enabled = !busy,
+                                    onOpen = {
+                                        ChatStateHolder.switchTo(s.id)
+                                        onDismiss()
+                                    },
+                                    onRename = { renaming = s },
+                                    onDelete = { deleting = s },
+                                    onOpenRecords = { onOpenRecords(s) },
+                                    onEditPrompt = { onEditPrompt(s) },
+                                    onMove = { moving = s },
+                                )
+                            }
+                        }
+                        // 「未分组」段：未归属的会话都落这里；段头的「＋」显式建未分组会话
+                        // （无参 newSession() 自三期起继承当前会话所在分组，不能用在这里）
+                        item(key = "group:__ungrouped__") {
+                            GroupHeaderRow(
+                                group = null,
+                                onAddSession = {
+                                    ChatStateHolder.newSession(ChatStateHolder.UNGROUPED_ID)
+                                    onDismiss()
+                                },
+                                onEdit = null,
+                                onDelete = null,
+                            )
+                        }
+                        items(sessions.filter { it.groupId.isEmpty() }, key = { it.id }) { s ->
+                            SessionRow(
+                                meta = s,
+                                active = s.id == currentId,
+                                enabled = !busy,
+                                onOpen = {
+                                    ChatStateHolder.switchTo(s.id)
+                                    onDismiss()
+                                },
+                                onRename = { renaming = s },
+                                onDelete = { deleting = s },
+                                onOpenRecords = { onOpenRecords(s) },
+                                onEditPrompt = { onEditPrompt(s) },
+                                onMove = { moving = s },
+                            )
+                        }
                     }
                 }
             }
@@ -244,6 +349,87 @@ internal fun ChatSessionsDialog(
             },
         )
     }
+
+    // ===== 分组对话框（创建 / 编辑 / 删除 / 移动） =====
+
+    if (creatingGroup) {
+        GroupEditorDialog(
+            initialName = "",
+            initialPrompt = "",
+            initialDisabledTools = emptySet(),
+            initialDisabledMcpServers = emptySet(),
+            initialDisabledSkills = emptySet(),
+            onConfirm = { r ->
+                ChatStateHolder.createGroup(
+                    r.name, r.prompt,
+                    r.disabledTools, r.disabledMcpServers, r.disabledSkills,
+                )
+                creatingGroup = false
+            },
+            onDismiss = { creatingGroup = false },
+        )
+    }
+
+    editingGroup?.let { g ->
+        GroupEditorDialog(
+            initialName = g.name,
+            initialPrompt = g.systemPrompt,
+            initialDisabledTools = g.disabledTools,
+            initialDisabledMcpServers = g.disabledMcpServers,
+            initialDisabledSkills = g.disabledSkills,
+            onConfirm = { r ->
+                ChatStateHolder.updateGroup(
+                    g.id, r.name, r.prompt,
+                    r.disabledTools, r.disabledMcpServers, r.disabledSkills,
+                )
+                editingGroup = null
+            },
+            onDismiss = { editingGroup = null },
+        )
+    }
+
+    deletingGroup?.let { g ->
+        AlertDialog(
+            onDismissRequest = { deletingGroup = null },
+            title = { Text(stringResource(R.string.chat_groups_delete_title)) },
+            text = {
+                Text(
+                    stringResource(R.string.chat_groups_delete_message, g.name),
+                    fontSize = 13.sp,
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        ChatStateHolder.deleteGroup(g.id)
+                        deletingGroup = null
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = BrewRed,
+                        contentColor = BrewBg,
+                    ),
+                ) {
+                    Text(stringResource(R.string.chat_common_confirm))
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { deletingGroup = null }) {
+                    Text(stringResource(R.string.chat_common_cancel))
+                }
+            },
+        )
+    }
+
+    moving?.let { target ->
+        MoveSessionDialog(
+            currentGroupId = target.groupId,
+            onConfirm = { gid ->
+                ChatStateHolder.moveSessionToGroup(target.id, gid)
+                moving = null
+            },
+            onDismiss = { moving = null },
+        )
+    }
 }
 
 /** 单条会话卡片 */
@@ -257,6 +443,8 @@ private fun SessionRow(
     onDelete: () -> Unit,
     onOpenRecords: () -> Unit,
     onEditPrompt: () -> Unit,
+    /** 移动到分组；null = 隐藏入口（没有任何分组时，移了也没地方去） */
+    onMove: (() -> Unit)? = null,
 ) {
     Row(
         modifier = Modifier
@@ -349,6 +537,17 @@ private fun SessionRow(
                 modifier = Modifier.size(18.dp),
             )
         }
+        // 「移动到分组」：把会话挪进/挪出分组（只在存在分组时显示）
+        if (onMove != null) {
+            IconButton(onClick = onMove, enabled = enabled, modifier = Modifier.size(38.dp)) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Filled.DriveFileMove,
+                    contentDescription = stringResource(R.string.chat_groups_move),
+                    tint = BrewMuted,
+                    modifier = Modifier.size(18.dp),
+                )
+            }
+        }
     }
 }
 
@@ -425,6 +624,447 @@ internal fun SessionPromptDialog(
             }
         },
     )
+}
+
+/**
+ * 分组区头：分组名 + 「在该分组新建对话」+（非未分组时）编辑 / 删除。
+ *
+ * `group == null` 表示「未分组」段头 —— 它没有编辑/删除（未分组不是分组，
+ * 只是"没归属"的兜底区），只保留「新建对话」快捷入口。
+ */
+@Composable
+private fun GroupHeaderRow(
+    group: ChatGroupMeta?,
+    onAddSession: () -> Unit,
+    onEdit: (() -> Unit)?,
+    onDelete: (() -> Unit)?,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(start = 4.dp, end = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = group?.name ?: stringResource(R.string.chat_groups_ungrouped),
+            color = BrewDim,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.Medium,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        IconButton(onClick = onAddSession, modifier = Modifier.size(30.dp)) {
+            Icon(
+                imageVector = Icons.Filled.Add,
+                contentDescription = stringResource(R.string.chat_groups_new_session),
+                tint = BrewMuted,
+                modifier = Modifier.size(16.dp),
+            )
+        }
+        if (group != null && onEdit != null) {
+            IconButton(onClick = onEdit, modifier = Modifier.size(30.dp)) {
+                Icon(
+                    imageVector = Icons.Filled.Edit,
+                    contentDescription = stringResource(R.string.chat_groups_edit_title),
+                    tint = BrewMuted,
+                    modifier = Modifier.size(16.dp),
+                )
+            }
+        }
+        if (group != null && onDelete != null) {
+            IconButton(onClick = onDelete, modifier = Modifier.size(30.dp)) {
+                Icon(
+                    imageVector = Icons.Filled.Delete,
+                    contentDescription = stringResource(R.string.chat_sessions_delete),
+                    tint = BrewMuted,
+                    modifier = Modifier.size(16.dp),
+                )
+            }
+        }
+    }
+}
+
+/**
+ * 分组编辑的提交结果（5 个字段打包成一个值对象 —— 位置参数的 lambda
+ * 迟早传错一对，尤其是三个 Set 类型相同、编译器一声不响）。
+ */
+private data class GroupEditResult(
+    val name: String,
+    val prompt: String,
+    val disabledTools: Set<String>,
+    val disabledMcpServers: Set<String>,
+    val disabledSkills: Set<String>,
+)
+
+/**
+ * 分组的创建 / 编辑对话框（同一套表单，创建时字段全空）。
+ *
+ * 字段分两组：基本（名称 + 提示词）→ **能力收窄**（工具 / MCP server / 技能
+ * 三张排除表）。
+ *
+ * 能力收窄的交互约束：
+ *  - 勾选 = 停用（排除语义），不是勾选 = 启用 —— 与「只收窄不放宽」的实现同向，
+ *    用户看到的状态就是实际生效的状态；
+ *  - MCP 走 **server 粒度**（工具名是运行期才有的 wire name，逐个列没意义）；
+ *  - 工具列表带搜索（全量 100+ 项），MCP/技能为空时给去向提示而不是空列表。
+ *
+ * 布局：text 槽直接放 LazyColumn（限高 440dp）——**不要**在外层套 verticalScroll，
+ * 那会让 LazyColumn 拿到无穷高度直接崩；所有字段与勾选行都是同一个 lazy list 的 item。
+ */
+@Composable
+private fun GroupEditorDialog(
+    initialName: String,
+    initialPrompt: String,
+    initialDisabledTools: Set<String>,
+    initialDisabledMcpServers: Set<String>,
+    initialDisabledSkills: Set<String>,
+    onConfirm: (GroupEditResult) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var name by remember { mutableStateOf(initialName) }
+    var prompt by remember { mutableStateOf(initialPrompt) }
+    var disabledTools by remember { mutableStateOf(initialDisabledTools) }
+    var disabledMcpServers by remember { mutableStateOf(initialDisabledMcpServers) }
+    var disabledSkills by remember { mutableStateOf(initialDisabledSkills) }
+    var toolQuery by remember { mutableStateOf("") }
+
+    val ctx = LocalContext.current
+    // 工具清单：排除 MCP（走 server 粒度勾选）与 hidden（设置页同样不展示的内部机制）
+    val toolMetas = remember {
+        ToolRegistry.toolList.filter {
+            !it.hidden && it.category != ToolRegistry.ToolCategory.MCP
+        }
+    }
+    val mcpServers = remember { McpRegistry.allStates() }
+    // 技能清单要读盘 + 解析每个 SKILL.md（大技能好几十 KB）—— 必须后台加载，
+    // 主线程做会让对话框弹出时掉帧
+    val skills by produceState<List<SkillRegistry.SkillMeta>>(initialValue = emptyList()) {
+        value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            SkillRegistry.listSkills(ctx)
+        }
+    }
+    val filteredTools = remember(toolMetas, toolQuery) {
+        val q = toolQuery.trim()
+        if (q.isEmpty()) {
+            toolMetas
+        } else {
+            toolMetas.filter {
+                it.name.contains(q, ignoreCase = true) ||
+                    it.displayName(ctx).contains(q, ignoreCase = true)
+            }
+        }
+    }
+
+    @Composable
+    fun field(
+        value: String,
+        onValueChange: (String) -> Unit,
+        label: String,
+        singleLine: Boolean = true,
+        minLines: Int = 1,
+        maxLines: Int = 1,
+    ) {
+        OutlinedTextField(
+            value = value,
+            onValueChange = onValueChange,
+            modifier = Modifier.fillMaxWidth(),
+            label = { Text(label, color = BrewMuted, fontSize = 12.sp) },
+            singleLine = singleLine,
+            minLines = minLines,
+            maxLines = maxLines,
+            textStyle = TextStyle(color = BrewTextBright, fontSize = 13.sp),
+            colors = OutlinedTextFieldDefaults.colors(
+                focusedBorderColor = BrewChat,
+                unfocusedBorderColor = BrewBorder,
+                focusedTextColor = BrewTextBright,
+                unfocusedTextColor = BrewTextBright,
+                cursorColor = BrewChat,
+            ),
+        )
+    }
+
+    @Composable
+    fun sectionTitle(text: String) {
+        Text(
+            text = text,
+            color = BrewDim,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.Medium,
+            modifier = Modifier.padding(top = 6.dp),
+        )
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(stringResource(R.string.chat_groups_edit_title)) },
+        text = {
+            LazyColumn(modifier = Modifier.heightIn(max = 440.dp)) {
+                item {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        field(name, { name = it }, stringResource(R.string.chat_groups_name_label))
+                        field(
+                            prompt,
+                            { prompt = it },
+                            stringResource(R.string.chat_groups_prompt_label),
+                            singleLine = false,
+                            minLines = 2,
+                            maxLines = 4,
+                        )
+                        Text(
+                            text = stringResource(R.string.chat_groups_prompt_hint),
+                            color = BrewMuted,
+                            fontSize = 11.sp,
+                        )
+                        sectionTitle(stringResource(R.string.chat_groups_cap_section))
+                        Text(
+                            text = stringResource(R.string.chat_groups_cap_hint),
+                            color = BrewMuted,
+                            fontSize = 11.sp,
+                        )
+                    }
+                }
+                // ── MCP server 收窄 ──
+                item {
+                    sectionTitle(
+                        stringResource(R.string.chat_groups_cap_mcp, disabledMcpServers.size)
+                    )
+                }
+                if (mcpServers.isEmpty()) {
+                    item {
+                        Text(
+                            text = stringResource(R.string.chat_groups_cap_mcp_empty),
+                            color = BrewMuted,
+                            fontSize = 11.sp,
+                        )
+                    }
+                } else {
+                    items(mcpServers, key = { it.config.id }) { st ->
+                        NarrowOption(
+                            title = st.config.name,
+                            subtitle = if (st.connected) "已连接 · ${st.tools.size} 个工具" else "未连接",
+                            checked = st.config.id in disabledMcpServers,
+                            onToggle = { on ->
+                                disabledMcpServers = if (on) {
+                                    disabledMcpServers + st.config.id
+                                } else {
+                                    disabledMcpServers - st.config.id
+                                }
+                            },
+                        )
+                    }
+                }
+                // ── 技能收窄 ──
+                item {
+                    sectionTitle(
+                        stringResource(R.string.chat_groups_cap_skills, disabledSkills.size)
+                    )
+                }
+                if (skills.isEmpty()) {
+                    item {
+                        Text(
+                            text = stringResource(R.string.chat_groups_cap_skills_empty),
+                            color = BrewMuted,
+                            fontSize = 11.sp,
+                        )
+                    }
+                } else {
+                    items(skills, key = { it.name }) { s ->
+                        NarrowOption(
+                            title = s.name,
+                            subtitle = s.description.take(60),
+                            checked = s.name in disabledSkills,
+                            onToggle = { on ->
+                                disabledSkills = if (on) {
+                                    disabledSkills + s.name
+                                } else {
+                                    disabledSkills - s.name
+                                }
+                            },
+                        )
+                    }
+                }
+                // ── 工具收窄（带搜索） ──
+                item {
+                    sectionTitle(
+                        stringResource(R.string.chat_groups_cap_tools, disabledTools.size)
+                    )
+                    field(
+                        toolQuery,
+                        { toolQuery = it },
+                        stringResource(R.string.chat_groups_cap_tools_search),
+                    )
+                }
+                items(filteredTools, key = { it.name }) { meta ->
+                    NarrowOption(
+                        title = meta.displayName(ctx),
+                        subtitle = meta.name,
+                        checked = meta.name in disabledTools,
+                        onToggle = { on ->
+                            disabledTools = if (on) {
+                                disabledTools + meta.name
+                            } else {
+                                disabledTools - meta.name
+                            }
+                        },
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    onConfirm(
+                        GroupEditResult(
+                            name = name,
+                            prompt = prompt,
+                            disabledTools = disabledTools,
+                            disabledMcpServers = disabledMcpServers,
+                            disabledSkills = disabledSkills,
+                        )
+                    )
+                },
+                enabled = name.isNotBlank(),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = BrewChat,
+                    contentColor = BrewBg,
+                ),
+            ) {
+                Text(stringResource(R.string.chat_common_confirm))
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text(stringResource(R.string.chat_common_cancel))
+            }
+        },
+    )
+}
+
+/**
+ * 能力收窄的单个勾选行（复选框 + 主副标题，整行可点）。
+ * 选中态 = 「该分组停用此项」——见 [GroupEditorDialog] 的排除语义。
+ */
+@Composable
+private fun NarrowOption(
+    title: String,
+    subtitle: String?,
+    checked: Boolean,
+    onToggle: (Boolean) -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(8.dp))
+            .clickable { onToggle(!checked) }
+            .padding(vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Checkbox(
+            checked = checked,
+            onCheckedChange = { onToggle(it) },
+            modifier = Modifier.size(32.dp),
+        )
+        Spacer(Modifier.width(4.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = title,
+                color = BrewTextBright,
+                fontSize = 13.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (!subtitle.isNullOrBlank()) {
+                Text(
+                    text = subtitle,
+                    color = BrewMuted,
+                    fontSize = 10.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+        if (checked) {
+            Text(
+                text = stringResource(R.string.chat_groups_cap_narrowed),
+                color = BrewRed,
+                fontSize = 10.sp,
+            )
+        }
+    }
+}
+
+/**
+ * 「移动到分组」选择对话框：未分组 + 全部分组，单选。
+ * 确认才生效（与删除会话的确认同口径 —— 误触不该直接改归属）。
+ */
+@Composable
+private fun MoveSessionDialog(
+    currentGroupId: String,
+    onConfirm: (String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val groups = ChatGroupStore.sorted(ChatStateHolder.groups.toList())
+    var selected by remember { mutableStateOf(currentGroupId) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(stringResource(R.string.chat_groups_move_title)) },
+        text = {
+            Column {
+                MoveOption(
+                    label = stringResource(R.string.chat_groups_ungrouped),
+                    selected = selected.isEmpty(),
+                    onClick = { selected = "" },
+                )
+                groups.forEach { g ->
+                    MoveOption(
+                        label = g.name,
+                        selected = selected == g.id,
+                        onClick = { selected = g.id },
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { onConfirm(selected) },
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = BrewChat,
+                    contentColor = BrewBg,
+                ),
+            ) {
+                Text(stringResource(R.string.chat_common_confirm))
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text(stringResource(R.string.chat_common_cancel))
+            }
+        },
+    )
+}
+
+/** 移动对话框的单个选项（RadioButton + 名称，整行可点） */
+@Composable
+private fun MoveOption(label: String, selected: Boolean, onClick: () -> Unit) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(8.dp))
+            .clickable(onClick = onClick)
+            .padding(vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        RadioButton(selected = selected, onClick = null)
+        Spacer(Modifier.width(6.dp))
+        Text(
+            text = label,
+            color = BrewTextBright,
+            fontSize = 14.sp,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
 }
 
 /** 重命名对话框 */

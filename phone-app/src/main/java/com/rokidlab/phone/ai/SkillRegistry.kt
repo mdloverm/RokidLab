@@ -246,17 +246,31 @@ object SkillRegistry {
      * 关闭时整个不下发技能工具 —— 但模型可以从**历史对话**里复述出一个已被用户关掉的技能名
      * （用户先在对话里用过它，之后去设置页关掉，历史仍在上下文里）。
      * 只靠"不下发"挡不住这种调用，开关会形同虚设。
+     *
+     * 分组收窄（二期）同理且多一层：清单（skillsContext）按分组过滤后，模型仍可能
+     * 从**别的分组**的对话历史里复述出该技能名 —— 读取侧这一判是分组的实际落点。
      */
-    private fun unavailableReason(context: Context, name: String): String? = when {
+    private fun unavailableReason(
+        context: Context,
+        name: String,
+        groupDisabledSkills: Set<String>,
+    ): String? = when {
         !isEnabled(context) -> "技能功能已在设置里关闭"
         !isSkillEnabled(context, name) -> "技能「$name」已被关闭（在手机 App 的技能列表里打开后再用）"
+        name in groupDisabledSkills ->
+            "技能「$name」未在当前聊天分组启用（在会话列表进入该分组的设置，放宽能力范围后可用）"
         else -> null
     }
 
-    /** 可加载的技能名（总开关关掉时为空表，避免把"可用的技能名"这一栏暴露成误导信息） */
-    private fun loadableSkillNames(context: Context): String {
+    /**
+     * 可加载的技能名（总开关关掉时为空表，避免把"可用的技能名"这一栏暴露成误导信息）。
+     * 分组收窄的技能同样不列（二期：清单、准入、提示三处同口径）。
+     */
+    private fun loadableSkillNames(context: Context, groupDisabledSkills: Set<String>): String {
         if (!isEnabled(context)) return "（技能功能已关闭）"
-        return listSkills(context).filter { it.enabled }.joinToString("、") { it.name }.ifEmpty { "（无）" }
+        return listSkills(context)
+            .filter { it.enabled && it.name !in groupDisabledSkills }
+            .joinToString("、") { it.name }.ifEmpty { "（无）" }
     }
 
     /** 技能目录内全部可携带文件（含 SKILL.md、参考手册与脚本），带相对路径，目录缺失返回空列表 */
@@ -319,9 +333,12 @@ object SkillRegistry {
      *
      * 使用约定：模型命中后先 load_skill 取步骤；大技能（load_skill 只回目录）需再
      * load_skill_section 逐章取正文，避免单次回填撑爆上下文。
+     *
+     * @param groupDisabledSkills 当前分组收窄掉的技能名（二期）：清单里不列 ——
+     *   与 [unavailableReason] 的分组判定、提示文案的可用列表三处同口径。
      */
-    fun skillsContext(context: Context): String? {
-        val enabled = listSkills(context).filter { it.enabled }
+    fun skillsContext(context: Context, groupDisabledSkills: Set<String> = emptySet()): String? {
+        val enabled = listSkills(context).filter { it.enabled && it.name !in groupDisabledSkills }
         if (enabled.isEmpty()) return null
         return buildString {
             append("以下是用户安装的自定义技能清单。当用户请求命中某技能的 description 场景时，")
@@ -417,17 +434,25 @@ object SkillRegistry {
      * 更大时返回「大技能说明 + 章节目录」，指引模型按需 load_skill_section。
      * 技能目录存在参考文件时（SKILL.md 之外的 .md），改为返回目录型技能 outline：
      * lab-runtime 须知（若有）+ SKILL.md 章节目录 + 参考文件清单。
+     *
+     * @param groupDisabledSkills 当前分组收窄掉的技能名（二期，见 [unavailableReason]）
      */
-    fun execute(context: Context, arguments: String): String {
+    fun execute(
+        context: Context,
+        arguments: String,
+        groupDisabledSkills: Set<String> = emptySet(),
+    ): String {
         val args = try { JSONObject(arguments) } catch (_: Exception) {
             return "技能参数解析失败，请传入 {\"name\":\"技能名\"}"
         }
         val name = args.optString("name").trim()
         if (name.isEmpty()) return "请提供要加载的技能名 name"
-        unavailableReason(context, name)?.let { return "$it。可用的技能：${loadableSkillNames(context)}" }
+        unavailableReason(context, name, groupDisabledSkills)?.let {
+            return "$it。可用的技能：${loadableSkillNames(context, groupDisabledSkills)}"
+        }
         val full = loadFullText(context, name)
         if (full == null) {
-            return "未找到技能「$name」，可用的技能名：" + loadableSkillNames(context)
+            return "未找到技能「$name」，可用的技能名：" + loadableSkillNames(context, groupDisabledSkills)
         }
         val doc = SkillMarkdown.parse(full) ?: return "技能「$name」文件损坏（SKILL.md 解析失败）"
         if (doc.body.length <= SkillMarkdown.MAX_INLINE_CHARS) {
@@ -519,7 +544,11 @@ object SkillRegistry {
     }
 
     /** 执行 load_skill_section：返回指定文件（默认 SKILL.md）中指定章节正文（超长截断防上下文顶满） */
-    fun executeSection(context: Context, arguments: String): String {
+    fun executeSection(
+        context: Context,
+        arguments: String,
+        groupDisabledSkills: Set<String> = emptySet(),
+    ): String {
         val args = try { JSONObject(arguments) } catch (_: Exception) {
             return "技能章节参数解析失败，请传入 {\"name\":\"技能名\",\"section\":\"序号或标题\"}"
         }
@@ -530,7 +559,9 @@ object SkillRegistry {
             return "请提供技能名 name 与章节 section（序号或标题）"
         }
         // 与 load_skill 同一道准入：关掉的技能不该还能被"取章节"读到正文
-        unavailableReason(context, name)?.let { return "$it。可用的技能：${loadableSkillNames(context)}" }
+        unavailableReason(context, name, groupDisabledSkills)?.let {
+            return "$it。可用的技能：${loadableSkillNames(context, groupDisabledSkills)}"
+        }
         // 取正文文本：file 参数显式指定时读技能目录内参考文件，否则读主文件 SKILL.md
         val (fileName, full) = if (fileArg.isNotEmpty()) {
             val safe = safeFileName(fileArg)
@@ -989,11 +1020,22 @@ object SkillRegistry {
     }
 
     /** 执行 list_skills */
-    fun executeList(context: Context): String {
+    /**
+     * 执行 list_skill：列出已安装技能。
+     *
+     * @param groupDisabledSkills 当前分组收窄掉的技能名（二期）：**不隐藏、只标注** ——
+     *   列表的职责是回答"装了什么"，隐藏会让用户以为技能没了；标注「本分组未启用」
+     *   既说清事实，又不诱导模型去 load 一个读不到的东西。
+     */
+    fun executeList(context: Context, groupDisabledSkills: Set<String> = emptySet()): String {
         val all = listSkills(context)
         if (all.isEmpty()) return "目前没有安装任何自定义技能（可以在设置页或让我用 install_skill 安装）"
         val lines = all.map { s ->
-            val state = if (s.enabled) "启用中" else "已停用"
+            val state = when {
+                s.name in groupDisabledSkills -> "本分组未启用"
+                s.enabled -> "启用中"
+                else -> "已停用"
+            }
             "- ${s.name}（$state）：${s.description.take(80)}"
         }
         return "已安装 ${all.size} 个技能：\n" + lines.joinToString("\n") +

@@ -293,6 +293,74 @@ object AiChannel {
     fun decodeImageHide(fields: List<String?>): Boolean =
         fields.size >= 2 && fields[0] == CMD_IMAGE_HIDE && fields[1]?.toIntOrNull() == SCHEMA_VERSION
 
+    // ── 生成式 HUD 控制（手机端 → 眼镜端）──
+    // 手机端对话里经 glass_hud 工具生成/下发 HUD 场景 DSL，眼镜端解释渲染为悬浮层。
+    // action：try = 12s 试戴；apply = 常驻；hide = 收起（preview 只在手机端本地预览，不下发）。
+    // dslJson 为场景 DSL（见 docs/hud-dsl.md），hide 时可为空串。
+    const val TOPIC_HUD_CTRL = "rokidlab_hud_ctrl"
+    const val CMD_HUD_CTRL = "hud_ctrl"
+
+    /** 编码 hud_ctrl：[cmd, version, action, dslJson] */
+    fun encodeHudCtrl(action: String, dslJson: String): List<String> =
+        listOf(CMD_HUD_CTRL, SCHEMA_VERSION.toString(), action, dslJson)
+
+    /** hud_ctrl 载荷（解码结果） */
+    data class HudCtrlPayload(val action: String, val dslJson: String)
+
+    /**
+     * 解析 hud_ctrl 载荷。
+     * @return [HudCtrlPayload]；null = cmd 不符 / 版本不支持 / action 缺失（整体丢弃）
+     */
+    fun decodeHudCtrl(fields: List<String?>): HudCtrlPayload? {
+        if (fields.size < 3 || fields[0] != CMD_HUD_CTRL) return null
+        if (fields[1]?.toIntOrNull() != SCHEMA_VERSION) return null
+        val action = fields[2]?.takeIf { it.isNotBlank() } ?: return null
+        return HudCtrlPayload(action, fields.getOrNull(3).orEmpty())
+    }
+
+    // ── HUD 数据下行（手机端 → 眼镜端）──
+    // bind 元素的实时数据源（docs/hud-dsl.md「数据绑定」）。事件驱动小包：只发变化的键，
+    // 手机端 HudDataHub 节流合并；键必须在 HudDsl 白名单内（接收端不校验语义，渲染空态兜底）。
+    // 能力：随 Cap.HUD（旧眼镜端不订阅本 topic，自然忽略）。
+    const val TOPIC_HUD_DATA = "rokidlab_hud_data"
+    const val CMD_HUD_DATA = "hud_data"
+
+    /**
+     * 编码 hud_data：[cmd, version, count, k1, v1, k2, v2, …]。值一律字符串承载
+     * （延续本文件「纯 Kotlin 编解码」的可单测设计）。
+     */
+    fun encodeHudData(entries: List<Pair<String, String>>): List<String> {
+        val out = ArrayList<String>(3 + entries.size * 2)
+        out.add(CMD_HUD_DATA)
+        out.add(SCHEMA_VERSION.toString())
+        out.add(entries.size.toString())
+        for ((k, v) in entries) {
+            out.add(k)
+            out.add(v)
+        }
+        return out
+    }
+
+    /**
+     * 解析 hud_data 载荷。
+     * @return key→value 映射；null = cmd 不符 / 版本不支持 / 字段数不符（接收端整体丢弃）。
+     * 个别空 key 跳过；value 允许空串（语义 = 清掉该键的数据）。
+     */
+    fun decodeHudData(fields: List<String?>): Map<String, String>? {
+        if (fields.size < 3 || fields[0] != CMD_HUD_DATA) return null
+        if (fields[1]?.toIntOrNull() != SCHEMA_VERSION) return null
+        val n = fields[2]?.toIntOrNull() ?: return null
+        if (n < 0 || fields.size < 3 + n * 2) return null
+        val out = LinkedHashMap<String, String>()
+        var i = 3
+        repeat(n) {
+            val k = fields[i]
+            if (!k.isNullOrBlank()) out[k] = fields[i + 1].orEmpty()
+            i += 2
+        }
+        return out
+    }
+
     // ── 图表全屏查看器（手机端 → 眼镜端，与 show_image 小悬浮层不同：全屏 + 常驻 + 可交互）──
     // 手机端把 ECharts 图表离屏渲染成图片下发，眼镜端进入全屏查看器：
     // 触摸板滑动切换多张图表、单击请求重发、双击退出（按键语义见 KeyRouteCoordinator）。

@@ -312,7 +312,7 @@ private fun CheckRow(label: String, checked: Boolean, onChange: (Boolean) -> Uni
 }
 
 @Composable
-private fun ActionText(label: String, enabled: Boolean, onClick: () -> Unit) {
+internal fun ActionText(label: String, enabled: Boolean, onClick: () -> Unit) {
     TextButton(onClick = onClick, enabled = enabled, contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 8.dp, vertical = 0.dp)) {
         Text(label, color = if (enabled) BrewChat else BrewMuted, fontSize = 13.sp, fontWeight = FontWeight.Medium)
     }

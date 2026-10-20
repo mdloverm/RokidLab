@@ -987,22 +987,28 @@ class ApprovalGateTest {
     }
 
     @Test
-    fun `I3b guard 全序逐字锁定（9 道一个不少一个不错）`() {
+    fun `I3b guard 全序逐字锁定（10 道一个不少一个不错）`() {
         // 为什么不能只做 pairwise indexOf（I3 那种）：两两比较挡不住「在中间插入新 guard」——
         // 比如有人往 4 和 5 之间插一个 deny 型 guard，pairwise 全绿，但限流与纯判定的
         // 相对语义已经被破坏（新 guard 拒掉的调用会白扣配额）。全量 assertEquals 让任何
         // 增/删/换位都显式失败，逼得改顺序的人先回来读 ToolGuards 的顺序论证。
+        //
+        // 2026-10-19 二期：group-scope 插在 3 与 4 之间（tool-disabled 之后、
+        // unattended-scope 之前）—— 与 ToolEnabledGuard 同一族（"这个工具能不能调"的
+        // 两层判定：全局开关一层、分组收窄一层），且必须同在限流之前（被收窄拒掉的
+        // 调用不该烧限流配额）。理由详见 ToolGuards.GroupScopeGuard 的 KDoc。
         assertEquals(
             listOf(
                 "page-scope",            // 1 页面准入面最外层（只对 AIUI_PAGE）
                 "unknown-tool",          // 2 名字压根不存在（真实 ∪ 伪工具）
                 "tool-disabled",         // 3 用户在设置页关掉了它
-                "unattended-scope",      // 4 无人值守下的只读∪媒体白名单（只对 CONVERSATION）
-                "rate-limit",            // 5 限流（有状态，排在纯判定之后：被拒的不扣配额）
-                "page-elevated-domain",  // 6 页面调 shell/screen 域强制确认（fail-closed）
-                "glasses-required",      // 7 本机模式下的眼镜依赖（只对 CONVERSATION）
-                "shell-stage",           // 8 run_shell 分阶段审批（更具体的判定优先）
-                "risk-confirmation",     // 9 外部副作用 → 用户确认
+                "group-scope",           // 4 当前聊天分组收窄了它（只对 CONVERSATION/AIUI_PAGE）
+                "unattended-scope",      // 5 无人值守下的只读∪媒体白名单（只对 CONVERSATION）
+                "rate-limit",            // 6 限流（有状态，排在纯判定之后：被拒的不扣配额）
+                "page-elevated-domain",  // 7 页面调 shell/screen 域强制确认（fail-closed）
+                "glasses-required",      // 8 本机模式下的眼镜依赖（只对 CONVERSATION）
+                "shell-stage",           // 9 run_shell 分阶段审批（更具体的判定优先）
+                "risk-confirmation",     // 10 外部副作用 → 用户确认
             ),
             ToolGuards.default().map { it.id },
         )

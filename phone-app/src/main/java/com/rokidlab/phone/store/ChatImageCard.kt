@@ -70,6 +70,12 @@ import java.util.Locale
  */
 @Composable
 internal fun ChatImageCard(url: String) {
+    // HUD 实时预览卡（hud:// = URL 编码的场景 DSL）：不是图片，走专用渲染分支，
+    // 不进 Bitmap 加载/保存链路（ChatImageCache 对 hud:// 无文件可读）。
+    if (url.startsWith("hud://")) {
+        com.rokidlab.phone.glasses.HudPreviewRoute(url)
+        return
+    }
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
     var bitmap by remember(url) { mutableStateOf<Bitmap?>(null) }

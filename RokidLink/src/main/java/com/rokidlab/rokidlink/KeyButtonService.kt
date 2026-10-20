@@ -46,6 +46,8 @@ class KeyButtonService : Service() {
     private lateinit var toolConfirm: ToolConfirmController
     /** 过程时间线 overlay（v4.7：AgentStep 步骤流上眼镜，见 ProcessTimelineController） */
     private lateinit var processTimeline: ProcessTimelineController
+    /** 生成式 HUD 悬浮层（v1：对话经 glass_hud 工具下发场景 DSL，见 HudOverlayController） */
+    private lateinit var hud: HudOverlayController
     private lateinit var keyRoutes: KeyRouteCoordinator
     private lateinit var aiTakeover: AiTakeoverCoordinator
     private lateinit var ipReporter: GlassesIpReporter
@@ -63,13 +65,18 @@ class KeyButtonService : Service() {
         chartViewer = ChartViewerController(this, core)
         toolConfirm = ToolConfirmController(this, core, overlays)
         processTimeline = ProcessTimelineController(this, core)
+        hud = HudOverlayController(this, core)
         keyRoutes = KeyRouteCoordinator(this, core, toolConfirm, chartViewer)
         aiTakeover = AiTakeoverCoordinator(this, core)
         ipReporter = GlassesIpReporter(this, core)
         aiuiHost = AiuiHostController(this, core)
         configHandlers = ConfigHandlers(this, core)
         headImu = HeadImuService(this, core)
-        cxrBridge = CxrBridgeCoordinator(this, core, aiTakeover, keyRoutes, toolConfirm, overlays, chartViewer, ipReporter, aiuiHost, configHandlers, processTimeline)
+        cxrBridge = CxrBridgeCoordinator(this, core, aiTakeover, keyRoutes, toolConfirm, overlays, chartViewer, ipReporter, aiuiHost, configHandlers, processTimeline, hud)
+        // HUD 与图片/图表层互斥（2026-10-20）：图片层挂在 top-center 与 HUD 重叠、图表查看器
+        // 全屏不透明 —— 这两类层显示时挂起 HUD，收起时恢复。回调源都在主线程，挂起/恢复内部再 post。
+        overlays.onImageVisibilityChanged = { shown -> hud.suspendForOverlays(shown) }
+        chartViewer.onViewerVisibilityChanged = { shown -> hud.suspendForOverlays(shown) }
         // 装配连续对话开关关闭时撤销回调
         configHandlers.continueDialogCanceller = { aiTakeover.cancelPendingContinueDialog() }
 
@@ -135,6 +142,7 @@ class KeyButtonService : Service() {
         overlays.release()
         chartViewer.release()
         processTimeline.release()
+        hud.release()
         ipReporter.unregister()
         headImu.onDestroy()
         cxrBridge.onDestroy()

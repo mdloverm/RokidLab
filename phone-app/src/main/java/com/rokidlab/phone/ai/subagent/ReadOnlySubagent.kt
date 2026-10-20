@@ -220,8 +220,12 @@ internal object ReadOnlySubagent {
 
         val localOnly = app.chatLocalOnlyEnabled
         val service = LlmRegistry.newService(cfg, LlmRegistry.Profile.SUBAGENT)
-        // 只读工具 + 摘掉自己（深度恒为 1）
-        val tools = ToolRegistry.schemasReadOnly(context, excludeGlassesTools = localOnly)
+        // 只读工具 + 摘掉自己（深度恒为 1）；分组收窄（二期）与主循环同源叠加
+        val tools = ToolRegistry.schemasReadOnly(
+            context,
+            excludeGlassesTools = localOnly,
+            groupScope = com.rokidlab.phone.store.ChatStateHolder.currentGroupToolScope(),
+        )
             .filterNot { functionNameOf(it) == TOOL_NAME }
 
         val messages = JSONArray().apply {

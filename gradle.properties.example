@@ -30,25 +30,8 @@ RELEASE_KEY_ALIAS=
 # 签名密钥口令
 RELEASE_KEY_PASSWORD=
 
-# ── 第三方服务令牌（三项，全部可选；缺值编成空串，各功能优雅降级）──
-#
-# ⚠️ 这些值**绝不入库**（本文件已在 .gitignore 里）。也从不在 main 源集写明文常量
-#    —— 2026-10-18 审计 S1：三个令牌曾以 `const val …TOKEN = "…"` 明文提交，
-#    既进了 git 远端历史（RULES §10 明令禁止，规则被违反两次），又随 release APK
-#    派发可反编译提取。
-# ⚠️ 也可用环境变量注入，无需写进本工程目录：
-#    ORG_GRADLE_PROJECT_GITEE_TOKEN / ORG_GRADLE_PROJECT_IFDIAN_TOKEN /
-#    ORG_GRADLE_PROJECT_KUWO_API_TOKEN
-#
-# ⚠️ 已泄露进远端历史的旧令牌仍须去各自后台**作废轮换**；改注入方式只防第三次。
-#    换新值后填在这里（换新值这一步只有令牌属主能做）。
-
-# Gitee 私人令牌（projects 权限）——「提交应用」页直推商店注册表 RokidBrew-Registry。
-# 生成：Gitee → 设置 → 私人令牌 → 生成新令牌（勾选 projects 权限）。
-# ⚠️ 三者中危害最大：持有者可篡改商店注册表（所有用户的商店数据源）。
-GITEE_TOKEN=
-# 爱发电开放平台 token——拉赞助列表（MD5 签名）。不填则赞助弹窗显示空态。
-IFDIAN_TOKEN=
-# 酷我音乐（云萌 API 市场）access token——AI「播放歌曲」搜索音源 + TTS 合成。
-# 不填则音乐工具答「没找到」，其他功能不受影响。
-KUWO_API_TOKEN=
+# ── 第三方服务令牌：已**不再走构建期注入** ──
+# 2026-10-18 属主确认 Gitee / 爱发电 / 酷我三令牌**官方允许明码**，已回退为源码明文
+# 常量（AppConfig.kt / DeveloperScreen.kt / SettingsScreen.kt），并登记进
+# `checkNoHardcodedSecrets` 的 `allowedPlaintextTokens` 豁免名单。
+# 本文件只保留签名四项；未来引入真凭据（keystore 口令之外的）再用 buildConfigField 注入。

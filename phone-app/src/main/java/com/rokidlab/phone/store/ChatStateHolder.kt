@@ -10,6 +10,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshots.SnapshotStateList
 import com.rokidlab.phone.ai.AgentSessionManager
 import com.rokidlab.phone.ai.AgentStep
+import com.rokidlab.phone.ai.GroupToolScope
+import com.rokidlab.phone.ai.mcp.McpRegistry
 import com.rokidlab.phone.ai.writeTextFileAtomically
 import com.rokidlab.phone.util.LogCollector
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -62,6 +64,15 @@ internal object ChatStateHolder {
 
     /** 会话索引（Compose 可观察，按最近更新倒序） */
     val sessions: SnapshotStateList<ChatSessionMeta> = mutableStateListOf()
+
+    /**
+     * 分组索引（Compose 可观察，按创建先后排，见 [ChatGroupStore.sorted]）。
+     *
+     * 分组 = 一套独立 agent 的配置容器（人设 + 能力收窄），
+     * 会话靠 [ChatSessionMeta.groupId] 挂到分组；空串 = 未分组。
+     * 分组不存在时整个聊天 UI 退化为改造前的扁平列表（完全向后兼容）。
+     */
+    val groups: SnapshotStateList<ChatGroupMeta> = mutableStateListOf()
 
     /**
      * 当前会话 id；未初始化时为空串。
@@ -322,6 +333,8 @@ internal object ChatStateHolder {
 
     private fun indexFile(ctx: Context): File = File(ctx.filesDir, ChatSessionStore.INDEX_FILE)
 
+    private fun groupsFile(ctx: Context): File = File(ctx.filesDir, ChatGroupStore.GROUPS_FILE)
+
     private fun sessionFile(ctx: Context, id: String): File =
         File(File(ctx.filesDir, ChatSessionStore.SESSION_DIR), "$id.jsonl")
 
@@ -435,8 +448,16 @@ internal object ChatStateHolder {
                 active = ordered.first().id
                 setActiveIdPref(ctx, active)
             }
+            // 分组索引： auxiliary 配置，损坏（null）时静默按空处理 —— 会话侧 groupId
+            // 指向不存在的分组时按「未分组」渲染，不丢任何消息数据。
+            // 📌 指向已消失分组的会话**不**改写 groupId：分组可能只是索引暂时读不到，
+            // 改写会把"配置文件短暂损坏"升级成"永久丢归属"。
+            val loadedGroups = runCatching {
+                val gf = groupsFile(ctx)
+                ChatGroupStore.parseGroupsOrNull(if (gf.exists()) gf.readText() else "").orEmpty()
+            }.getOrDefault(emptyList())
             val loaded = ChatHistoryStore.readHistory(sessionFile(ctx, active))
-            mainHandler.post { applyBootstrap(ordered, active, loaded) }
+            mainHandler.post { applyBootstrap(ordered, active, loaded, ChatGroupStore.sorted(loadedGroups)) }
         }
     }
 
@@ -445,10 +466,13 @@ internal object ChatStateHolder {
         ordered: List<ChatSessionMeta>,
         activeId: String,
         loaded: List<ChatMsg>,
+        loadedGroups: List<ChatGroupMeta> = emptyList(),
     ) {
         currentSessionId = activeId
         sessions.clear()
         sessions.addAll(ordered)
+        groups.clear()
+        groups.addAll(loadedGroups)
         messages.clear()
         messages.addAll(loaded)
         resetIdCounter(loaded)
@@ -459,8 +483,16 @@ internal object ChatStateHolder {
 
     // ===== 会话管理 =====
 
-    /** 新建会话并切过去（标题随后由首条用户消息派生） */
-    fun newSession(): String {
+    /**
+     * 新建会话并切过去（标题随后由首条用户消息派生）。
+     *
+     * @param groupId 所属分组；不在 [groups] 里的 id 一律落回未分组（防御分组刚被删的竞态）。
+     *   **缺省继承当前会话所在分组**（2026-10-19 三期）：用户在「写小说」分组里点新建对话，
+     *   新对话就该还在这个分组里（人设与能力收窄都跟着走）—— 此前缺省是未分组，
+     *   等于每次新建都被踢出分组，还得手动挪回去。删除补偿路径（[deleteSession]）
+     *   与 bootstrap 不受影响：那两处调用时 sessions 为空，[currentGroupId] 天然返回未分组。
+     */
+    fun newSession(groupId: String = currentGroupId()): String {
         // ★ H1（2026-10-12）：生成期间禁止新建 —— 在途那一轮会把过程/正文写进新会话。
         //   UI 侧入口已置灰（ChatSessionsDialog 的 busy 参数），这里是防绕过
         //   （如 deleteSession 的内部补位路径、斜杠指令）。
@@ -475,6 +507,8 @@ internal object ChatStateHolder {
             updatedAt = now,
             preview = "",
             messageCount = 0,
+            groupId = groupId.takeIf { gid -> gid.isNotEmpty() && groups.any { it.id == gid } }
+                ?: UNGROUPED_ID,
         )
         sessions.add(0, meta)
         settleOrder()
@@ -588,6 +622,181 @@ internal object ChatStateHolder {
      * 前者不该在 system 消息里留下一个空的标题行。
      */
     fun currentSessionPrompt(): String? = sessionPrompt(currentSessionId).takeIf { it.isNotBlank() }
+
+    // ===== 分组管理（2026-10-19：一个分组 = 一套独立 agent 配置） =====
+
+    /** 未分组常量（= [ChatGroupStore.UNGROUPED]，本地常量省一次跨对象引用） */
+    const val UNGROUPED_ID = ""
+
+    private fun newGroupId(): String = "g" + UUID.randomUUID().toString().replace("-", "").take(10)
+
+    /**
+     * 写分组索引（与会话索引同样走**原子写**：分组配置也是「读旧+改+写回」序列，
+     * 裸写被杀 ⇒ 半截 JSON ⇒ bootstrap 静默按空处理 ⇒ 分组全丢）。
+     */
+    private fun persistGroups() {
+        val ctx = appContext ?: return
+        val snapshot = ChatGroupStore.toGroupsJson(groups.toList())
+        submit("persist groups") { writeTextFileAtomically(groupsFile(ctx), snapshot) }
+    }
+
+    /** 当前会话所属分组的 id（未分组返回空串） */
+    fun currentGroupId(): String =
+        sessions.firstOrNull { it.id == currentSessionId }?.groupId ?: UNGROUPED_ID
+
+    /** 某个分组的提示词（空串 = 没设） */
+    fun groupPrompt(groupId: String): String =
+        groups.firstOrNull { it.id == groupId }?.systemPrompt.orEmpty()
+
+    /**
+     * **当前会话所属分组**的提示词；没设或为空时返回 null。
+     * 语义与 [currentSessionPrompt] 同口径：调用方要区分「没设」与「设了但是空的」。
+     */
+    fun currentGroupPrompt(): String? = groupPrompt(currentGroupId()).takeIf { it.isNotBlank() }
+
+    /**
+     * 分组提示词 + 会话提示词**合并**成一条追加段（分组在前、会话在后）。
+     *
+     * 为什么在 [ChatStateHolder] 合并而不是让调用方各自读两份：合并点是**唯一**的，
+     * 调用方（AiConversationService.sendAiTextMessage）只有一行改动；任何一条新入口
+     * （眼镜语音 / 定时任务）只要照常传 sessionPrompt 就自动带上分组人设，不会漏。
+     * 两段都在分组与会话各自的配置里编辑，这里只负责拼装顺序。
+     */
+    internal fun combineGroupPrompt(sessionPrompt: String?): String? {
+        val g = currentGroupPrompt()
+        val s = sessionPrompt?.trim()?.takeIf { it.isNotBlank() }
+        return when {
+            g != null && s != null -> "$g\n\n$s"
+            g != null -> g
+            else -> s
+        }
+    }
+
+    /**
+     * **当前会话所属分组**的工具收窄范围；未分组或该组没有任何收窄配置时返回 null。
+     *
+     * 装配侧（`ToolRegistry.schemasFor` 的 groupScope）与审批侧
+     * （`ApprovalGate.preExecute` 的 groupDisabled）都从这里取 —— 同一份状态、
+     * 同一个解析函数，从结构上排除「开关与执行判定分裂」。
+     *
+     * ⚠️ 可从任意线程调用（工具执行线程 / AIUI 网关 worker 都会读）：只读
+     * Compose 快照状态，不写。写侧（createGroup/updateGroup）仍在主线程。
+     */
+    fun currentGroupToolScope(): GroupToolScope? {
+        val g = groups.firstOrNull { it.id == currentGroupId() } ?: return null
+        return GroupToolScope.resolve(
+            groupId = g.id,
+            disabledTools = g.disabledTools,
+            disabledMcpServers = g.disabledMcpServers,
+            mcpToolNamesOfServer = McpRegistry::activeToolNamesOfServer,
+        )
+    }
+
+    /** 当前分组排除的技能名集合（空集 = 不收窄；未分组恒为空集） */
+    fun currentGroupDisabledSkills(): Set<String> =
+        groups.firstOrNull { it.id == currentGroupId() }?.disabledSkills ?: emptySet()
+
+    /**
+     * 分组名去重：与既有分组重名时追加「（2）」「（3）」…（2026-10-19 三期）。
+     *
+     * 为什么不拒绝重名而是自动加后缀：对话框确认即生效，弹错误让用户重新想名字
+     * 比帮他加个后缀更烦；而分组列表**只按名字分辨**（组头没有第二标识），
+     * 两个「写作」会让用户点错分组、改错配置。
+     *
+     * @param excludeId 更新场景传入被编辑分组自己的 id —— 名字没变时不该被判重名
+     */
+    private fun uniqueGroupName(raw: String, excludeId: String? = null): String {
+        val base = raw.trim().ifBlank { "分组" }
+        val taken = groups.filter { it.id != excludeId }.map { it.name }.toSet()
+        if (base !in taken) return base
+        var i = 2
+        while ("$base（$i）" in taken) i++
+        return "$base（$i）"
+    }
+
+    /**
+     * 新建分组，返回分组 id。
+     *
+     * 📌 **刻意不走 [blockedByGenerating] 门禁**：分组 CRUD 只改索引元数据，不碰任何
+     * 会话消息文件 —— 在途轮照旧写它自己的会话文件，不受影响（门禁防的是「在途轮
+     * 写错会话」这类消息错位，分组操作不会造成）。移动/删除分组同理，见各自注释。
+     */
+    fun createGroup(
+        name: String,
+        systemPrompt: String = "",
+        disabledTools: Set<String> = emptySet(),
+        disabledMcpServers: Set<String> = emptySet(),
+        disabledSkills: Set<String> = emptySet(),
+    ): String {
+        val id = newGroupId()
+        groups.add(
+            ChatGroupMeta(
+                id = id,
+                name = uniqueGroupName(name),
+                createdAt = System.currentTimeMillis(),
+                systemPrompt = systemPrompt.trim(),
+                disabledTools = disabledTools.filterTo(LinkedHashSet()) { it.isNotBlank() },
+                disabledMcpServers = disabledMcpServers.filterTo(LinkedHashSet()) { it.isNotBlank() },
+                disabledSkills = disabledSkills.filterTo(LinkedHashSet()) { it.isNotBlank() },
+            )
+        )
+        persistGroups()
+        return id
+    }
+
+    /** 更新分组的全部可配置项（分组编辑对话框的唯一写入口；id 与 createdAt 不可改） */
+    fun updateGroup(
+        id: String,
+        name: String,
+        systemPrompt: String,
+        disabledTools: Set<String> = emptySet(),
+        disabledMcpServers: Set<String> = emptySet(),
+        disabledSkills: Set<String> = emptySet(),
+    ) {
+        val idx = groups.indexOfFirst { it.id == id }
+        if (idx < 0) return
+        groups[idx] = groups[idx].copy(
+            name = uniqueGroupName(name, excludeId = id),
+            systemPrompt = systemPrompt.trim(),
+            disabledTools = disabledTools.filterTo(LinkedHashSet()) { it.isNotBlank() },
+            disabledMcpServers = disabledMcpServers.filterTo(LinkedHashSet()) { it.isNotBlank() },
+            disabledSkills = disabledSkills.filterTo(LinkedHashSet()) { it.isNotBlank() },
+        )
+        persistGroups()
+    }
+
+    /**
+     * 删除分组：**分组内会话保留**，全部移回未分组（数据安全优先——删配置不该连带删历史；
+     * 要删会话去会话卡片上逐个删）。同样不碰消息文件，无需生成门禁。
+     */
+    fun deleteGroup(id: String) {
+        val idx = groups.indexOfFirst { it.id == id }
+        if (idx < 0) return
+        groups.removeAt(idx)
+        var moved = false
+        sessions.indices.forEach { i ->
+            if (sessions[i].groupId == id) {
+                sessions[i] = sessions[i].copy(groupId = UNGROUPED_ID)
+                moved = true
+            }
+        }
+        persistGroups()
+        if (moved) persistIndex()
+    }
+
+    /**
+     * 把会话移动到分组（groupId 为空串 = 移出分组）。只改索引元数据，无生成门禁
+     * （同 [deleteGroup] 的理由：在途轮写的是会话消息文件，与归属无关）。
+     */
+    fun moveSessionToGroup(sessionId: String, groupId: String) {
+        val sIdx = sessions.indexOfFirst { it.id == sessionId }
+        if (sIdx < 0) return
+        val target = groupId.takeIf { it.isNotEmpty() && groups.any { g -> g.id == it } }
+            ?: UNGROUPED_ID
+        if (sessions[sIdx].groupId == target) return
+        sessions[sIdx] = sessions[sIdx].copy(groupId = target)
+        persistIndex()
+    }
 
     /** 清空当前会话的全部消息（内存 + 落盘，否则重启后历史复活） */
     fun clear() {
@@ -703,6 +912,8 @@ internal object ChatStateHolder {
         val title: String,
         val updatedAt: Long,
         val messages: List<ChatMsg>,
+        /** 所属分组（空串 = 未分组）；分组间隔离的过滤判据，见 [ChatSessionMeta.groupId] */
+        val groupId: String = "",
     )
 
     /**
@@ -742,6 +953,8 @@ internal object ChatStateHolder {
                 title = meta?.title?.takeIf { it.isNotBlank() } ?: ChatSessionStore.titleFrom(msgs),
                 updatedAt = meta?.updatedAt?.takeIf { it > 0L } ?: f.lastModified(),
                 messages = msgs,
+                // 分组归属随索引走；索引损坏时（重建/读不到）按未分组 —— 与 ChatSessionMeta 同口径
+                groupId = meta?.groupId ?: "",
             )
         }.sortedBy { it.updatedAt }
     }

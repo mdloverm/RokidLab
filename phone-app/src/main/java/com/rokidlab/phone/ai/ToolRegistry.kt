@@ -262,6 +262,7 @@ object ToolRegistry {
         com.rokidlab.phone.ai.tools.GoalToolProvider,
         com.rokidlab.phone.ai.tools.MediaToolProvider,
         com.rokidlab.phone.ai.tools.DisplayToolProvider,
+        com.rokidlab.phone.ai.tools.GlassHudToolProvider,
         com.rokidlab.phone.ai.tools.WebToolProvider,
         com.rokidlab.phone.ai.tools.FilesToolProvider,
         com.rokidlab.phone.ai.tools.ShellToolProvider,
@@ -830,8 +831,10 @@ object ToolRegistry {
      * 后续新增会话/场景（如商店助手、答题、生图）时在此声明自己的域子集，无需改执行逻辑。
      */
     /**
-     * schemasFor 结果缓存：key = (domains 集合, 工具集版本号)，value = (全量工具开关快照, Schema 列表)。
-     * 每次调用读一遍开关快照（SharedPreferences 首载后为内存读，开销极小）做双重校验，
+     * schemasFor 结果缓存（2026-10-19 二期起并入分组维度）。
+     *
+     * key = (domains, 工具集版本号, 分组 id)；value = (全量工具开关快照, 分组收窄范围, Schema 列表)。
+     * 每次调用读一遍开关快照（SharedPreferences 首载后为内存读，开销极小）与分组范围做双重校验，
      * 命中即跳过全部工具的 JSONObject 重建；[setEnabled] 写入后清空。
      * 调用方仅对返回的 List 做 add/remove，不修改 JSONObject 本身，共享实例安全。
      *
@@ -841,31 +844,85 @@ object ToolRegistry {
      *    或用户把配置指向了另一个同名不同实现的 server —— 此时 snapshot 完全相等，
      *    缓存会一直命中旧 schema，表现是「模型调用参数始终是老版本的」，且不报错。
      *  - 因此工具集一变就必须让版本号跟着变（[refreshTools]），双方一起参与缓存键。
+     *
+     * ⚠️ **key 里必须有分组 id、value 里必须有分组范围本身**（2026-10-19 二期）：
+     *  - 少了 key 里的分组 id ⇒ 两个分组交替发请求时**串缓存**（A 组的请求命中 B 组
+     *    装配好的 Schema）—— 分组隔离直接失效，且完全静默；
+     *  - 少了 value 里的范围等值校验 ⇒ 用户在分组编辑里改收窄配置后，旧条目仍命中
+     *    （分组 id 没变）—— 表现为"刚取消的收窄没生效"。
+     *  两者分工：id 防串组，范围等值防同组内配置编辑后的陈旧。
      */
+    private data class SchemaCacheKey(
+        val domains: Set<String>,
+        val version: Int,
+        val groupId: String,
+    )
+
+    private data class SchemaCacheValue(
+        val snapshot: Map<String, Boolean>,
+        val groupScope: GroupToolScope?,
+        val schemas: List<JSONObject>,
+    )
+
     private val schemaCache =
-        java.util.concurrent.ConcurrentHashMap<Pair<Set<String>, Int>, Pair<Map<String, Boolean>, List<JSONObject>>>()
+        java.util.concurrent.ConcurrentHashMap<SchemaCacheKey, SchemaCacheValue>()
+
+    /**
+     * 装配侧可见性判据（**纯函数**，单测直接锁，2026-10-19 二期抽出）。
+     *
+     * `schemasFor` 与 `toolMenu` 共用这一个谓词 —— 两处口径分叉过：
+     * 「设置页关掉的工具不出现在菜单、却仍在下发的 Schema 里」这类事故的根因
+     * 就是同一个判断写在了两处。抽出来后二者不可能不一致。
+     *
+     * 四个条件是**与**关系（任一不满足即不可见）：
+     *  1. 域命中（会话场景只装配自己声明的域子集）；
+     *  2. 全局开关为开（[setEnabled] 的 SharedPreferences，MCP 首次出现默认关）；
+     *  3. 非 pageOnly（AIUI 页面直达，不进主模型 Schema）；
+     *  4. **分组未收窄**（[GroupToolScope]；null = 未分组/无收窄配置，本条件恒真）。
+     *
+     * ⚠️ 第 4 条只可能**收窄**：全局关掉的工具（第 2 条已拦）任何分组都开不回来，
+     * 因为分组层是 `groupScope?.excludes(name) != true` 这种纯排除判定，
+     * 结构上不存在"分组把全局关的打开"的路径。
+     */
+    internal fun visibleInAssembly(
+        meta: ToolMeta,
+        enabledSnapshot: Map<String, Boolean>,
+        domains: Set<String>,
+        groupScope: GroupToolScope?,
+    ): Boolean =
+        meta.group in domains &&
+            enabledSnapshot[meta.name] == true &&
+            !meta.pageOnly &&
+            groupScope?.excludes(meta.name) != true
 
     /**
      * @param excludeGlassesTools true = 摘掉 [GLASSES_REQUIRED_TOOLS]（乐奇聊天「本机模式」：
      *   没眼镜时不要让模型去调注定失败的工具）。过滤发生在缓存**之后**，
      *   因此不改变缓存键、也不重建 JSONObject。
+     * @param groupScope 当前聊天分组的工具收窄范围（null = 未分组/无收窄，最常见路径）。
+     *   来自 [com.rokidlab.phone.store.ChatStateHolder.currentGroupToolScope] ——
+     *   审批侧读同一个 resolver，保证"不下发"与"调不动"同源。
      */
-    fun schemasFor(context: Context, domains: Set<String>, excludeGlassesTools: Boolean = false): List<JSONObject> {
+    fun schemasFor(
+        context: Context,
+        domains: Set<String>,
+        excludeGlassesTools: Boolean = false,
+        groupScope: GroupToolScope? = null,
+    ): List<JSONObject> {
         val prefs = context.getSharedPreferences(TOOL_PREFS, Context.MODE_PRIVATE)
         val tools = toolList
         val snapshot = HashMap<String, Boolean>(tools.size)
         tools.forEach { snapshot[it.name] = prefs.getBoolean(KEY_PREFIX + it.name, true) }
         // 版本号也参与 key：单靠 snapshot 捕获不了"工具名不变但 schema 变了"（见 schemaCache 注释）
-        val cacheKey = domains to tableVersion
-        val cached = schemaCache[cacheKey]?.let { (cachedSnapshot, cachedSchemas) ->
-            if (cachedSnapshot == snapshot) cachedSchemas else null
+        val cacheKey = SchemaCacheKey(domains, tableVersion, groupScope?.groupId ?: "")
+        val cached = schemaCache[cacheKey]?.let { entry ->
+            // 双重校验：开关快照相等 **且** 分组收窄范围相等（data class 按内容比）才命中
+            if (entry.snapshot == snapshot && entry.groupScope == groupScope) entry.schemas else null
         }
         val result = cached ?: tools
-            // pageOnly 工具不进主模型 Schema（AIUI 页面经 ToolGateway.call 直达，
-            // 不需要 Schema；见 ToolEntry.pageOnly——结构性隔离优于提示词约束）
-            .filter { it.group in domains && snapshot[it.name] == true && !it.pageOnly }
+            .filter { visibleInAssembly(it, snapshot, domains, groupScope) }
             .map { buildSchema(it) }
-            .also { schemaCache[cacheKey] = snapshot to it }
+            .also { schemaCache[cacheKey] = SchemaCacheValue(snapshot, groupScope, it) }
         return if (excludeGlassesTools) {
             result.filterNot { functionNameOf(it) in GLASSES_REQUIRED_TOOLS }
         } else {
@@ -886,14 +943,21 @@ object ToolRegistry {
      * 本条注释曾把「103 个」从 v4.3 一直带到 v4.7，而实际已是 112+）。
      *
      * 口径与 [schemasFor] 一致：设置页禁用的不进菜单；[excludeGlassesTools] 时摘掉
-     * [GLASSES_REQUIRED_TOOLS]（本机模式）。
+     * [GLASSES_REQUIRED_TOOLS]（本机模式）；[groupScope] 的分组收窄同样生效
+     * （2026-10-19 二期，与 [schemasFor] 共用 [visibleInAssembly] 谓词）。
      */
-    fun toolMenu(context: Context, excludeGlassesTools: Boolean = false): String {
+    fun toolMenu(
+        context: Context,
+        excludeGlassesTools: Boolean = false,
+        groupScope: GroupToolScope? = null,
+    ): String {
         val prefs = context.getSharedPreferences(TOOL_PREFS, Context.MODE_PRIVATE)
-        return toolList
-            .filter { prefs.getBoolean(KEY_PREFIX + it.name, true) }
-            // pageOnly 工具不进主模型菜单（口径与 schemasFor 一致，见 ToolEntry.pageOnly）
-            .filter { !it.pageOnly }
+        val tools = toolList
+        val snapshot = HashMap<String, Boolean>(tools.size)
+        tools.forEach { snapshot[it.name] = prefs.getBoolean(KEY_PREFIX + it.name, true) }
+        return tools
+            // DOMAIN_ALL：菜单本来就是全域清单（不按会话域子集裁剪，那是指令路由层的职责）
+            .filter { visibleInAssembly(it, snapshot, DOMAIN_ALL, groupScope) }
             .filter { !(excludeGlassesTools && it.name in GLASSES_REQUIRED_TOOLS) }
             .joinToString("\n") { meta ->
                 // 描述截到 40 字：菜单只要"一句话用途"，MCP 动态描述可能很长
@@ -919,10 +983,15 @@ object ToolRegistry {
      *
      * @param excludeGlassesTools true = 一并摘掉 [GLASSES_REQUIRED_TOOLS]（本机模式下的自主任务：
      *   无人值守 + 没眼镜，更需要把注定失败的工具排除干净）
+     * @param groupScope 分组收窄（null = 未分组）；与 [schemasFor] 同源同语义
      */
-    fun schemasReadOnly(context: Context, excludeGlassesTools: Boolean = false): List<JSONObject> {
+    fun schemasReadOnly(
+        context: Context,
+        excludeGlassesTools: Boolean = false,
+        groupScope: GroupToolScope? = null,
+    ): List<JSONObject> {
         val allowed = readOnlyToolNames()
-        val schemas = schemasFor(context, DOMAIN_ALL)
+        val schemas = schemasFor(context, DOMAIN_ALL, groupScope = groupScope)
             .filter { functionNameOf(it) in allowed }
         return if (excludeGlassesTools) {
             schemas.filterNot { functionNameOf(it) in GLASSES_REQUIRED_TOOLS }
@@ -987,10 +1056,15 @@ object ToolRegistry {
      *
      * @param excludeGlassesTools true = 一并摘掉 [GLASSES_REQUIRED_TOOLS]（本机模式下的自主任务：
      *   无人值守 + 没眼镜，更需要把注定失败的工具排除干净）
+     * @param groupScope 分组收窄（null = 未分组）；与 [schemasFor] 同源同语义
      */
-    fun schemasUnattended(context: Context, excludeGlassesTools: Boolean = false): List<JSONObject> {
+    fun schemasUnattended(
+        context: Context,
+        excludeGlassesTools: Boolean = false,
+        groupScope: GroupToolScope? = null,
+    ): List<JSONObject> {
         val allowed = unattendedToolNames()
-        val schemas = schemasFor(context, DOMAIN_ALL)
+        val schemas = schemasFor(context, DOMAIN_ALL, groupScope = groupScope)
             .filter { functionNameOf(it) in allowed }
         return if (excludeGlassesTools) {
             schemas.filterNot { functionNameOf(it) in GLASSES_REQUIRED_TOOLS }

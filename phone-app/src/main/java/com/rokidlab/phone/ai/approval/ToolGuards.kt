@@ -9,18 +9,19 @@ import com.rokidlab.phone.ai.ToolRisk
  * ★ 顺序 = 求值顺序（先命中先返回）：
  * 1. [PageScopeGuard] —— 页面域/黑名单（准入面最外层）
  * 2. [UnknownToolGuard] —— 名字压根不存在
- * 3. [ToolEnabledGuard] —— 用户把工具开关关掉了
- * 4. [UnattendedScopeGuard] —— 无人值守下的只读∪媒体白名单
- * 5. [SourceRateLimitGuard] —— 限流（**有状态**，放在纯判定之后）
- * 6. [PageElevatedDomainGuard] —— 页面调 shell/screen 域的强制确认（fail-closed）
- * 7. [GlassesDependencyGuard] —— 本机模式下的眼镜依赖
- * 8. [ShellStageGuard] —— run_shell 的分阶段审批（命令碰到真实用户数据才问）
- * 9. [RiskApprovalGuard] —— 外部副作用 → 用户确认
+ * 3. [ToolEnabledGuard] —— 用户把工具开关关掉了（全局）
+ * 4. [GroupScopeGuard] —— 当前聊天分组把该工具收窄了（2026-10-19 二期）
+ * 5. [UnattendedScopeGuard] —— 无人值守下的只读∪媒体白名单
+ * 6. [SourceRateLimitGuard] —— 限流（**有状态**，放在纯判定之后）
+ * 7. [PageElevatedDomainGuard] —— 页面调 shell/screen 域的强制确认（fail-closed）
+ * 8. [GlassesDependencyGuard] —— 本机模式下的眼镜依赖
+ * 9. [ShellStageGuard] —— run_shell 的分阶段审批（命令碰到真实用户数据才问）
+ * 10. [RiskApprovalGuard] —— 外部副作用 → 用户确认
  *
- * ⚠️ 顺序是有意的，不要随意重排：限流排在 guard 1–4 这些"纯判定"之后，被它们拒掉的
+ * ⚠️ 顺序是有意的，不要随意重排：限流排在 guard 1–5 这些"纯判定"之后，被它们拒掉的
  * 调用不占配额。⚠️ 但**不是所有被拒都不扣**（2026-09-30 审计更正，原文「统一为不扣」
- * 与实现不符）：限流在 6/7 之前 —— 被眼镜依赖（本机模式）拒绝、或在用户确认环节
- * 被取消/超时的调用，配额在 guard 5 已经扣了。影响可忽略（对话 120/min 的量级
+ * 与实现不符）：限流在 7/8 之前 —— 被眼镜依赖（本机模式）拒绝、或在用户确认环节
+ * 被取消/超时的调用，配额在 guard 6 已经扣了。影响可忽略（对话 120/min 的量级
  * 远先碰不到上限），且把限流挪到确认**之后**反而更糟：确认等待是秒级阻塞，
  * 等待期间同 source 的新调用会绕过限流直奔确认通道。
  *
@@ -36,6 +37,7 @@ internal object ToolGuards {
         PageScopeGuard(),
         UnknownToolGuard(),
         ToolEnabledGuard(),
+        GroupScopeGuard(),
         UnattendedScopeGuard(),
         SourceRateLimitGuard(),
         PageElevatedDomainGuard(),
@@ -126,6 +128,39 @@ internal class ToolEnabledGuard : ToolGuard {
         return ToolDecision.Deny(
             DecisionOrigin.TOOL_DISABLED,
             "工具 ${ctx.name} 未开启。请到「设置 → 乐奇工具」里打开它，或换用其他工具",
+        )
+    }
+}
+
+/**
+ * 工具在**当前聊天分组**被用户收窄（[com.rokidlab.phone.ai.GroupToolScope]）→ 单调拒绝。
+ *
+ * ★ 分组 = 一套独立 agent（2026-10-19 二期）。用户建「写小说」分组时排掉 shell/文件写
+ * 类工具防误触，排掉就是排掉：装配侧不下发 Schema 只省 token，模型仍可能从**历史对话**
+ * 里复述出该工具名（或别的分组里用过它）—— 执行侧不查就等于分组开关形同虚设。
+ * 本 guard 与 [ToolEnabledGuard] 是同一个论证的两层：全局开关一层、分组排除表一层。
+ *
+ * ⚠️ **只收窄不放宽**的方向由解析侧保证（[GroupToolScope] 是纯排除表），
+ * 本 guard 不做"这个工具全局关着但分组想开"的判断 —— 那种数据在结构上不存在。
+ *
+ * ⚠️ 只对 [ToolSource.CONVERSATION] 与 [ToolSource.AIUI_PAGE] 生效，**刻意排除**
+ * [ToolSource.MOTION_RULE]：头动规则是用户自己在设置里配的确定性动作（点头拨号），
+ * 与"当前聊天停在哪个分组"无关 —— 用户把聊天切到写作分组，不该顺便让他的
+ * 点头规则失效。且规则不是模型驱动的，排除它不构成模型能力逃逸口。
+ */
+internal class GroupScopeGuard : ToolGuard {
+
+    override val id: String = "group-scope"
+
+    override val sources: Set<ToolSource> = setOf(ToolSource.CONVERSATION, ToolSource.AIUI_PAGE)
+
+    override fun evaluate(ctx: ToolCallContext): ToolDecision? {
+        val disabled = ctx.groupDisabled ?: return null
+        if (!disabled) return null
+        return ToolDecision.Deny(
+            DecisionOrigin.GROUP_SCOPE,
+            "工具 ${ctx.name} 未在当前聊天分组启用。可在会话列表里进入该分组的设置，" +
+                "放宽它的能力范围后重试；或换用其他工具",
         )
     }
 }

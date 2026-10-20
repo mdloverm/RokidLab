@@ -48,6 +48,11 @@ class CalendarBriefing private constructor(private val appContext: Context) {
     private val zone: ZoneId = ZoneId.systemDefault()
     private val timeFmt = DateTimeFormatter.ofPattern("HH:mm")
 
+    /** HUD 日历查询专用线程（queryUpcoming 是 content provider 查询，禁主线程） */
+    private val hudExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+        Thread(r, "calendar-hud").apply { isDaemon = true }
+    }
+
     fun isEnabled(): Boolean = prefs.getBoolean(K_ENABLED, true)
 
     /** 开关（设置页）：只写 prefs + 让闹钟宿主重调度，无自有闹钟 */
@@ -55,6 +60,38 @@ class CalendarBriefing private constructor(private val appContext: Context) {
         prefs.edit().putBoolean(K_ENABLED, on).apply()
         Log.i(TAG, "calendar briefing ${if (on) "enabled" else "disabled"}")
         IdleGreeter.get(appContext).start()
+    }
+
+    /**
+     * HUD 数据源刷新（`calendar_next`，docs/hud-dsl.md「数据绑定」）：查 2 小时内最近的
+     * 一场日程，把「距开始秒数」喂给 [com.rokidlab.phone.glasses.HudDataHub]（渲染端按
+     * 接收锚点本地走秒）。
+     *
+     * 刻意**独立于简报开关**：这是数据采集不是主动开口，关掉简报只停「说话」，HUD 氛围
+     * 指示照常（与 battery_phone 挂系统广播同一条取向）；没授 READ_CALENDAR 时保持无数据。
+     * 刷新粒度 = 30 分钟自检链 + App 启动首刷，走秒由渲染端本地补齐（取舍见 HudDataHub 注释）。
+     * 内部走自有后台线程，任意线程调用安全。
+     */
+    fun refreshHud(nowMs: Long = System.currentTimeMillis()) {
+        hudExecutor.execute {
+            runCatching {
+                if (ContextCompat.checkSelfPermission(appContext, Manifest.permission.READ_CALENDAR)
+                    != PackageManager.PERMISSION_GRANTED
+                ) {
+                    Log.i(TAG, "hud calendar_next skip: READ_CALENDAR not granted")
+                    return@execute
+                }
+                val next = queryUpcoming(nowMs).minByOrNull { it.begin }
+                if (next == null) {
+                    com.rokidlab.phone.glasses.HudDataHub.updateCalendarNext(0)
+                    Log.d(TAG, "hud calendar_next cleared: no upcoming event")
+                } else {
+                    val sec = (next.begin - nowMs) / 1000L
+                    com.rokidlab.phone.glasses.HudDataHub.updateCalendarNext(sec)
+                    Log.d(TAG, "hud calendar_next -> ${sec}s (${next.title})")
+                }
+            }.onFailure { Log.w(TAG, "hud calendar refresh failed: ${it.message}") }
+        }
     }
 
     /** 到点自检（由 IdleGreeter 自检链调用，前置条件眼镜在线已由宿主把关） */

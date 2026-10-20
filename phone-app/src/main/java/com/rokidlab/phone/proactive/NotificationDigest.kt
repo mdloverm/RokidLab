@@ -76,6 +76,7 @@ class NotificationDigest private constructor(private val appContext: Context) {
             if (buffer.any { it.pkg == pkg && it.text == text }) return
             buffer.add(Pending(pkg, text, nowMs))
         }
+        syncUnread()
         Log.i(TAG, "collected ${buffer.size} notification(s)")
     }
 
@@ -111,6 +112,7 @@ class NotificationDigest private constructor(private val appContext: Context) {
     /** 清空缓冲（开关关闭 / 服务被销毁） */
     fun clearBuffer() {
         synchronized(buffer) { buffer.clear() }
+        syncUnread()
     }
 
     /** 到点自检（由 IdleGreeter 自检链调用；前置条件眼镜在线已由宿主把关） */
@@ -165,6 +167,7 @@ class NotificationDigest private constructor(private val appContext: Context) {
         synchronized(buffer) {
             batch.forEach { buffer.remove(it) }
         }
+        syncUnread()
     }
 
     /** 回填（[drain] 的逆操作，供 onSkip 复用） */
@@ -177,6 +180,17 @@ class NotificationDigest private constructor(private val appContext: Context) {
                 }
             }
         }
+        syncUnread()
+    }
+
+    /**
+     * HUD 数据源同步（`unread`，docs/hud-dsl.md「数据绑定」）：把待摘要条数喂给
+     * [com.rokidlab.phone.glasses.HudDataHub]，缓冲的每个变更点（collect/clear/drain/refill）
+     * 都调一次。摘要是「说过即走」的：播报后缓冲清空 → unread 归零清数据。
+     */
+    private fun syncUnread() {
+        val n = synchronized(buffer) { buffer.size }
+        com.rokidlab.phone.glasses.HudDataHub.updateUnread(n)
     }
 
     /** 包名 → 用户看得懂的应用名；查不到就退回包名（总比空着强） */

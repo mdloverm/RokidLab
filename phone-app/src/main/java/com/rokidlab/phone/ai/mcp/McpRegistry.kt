@@ -110,6 +110,26 @@ internal object McpRegistry {
 
     fun activeToolNames(): Set<String> = snapshot.origin.keys.toSet()
 
+    /**
+     * 某个 server **当前**下发的工具 wire name 集合（分组级收窄用，2026-10-19 二期）。
+     *
+     * 与 [activeToolNames] 读**同一个快照**（`snapshot.origin` 的 value 就是
+     * `(serverId, originalName)`）—— 不存在"两次读之间 server 断开"的窗口。
+     *
+     * 用途：分组配置按 **server 粒度**收窄（用户勾选"这个分组不用某个 server"），
+     * 展开成 wire name 的活儿在这里做，[com.rokidlab.phone.ai.GroupToolScope] 只拿结果。
+     * ⚠️ 不在这里做任何信任/开关判定：server 的 enabled、工具的全局开关都不归本函数管，
+     * 它只回答"这个 server 现在有哪些工具"。
+     */
+    fun activeToolNamesOfServer(serverId: String): Set<String> {
+        if (serverId.isEmpty()) return emptySet()
+        val out = HashSet<String>()
+        snapshot.origin.forEach { (wireName, pair) ->
+            if (pair.first == serverId) out.add(wireName)
+        }
+        return out
+    }
+
     fun activeEntries(): List<ToolEntry> =
         sortedUsable(snapshot.states).flatMap { st -> st.tools.map { toEntry(st.config, it) } }
 

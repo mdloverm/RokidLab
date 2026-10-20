@@ -270,7 +270,9 @@ internal object ApprovalGate {
      * @param localOnly 乐奇聊天「本机模式」（不经眼镜）；仅 [ToolSource.CONVERSATION] 有意义
      * @param unattended 定时自主任务（无人值守）：只放行 [ToolRegistry.unattendedToolNames]；
      *   仅 [ToolSource.CONVERSATION] 有意义
-     * @param context   读工具开关（[ToolRegistry.isEnabled]）用；为 null 则开关闸门不表态
+     * @param context   读工具开关（[ToolRegistry.isEnabled]）与分组收窄
+     *   （[com.rokidlab.phone.store.ChatStateHolder.currentGroupToolScope]）用；
+     *   为 null 则开关闸门与分组闸门都不表态
      * @param onAwaitConfirm **即将阻塞等用户确认**时回调一次（参数 = 展示用的操作摘要）。
      *   默认 null（不回调）—— 闸门不反向依赖 UI，要不要把"正在等你点头"呈现出来由调用方决定。
      *
@@ -299,6 +301,12 @@ internal object ApprovalGate {
             // 开关状态在这里结算（判定链本身只吃纯数据）：context 为 null 时保持 null，
             // 于是开关闸门不表态 —— 与旧行为一致
             enabled = context?.let { ToolRegistry.isEnabled(it, name) },
+            // 分组收窄同样在这里结算（二期）：读 store 层的 resolver，与装配侧
+            // （schemasFor 的 groupScope）**同一个函数** ⇒ "不下发"与"调不动"不可能分裂。
+            // context 为 null（无 Context 的调用路径/单测）时不表态。
+            groupDisabled = context?.let {
+                com.rokidlab.phone.store.ChatStateHolder.currentGroupToolScope()?.excludes(name)
+            },
         )
         val composed = compose(ctx)
         val resolved = if (composed is ToolDecision.Ask) {

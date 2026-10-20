@@ -295,7 +295,7 @@
     <!-- LeQi Chat -->
     <!-- Multi-session (2026-09-19): session list / rename / delete -->
     <string name="chat_sessions_title">Chats</string>
-    <string name="chat_sessions_new">New</string>
+    <string name="chat_sessions_new">New chat</string>
     <string name="chat_sessions_close">Close</string>
     <string name="chat_sessions_empty">No chats yet</string>
     <string name="chat_sessions_rename">Rename</string>
@@ -307,6 +307,29 @@
     <string name="chat_sessions_delete_message">All messages in \"%1$s\" will be deleted permanently.</string>
     <string name="chat_sessions_records">Conversation graph</string>
     <string name="chat_sessions_prompt">Session prompt</string>
+
+    <!-- Chat groups (2026-10-19): one group = one standalone agent config (persona/capability narrowing), isolated between groups -->
+    <string name="chat_groups_new">New group</string>
+    <string name="chat_groups_new_session">New chat in this group</string>
+    <string name="chat_groups_ungrouped">Default</string>
+    <string name="chat_groups_edit_title">Group settings</string>
+    <string name="chat_groups_name_label">Group name</string>
+    <string name="chat_groups_prompt_label">Group prompt</string>
+    <string name="chat_groups_prompt_hint">Applies to every chat in this group; appended after the global persona and before the session prompt. Does not override tool-use rules. Leave blank for none.</string>
+    <string name="chat_groups_prompt_placeholder">e.g. You are a senior Kotlin engineer; show code first, then explain</string>
+    <string name="chat_groups_cap_section">Capability narrowing</string>
+    <string name="chat_groups_cap_hint">Checked = disabled in this group. Narrowing only: anything off globally stays off in every group.</string>
+    <string name="chat_groups_cap_tools">Tools (%1$d off)</string>
+    <string name="chat_groups_cap_tools_search">Search tools…</string>
+    <string name="chat_groups_cap_mcp">MCP servers (%1$d off)</string>
+    <string name="chat_groups_cap_mcp_empty">No MCP servers configured yet — add one in AI settings</string>
+    <string name="chat_groups_cap_skills">Skills (%1$d off)</string>
+    <string name="chat_groups_cap_skills_empty">No skills installed yet</string>
+    <string name="chat_groups_cap_narrowed">Off in this group</string>
+    <string name="chat_groups_delete_title">Delete this group?</string>
+    <string name="chat_groups_delete_message">Chats in \"%1$s\" will be kept and moved to \"Default\". No messages will be deleted.</string>
+    <string name="chat_groups_move">Move to group</string>
+    <string name="chat_groups_move_title">Move to group</string>
 
     <string name="chat_records_title">Conversation records</string>
     <string name="chat_records_search_hint">Search records (keyword / tool name)</string>
@@ -1071,6 +1094,10 @@
     <string name="ai_tool_show_image_desc">Show an image on phone and glasses</string>
     <string name="ai_tool_push_chart_name">Chart to Glasses</string>
     <string name="ai_tool_push_chart_desc">Push a chart to the glasses fullscreen viewer</string>
+    <string name="ai_tool_glass_hud_name">Generative HUD</string>
+    <string name="ai_tool_glass_hud_desc">Design glasses HUD via chat (preview / try on / persist)</string>
+    <string name="ai_tool_hud_display_name">HUD text display</string>
+    <string name="ai_tool_hud_display_desc">Write short text live onto the glasses HUD</string>
     <string name="ai_tool_search_web_name">Web Search</string>
     <string name="ai_tool_search_web_desc">Search the web</string>
     <string name="ai_tool_fetch_webpage_name">Read Webpage</string>
@@ -1247,6 +1274,26 @@
     <string name="chat_find_phone_stopped">Ringing stopped</string>
     <string name="chat_settings_aiui">AIUI App Manager</string>
     <string name="chat_settings_aiui_hint">Manage chat-created or uploaded agent apps</string>
+    <string name="chat_settings_hud_theme">HUD Theme Manager</string>
+    <string name="chat_settings_hud_theme_hint">Manage saved glasses HUD themes: apply, share, import</string>
+    <string name="hud_theme_title">HUD Theme Manager</string>
+    <string name="hud_theme_import_btn">Import theme pack (.hudtheme)</string>
+    <string name="hud_theme_empty">No themes yet.\nAsk Leqi to design a HUD in chat, then say \'Save as theme\' when satisfied</string>
+    <string name="hud_theme_busy">Working…</string>
+    <string name="hud_theme_apply">Apply</string>
+    <string name="hud_theme_apply_ok">Theme \'%1$s\' is now showing on the glasses</string>
+    <string name="hud_theme_share">Share</string>
+    <string name="hud_theme_export_ok">Theme pack created, choose how to share</string>
+    <string name="hud_theme_export_fail">Export failed, please retry</string>
+    <string name="hud_theme_delete">Delete</string>
+    <string name="hud_theme_delete_confirm_title">Delete theme</string>
+    <string name="hud_theme_delete_confirm">Delete theme \'%1$s\'? This cannot be undone.</string>
+    <string name="hud_theme_delete_ok">Deleted</string>
+    <string name="hud_theme_delete_fail">Delete failed</string>
+    <string name="hud_theme_import_ok">Imported theme \'%1$s\'</string>
+    <string name="hud_theme_import_bad">Import failed: not a valid .hudtheme pack</string>
+    <string name="hud_theme_import_read_fail">Import failed: cannot read the selected file</string>
+    <string name="hud_theme_dsl_bad">Theme data is invalid</string>
     <string name="aiui_manage_title">AIUI App Manager</string>
     <string name="aiui_manage_upload_btn">Upload local .aix to glasses</string>
     <string name="aiui_manage_empty">No AIUI apps yet.\nAsk Leqi to generate one, or tap the button above to upload a local .aix</string>

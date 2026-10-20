@@ -500,16 +500,24 @@ internal object StatusToolProvider : ToolProvider {
             .getOrElse { e -> return "读取聊天历史失败：${e.message}" }
         if (sessions.isEmpty()) return "还没有可检索的历史对话。"
 
+        // ★ 分组隔离（2026-10-19）：只检索**当前分组**内的会话。
+        //   分组 = 一套独立 agent，跨分组的对话对它不可见 —— 不过滤的话模型照样能
+        //   翻到其他分组的对话，「分组之间数据不互通」就是假的。索引损坏的会话
+        //   （groupId 为空）按未分组处理，只会被未分组下的会话看到，不会串到分组里。
+        val currentGroup = ChatStateHolder.currentGroupId()
+        val inGroup = sessions.filter { it.groupId == currentGroup }
+        if (inGroup.isEmpty()) return "当前分组还没有可检索的历史对话。"
+
         val current = AgentSessionManager.currentSessionId()
         // ★ 归组在前、渲染在后：先把"这一句属于哪个会话"固定到每个结果上，
         //   渲染层就再也没有机会把它拍平成"一条对话的最近几轮" —— 那正是本次修的 bug
         //   （扁平列表 → 模型把别的会话说成"刚才"）。
-        val located = sessions.flatMap { s ->
+        val located = inGroup.flatMap { s ->
             s.messages.toTurns().takeLast(MAX_TURNS_PER_SESSION).map {
                 LocatedTurn(s.id, s.title, s.updatedAt, it)
             }
         }
-        if (located.isEmpty()) return "历史里没有可检索的对话内容（共 ${sessions.size} 个会话）。"
+        if (located.isEmpty()) return "历史里没有可检索的对话内容（共 ${inGroup.size} 个会话）。"
 
         val picked: List<Pair<LocatedTurn, Double>>
         val header: String
@@ -526,7 +534,7 @@ internal object StatusToolProvider : ToolProvider {
                 if (mine.size + otherPick.size >= limit) break
             }
             picked = (mine + otherPick).map { it to 0.0 }
-            header = "最近 ${picked.size} 轮对话（共 ${sessions.size} 个会话 ${located.size} 轮可检索）："
+            header = "最近 ${picked.size} 轮对话（共 ${inGroup.size} 个会话 ${located.size} 轮可检索）："
         } else {
             val qTokens = tokens(query)
             if (qTokens.isEmpty()) return "请提供更有意义的检索关键词（至少 2 个字符）。"
@@ -536,7 +544,7 @@ internal object StatusToolProvider : ToolProvider {
                 .sortedByDescending { it.second }
                 .take(limit)
             if (scored.isEmpty()) {
-                return "没找到和「$query」相关的历史对话（已检索 ${sessions.size} 个会话共 ${located.size} 轮）。" +
+                return "没找到和「$query」相关的历史对话（已检索 ${inGroup.size} 个会话共 ${located.size} 轮）。" +
                     "可以换更短的关键词再试，或用 list_sessions 看看有哪些会话。"
             }
             picked = scored
@@ -701,8 +709,15 @@ internal object StatusToolProvider : ToolProvider {
         }.getOrElse { e -> return "读取会话列表失败：${e.message}" }
         if (all.isEmpty()) return "本机还没有保存过任何对话。"
 
+        // ★ 分组隔离（2026-10-19）：只列**当前分组**的会话 —— 其他分组对模型不可见，
+        //   连元数据都不给（id 列表泄漏出去，read_session 的分组校验就成了唯一防线，
+        //   纵深要两层都守住）。
+        val currentGroup = ChatStateHolder.currentGroupId()
+        val visible = all.filter { it.groupId == currentGroup }
+        if (visible.isEmpty()) return "当前分组还没有保存过任何对话。"
+
         val current = AgentSessionManager.currentSessionId()
-        val ordered = ChatSessionStore.sorted(all)
+        val ordered = ChatSessionStore.sorted(visible)
         val shown = ordered.take(limit)
         val fmt = java.text.SimpleDateFormat("MM-dd HH:mm", java.util.Locale.getDefault())
         val lines = shown.mapIndexed { i, s ->
@@ -731,10 +746,33 @@ internal object StatusToolProvider : ToolProvider {
             ?.title
     }.getOrNull()?.takeIf { it.isNotBlank() } ?: id
 
+    /**
+     * 会话的分组归属（读索引拿；索引读不到/没有该会话时返回 null）。
+     * null 与「未分组」必须区分：null 表示**这个会话不在索引里**（可能是索引损坏重建前的孤儿），
+     * 此时宁可拒读也不当未分组放行 —— 隔离判据宁紧勿松。
+     */
+    private fun sessionGroupOrNull(context: Context, id: String): String? = runCatching {
+        val indexFile = java.io.File(context.filesDir, ChatSessionStore.INDEX_FILE)
+        ChatSessionStore.parseIndex(if (indexFile.exists()) indexFile.readText() else "")
+            .firstOrNull { it.id == id }
+            ?.groupId
+    }.getOrNull()
+
     private fun readSession(context: Context, args: JSONObject): String {
         val id = sessionIdOf(args)
         if (id.isBlank()) return "本机还没有正在使用的会话，读不到历史。"
         if (!SESSION_ID_RE.matches(id)) return "无效的会话 id（只允许字母、数字、下划线、连字符）。"
+        // ★ 分组隔离（2026-10-19）：显式传入的 sessionId 也必须是**当前分组**内的会话。
+        //   list_sessions 已经只列本组会话，这道校验防的是模型凭记忆/猜测直接报别的分组的 id
+        //   （纵深防御的第二层 —— 只靠"不给列表"守不住）。当前会话自己的 groupId 与
+        //   currentGroupId 天然一致，正常路径不受影响；索引里查不到的会话拒读（宁紧勿松，
+        //   见 sessionGroupOrNull 注释）。
+        val currentGroup = ChatStateHolder.currentGroupId()
+        val targetGroup = sessionGroupOrNull(context, id)
+        if (targetGroup == null || targetGroup != currentGroup) {
+            return "会话 $id 不在当前分组内，无法读取（分组之间相互隔离）。" +
+                "用 list_sessions 查看当前分组里有哪些会话。"
+        }
         val file = SessionLog.fileFor(context.filesDir, id)
         if (!file.exists()) {
             // 如实说清两种可能，而不是含糊地"没有记录" —— 用户会据此判断
@@ -756,6 +794,14 @@ internal object StatusToolProvider : ToolProvider {
         val id = sessionIdOf(args)
         if (id.isBlank()) return "本机还没有正在使用的会话，看不到工具调用链。"
         if (!SESSION_ID_RE.matches(id)) return "无效的会话 id（只允许字母、数字、下划线、连字符）。"
+        // ★ 分组隔离（2026-10-19）：与 readSession 同一道校验（第三层纵深 —— 这族三个
+        //   工具都能读别的会话的事件流，漏一个就漏整个分组）。
+        val currentGroup = ChatStateHolder.currentGroupId()
+        val targetGroup = sessionGroupOrNull(context, id)
+        if (targetGroup == null || targetGroup != currentGroup) {
+            return "会话 $id 不在当前分组内，无法读取（分组之间相互隔离）。" +
+                "用 list_sessions 查看当前分组里有哪些会话。"
+        }
         val file = SessionLog.fileFor(context.filesDir, id)
         if (!file.exists()) return "会话「${sessionTitle(context, id)}」没有事件记录，看不到工具调用链。"
         val records = runCatching { SessionLog(file).read() }.getOrElse { e ->

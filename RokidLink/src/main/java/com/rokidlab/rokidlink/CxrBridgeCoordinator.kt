@@ -30,6 +30,7 @@ internal class CxrBridgeCoordinator(
     private val aiuiHost: AiuiHostController,
     private val configHandlers: ConfigHandlers,
     private val processTimeline: ProcessTimelineController,
+    private val hud: HudOverlayController,
 ) {
     companion object {
         private const val TAG = KeyButtonService.TAG
@@ -356,6 +357,28 @@ internal class CxrBridgeCoordinator(
                 }
             )
             Log.i(TAG, "subscribe(${AiChannel.TOPIC_IMAGE_HIDE}) -> $imageHideResult")
+
+            // 生成式 HUD 控制（Cap.HUD）：手机端 glass_hud 工具下发场景 DSL，
+            // try=12s 试戴 / apply=常驻 / hide=收起，解释渲染见 HudOverlayController。
+            val hudCtrlResult = core.bridge?.subscribe(
+                AiChannel.TOPIC_HUD_CTRL,
+                CXRServiceBridge.MsgCallback { _, args, _ ->
+                    core.markDownlink()
+                    hud.handleCtrl(args)
+                }
+            )
+            Log.i(TAG, "subscribe(${AiChannel.TOPIC_HUD_CTRL}) -> $hudCtrlResult")
+
+            // 生成式 HUD 数据下行（Cap.HUD）：bind 元素的实时数据源（docs/hud-dsl.md「数据绑定」），
+            // 手机端 HudDataHub 事件驱动小包，更新即重绘。
+            val hudDataResult = core.bridge?.subscribe(
+                AiChannel.TOPIC_HUD_DATA,
+                CXRServiceBridge.MsgCallback { _, args, _ ->
+                    core.markDownlink()
+                    hud.handleData(args)
+                }
+            )
+            Log.i(TAG, "subscribe(${AiChannel.TOPIC_HUD_DATA}) -> $hudDataResult")
 
             // 图表全屏查看器：手机端把 ECharts 图表渲染成图片下发（Cap.CHART_VIEW），
             // 查看器全屏常驻显示，滑动切换/单击重发/双击退出，见 ChartViewerController。

@@ -1,7 +1,6 @@
 package com.rokidlab.phone.settings
 
 import com.rokidlab.phone.design.*
-import com.rokidlab.phone.BuildConfig
 import com.rokidlab.phone.R
 import android.content.Context
 import android.util.Log
@@ -53,16 +52,11 @@ private const val APPS_JSON_PATH = "dist/apps.v1.json"
  *
  * 生成方式：Gitee → 设置 → 私人令牌 → 生成新令牌（勾选 projects 权限）。
  *
- * ⚠️ **构建期注入，不是明文常量**（2026-10-18 审计 S1）：原为 `const val` 明文写在
- * 本文件里 —— 既进了 git 远端历史（RULES §10 明令禁止，规则被违反两次），又随 release
- * APK 派发可反编译提取。现在由 `phone-app/build.gradle.kts` 的 `buildConfigField`
- * 从 gradle.properties / 环境变量 `ORG_GRADLE_PROJECT_GITEE_TOKEN` 注入，
- * 见 `gradle.properties.example`。
- *
- * ⚠️ 本令牌是三者中危害最大的：持有者可篡改商店注册表（所有用户的商店数据源）。
- * 旧值已泄露进远端历史，**必须去 Gitee 后台作废轮换**——改注入方式只防第三次。
+ * 明文常量：属主（用户）确认本 token 为**官方允许明码**，仅操作自家仓库
+ * RokidBrew-Registry（2026-10-18 拍板，S1 注入方案回退）。
+ * 已加进 `checkNoHardcodedSecrets` 的 `allowedPlaintextTokens` 白名单。
  */
-private val GITEE_TOKEN: String get() = BuildConfig.GITEE_TOKEN
+private const val GITEE_TOKEN = "f79578621ec9da315fa31a80b6c8da8c"
 
 // ── 表单持久化 ──
 private const val PREFS_NAME = "developer_form"

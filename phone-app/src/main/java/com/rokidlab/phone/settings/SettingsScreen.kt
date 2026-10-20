@@ -1,7 +1,6 @@
 package com.rokidlab.phone.settings
 
 import com.rokidlab.phone.R
-import com.rokidlab.phone.BuildConfig
 import com.rokidlab.phone.app.LabApplication
 import com.rokidlab.phone.design.*
 import com.rokidlab.phone.design.theme.BrewTheme
@@ -606,15 +605,11 @@ private const val IFDIAN_USER_ID = "76a44eda67c011f1854952540025c377"
 /**
  * 爱发电开放平台 token（用于 [fetchSponsors] 的 MD5 签名）。
  *
- * ⚠️ **构建期注入，不是明文常量**（2026-10-18 审计 S1）：原为 `const val` 明文写在
- * 本文件里，既进了 git 远端历史（RULES §10 明令禁止）、又随 release APK 派发。
- * 现在由 `phone-app/build.gradle.kts` 的 `buildConfigField` 从 gradle.properties /
- * 环境变量 `ORG_GRADLE_PROJECT_IFDIAN_TOKEN` 注入，见 `gradle.properties.example`。
- *
- * 未配置时为空串 ⇒ [fetchSponsors] 提前返回空列表，赞助弹窗显示空态（不影响其他功能）。
- * 旧令牌已泄露进远端历史，**必须去爱发电后台作废轮换**。
+ * 明文常量：属主（用户）确认本 token 为**官方允许明码**
+ * （2026-10-18 拍板，S1 注入方案回退）。已加进
+ * `checkNoHardcodedSecrets` 的 `allowedPlaintextTokens` 白名单。
  */
-private val IFDIAN_TOKEN: String get() = BuildConfig.IFDIAN_TOKEN
+private const val IFDIAN_TOKEN = "Vd7nJXymva9s5xDujfHGCqc4bQW6YEUM"
 
 private fun fetchSponsors(): List<SponsorUser> {
     if (IFDIAN_TOKEN.isBlank()) {

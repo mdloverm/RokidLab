@@ -147,8 +147,10 @@ object LinkProtocol {
         const val CHART_VIEW = 1 shl 8
         /** 支持过程时间线 overlay（AgentStep 步骤流，见 [AiChannel.TOPIC_PROCESS_STEP] / [AiChannel.TOPIC_PROCESS_DONE]） */
         const val PROCESS_TIMELINE = 1 shl 9
+        /** 支持生成式 HUD 悬浮层（[AiChannel.TOPIC_HUD_CTRL]，场景 DSL 解释渲染） */
+        const val HUD = 1 shl 10
         /** 当前版本眼镜端默认能力全集 */
-        const val ALL = TOOL_CONFIRM or LYRIC_OVERLAY or AIUI_HOST or SELF_HEAL_PING or SHOW_IMAGE or OPEN_APP or AMBIENT_LISTEN or TTS_PCM or CHART_VIEW or PROCESS_TIMELINE
+        const val ALL = TOOL_CONFIRM or LYRIC_OVERLAY or AIUI_HOST or SELF_HEAL_PING or SHOW_IMAGE or OPEN_APP or AMBIENT_LISTEN or TTS_PCM or CHART_VIEW or PROCESS_TIMELINE or HUD
     }
 
     /**

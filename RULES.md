@@ -437,7 +437,7 @@ adb/
 | 自更新检查 | `Models.kt` → `BrewIndex.checkSelfUpdate()` → `SELF_UPDATE_URL` |
 | 更新对话框 UI | `UpdateDialog.kt` → `UpdateDialog` Composable |
 | 下载安装逻辑 | `MainActivity.kt` → `performSelfUpdate()` |
-| Gitee API token | `${GITEE_TOKEN}`（**构建期注入**，禁止明文入库；从不入库的 `gradle.properties` / 环境变量 `ORG_GRADLE_PROJECT_GITEE_TOKEN` 取。**2026-09-12** 移除过一次明文、**2026-10-18 又发现被重新提交**（规则被违反两次）⇒ 已加 `checkNoHardcodedSecrets` 门禁防第三次。⚠️ **旧 token 仍须去 Gitee 后台撤销轮换**） |
+| Gitee API token | `${GITEE_TOKEN}`（`DeveloperScreen.kt` **明文常量**——属主确认官方允许明码，仅操作自家仓库 RokidBrew-Registry，2026-10-18 拍板回退 S1 注入；已加 `checkNoHardcodedSecrets` 的 `allowedPlaintextTokens` 豁免，门禁防其余真凭据） |
 | Gitee 推送认证 | `git remote set-url origin https://dlover1314:{TOKEN}@gitee.com/dlover1314/RokidLab`（临时，推送完恢复为不需要 token 的 URL） |
 
 ## 十一、部署规范
@@ -622,8 +622,7 @@ adb/
   - 闸门挂 `packageRelease` 而非 `preReleaseBuild`：只堵「把脏工作区打成包」，不连带堵死 `compileReleaseKotlin` 这类纯编译校验
   - ⚠️ 该脚本由两个模块各自 `apply`，因此 `:cxrl:RokidLab:RokidLink:assembleRelease` 单跑同样受约束（不同于 §12.12 里 `checkProtocolSynced` 只挂 phone-app 的历史局限）
 - 密钥（Gitee token、签名口令、API Key）**禁止明文入库**，一律走环境变量或不入库的 `local.properties`
-  - **业务令牌注入口径（2026-10-18 落地，S1）**：Gitee / 爱发电 / 酷我三个令牌改 `buildConfigField` 构建期注入（值从不入库的 `gradle.properties`、环境变量 `ORG_GRADLE_PROJECT_*` 或 `~/.gradle/gradle.properties` 取），模板见 `gradle.properties.example`。⚠️ **缺值编成空串不硬失败**——三者各有优雅降级路径，硬失败会连带打不出 debug 包；⚠️ 值入库前必须转义 `"` 与 `\`（不能假设本地文件里的值干净）。
-  - ⚠️ **改注入方式 ≠ 止损**：三个旧令牌已在远端历史里，**仍须去各自后台作废轮换**，这一步只有令牌属主（用户）能做。
+  - **业务令牌口径（2026-10-18 拍板）**：Gitee / 爱发电 / 酷我三令牌**官方允许明码**，以 `const val` 明文常量放在源码（AppConfig.kt / DeveloperScreen.kt / SettingsScreen.kt）；S1 曾改构建期注入，因「未配置即静默降级」坑了点歌功能后回退。标识符已登记 `checkNoHardcodedSecrets` 的 `allowedPlaintextTokens` 豁免，**门禁本身保留**，防未来新增的真凭据。
   - **机器门禁**：`checkNoHardcodedSecrets`（挂 `preBuild`，第六道）扫「像凭据的标识符被赋长字面量」，判据是形态而非已知值 ⇒ 新令牌自动纳入。⚠️ 判据必须锚在**赋值语句**上：扫「行里有凭据名 + 行里有长串」会误报 URL 模板（`"…?access_token=$GITEE_TOKEN"`），而**误报的门禁会被直接关掉，等于没有门禁**。
   - **签名材料具体口径（2026-09-18 落地）**：`release.keystore` / `*.jks` / `keystore.properties` 在 `.gitignore` 中永久排除；`gradle.properties` 已 `git rm --cached` 移出索引（⚠️ 它此前**确实被跟踪过**，明文口令 2026-06-16 起进入历史并推送至 Gitee —— 仅改文件不清理历史无法真正止损）
   - 两端 `signingConfigs.release` 已去掉 `orElse("rokid123")` 明文回退：**缺失即中止构建**，绝不静默产出「签名看似正确」的包

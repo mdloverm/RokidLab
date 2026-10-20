@@ -524,6 +524,14 @@ class AiConversationService(private val session: com.rokidlab.phone.glasses.CxrL
         lastChatInputText = text
         lastChatInputAtMs = System.currentTimeMillis()
 
+        // ★ 分组人设（2026-10-19）：当前会话所属分组的提示词 + 会话自己的附加提示词，
+        //   在入口**统一合并**（分组在前、会话在后，两段都走轮变尾消息的追加通道）。
+        //   在入口合并而不是让每条调用链各自传 —— 与 trace 全局汇聚点同一理由：
+        //   打字 / 眼镜语音 / 定时任务都汇进 sendAiTextMessage，合并点只有这里一处，
+        //   新入口照常传 sessionPrompt 就自动带上分组人设，不会漏。
+        val effectiveSessionPrompt =
+            com.rokidlab.phone.store.ChatStateHolder.combineGroupPrompt(sessionPrompt)
+
         // 抢占新一代际：让正在执行/排队的旧 Agent 任务让路（用户打断）
         val myGen = bumpAiGen()
         // 同步回传代际（拍照答题据此判断"回退 OCR 前我是否还是最新请求"）
@@ -553,7 +561,7 @@ class AiConversationService(private val session: com.rokidlab.phone.glasses.CxrL
             Log.i(TAG, "sendAiTextMessage: local-only mode (no glasses), skip link/prerequisites")
             session.onBusyChanged(true)
             session.appScope.launch(Dispatchers.IO) {
-                sendAiTextViaLink(null, text, settledResult, onReply, contextText, interruptOfficialFirst, skipTtsAudioFinished, showAsrResult, localTakeover, instruction, recordHistory, onDelta, myGen, readOnlyTools, trace, imageBase64, sessionPrompt)
+                sendAiTextViaLink(null, text, settledResult, onReply, contextText, interruptOfficialFirst, skipTtsAudioFinished, showAsrResult, localTakeover, instruction, recordHistory, onDelta, myGen, readOnlyTools, trace, imageBase64, effectiveSessionPrompt)
             }
             return
         }
@@ -562,7 +570,7 @@ class AiConversationService(private val session: com.rokidlab.phone.glasses.CxrL
         val link = session.cxrLink
         if (session.cxrlConnected && session.glassBtConnected && link != null) {
             Log.i(TAG, "sendAiTextMessage: using existing CXRLink (fast path)")
-            sendAiTextViaLink(link, text, settledResult, onReply, contextText, interruptOfficialFirst, skipTtsAudioFinished, showAsrResult, localTakeover, instruction, recordHistory, onDelta, myGen, readOnlyTools, trace, imageBase64, sessionPrompt)
+            sendAiTextViaLink(link, text, settledResult, onReply, contextText, interruptOfficialFirst, skipTtsAudioFinished, showAsrResult, localTakeover, instruction, recordHistory, onDelta, myGen, readOnlyTools, trace, imageBase64, effectiveSessionPrompt)
             return
         }
 
@@ -575,7 +583,7 @@ class AiConversationService(private val session: com.rokidlab.phone.glasses.CxrL
             Log.w(TAG, "sendAiTextMessage: missing glasses prerequisites -> fall back to local-only")
             session.onBusyChanged(true)
             session.appScope.launch(Dispatchers.IO) {
-                sendAiTextViaLink(null, text, settledResult, onReply, contextText, interruptOfficialFirst, skipTtsAudioFinished, showAsrResult, localTakeover, instruction, recordHistory, onDelta, myGen, readOnlyTools, trace, imageBase64, sessionPrompt)
+                sendAiTextViaLink(null, text, settledResult, onReply, contextText, interruptOfficialFirst, skipTtsAudioFinished, showAsrResult, localTakeover, instruction, recordHistory, onDelta, myGen, readOnlyTools, trace, imageBase64, effectiveSessionPrompt)
             }
             return
         }
@@ -599,7 +607,7 @@ class AiConversationService(private val session: com.rokidlab.phone.glasses.CxrL
                     // 必须切后台线程执行，否则慢速路径阻塞主线程导致 ANR/闪退。
                     // session.onStatus/session.onBusyChanged 已线程安全，onReply 由调用方切主线程，onResult 内部 runOnUiThread。
                     session.appScope.launch(Dispatchers.IO) {
-                        sendAiTextViaLink(l, text, settledResult, onReply, contextText, interruptOfficialFirst, skipTtsAudioFinished, showAsrResult, localTakeover, instruction, recordHistory, onDelta, myGen, readOnlyTools, trace, imageBase64, sessionPrompt)
+                        sendAiTextViaLink(l, text, settledResult, onReply, contextText, interruptOfficialFirst, skipTtsAudioFinished, showAsrResult, localTakeover, instruction, recordHistory, onDelta, myGen, readOnlyTools, trace, imageBase64, effectiveSessionPrompt)
                     }
                 },
                 onFailure = {
@@ -609,7 +617,7 @@ class AiConversationService(private val session: com.rokidlab.phone.glasses.CxrL
                     Log.w(TAG, "sendAiTextMessage: glasses connect failed -> fall back to local-only")
                     session.cleanup()
                     session.appScope.launch(Dispatchers.IO) {
-                        sendAiTextViaLink(null, text, settledResult, onReply, contextText, interruptOfficialFirst, skipTtsAudioFinished, showAsrResult, localTakeover, instruction, recordHistory, onDelta, myGen, readOnlyTools, trace, imageBase64, sessionPrompt)
+                        sendAiTextViaLink(null, text, settledResult, onReply, contextText, interruptOfficialFirst, skipTtsAudioFinished, showAsrResult, localTakeover, instruction, recordHistory, onDelta, myGen, readOnlyTools, trace, imageBase64, effectiveSessionPrompt)
                     }
                 },
             ),
@@ -1088,6 +1096,8 @@ private fun executeToolInTurn(
                     "触发频次限制，属暂时性拒绝：请先执行其他步骤或稍后重试，不要立刻原样重发"
                 com.rokidlab.phone.ai.approval.DecisionOrigin.TOOL_DISABLED ->
                     "该工具已被用户在设置里关闭：请改用其他工具完成，或告知用户到「设置 → 乐奇工具」里开启，不要重试本调用"
+                com.rokidlab.phone.ai.approval.DecisionOrigin.GROUP_SCOPE ->
+                    "该工具在当前聊天分组被停用（每个分组是一套独立 agent，能力范围按分组配置）：请换用本分组内可用的方式完成，或告知用户可在会话列表进入该分组的设置放宽范围，不要重试本调用"
                 else ->
                     "请换用其他合适的方式完成任务，或如实告知用户"
             }
@@ -1151,19 +1161,28 @@ private fun executeToolInTurn(
                 )
             }
             try {
+                // 分组技能收窄（二期）：与装配侧 skillsContext 同一份排除表 ——
+                // 清单里看不到的技能，模型从历史里复述出来也读不到正文
+                // （读取侧准入见 SkillRegistry.unavailableReason）。
+                val groupDisabledSkills =
+                    com.rokidlab.phone.store.ChatStateHolder.currentGroupDisabledSkills()
                 return when (tc.name) {
                     com.rokidlab.phone.ai.LongTermMemoryManager.TOOL_NAME ->
                         com.rokidlab.phone.ai.LongTermMemoryManager.execute(
                             session.appContext, tc.arguments,
                         )
                     com.rokidlab.phone.ai.SkillRegistry.TOOL_NAME ->
-                        com.rokidlab.phone.ai.SkillRegistry.execute(session.appContext, tc.arguments)
+                        com.rokidlab.phone.ai.SkillRegistry.execute(
+                            session.appContext, tc.arguments, groupDisabledSkills,
+                        )
                     com.rokidlab.phone.ai.SkillRegistry.TOOL_NAME_SECTION ->
-                        com.rokidlab.phone.ai.SkillRegistry.executeSection(session.appContext, tc.arguments)
+                        com.rokidlab.phone.ai.SkillRegistry.executeSection(
+                            session.appContext, tc.arguments, groupDisabledSkills,
+                        )
                     com.rokidlab.phone.ai.SkillRegistry.TOOL_INSTALL ->
                         com.rokidlab.phone.ai.SkillRegistry.executeInstall(session.appContext, tc.arguments)
                     com.rokidlab.phone.ai.SkillRegistry.TOOL_LIST ->
-                        com.rokidlab.phone.ai.SkillRegistry.executeList(session.appContext)
+                        com.rokidlab.phone.ai.SkillRegistry.executeList(session.appContext, groupDisabledSkills)
                     com.rokidlab.phone.ai.SkillRegistry.TOOL_DELETE ->
                         com.rokidlab.phone.ai.SkillRegistry.executeDelete(session.appContext, tc.arguments)
                     com.rokidlab.phone.ai.AgentPlan.TOOL_NAME ->
@@ -1383,6 +1402,8 @@ private fun executeToolInTurn(
             // （异常导致的打断同样要落半截），放在 try 内则 catch 处不可见。
             val streamedBuf = StringBuilder()
             try {
+                // 模型配置走全局唯一份（AiConfigService）：分组不再单独配模型
+                // （2026-10-19 用户要求移除分组级模型覆盖，原逐字段覆盖逻辑已删）。
                 val cfg = session.getAiConfig()
                 // 是否本机 Ollama 端点：判断口径统一走 LlmRegistry（改造前这里另有一份完全相同的
                 // 字符串判断，与构造参数里的口径各写一遍，任何一处漏改都会让本地模型的超时/调参失效）
@@ -1483,9 +1504,17 @@ private fun executeToolInTurn(
                 // 合成一个布尔会漏掉「一个技能都没装」这个场景：那时清单为空、却恰恰是最需要
                 // install_skill 的时候（用户说「把这个技能装上」）—— 旧实现按清单空否挂工具，
                 // 于是零技能用户**根本没有装技能的工具**，只能自己去设置页点。
+                // 分组收窄（二期，2026-10-19）：当前会话所属分组的**能力排除表**。
+                // 工具/MCP 走 ToolRegistry 的 groupScope（装配侧），审批侧读同一个
+                // resolver（ChatStateHolder.currentGroupToolScope）—— 两侧同源，
+                // 「不下发」与「调不动」不可能分裂。技能另有一份排除表。
+                val groupToolScope =
+                    com.rokidlab.phone.store.ChatStateHolder.currentGroupToolScope()
+                val groupDisabledSkills =
+                    com.rokidlab.phone.store.ChatStateHolder.currentGroupDisabledSkills()
                 val skillsOn = !localLight && com.rokidlab.phone.ai.SkillRegistry.isEnabled(session.appContext)
                 val skillsContext = if (skillsOn) {
-                    com.rokidlab.phone.ai.SkillRegistry.skillsContext(session.appContext)
+                    com.rokidlab.phone.ai.SkillRegistry.skillsContext(session.appContext, groupDisabledSkills)
                 } else null
                 // 伪工具的菜单/点名口径（R11）：伪工具不在 ToolRegistry.toolList 里，
                 // 菜单漏列 + 点名集合不含它们 ⇒ 模型回「[TOOLS] update_plan」会被静默丢弃
@@ -1717,11 +1746,20 @@ private fun executeToolInTurn(
                         // 无人值守（定时自主任务，见 readOnlyTools 说明）：只读档 + 本地媒体白名单。
                         // 连伪工具也不挂 —— manage_memory 会写长期记忆库、load_skill 可能把模型
                         // 引向代码生成（写出文件），update_plan 的进度也无人看，全部无意义。
-                        ToolRegistry.schemasUnattended(session.appContext, excludeGlassesTools = phoneOnly).toMutableList()
+                        ToolRegistry.schemasUnattended(
+                            session.appContext,
+                            excludeGlassesTools = phoneOnly,
+                            groupScope = groupToolScope,
+                        ).toMutableList()
                     } else {
                         // 本机模式（无眼镜）：把「需要眼镜的工具」从 Schema 里摘掉 ——
                         // 模型看不到就不会去调，避免每轮白等一次注定失败的调用与 15s 超时。
-                        ToolRegistry.schemasFor(session.appContext, domains, excludeGlassesTools = phoneOnly).toMutableList().apply {
+                        ToolRegistry.schemasFor(
+                            session.appContext,
+                            domains,
+                            excludeGlassesTools = phoneOnly,
+                            groupScope = groupToolScope,
+                        ).toMutableList().apply {
                             if (longTermOn && !localLight) add(longTermMemory.schema())
                             // 任务计划伪工具（Agent 缺口 #1）：所有域子集都带，多步任务显式规划
                             if (!localLight) add(com.rokidlab.phone.ai.AgentPlan.schema())
@@ -1927,7 +1965,11 @@ private fun executeToolInTurn(
                             // 菜单探测轮：83 个完整 Schema 换成轻量菜单 + 点名约定
                             toolMenu = if (menuProbeActive) {
                                 // 伪工具补进菜单（R11）：条件见 pseudoToolEntries 注释
-                                ToolRegistry.toolMenu(session.appContext, excludeGlassesTools = phoneOnly) +
+                                ToolRegistry.toolMenu(
+                                    session.appContext,
+                                    excludeGlassesTools = phoneOnly,
+                                    groupScope = groupToolScope,
+                                ) +
                                     pseudoToolEntries.joinToString("\n") { (n, d) -> "- $n：$d" }
                             } else {
                                 null

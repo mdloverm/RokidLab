@@ -178,8 +178,13 @@ internal object WriteSubagent {
         val localOnly = app.chatLocalOnlyEnabled
         val service = LlmRegistry.newService(cfg, LlmRegistry.Profile.SUBAGENT)
         val allowed = allowedToolNames()
+        // 分组收窄（二期）：子代理在主循环的轮内被派生，天然继承当前会话的分组 ——
+        // 分组排掉的工具，子代理同样不该拿到（装配侧与主循环同源）。
         val tools = ToolRegistry.schemasFor(
-            context, ToolRegistry.DOMAIN_ALL, excludeGlassesTools = localOnly,
+            context,
+            ToolRegistry.DOMAIN_ALL,
+            excludeGlassesTools = localOnly,
+            groupScope = com.rokidlab.phone.store.ChatStateHolder.currentGroupToolScope(),
         ).filter { functionNameOf(it) in allowed }
         if (tools.isEmpty()) {
             return "没有可用的本机执行工具（可能都被设置页禁用了），子任务无法进行。"

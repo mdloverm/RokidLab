@@ -42,6 +42,19 @@ internal data class ToolCallContext(
      * 读一次开关再传进来，语义完全等价，而整条判定链变成可单测的纯函数。
      */
     val enabled: Boolean? = null,
+    /**
+     * 当前调用是否落在**分组收窄**范围内（2026-10-19 二期）：true = 该工具在当前
+     * 聊天分组被用户排除；false/null = 分组层不拦（null = 调用方没带分组上下文，
+     * 如没有 Context 的路径或单测 —— 与 [enabled] 的 null 语义一致：不表态）。
+     *
+     * ★ 与 [enabled] 是**两层**，不是一层：
+     *  - [enabled] = 全局开关（设置页）；关 ⇒ 任何分组都开不了；
+     *  - 本字段 = 分组排除表（会话列表 → 分组设置）；排除 ⇒ 全局开着也调不动。
+     * 装配侧 `schemasFor` 的 groupScope 与这里**同源**（都从
+     * `ChatStateHolder.currentGroupToolScope()` 解析）—— 模型看不到、复述出来也调不动，
+     * 闭环才成立。缺了本字段，"分组禁用"就只是省 token 的提示词级约定。
+     */
+    val groupDisabled: Boolean? = null,
 ) {
     /**
      * 风险档：伪工具（[PseudoTools]）→ 真实工具声明 → 未知名保守兜底。

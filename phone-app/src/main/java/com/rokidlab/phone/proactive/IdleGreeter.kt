@@ -108,6 +108,8 @@ class IdleGreeter private constructor(private val appContext: Context) {
         RitualGreeting.get(appContext).onTick(nowMs)
         // ② 日程简报：CalendarBriefing 自带开关与准入，不占闲聊额度
         CalendarBriefing.get(appContext).onTick(nowMs)
+        // ②' HUD calendar_next 数据刷新（独立于简报开关的采集，内部走后台线程）
+        CalendarBriefing.get(appContext).refreshHud(nowMs)
         // ③ 关怀提醒（久走/久坐/低头…事件检测 + AI 判断说法）：独立开关，走总闸+冷却+免打扰门
         CareReminder.get(appContext).onTick(nowMs)
         // ④ 对话内陪伴·沉默追击（用户聊着聊着没声了）：独立开关，不走闲聊额度

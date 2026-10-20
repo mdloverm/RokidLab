@@ -112,28 +112,6 @@ android {
         ndk {
             abiFilters += listOf("arm64-v8a")
         }
-
-        // ── 第三方服务令牌（构建期注入，**不入库**）──
-        // 2026-10-18 审计 S1：三个令牌此前是 `const val …TOKEN = "明文"` 写在 main 源集里，
-        // 既进了 git 远端历史（RULES §10 明令禁止，规则被违反两次），又会随 release APK 派发。
-        // 注入方式复用签名参数的 `optionalSigningProperty`（gradle.properties / 环境变量
-        // ORG_GRADLE_PROJECT_* / ~/.gradle/gradle.properties 都可，二者互不冲突）。
-        //
-        // ⚠️ 缺值**不硬失败**，而是编成空串：三个令牌各自都有优雅降级路径
-        // （Gitee 提交页报「未配置」、爱发电赞助列表空、酷我搜索返回 null），
-        // 硬失败会连带打不出 debug 包、挡住日常开发。
-        // ⚠️ 空串不等于「安全」——真要生效仍须在不入库的位置配好，且**旧令牌必须去后台作废轮换**
-        // （已泄露进远端历史，改注入方式不改变这一点）。
-        // ⚠️ 必须转义后再拼：值里若含 `"` 或 `\`，直接内插会生成语法错误的 BuildConfig.java，
-        // 报错指向生成物而不是这里，排查成本极高。不能假设输入干净。
-        fun secretBuildConfigValue(name: String): String {
-            val raw = optionalSigningProperty(name) ?: ""
-            val escaped = raw.replace("\\", "\\\\").replace("\"", "\\\"")
-            return "\"$escaped\""
-        }
-        buildConfigField("String", "GITEE_TOKEN", secretBuildConfigValue("GITEE_TOKEN"))
-        buildConfigField("String", "IFDIAN_TOKEN", secretBuildConfigValue("IFDIAN_TOKEN"))
-        buildConfigField("String", "KUWO_API_TOKEN", secretBuildConfigValue("KUWO_API_TOKEN"))
     }
 
     signingConfigs {
@@ -645,6 +623,10 @@ val secretAssignmentPattern = Regex(
 val secretPlaceholders = setOf(
     "YOUR_GITEE_TOKEN_HERE", "YOUR_TOKEN_HERE", "TODO", "CHANGEME", "PLACEHOLDER",
 )
+// 明文豁免名单：属主（用户）确认**官方允许明码**、随 APK 派发无属主风险的令牌
+// （2026-10-18 拍板，S1 构建期注入回退为源码明文常量）。豁免按**标识符**登记，
+// 门禁对其余凭据照常生效——新增真凭据不在名单里照样被拦。
+val allowedPlaintextTokens = setOf("KUWO_API_TOKEN", "GITEE_TOKEN", "IFDIAN_TOKEN")
 val checkNoHardcodedSecrets by tasks.registering {
     group = "verification"
     description = "禁止明文密钥入库：形如 TOKEN/SECRET/PASSWORD/API_KEY 的常量不得被赋长字面量"
@@ -698,6 +680,7 @@ val checkNoHardcodedSecrets by tasks.registering {
                             val value = m.groupValues[2]
                             if (!secretNamePattern.containsMatchIn(name)) return@forEachIndexed
                             if (value in secretPlaceholders) return@forEachIndexed
+                            if (name in allowedPlaintextTokens) return@forEachIndexed
                             violations.add(
                                 "  $module/${f.relativeTo(root).path}:${idx + 1}  ${line.trim()}",
                             )
@@ -715,7 +698,8 @@ val checkNoHardcodedSecrets by tasks.registering {
                     append("值从不入库的 gradle.properties（或环境变量 ORG_GRADLE_PROJECT_XXX_TOKEN）取，")
                     append("模板见 gradle.properties.example；\n")
                     append("  b) 确属占位符：把值加进本任务的 secretPlaceholders 白名单并注明理由；\n")
-                    append("  c) 确非凭据（如 flag 名带 TOKEN 的普通字符串）：改个不触发的名字。")
+                    append("  c) 确非凭据（如 flag 名带 TOKEN 的普通字符串）：改个不触发的名字；\n")
+                    append("  d) 属主确认官方允许明码的令牌：加进 allowedPlaintextTokens 并注明属主拍板日期。")
                     append("另：已泄露的旧令牌必须去属主后台作废轮换，改注入方式不改变泄露事实。")
                 },
             )

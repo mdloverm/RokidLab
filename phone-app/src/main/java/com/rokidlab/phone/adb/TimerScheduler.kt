@@ -148,6 +148,7 @@ class TimerScheduler(private val appContext: Context) {
             saveTasks()
         }
         Log.i(TAG, "addTask: ${task.name}")
+        syncHud()
     }
 
     /** 更新任务：若在运行则先停止再以新配置重启，保持用户预期 */
@@ -190,6 +191,16 @@ class TimerScheduler(private val appContext: Context) {
             saveTasks()
         }
         scheduleNext(task, recovery = false)
+        syncHud()
+    }
+
+    /** HUD 数据下行：最早一个运行中倒计时的剩余秒数推给 HudDataHub（timer 键锚点，走秒由渲染端本地算） */
+    private fun syncHud() {
+        val now = System.currentTimeMillis()
+        val earliest = synchronized(tasksLock) {
+            tasks.filter { it.running && it.nextTriggerAt > now }.minOfOrNull { it.nextTriggerAt }
+        }
+        com.rokidlab.phone.glasses.HudDataHub.updateTimer(earliest?.let { (it - now + 999) / 1000 } ?: 0L)
     }
 
     /**
@@ -388,6 +399,7 @@ class TimerScheduler(private val appContext: Context) {
             }
             is TimerSchedule.Countdown -> finishTask(taskId)
         }
+        syncHud()
     }
 
     /** 任务自然结束（次数用尽/一次性任务已执行）：清闹钟、标记停止 */
@@ -400,6 +412,7 @@ class TimerScheduler(private val appContext: Context) {
             saveTasks()
         }
         Log.i(TAG, "task finished: $taskId")
+        syncHud()
     }
 
     private fun cancelAlarm(taskId: String) {
@@ -419,6 +432,7 @@ class TimerScheduler(private val appContext: Context) {
             }
             saveTasks()
         }
+        syncHud()
     }
 
     fun stopAll() {
@@ -429,6 +443,7 @@ class TimerScheduler(private val appContext: Context) {
             tasks = tasks.map { it.copy(running = false, nextTriggerAt = 0L) }
             saveTasks()
         }
+        syncHud()
     }
 
     /**
@@ -439,6 +454,7 @@ class TimerScheduler(private val appContext: Context) {
         val running = synchronized(tasksLock) { tasks.filter { it.running } }
         running.forEach { scheduleNext(it, recovery = true) }
         Log.i(TAG, "resumeRunningTasks: ${running.size} running")
+        syncHud()
     }
 
     /** App 退出时停止全部任务并撤销闹钟 */

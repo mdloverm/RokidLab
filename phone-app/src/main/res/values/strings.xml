@@ -296,7 +296,7 @@
     <!-- 乐奇聊天 -->
     <!-- 多会话（2026-09-19）：会话列表 / 重命名 / 删除 -->
     <string name="chat_sessions_title">对话</string>
-    <string name="chat_sessions_new">新建</string>
+    <string name="chat_sessions_new">新对话</string>
     <string name="chat_sessions_close">关闭</string>
     <string name="chat_sessions_empty">还没有对话</string>
     <string name="chat_sessions_rename">重命名</string>
@@ -308,6 +308,29 @@
     <string name="chat_sessions_delete_message">「%1$s」的全部消息将被删除，无法恢复。</string>
     <string name="chat_sessions_records">对话记录图</string>
     <string name="chat_sessions_prompt">本会话提示词</string>
+
+    <!-- 会话分组（2026-10-19）：一个分组 = 一套独立 agent 配置（人设/能力收窄），分组间数据不互通 -->
+    <string name="chat_groups_new">新分组</string>
+    <string name="chat_groups_new_session">在该分组新建对话</string>
+    <string name="chat_groups_ungrouped">默认</string>
+    <string name="chat_groups_edit_title">分组设置</string>
+    <string name="chat_groups_name_label">分组名称</string>
+    <string name="chat_groups_prompt_label">分组提示词</string>
+    <string name="chat_groups_prompt_hint">对分组内全部对话生效；追加在全局人设之后、会话提示词之前，不会覆盖工具使用规则。留空表示不附加。</string>
+    <string name="chat_groups_prompt_placeholder">例如：你是资深 Kotlin 工程师，回答先给代码再解释</string>
+    <string name="chat_groups_cap_section">能力收窄</string>
+    <string name="chat_groups_cap_hint">勾选 = 该分组停用这项能力。只收窄不放宽：全局已关闭的能力，任何分组都开不了。</string>
+    <string name="chat_groups_cap_tools">工具（已停用 %1$d）</string>
+    <string name="chat_groups_cap_tools_search">搜索工具…</string>
+    <string name="chat_groups_cap_mcp">MCP 服务器（已停用 %1$d）</string>
+    <string name="chat_groups_cap_mcp_empty">尚未配置 MCP server，可在「AI 设置」里添加</string>
+    <string name="chat_groups_cap_skills">技能（已停用 %1$d）</string>
+    <string name="chat_groups_cap_skills_empty">尚未安装任何技能</string>
+    <string name="chat_groups_cap_narrowed">本分组已停用</string>
+    <string name="chat_groups_delete_title">删除这个分组？</string>
+    <string name="chat_groups_delete_message">删除分组「%1$s」后，分组内的对话会保留并移到「默认」，消息不会被删除。</string>
+    <string name="chat_groups_move">移动到分组</string>
+    <string name="chat_groups_move_title">移动到分组</string>
 
     <!-- 对话记录视图（节点连接图） -->
     <string name="chat_records_title">对话记录</string>
@@ -1077,6 +1100,10 @@
     <string name="ai_tool_show_image_desc">显示图片（手机气泡，眼镜同步）</string>
     <string name="ai_tool_push_chart_name">图表推眼镜</string>
     <string name="ai_tool_push_chart_desc">把图表推到眼镜全屏查看</string>
+    <string name="ai_tool_glass_hud_name">生成式 HUD</string>
+    <string name="ai_tool_glass_hud_desc">对话设计眼镜悬浮 HUD（预览/试戴/常驻）</string>
+    <string name="ai_tool_hud_display_name">HUD 信息上屏</string>
+    <string name="ai_tool_hud_display_desc">把短文本实时写到眼镜 HUD 上</string>
     <string name="ai_tool_search_web_name">网页搜索</string>
     <string name="ai_tool_search_web_desc">联网搜索网页</string>
     <string name="ai_tool_fetch_webpage_name">读取网页正文</string>
@@ -1256,6 +1283,26 @@
     <string name="chat_find_phone_stopped">已停止响铃</string>
     <string name="chat_settings_aiui">AIUI 应用管理</string>
     <string name="chat_settings_aiui_hint">管理对话生成或上传的智能体应用</string>
+    <string name="chat_settings_hud_theme">HUD 主题管理</string>
+    <string name="chat_settings_hud_theme_hint">管理已保存的眼镜 HUD 主题，可应用、分享、导入</string>
+    <string name="hud_theme_title">HUD 主题管理</string>
+    <string name="hud_theme_import_btn">导入主题包（.hudtheme）</string>
+    <string name="hud_theme_empty">还没有主题。\n在对话里让乐奇设计一个 HUD，满意后说「保存为主题」</string>
+    <string name="hud_theme_busy">处理中…</string>
+    <string name="hud_theme_apply">应用</string>
+    <string name="hud_theme_apply_ok">「%1$s」已常驻显示在眼镜上</string>
+    <string name="hud_theme_share">分享</string>
+    <string name="hud_theme_export_ok">主题包已生成，请选择分享方式</string>
+    <string name="hud_theme_export_fail">导出失败，请重试</string>
+    <string name="hud_theme_delete">删除</string>
+    <string name="hud_theme_delete_confirm_title">删除主题</string>
+    <string name="hud_theme_delete_confirm">确定删除主题「%1$s」？此操作不可撤销。</string>
+    <string name="hud_theme_delete_ok">已删除</string>
+    <string name="hud_theme_delete_fail">删除失败</string>
+    <string name="hud_theme_import_ok">已导入主题「%1$s」</string>
+    <string name="hud_theme_import_bad">导入失败：不是有效的 .hudtheme 主题包</string>
+    <string name="hud_theme_import_read_fail">导入失败：无法读取所选文件</string>
+    <string name="hud_theme_dsl_bad">主题数据不合法</string>
     <string name="aiui_manage_title">AIUI 应用管理</string>
     <string name="aiui_manage_upload_btn">上传本地 .aix 到眼镜</string>
     <string name="aiui_manage_empty">还没有 AIUI 应用。\n可以让乐奇帮你生成一个，或点上方按钮上传本地 .aix</string>

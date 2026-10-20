@@ -1614,6 +1614,10 @@ class CxrLHiRokidSession(
 
 
     internal fun notifyConnectionChanged() {
+        // HUD 数据下行：链路状态是 bind 的 link 键（同值幂等不发）；
+        // 重连瞬间眼镜端 dataMap 是空的，全量重发补齐断连期间错过的增量
+        HudDataHub.updateLink(cxrlConnected)
+        if (cxrlConnected) HudDataHub.resendAll()
         onConnectionChanged(
             CxrConnectionState(
                 authorized = hasAuthorization(),

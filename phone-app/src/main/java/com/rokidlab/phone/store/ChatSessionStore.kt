@@ -31,6 +31,19 @@ internal data class ChatSessionMeta(
      * 理由写在那个参数上。
      */
     val systemPrompt: String = "",
+    /**
+     * 所属**分组**的 id（空串 = 未分组，属于「默认对话」区）。
+     *
+     * 分组是 2026-10-19 新增的会话组织单位（见 [ChatGroupStore]）：一个分组 = 一套
+     * 独立 agent 配置（分组提示词 / 模型覆盖，二期扩到工具 / MCP / 技能），
+     * 分组之间数据不互通（跨会话检索工具按它过滤，见 StatusToolProvider）。
+     *
+     * 兼容性：旧索引没有这个字段 ⇒ 解析为空串 ⇒ 全部落进「未分组」，行为与改造前一致。
+     * ⚠️ 与 [systemPrompt] 同样的已知留白：索引损坏走 [rebuildIndexFrom] 重建时
+     * 分组归属**无法恢复**（它只存在索引里），重建后全部回到「未分组」——
+     * 消息内容不受影响，与既有 systemPrompt 丢失同口径接受。
+     */
+    val groupId: String = "",
 )
 
 /**
@@ -119,6 +132,7 @@ internal object ChatSessionStore {
                     preview = o.optString("preview"),
                     messageCount = o.optInt("messageCount", 0),
                     systemPrompt = o.optString("systemPrompt"),
+                    groupId = o.optString("groupId"),
                 )
             )
         }
@@ -138,6 +152,7 @@ internal object ChatSessionStore {
                     put("messageCount", s.messageCount)
                     // 空串不落字段（绝大多数会话没设，老版本读到也不出错；缺字段 = 空）
                     if (s.systemPrompt.isNotBlank()) put("systemPrompt", s.systemPrompt)
+                    if (s.groupId.isNotBlank()) put("groupId", s.groupId)
                 }
             )
         }
@@ -188,6 +203,8 @@ internal object ChatSessionStore {
                 messageCount = runCatching { readCount(f) }.getOrDefault(0),
                 // systemPrompt 只存在于索引，无法重建 —— 留空（旧版本读到也不出错）
                 systemPrompt = "",
+                // 分组归属同上：只存在索引里，重建后回到「未分组」（见 ChatSessionMeta.groupId 注释）
+                groupId = "",
             )
         }
         return sorted(metas)

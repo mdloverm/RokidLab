@@ -128,6 +128,13 @@ internal class GlassesOverlayController(
     private val hideImageRunnable = Runnable { hideImage() }
 
     /**
+     * 图片层显隐回调（主线程触发）：true=图片层挂上、false=图片层收起。
+     * HUD 悬浮层据此挂起/恢复（HUD 与图片在 top-center 区域重叠，图片必须盖住 HUD，
+     * 见 2026-10-20 用户需求「显示图片的时候能正确覆盖这些 hud」）。
+     */
+    var onImageVisibilityChanged: ((Boolean) -> Unit)? = null
+
+    /**
      * 手机端下发图片（[AiChannel.TOPIC_SHOW_IMAGE]）：
      * - 静态 JPEG（animated=false）：Base64 → Bitmap → 悬浮层（老路径）；
      * - 动画 WebP（animated=true）：**原始字节透传**，ImageDecoder 解成
@@ -274,6 +281,7 @@ internal class GlassesOverlayController(
         if (!persist) {
             core.mainHandler.postDelayed(hideImageRunnable, IMAGE_OVERLAY_MS)
         }
+        onImageVisibilityChanged?.invoke(true)
         Log.i(
             TAG,
             "image overlay: ${vw}x${vh} (intrinsic ${w}x${h}, animated=${drawable is AnimatedImageDrawable}) " +
@@ -301,6 +309,7 @@ internal class GlassesOverlayController(
             imageView = null
             imageCaption = null
             imageWm = null
+            onImageVisibilityChanged?.invoke(false)
             Log.i(TAG, "image overlay hidden")
         }
     }

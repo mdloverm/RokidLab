@@ -529,14 +529,26 @@ class LabApplication : Application() {
                 // 内部按 Cap.PROCESS_TIMELINE 门禁 —— 旧眼镜端在此静默跳过，
                 // 继续走 Ai 频道单行进度帧（sendGlassesProgress），两条通道不会同时亮。
                 com.rokidlab.phone.glasses.GlassesProcessBridge.forward(step)
+                // HUD 数据下行：有步骤进行中 = busy（HUD bind 的 ai_state 键）
+                com.rokidlab.phone.glasses.HudDataHub.updateAiState(
+                    step.state == com.rokidlab.phone.ai.AgentStep.State.RUNNING ||
+                        step.state == com.rokidlab.phone.ai.AgentStep.State.AWAITING_CONFIRM,
+                )
             },
             onFinish = { failed ->
                 com.rokidlab.phone.store.ChatStateHolder.finishTrace(failed)
                 com.rokidlab.phone.glasses.GlassesProcessBridge.finish(failed)
+                com.rokidlab.phone.glasses.HudDataHub.updateAiState(false)
             },
         )
         // context 仅用于工具名→中文显示名解析（见 GlassesProcessBridge.labelOf）
         com.rokidlab.phone.glasses.GlassesProcessBridge.attach(this)
+        // HUD 数据中枢：注册手机电量广播等系统级采集（docs/hud-dsl.md「数据绑定」）
+        com.rokidlab.phone.glasses.HudDataHub.attach(this)
+        // calendar_next 首刷（内部走后台线程查询日历；后续随 30 分钟自检链刷新）
+        runCatching {
+            com.rokidlab.phone.proactive.CalendarBriefing.get(this).refreshHud()
+        }.onFailure { Log.w("LabApplication", "hud calendar refresh failed: ${it.message}") }
     }
 
     /** 会话是否已创建（跨类访问 lateinit 的 isInitialized） */

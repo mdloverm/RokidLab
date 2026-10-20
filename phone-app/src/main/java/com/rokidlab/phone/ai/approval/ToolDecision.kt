@@ -50,6 +50,15 @@ enum class DecisionOrigin {
     TOOL_DISABLED,
 
     /**
+     * 工具在当前**聊天分组**被用户排除（[com.rokidlab.phone.ai.GroupToolScope]，2026-10-19 二期）。
+     *
+     * 与 [TOOL_DISABLED] 的分层：那是全局开关（设置页），这是分组排除表
+     * （会话列表 → 分组设置）。两层都可能拒，但出处不同 —— 用户要去的地方也不同，
+     * 合成一个 origin 会让「分组里被收窄」的拒绝把用户引去向设置页找开关。
+     */
+    GROUP_SCOPE,
+
+    /**
      * 无人值守（定时自主任务）下调用了不在 [com.rokidlab.phone.ai.ToolRegistry.unattendedToolNames]
      * 白名单里的工具。装配侧本就只下发只读∪媒体白名单，此闸门防的是「模型凭记忆调出没下发的工具」。
      */
