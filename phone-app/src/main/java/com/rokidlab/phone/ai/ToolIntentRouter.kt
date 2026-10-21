@@ -293,7 +293,15 @@ internal object ToolIntentRouter {
         val c = content?.trim().orEmpty()
         if (c.isEmpty() || c.length > 2000) return null
         if (!c.contains(TOOLS_PICK_MARKER, ignoreCase = true)) return null
-        return known.filter { c.contains(it, ignoreCase = true) }.toSet()
+        // 归一化匹配（2026-10-21 刷屏事故修）：模型点名会把 snake_case 写成连写
+        // （真机案例：回复 "glasshud,huddisplay[TOOLS]" ×N —— 想点 glass_hud/hud_display）。
+        // 严格 contains 对不上 ⇒ 空集；若调用方 wantsFull 判据没接住（实词开头不 markerLike）
+        // 就把标记复读原样播给用户。双方都折叠掉 _/- 再比对，拼错分隔符也能点中。
+        val folded = c.lowercase().replace("_", "").replace("-", "")
+        return known.filter { name ->
+            val k = name.lowercase().replace("_", "").replace("-", "")
+            folded.contains(k)
+        }.toSet()
     }
 
     /**

@@ -41,6 +41,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import com.rokidlab.phone.ai.tools.GlassHudToolProvider
 import com.rokidlab.phone.design.BrewBg
 import com.rokidlab.phone.design.BrewBorder
 import com.rokidlab.phone.design.BrewChat
@@ -181,7 +182,11 @@ internal fun HudSceneCanvas(scene: HudDsl.Scene, modifier: Modifier = Modifier) 
         nc.save()
         nc.scale(size.width / HudDsl.SCREEN_W, size.height / HudDsl.SCREEN_H)
         nc.clipRect(0f, 0f, HudDsl.SCREEN_W.toFloat(), HudDsl.SCREEN_H.toFloat())
-        HudRenderer.renderFrame(scene, tMs, nc, HudDataHub.current(), HudDataHub.currentAnchors())
+        // hud_image 登记图：预览=眼镜所见（登记表 miss 时 renderFrame 画占位虚线框，与眼镜端同语义）
+        val images = scene.elements.mapNotNull { el ->
+            el.imageId?.let { id -> GlassHudToolProvider.imageFor(id)?.let { id to it } }
+        }.toMap()
+        HudRenderer.renderFrame(scene, tMs, nc, HudDataHub.current(), HudDataHub.currentAnchors(), images)
         nc.restore()
     }
 }

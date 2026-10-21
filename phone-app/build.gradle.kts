@@ -104,8 +104,8 @@ android {
         applicationId = "com.rokidlab.phone"
         minSdk = 29
         targetSdk = 34
-        versionCode = 33
-        versionName = "4.8"
+        versionCode = 34
+        versionName = "4.9"
         manifestPlaceholders["cleartextTrafficPermitted"] = "false"
 
         // 本地 OCR（onnxruntime + opencv）体积较大，只保留主流真机 ABI
@@ -280,12 +280,14 @@ val buildRokidLinkRelease by tasks.registering {
 // ── 双端协议同源守护（AiChannel.kt + LinkProtocol.kt）──
 // 两个协议文件在 phone-app 与 RokidLink 各持一份同源副本，修改必须双端同步。
 // 本任务在 preBuild 时校验：除 package 行与空行外逐字节一致，否则构建失败。
-// 同时扫描两模块 src/main，禁止在协议文件之外出现裸协议字面量
+// 同时校验 HUD 求值器：phone HudDsl.kt ↔ RokidLink HudOverlayController.kt 的
+// EXPR-SYNC 标记区间必须逐字节一致（区间内只准用 kotlin stdlib / java.lang.Math）。
+// 另扫描两模块 src/main，禁止在协议文件之外出现裸协议字面量
 // （CXR 频道名 "Ai"/"Sys"/"Wifi"/"Jsai"/"Ai_RenderPayload" 与 __LAB_* 控制帧标记），
 // 强制所有协议引用收敛到 LinkProtocol / AiChannel。
 val checkProtocolSynced by tasks.registering {
     group = "verification"
-    description = "校验 phone-app 与 RokidLink 的 AiChannel.kt / LinkProtocol.kt 同源，并禁止裸协议字面量"
+    description = "校验 phone-app 与 RokidLink 的 AiChannel.kt / LinkProtocol.kt / HUD 求值器（EXPR-SYNC）同源，并禁止裸协议字面量"
     doLast {
         fun normalized(f: File): String = f.readText()
             .lineSequence()
@@ -309,6 +311,38 @@ val checkProtocolSynced by tasks.registering {
             }
             logger.lifecycle("checkProtocolSynced: $name 双端同源校验通过")
         }
+
+        // HUD 求值器同源守护：HudDsl.kt ↔ HudOverlayController.kt 的 EXPR-SYNC 标记区间
+        // 逐字节一致（含 BEGIN/END 之间全部行，缩进差异即失败）。标记缺失/错序同样报错。
+        val exprSyncBegin = "// ══EXPR-SYNC-BEGIN══"
+        val exprSyncEnd = "// ══EXPR-SYNC-END══"
+        val hudExprPhone = file("src/main/java/com/rokidlab/phone/glasses/HudDsl.kt")
+        val hudExprGlass = rokidLinkProject.projectDir.resolve(
+            "src/main/java/com/rokidlab/rokidlink/HudOverlayController.kt",
+        )
+        fun syncRegion(f: File): List<String> {
+            val lines = f.readLines()
+            val b = lines.indexOfFirst { it.trim() == exprSyncBegin }
+            val e = lines.indexOfLast { it.trim() == exprSyncEnd }
+            if (b < 0 || e <= b) error("EXPR-SYNC 标记缺失或错序（BEGIN 必须在 END 之前）：$f")
+            return lines.subList(b + 1, e)
+        }
+        val regionPhone = syncRegion(hudExprPhone)
+        val regionGlass = syncRegion(hudExprGlass)
+        if (regionPhone != regionGlass) {
+            val diffAt = (0 until minOf(regionPhone.size, regionGlass.size))
+                .firstOrNull { regionPhone[it] != regionGlass[it] }
+            error(
+                "HUD 求值器双端不同源（EXPR-SYNC 区间）！\n" +
+                    "  phone-app: $hudExprPhone（区间 ${regionPhone.size} 行）\n" +
+                    "  RokidLink: $hudExprGlass（区间 ${regionGlass.size} 行）\n" +
+                    (diffAt?.let {
+                        "  首个差异（区间第 ${it + 1} 行）：\n    phone:   ${regionPhone[it]}\n    glasses: ${regionGlass[it]}\n"
+                    } ?: "  行数一致但内容有差异。\n") +
+                    "修改求值器必须同步修改两端文件（EXPR-SYNC 区间逐字节复制）。",
+            )
+        }
+        logger.lifecycle("checkProtocolSynced: HUD 求值器 EXPR-SYNC 区间同源校验通过（${regionPhone.size} 行）")
 
         // 裸协议字面量扫描：禁止在协议文件之外直接写 CXR 频道名 / __LAB_* 标记
         val forbiddenChannels = setOf("Ai", "Sys", "Wifi", "Jsai", "Ai_RenderPayload")

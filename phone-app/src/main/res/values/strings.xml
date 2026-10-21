@@ -1105,6 +1105,8 @@
     <string name="ai_tool_glass_hud_desc">对话设计眼镜悬浮 HUD（预览/试戴/常驻）</string>
     <string name="ai_tool_hud_display_name">HUD 信息上屏</string>
     <string name="ai_tool_hud_display_desc">把短文本实时写到眼镜 HUD 上</string>
+    <string name="ai_tool_hud_image_name">HUD 图片登记</string>
+    <string name="ai_tool_hud_image_desc">登记图片作为 HUD 主视觉</string>
     <string name="ai_tool_search_web_name">网页搜索</string>
     <string name="ai_tool_search_web_desc">联网搜索网页</string>
     <string name="ai_tool_fetch_webpage_name">读取网页正文</string>

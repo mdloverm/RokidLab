@@ -68,6 +68,17 @@ object InternalMarkerGuard {
         s.isEmpty() || s.all { !it.isLetterOrDigit() }
 
     /**
+     * 文本里是否出现任意形态的内部标记（宽松，供探测轮升级分支兜底用）。
+     *
+     * 与 [isMarkerOnly]（严格整段）分工：探测轮发现"回复里带着标记"就该升级重装工具
+     * ——哪怕标记贴着实词（真机案例 "glasshud,huddisplay[TOOLS]" 复读刷屏，实词开头
+     * 不满足 isMarkerLike/isMarkerOnly，标记被当正文播给用户）。探测轮升级只多花一轮
+     * 往返、重建协议安全，宁可误升不可漏播；正常作答不会讨论标记本身（那是全量轮）。
+     */
+    fun containsMarker(text: String?): Boolean =
+        text != null && MARKER_RE.containsMatchIn(text)
+
+    /**
      * 从任意文本里**剥掉**内部标记（用于清洗，不用于判定）。
      *
      * 场景：模型可能写"我看看…\n[NEED_TOOLS]"（带一句前缀）。判定走 [isMarkerOnly]（严格），

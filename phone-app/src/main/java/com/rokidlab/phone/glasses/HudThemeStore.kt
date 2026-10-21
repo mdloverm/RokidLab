@@ -15,6 +15,8 @@ import java.util.zip.ZipOutputStream
  *
  * 存储：`filesDir/hud_themes/<id>/`
  *  - `theme.json`：{id,name,dsl,createdAt,updatedAt}（dsl = 场景 DSL 原文，唯一真相源）
+ *  - `image_<imgId>.jpg`：场景 image 元素引用的登记图副本（hud_image 两步式的持久化，
+ *    应用/导出时随主题恢复；无图场景没有这些文件）
  *  - `preview.png`：静态首帧缩略图（列表展示用；渲染自 [HudRenderer.render]）
  *
  * 分享包格式（`.hudtheme`，本质 zip，规范见 docs/hud-dsl.md「主题包」一节）：
@@ -45,8 +47,17 @@ internal object HudThemeStore {
 
     // ── 存 / 删 / 查 ────────────────────────────────────────────
 
-    /** 保存主题：同名主题覆盖更新（保留原 id/createdAt），否则新建。返回落库后的主题。 */
-    fun save(context: android.content.Context, name: String, dsl: String): Theme {
+    /**
+     * 保存主题：同名主题覆盖更新（保留原 id/createdAt），否则新建。返回落库后的主题。
+     * [images]：场景 image 元素引用的登记图（id→位图，调用方从登记表快照收集）——
+     * 落盘成 `image_<id>.jpg` 副本，缩略图渲染也用它（场景含图时预览不再只有占位框）。
+     */
+    fun save(
+        context: android.content.Context,
+        name: String,
+        dsl: String,
+        images: Map<String, Bitmap> = emptyMap(),
+    ): Theme {
         val trimmedName = name.trim()
         require(trimmedName.isNotEmpty()) { "主题名不能为空" }
         require(dsl.isNotBlank()) { "场景 DSL 不能为空" }
@@ -61,6 +72,15 @@ internal object HudThemeStore {
             updatedAt = now,
         )
         val dir = File(root(context), theme.id).apply { mkdirs() }
+        // 图片副本：同名覆盖先清旧，防止残留已被替换的图（新场景可能不引用或引用别的图）
+        dir.listFiles()?.filter { it.name.startsWith("image_") }?.forEach { it.delete() }
+        images.forEach { (imgId, bmp) ->
+            runCatching {
+                File(dir, "image_$imgId.jpg").outputStream().use { out ->
+                    bmp.compress(Bitmap.CompressFormat.JPEG, 80, out)
+                }
+            }.onFailure { Log.w(TAG, "theme image save failed ($imgId): ${it.message}") }
+        }
         JSONObject().apply {
             put("id", theme.id)
             put("name", theme.name)
@@ -70,7 +90,7 @@ internal object HudThemeStore {
         }.let { File(dir, "theme.json").writeText(it.toString()) }
         // 缩略图（渲染失败不致命：列表降级为无图占位）
         runCatching {
-            val bmp = HudRenderer.render(HudDsl.parse(dsl))
+            val bmp = HudRenderer.render(HudDsl.parse(dsl), images = images)
             File(dir, "preview.png").outputStream().use { out ->
                 bmp.compress(Bitmap.CompressFormat.PNG, 90, out)
             }
@@ -125,6 +145,17 @@ internal object HudThemeStore {
             android.graphics.BitmapFactory.decodeFile(f.absolutePath)
         }.getOrNull()
 
+    /** 主题落盘的图片副本（imgId→JPEG 原始字节，应用时零重压直推眼镜 / 导出打包）；无图返回空 map */
+    fun themeImageFiles(context: android.content.Context, id: String): Map<String, ByteArray> =
+        File(root(context), id).takeIf { it.isDirectory }
+            ?.listFiles()
+            ?.filter { it.name.startsWith("image_") && it.name.endsWith(".jpg") }
+            ?.mapNotNull { f ->
+                val imgId = f.name.removePrefix("image_").removeSuffix(".jpg")
+                if (imgId.isEmpty()) null else imgId to f.readBytes()
+            }?.toMap()
+            ?: emptyMap()
+
     // ── 主题包（.hudtheme）导出 / 导入 ─────────────────────────
 
     /** 导出为主题包文件（cacheDir 下，调用方负责分享后清理或移到公开目录）。 */
@@ -155,6 +186,12 @@ internal object HudThemeStore {
                     z.write(buf.toByteArray())
                     z.closeEntry()
                 }
+                // 图片副本（可选条目；旧版导入方显式按名读取，未知条目自动忽略 → 向后兼容）
+                themeImageFiles(context, id).forEach { (imgId, bytes) ->
+                    z.putNextEntry(ZipEntry("image_$imgId.jpg"))
+                    z.write(bytes)
+                    z.closeEntry()
+                }
             }
         }.onFailure {
             Log.w(TAG, "export failed: ${it.message}")
@@ -175,8 +212,21 @@ internal object HudThemeStore {
                 z.getInputStream(e).bufferedReader().readText()
             } ?: return@runCatching null
             val name = manifest.optString("name", "导入主题").ifBlank { "导入主题" }
+            // 位图资源（可选；旧包没有 → 应用时登记表/眼镜端 miss 画占位框兜底）
+            val images = HashMap<String, Bitmap>()
+            val entries = z.entries()
+            while (entries.hasMoreElements()) {
+                val e = entries.nextElement()
+                if (e.name.startsWith("image_") && e.name.endsWith(".jpg")) {
+                    val imgId = e.name.removePrefix("image_").removeSuffix(".jpg")
+                    if (imgId.isNotEmpty()) {
+                        android.graphics.BitmapFactory.decodeStream(z.getInputStream(e))
+                            ?.let { images[imgId] = it }
+                    }
+                }
+            }
             val finalName = dedupName(context, name)
-            save(context, finalName, dsl)
+            save(context, finalName, dsl, images)
         }
     }.onFailure { Log.w(TAG, "import failed: ${it.message}") }.getOrNull()
 

@@ -361,6 +361,32 @@ object AiChannel {
         return out
     }
 
+    // ── HUD 图片资源（手机端 → 眼镜端）──
+    // hud_image 工具登记的 HUD 主视觉图：**先推资源、后推引用它的场景 DSL**
+    // （DSL 里 image 元素只带 id，不内嵌 base64 —— 12000 字符护栏装不下图片）。
+    // 能力：随 Cap.HUD（旧眼镜端不订阅本 topic，自然忽略）。
+    const val TOPIC_HUD_IMAGE = "rokidlab_hud_image"
+    const val CMD_HUD_IMAGE = "hud_image"
+
+    /** 编码 hud_image：[cmd, version, id, base64Jpeg] */
+    fun encodeHudImage(id: String, base64Jpeg: String): List<String> =
+        listOf(CMD_HUD_IMAGE, SCHEMA_VERSION.toString(), id, base64Jpeg)
+
+    /** hud_image 载荷（解码结果） */
+    data class HudImagePayload(val id: String, val base64: String)
+
+    /**
+     * 解析 hud_image 载荷。
+     * @return [HudImagePayload]；null = cmd 不符 / 版本不支持 / id 或图片缺失（整体丢弃）
+     */
+    fun decodeHudImage(fields: List<String?>): HudImagePayload? {
+        if (fields.size < 4 || fields[0] != CMD_HUD_IMAGE) return null
+        if (fields[1]?.toIntOrNull() != SCHEMA_VERSION) return null
+        val id = fields[2]?.takeIf { it.isNotBlank() } ?: return null
+        val b64 = fields[3]?.takeIf { it.isNotBlank() } ?: return null
+        return HudImagePayload(id, b64)
+    }
+
     // ── 图表全屏查看器（手机端 → 眼镜端，与 show_image 小悬浮层不同：全屏 + 常驻 + 可交互）──
     // 手机端把 ECharts 图表离屏渲染成图片下发，眼镜端进入全屏查看器：
     // 触摸板滑动切换多张图表、单击请求重发、双击退出（按键语义见 KeyRouteCoordinator）。

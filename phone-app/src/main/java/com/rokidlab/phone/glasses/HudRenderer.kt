@@ -26,9 +26,9 @@ internal object HudRenderer {
     private const val BG = 0xFF050805.toInt()
 
     /** 渲染成 480x640 ARGB 位图（深底，不透明；静态帧 t=0） */
-    fun render(scene: HudDsl.Scene): Bitmap {
+    fun render(scene: HudDsl.Scene, images: Map<String, Bitmap> = emptyMap()): Bitmap {
         val bmp = Bitmap.createBitmap(HudDsl.SCREEN_W, HudDsl.SCREEN_H, Bitmap.Config.ARGB_8888)
-        renderFrame(scene, 0f, Canvas(bmp))
+        renderFrame(scene, 0f, Canvas(bmp), images = images)
         return bmp
     }
 
@@ -39,6 +39,7 @@ internal object HudRenderer {
      * [data] 为 bind 元素的数据源（key→原始值字符串，与 TOPIC_HUD_DATA 载荷同格式；
      * 预览侧传 HudDataHub 实时值保证预览=眼镜所见）。空 map = 全部空态（"--"/0/置暗）。
      * [anchors] 为各 key 数据到达锚点（elapsedRealtime），timer 键据此本地走秒。
+     * [images] 为 hud_image 已登记的图片表（id→Bitmap），与眼镜端缓存同语义：miss 画占位虚线框。
      */
     fun renderFrame(
         scene: HudDsl.Scene,
@@ -46,13 +47,16 @@ internal object HudRenderer {
         canvas: Canvas,
         data: Map<String, String> = emptyMap(),
         anchors: Map<String, Long> = emptyMap(),
+        images: Map<String, Bitmap> = emptyMap(),
     ) {
         val nowMs = android.os.SystemClock.elapsedRealtime()
         canvas.drawColor(BG)
         drawBackground(canvas, scene)
         val paint = Paint(Paint.ANTI_ALIAS_FLAG)
-        for (el in scene.elements) {
-            drawEl(canvas, paint, el, tMs, data, anchors, nowMs)
+        for ((idx, el) in scene.elements.withIndex()) {
+            // v2 expr：每帧求值覆盖静态几何（无表达式的元素零开销直接画；与眼镜端同步）
+            val e = if (el.exprs.isEmpty()) el else applyExpr(el, tMs, idx)
+            drawEl(canvas, paint, e, tMs, data, anchors, nowMs, images)
         }
     }
 
@@ -100,12 +104,34 @@ internal object HudRenderer {
         data: Map<String, String>,
         anchors: Map<String, Long>,
         nowMs: Long,
+        images: Map<String, Bitmap>,
     ) {
         val bindKey = el.bindKey
+        // bindOn 条件显隐：enum 键当前值 != 指定值（含无数据）→ 整元素不画
+        el.bindOn?.let { bo ->
+            if (data[bo.substringBefore(':')] != bo.substringAfter(':')) return
+        }
         // bind as=enum：off → 整体置暗 + 关呼吸（docs/hud-dsl.md「数据绑定」）
         val enumOff = el.bindAs == "enum" && bindKey != null &&
             (HudDsl.HudBind.isOn(bindKey, data[bindKey]) ?: false).not()
         val dim = if (enumOff) 0.3f else 1f
+        // 效果预扫：glow/scale/dashFlow 不依赖 canvas 变换，先算好参数（text/ping 分支也用 glowMul）
+        var glowMul = 1f
+        var geoScale = 1f
+        var flowOff = -1f // <0 = 无蚂蚁线
+        for (a in el.anims) {
+            when (a.type) {
+                "glow" -> if (!enumOff) glowMul = 1f - a.amp + 2f * a.amp * wave(tMs, a.period, a.phase)
+                "scale" -> geoScale = 1f + a.amp * (2f * wave(tMs, a.period, a.phase) - 1f)
+                "dashFlow" -> {
+                    val dir = if (a.reverse) -1f else 1f
+                    val cyc = el.dashOn + el.dashOff
+                    flowOff = ((tMs / 1000f * a.speed * dir) % cyc + cyc) % cyc
+                }
+            }
+        }
+        // fall 位移动画：y 向匀速循环位移（(t*speed)%zoneH，出底回顶）——text/ping/常规三分支各自应用
+        val fallDy = el.anims.firstOrNull { it.type == "fall" }?.let { (tMs / 1000f * it.speed) % el.zoneH } ?: 0f
         // bind as=text：整条走文本分支（bind 优先于 content；无数据 "--"）
         if (el.type == "text") {
             val display = if (bindKey != null && el.bindAs == "text") {
@@ -117,13 +143,33 @@ internal object HudRenderer {
             paint.color = INK[el.stroke]
             paint.pathEffect = null
             paint.textSize = el.size
-            paint.alpha = (255 * el.opacity * dim).toInt().coerceIn(0, 255)
-            val tx = if (el.align == "center") el.x - paint.measureText(display) / 2f else el.x
-            canvas.drawText(display, tx, el.y, paint)
+            paint.alpha = (255 * el.opacity * dim * glowMul).toInt().coerceIn(0, 255)
+            if (fallDy != 0f) {
+                canvas.save()
+                canvas.translate(0f, fallDy)
+            }
+            if (el.dirDown) {
+                // v2 纵排：逐字符下排（步进 size*1.2），x,y 为首字符锚点，align 控横向对齐
+                var cy = el.y
+                for (ch in display) {
+                    val s = ch.toString()
+                    val cx = if (el.align == "center") el.x - paint.measureText(s) / 2f else el.x
+                    canvas.drawText(s, cx, cy, paint)
+                    cy += el.size * 1.2f
+                }
+            } else {
+                val tx = if (el.align == "center") el.x - paint.measureText(display) / 2f else el.x
+                canvas.drawText(display, tx, el.y, paint)
+            }
+            if (fallDy != 0f) canvas.restore()
             return
         }
         // ping：独立的时间驱动扩散环
         if (el.type == "ping") {
+            if (fallDy != 0f) {
+                canvas.save()
+                canvas.translate(0f, fallDy)
+            }
             val period = el.interval * 1000f
             val phase = (tMs % period) / period
             val alpha = ((1f - phase) * el.opacity * 255f).toInt().coerceIn(0, 255)
@@ -136,43 +182,86 @@ internal object HudRenderer {
             paint.style = Paint.Style.FILL
             paint.alpha = (el.opacity * 255f).toInt().coerceIn(0, 255)
             canvas.drawCircle(el.x, el.y, 2f, paint)
+            if (fallDy != 0f) canvas.restore()
             return
         }
         var alphaMul = 1f
         canvas.save()
-        when (el.animType) {
-            "spin" -> {
-                val dir = if (el.reverse) -1f else 1f
-                val angle = tMs / 1000f / el.period * 360f * dir
-                canvas.rotate(angle, el.x, el.y)
+        // use 整组变换（rot/mirror 绕组定位点）：先组后部件，部件自身动画在组空间内叠加
+        if (el.useRot != 0f || el.useMirror) {
+            if (el.useRot != 0f) canvas.rotate(el.useRot, el.pivX, el.pivY)
+            if (el.useMirror) canvas.scale(-1f, 1f, el.pivX, el.pivY)
+        }
+        // fall 位移在组变换后的元素空间内叠加（与 spin/pulse 等组合；与眼镜端同步）
+        if (fallDy != 0f) canvas.translate(0f, fallDy)
+        for (a in el.anims) {
+            when (a.type) {
+                "spin" -> {
+                    val dir = if (a.reverse) -1f else 1f
+                    canvas.rotate(tMs / 1000f / a.period * 360f * dir + a.phase, el.x, el.y)
+                }
+                "orbit" -> {
+                    val dir = if (a.reverse) -1f else 1f
+                    val theta = (tMs / 1000f / a.period + a.phase / 360f) * 2.0 * Math.PI * dir
+                    val ox = el.x + a.orbitR * Math.cos(theta).toFloat()
+                    val oy = el.y + a.orbitR * Math.sin(theta).toFloat()
+                    paint.color = INK[el.stroke]
+                    paint.style = Paint.Style.FILL
+                    paint.alpha = (255 * el.opacity * glowMul).toInt().coerceIn(0, 255)
+                    paint.pathEffect = null
+                    canvas.drawCircle(ox, oy, if (el.r > 0f) el.r else 2f, paint)
+                    paint.alpha = (120 * el.opacity * glowMul).toInt().coerceIn(0, 255)
+                    // ⚠️ 2026-10-20 修：轨迹环必须 STROKE——此前 style 仍是上面画点用的 FILL，
+                    //   会画出一个半径=orbitR 的巨大实心圆盘盖住整个构图（手机/眼镜同源同病）。
+                    paint.style = Paint.Style.STROKE
+                    paint.strokeWidth = 0.6f
+                    canvas.drawCircle(el.x, el.y, a.orbitR, paint)
+                    canvas.restore()
+                    return
+                }
+                "pulse" -> if (!enumOff) alphaMul = 0.35f + 0.65f * wave(tMs, a.period, a.phase)
+                "fade" -> if (!enumOff) alphaMul = 0.2f + 0.8f * wave(tMs, a.period, a.phase)
             }
-            "orbit" -> {
-                val dir = if (el.reverse) -1f else 1f
-                val theta = (tMs / 1000f / el.period * 2.0 * Math.PI * dir)
-                val ox = el.x + el.orbitR * Math.cos(theta).toFloat()
-                val oy = el.y + el.orbitR * Math.sin(theta).toFloat()
-                paint.color = INK[el.stroke]
-                paint.style = Paint.Style.FILL
-                paint.alpha = (255 * el.opacity).toInt().coerceIn(0, 255)
-                paint.pathEffect = null
-                canvas.drawCircle(ox, oy, if (el.r > 0f) el.r else 2f, paint)
-                paint.alpha = (120 * el.opacity).toInt().coerceIn(0, 255)
-                // ⚠️ 2026-10-20 修：轨迹环必须 STROKE——此前 style 仍是上面画点用的 FILL，
-                //   会画出一个半径=orbitR 的巨大实心圆盘盖住整个构图（手机/眼镜同源同病）。
-                paint.style = Paint.Style.STROKE
-                paint.strokeWidth = 0.6f
-                canvas.drawCircle(el.x, el.y, el.orbitR, paint)
+        }
+        // image：hud_image 登记的主视觉图（contain 适配 w×h 框居中；spin/scale/glow/
+        // 组变换经 canvas/geoScale/glowMul 天然生效；缓存 miss 画占位虚线框。与眼镜端同步）
+        if (el.type == "image") {
+            val bmp = images[el.imageId]
+            paint.color = INK[2]
+            paint.style = Paint.Style.STROKE
+            paint.strokeWidth = 1f
+            paint.pathEffect = null
+            if (bmp == null) {
+                paint.pathEffect = DashPathEffect(floatArrayOf(6f, 4f), 0f)
+                paint.alpha = (255 * el.opacity * dim).toInt().coerceIn(0, 255)
+                canvas.drawRect(el.x, el.y, el.x + el.w, el.y + el.h, paint)
                 canvas.restore()
                 return
             }
-            "pulse" -> if (!enumOff) alphaMul = 0.35f + 0.65f * wave(tMs, el.period)
-            "fade" -> if (!enumOff) alphaMul = 0.2f + 0.8f * wave(tMs, el.period)
+            val fit = minOf(el.w / bmp.width, el.h / bmp.height)
+            val bw = bmp.width * fit * geoScale
+            val bh = bmp.height * fit * geoScale
+            val cx = el.x + el.w / 2f
+            val cy = el.y + el.h / 2f
+            paint.isFilterBitmap = true
+            paint.alpha = (255 * el.opacity * alphaMul * glowMul * dim)
+                .toInt().coerceIn(0, 255)
+            canvas.drawBitmap(
+                bmp, null,
+                android.graphics.RectF(cx - bw / 2f, cy - bh / 2f, cx + bw / 2f, cy + bh / 2f),
+                paint,
+            )
+            canvas.restore()
+            return
         }
-        alphaMul *= dim
+        alphaMul *= glowMul * dim
         paint.color = INK[el.stroke]
         paint.alpha = (255 * el.opacity * alphaMul).toInt().coerceIn(0, 255)
         paint.strokeWidth = el.width
-        paint.pathEffect = if (el.dashOn > 0f && el.dashOff > 0f) {
+        paint.pathEffect = if (flowOff >= 0f) {
+            // dashFlow：蚂蚁线沿路径流动（DashPathEffect phase 负值 = 图案沿路径前进）
+            DashPathEffect(floatArrayOf(el.dashOn, el.dashOff), -flowOff)
+        } else if (el.dashOn > 0f && el.dashOff > 0f) {
             DashPathEffect(floatArrayOf(el.dashOn, el.dashOff), 0f)
         } else {
             null
@@ -205,31 +294,51 @@ internal object HudRenderer {
                 alpha = (255 * el.opacity * alphaMul * 0.55f).toInt().coerceIn(0, 255)
                 pathEffect = null
             }
-            drawShape(canvas, fillPaint, el, sweepOverride)
+            drawShape(canvas, fillPaint, el, sweepOverride, geoScale)
         }
-        drawShape(canvas, paint, el, sweepOverride)
+        drawShape(canvas, paint, el, sweepOverride, geoScale)
         canvas.restore()
     }
 
-    private fun drawShape(canvas: Canvas, paint: Paint, el: HudDsl.El, sweepOverride: Float? = null) {
+    private fun drawShape(canvas: Canvas, paint: Paint, el: HudDsl.El, sweepOverride: Float? = null, scale: Float = 1f) {
         when (el.type) {
             "circle", "dot" -> {
                 if (el.type == "dot") paint.style = Paint.Style.FILL
-                canvas.drawCircle(el.x, el.y, if (el.r > 0f) el.r else 2f, paint)
+                val sr = if (el.r > 0f) el.r else 2f
+                if (el.type == "circle" && (el.rx > 0f || el.ry > 0f)) {
+                    // 椭圆：rx/ry 缺一侧时回退 r
+                    val rx = (if (el.rx > 0f) el.rx else sr) * scale
+                    val ry = (if (el.ry > 0f) el.ry else sr) * scale
+                    canvas.drawOval(el.x - rx, el.y - ry, el.x + rx, el.y + ry, paint)
+                } else {
+                    canvas.drawCircle(el.x, el.y, sr * scale, paint)
+                }
             }
             "arc" -> canvas.drawArc(
                 el.x - el.r, el.y - el.r, el.x + el.r, el.y + el.r,
                 el.start - 90f, sweepOverride ?: el.sweep, false, paint,
             )
             "line" -> canvas.drawLine(el.x, el.y, el.x2, el.y2, paint)
-            "rect" -> canvas.drawRect(el.x, el.y, el.x + el.w, el.y + el.h, paint)
+            "rect" -> {
+                // 尺寸乘 scale 绕矩形自身中心呼吸（scale=1 时与旧左上角语义逐像素一致）
+                val w = el.w * scale
+                val h = el.h * scale
+                val left = el.x + el.w / 2f - w / 2f
+                val top = el.y + el.h / 2f - h / 2f
+                if (el.radius > 0f) {
+                    canvas.drawRoundRect(left, top, left + w, top + h, el.radius, el.radius, paint)
+                } else {
+                    canvas.drawRect(left, top, left + w, top + h, paint)
+                }
+            }
             "polygon" -> {
                 val path = Path()
                 val seg = 2.0 * Math.PI / el.sides
+                val pr = el.r * scale
                 for (i in 0 until el.sides) {
                     val a = -Math.PI / 2 + seg * i
-                    val px = el.x + el.r * Math.cos(a).toFloat()
-                    val py = el.y + el.r * Math.sin(a).toFloat()
+                    val px = el.x + pr * Math.cos(a).toFloat()
+                    val py = el.y + pr * Math.sin(a).toFloat()
                     if (i == 0) path.moveTo(px, py) else path.lineTo(px, py)
                 }
                 path.close()
@@ -306,8 +415,65 @@ internal object HudRenderer {
 
     private val TOKEN_REGEX = Regex("[MLHVQCZmlhvcz]|-?\\d+(?:\\.\\d+)?")
 
-    private fun wave(tMs: Float, periodSec: Float): Float {
-        val phase = (tMs / 1000f / periodSec * 2.0 * Math.PI) % (2 * Math.PI)
+    /** 正弦波 0..1；phaseDeg = 周期内相位偏移（0–360，错峰呼吸/旋转） */
+    private fun wave(tMs: Float, periodSec: Float, phaseDeg: Float = 0f): Float {
+        val phase = (tMs / 1000f / periodSec + phaseDeg / 360f) * 2.0 * Math.PI
         return (0.5 + 0.5 * Math.sin(phase)).toFloat()
+    }
+
+    // ── v2 expr 求值挂钩（⚠️ 与 RokidLink HudOverlayController 同步）──
+
+    /**
+     * expr 属性逐帧求值，产出元素副本（不改解析结果本体：静态缩略图/逐帧预览共用同一 Scene）。
+     * env：t 播放秒 / i 元素序号 / w,h 元素 zone 宽高 / sw,sh 屏宽高。
+     */
+    private fun applyExpr(el: HudDsl.El, tMs: Float, idx: Int): HudDsl.El {
+        val c = HudDsl.El()
+        c.type = el.type
+        c.x = el.x; c.y = el.y; c.x2 = el.x2; c.y2 = el.y2
+        c.r = el.r; c.rx = el.rx; c.ry = el.ry; c.w = el.w; c.h = el.h
+        c.radius = el.radius; c.start = el.start; c.sweep = el.sweep
+        c.sides = el.sides; c.pathData = el.pathData; c.pathDx = el.pathDx; c.pathDy = el.pathDy
+        c.stroke = el.stroke; c.fillInk = el.fillInk; c.width = el.width
+        c.opacity = el.opacity; c.dashOn = el.dashOn; c.dashOff = el.dashOff
+        c.step = el.step; c.major = el.major; c.interval = el.interval
+        c.anims = el.anims; c.text = el.text; c.size = el.size; c.align = el.align
+        c.bindKey = el.bindKey; c.bindAs = el.bindAs; c.maxDots = el.maxDots; c.bindOn = el.bindOn
+        c.imageId = el.imageId; c.useRot = el.useRot; c.useMirror = el.useMirror
+        c.pivX = el.pivX; c.pivY = el.pivY; c.zoneW = el.zoneW; c.zoneH = el.zoneH; c.dirDown = el.dirDown
+        val env = floatArrayOf(
+            tMs / 1000f, idx.toFloat(), el.zoneW, el.zoneH,
+            HudDsl.SCREEN_W.toFloat(), HudDsl.SCREEN_H.toFloat(),
+        )
+        for ((k, node) in el.exprs) {
+            val v = clampExprAttr(k, HudExpr.eval(node, env))
+            when (k) {
+                "x" -> c.x = v
+                "y" -> c.y = v
+                "x2" -> c.x2 = v
+                "y2" -> c.y2 = v
+                "r" -> c.r = v
+                "rx" -> c.rx = v
+                "ry" -> c.ry = v
+                "w" -> c.w = v
+                "h" -> c.h = v
+                "opacity" -> c.opacity = v
+                "size" -> c.size = v
+                "start" -> c.start = v
+                "sweep" -> c.sweep = v
+            }
+        }
+        return c
+    }
+
+    /** 求值结果钳制：x 轴 [-50,530]、y 轴 [-50,690]、尺寸 [0,690]、opacity [0,1]、size [8,48]（docs §2） */
+    private fun clampExprAttr(k: String, v: Float): Float = when (k) {
+        "x", "x2" -> v.coerceIn(-50f, 530f)
+        "y", "y2" -> v.coerceIn(-50f, 690f)
+        "r", "rx", "ry", "w", "h" -> v.coerceIn(0f, 690f)
+        "opacity" -> v.coerceIn(0f, 1f)
+        "size" -> v.coerceIn(8f, 48f)
+        "start" -> v.coerceIn(-360f, 720f)
+        else -> v.coerceIn(0f, 360f) // sweep
     }
 }

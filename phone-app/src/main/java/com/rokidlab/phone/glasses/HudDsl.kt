@@ -4,7 +4,8 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 /**
- * HUD 场景 DSL（v1）解析与护栏 —— 规范见 docs/hud-dsl.md。
+ * HUD 场景 DSL（v2：宏实例参数 / 属性表达式 / fall 位移动画 / text 纵排）解析与护栏
+ * —— 规范见 docs/hud-dsl.md（v2 节）。
  *
  * ⚠️ 与 RokidLink `HudOverlayController` 内的解析逻辑**同源双副本**（两模块无共享依赖，
  * docs/hud-dsl.md 是单一事实源）：改字段/护栏/区域表必须两端同步，否则出现
@@ -22,6 +23,22 @@ internal object HudDsl {
     const val MAX_BIND_ELEMENTS = 8
     const val MAX_TEXT_CHARS = 20
 
+    // ── v2 宏实例参数（docs/hud-dsl-framework.md §1：解析期静态替换，零运行时开销）──
+    /** 单宏定义 p.* 引用处上限 */
+    const val MAX_MACRO_PARAM_REFS = 12
+    /** 单个 use 的 p 对象键数上限 */
+    const val MAX_USE_PARAMS = 6
+    /** 宏参数引用前缀："p.名字"（use 未提供且无缺省 → 拒绝）或 "p.名字|缺省数字" */
+    const val PARAM_PREFIX = "p."
+    /** 宏参数名规则 */
+    private val PARAM_NAME = Regex("[a-z][a-zA-Z0-9]{0,11}")
+    /** 允许参数化的属性（数值字段 + dash 数组 + anim 对象/数组）；其余字段出现 p.* 解析期拒绝 */
+    private val P_SUBST_KEYS = setOf(
+        "x", "y", "x2", "y2", "r", "rx", "ry", "w", "h", "opacity", "size", "start", "sweep",
+        "stroke", "sides", "width", "radius", "step", "major", "interval", "dx", "dy", "rot",
+        "orbitR", "amp", "speed", "period", "phase", "dash", "anim",
+    )
+
     const val SCREEN_W = 480
     const val SCREEN_H = 640
 
@@ -36,9 +53,16 @@ internal object HudDsl {
 
     private val KNOWN_TYPES = setOf(
         "circle", "arc", "line", "rect", "dot", "polygon", "path",
-        "use", "brackets", "ruler", "ping", "text",
+        "use", "brackets", "ruler", "ping", "text", "image",
     )
-    private val KNOWN_ANIMS = setOf("spin", "orbit", "pulse", "fade")
+    private val KNOWN_ANIMS = setOf("spin", "orbit", "pulse", "fade", "scale", "glow", "dashFlow", "fall")
+    /** scale 动画适用元素（尺寸呼吸需要 r/w/h 语义） */
+    private val SCALE_TYPES = setOf("circle", "rect", "dot", "polygon")
+    /** dashFlow 不适用元素（非描边：dot 恒填充、text/ping 有独立分支、image 是位图） */
+    private val NO_DASHFLOW_TYPES = setOf("dot", "text", "ping", "image")
+
+    /** 单场景 image 元素上限（hud_image 登记的主视觉图） */
+    const val MAX_IMAGES = 2
     private val ALLOWED_PATH_CMDS = "MLHVQCZ"
 
     // ── bind 数据键白名单（docs/hud-dsl.md「数据绑定」同表；键类型决定 as 映射合法性）──
@@ -55,6 +79,20 @@ internal object HudDsl {
     val BIND_TEXT_KEYS = setOf("tool_result")
     private val KNOWN_BIND_AS = setOf("sweep", "count", "enum", "text")
 
+    /**
+     * 单个动画描述（组合动画 anims 列表的元素；spin 的 reverse、orbit 的 orbitR 逐动画存）。
+     * 相位语义：0–360，t' = t + phase/360*period。
+     */
+    class Anim(
+        val type: String,
+        val period: Float,
+        val phase: Float = 0f,
+        val reverse: Boolean = false,
+        val orbitR: Float = 100f,
+        val amp: Float = 0.3f,
+        val speed: Float = 30f,
+    )
+
     /** 一个可绘制元素（解析/宏展开后的扁平结构；坐标已换算为屏幕绝对值） */
     class El {
         var type = ""
@@ -62,9 +100,15 @@ internal object HudDsl {
         var y = 0f
         var x2 = 0f
         var y2 = 0f
+        /** 圆/多边形半径（rx/ry 缺省时用） */
         var r = 0f
+        /** 椭圆 x/y 半径（只有显式给 rx/ry 才有别于 r；绘制时与 r 取并集） */
+        var rx = 0f
+        var ry = 0f
         var w = 0f
         var h = 0f
+        /** rect 圆角半径 px */
+        var radius = 0f
         var start = 0f
         var sweep = 0f
         var sides = 0
@@ -81,10 +125,8 @@ internal object HudDsl {
         var step = 48f
         var major = 3
         var interval = 3f
-        var animType: String? = null
-        var period = 10f
-        var reverse = false
-        var orbitR = 100f
+        /** 组合动画（≤2 个）；空 = 无动画 */
+        var anims: List<Anim> = emptyList()
         // text 专属
         var text: String? = null
         var size = 24f
@@ -94,6 +136,24 @@ internal object HudDsl {
         var bindAs: String? = null
         /** as=count 的 dot 行容量（x → 区域右缘按 step 均分，钳 1..16）；非 count = 0 */
         var maxDots = 0
+        // bindOn 条件显隐（bindOn = "enum键:值"；非空且当前值不匹配 → 隐藏）
+        var bindOn: String? = null
+        /** image 元素：登记的资源 id（hud_image 工具下发） */
+        var imageId: String? = null
+        /** use 组级变换（宏内元素继承；rot=绕 use 定位点旋转度，mirror=水平镜像） */
+        var useRot = 0f
+        var useMirror = false
+        /** 组变换旋转/镜像锚点 = use 定位点（use 自身 zone 原点 + x/y + dx/dy） */
+        var pivX = 0f
+        var pivY = 0f
+        // ── v2 ──
+        /** 元素所在 zone 宽/高（expr 求值 env 的 w/h；fall 循环位移周期） */
+        var zoneW = 0f
+        var zoneH = 0f
+        /** text dir:"down"：逐字符纵向排列 */
+        var dirDown = false
+        /** 属性表达式 AST（attr → 编译结果；空 = 无表达式。运行时每帧求值覆盖静态值） */
+        var exprs: Map<String, HudExpr.Node> = emptyMap()
     }
 
     class Scene(
@@ -102,8 +162,9 @@ internal object HudDsl {
         val gridOpacity: Float,
         val elements: List<El>,
     ) {
-        /** 是否存在逐帧动画（决定眼镜端要不要跑 ticker） */
-        val hasAnim: Boolean get() = elements.any { it.animType != null || it.type == "ping" }
+        /** 是否存在逐帧动画（决定眼镜端要不要跑 ticker；expr 元素也随 t 变化） */
+        val hasAnim: Boolean
+            get() = elements.any { it.anims.isNotEmpty() || it.type == "ping" || it.exprs.isNotEmpty() }
 
         /** 存在走秒绑定（无逐帧动画也需按秒重绘：timer/calendar_next 按接收锚点本地走秒） */
         val hasTickingBind: Boolean
@@ -171,8 +232,13 @@ internal object HudDsl {
         }
     }
 
-    /** 解析入口；不合法抛 [IllegalArgumentException]（message 可直接回给模型） */
-    fun parse(json: String): Scene {
+    /**
+     * 解析入口；不合法抛 [IllegalArgumentException]（message 可直接回给模型）。
+     *
+     * [registeredImages]：hud_image 已登记的资源 id 表（glass_hud 实时下发点传入）——
+     * 非空时校验 image 元素的 id 必须已登记；空集跳过校验（主题库等离线场景不含 image）。
+     */
+    fun parse(json: String, registeredImages: Set<String> = emptySet()): Scene {
         if (json.length > MAX_JSON_CHARS) {
             throw IllegalArgumentException("场景 DSL 过大（>${MAX_JSON_CHARS} 字符），请精简元素")
         }
@@ -189,6 +255,8 @@ internal object HudDsl {
                     ?: throw IllegalArgumentException("宏 $key 必须是元素数组")
             }
         }
+        // 宏定义静态扫描：p.* 参数名校验 + 每宏引用处数上限（解析期护栏，docs/hud-dsl-framework.md §1）
+        for ((mname, marr) in macros) scanMacroParams(marr, mname)
         val sceneArr = root.optJSONArray("scene")
             ?: throw IllegalArgumentException("缺 scene 数组（顶层 \"scene\":[...]）")
         val bg = root.optJSONObject("bg")
@@ -201,14 +269,32 @@ internal object HudDsl {
         for (i in 0 until sceneArr.length()) {
             val o = sceneArr.optJSONObject(i)
                 ?: throw IllegalArgumentException("scene[$i] 不是对象")
-            expand(o, 0, macros, out, anims, binds, 0f, 0f)
+            // 顶层元素也过一遍参数替换（空作用域）：顶层出现 p.* 引用会被拒绝（参数仅宏内生效）
+            expand(substParams(o, emptyMap()), 0, macros, out, anims, binds, 0f, 0f)
         }
         if (out.isEmpty()) throw IllegalArgumentException("scene 为空：至少要有一个元素")
         if (out.size > MAX_ELEMENTS) {
             throw IllegalArgumentException("元素过多（展开后 ${out.size} > $MAX_ELEMENTS）")
         }
         if (anims[0] > MAX_ANIMS) {
-            throw IllegalArgumentException("动画元素过多（${anims[0]} > $MAX_ANIMS）")
+            throw IllegalArgumentException("动画实例过多（${anims[0]} > $MAX_ANIMS，每元素最多 2 个组合动画）")
+        }
+        // 含表达式的元素 ≤16（逐帧 CPU 预算，docs/hud-dsl-framework.md §2）
+        val exprCount = out.count { it.exprs.isNotEmpty() }
+        if (exprCount > HudExpr.MAX_EXPR_ELEMENTS) {
+            throw IllegalArgumentException("含表达式的元素过多（$exprCount > ${HudExpr.MAX_EXPR_ELEMENTS}）")
+        }
+        val imgCount = out.count { it.type == "image" }
+        if (imgCount > MAX_IMAGES) {
+            throw IllegalArgumentException("image 元素过多（$imgCount > $MAX_IMAGES）")
+        }
+        if (registeredImages.isNotEmpty()) {
+            val missing = out.mapNotNull { it.imageId }.filter { it !in registeredImages }.toSet()
+            if (missing.isNotEmpty()) {
+                throw IllegalArgumentException(
+                    "image.id 未登记：$missing（先用 hud_image 登记图片，再在场景里引用返回的 id）",
+                )
+            }
         }
         return Scene(scanline, grid, gridOpacity, out)
     }
@@ -223,6 +309,12 @@ internal object HudDsl {
         dx: Float,
         dy: Float,
         inMacro: Boolean = false,
+        gRot: Float = 0f,
+        gMirror: Boolean = false,
+        gPivX: Float = 0f,
+        gPivY: Float = 0f,
+        inGroup: Boolean = false,
+        pScope: Map<String, Double> = emptyMap(),
     ) {
         val type = o.optString("type")
         if (type.isEmpty()) throw IllegalArgumentException("元素缺 type 字段")
@@ -237,15 +329,53 @@ internal object HudDsl {
             //   此前只读 dx/dy，"x":70 这类定位被静默丢弃 ⇒ 宏部件全部堆到区域中心。
             val ndx = dx + optF(o, "dx", 0f) + optF(o, "x", 0f)
             val ndy = dy + optF(o, "dy", 0f) + optF(o, "y", 0f)
+            // 组级变换：rot/mirror 绕 use 定位点（use 自身 zone 原点 + x/y + dx/dy），
+            // 传播给宏内每个元素；不支持嵌套变换（外层已带 rot/mirror 再带 → 拒绝）。
+            val rot = optF(o, "rot", 0f).coerceIn(-360f, 360f)
+            val mirror = o.optBoolean("mirror", false)
+            val hasTransform = rot != 0f || mirror
+            if (hasTransform && inGroup) {
+                throw IllegalArgumentException("use 的 rot/mirror 不支持嵌套（外层 use 已带变换）")
+            }
+            val zoneName = o.optString("zone", "full").ifBlank { "full" }
+            val useZone = ZONES[zoneName]
+                ?: throw IllegalArgumentException("未知区域 $zoneName（可选：${ZONES.keys.joinToString("/")}）")
+            val pivX = useZone[0] + ndx
+            val pivY = useZone[1] + ndy
+            // 宏参数作用域：外层继承、本层 p 同名覆盖（内层优先）；p 值必须为数字
+            // （docs/hud-dsl-framework.md §1：替换统一发生在最外层展开时）
+            val merged = HashMap(pScope)
+            o.optJSONObject("p")?.let { pj ->
+                val keys = pj.keys().asSequence().toList()
+                if (keys.size > MAX_USE_PARAMS) {
+                    throw IllegalArgumentException("use 参数过多（${keys.size} > $MAX_USE_PARAMS）")
+                }
+                for (k in keys) {
+                    if (!k.matches(PARAM_NAME)) {
+                        throw IllegalArgumentException("宏参数名非法：$k（[a-z] 开头，字母数字 ≤12 字符）")
+                    }
+                    val dv = pj.optDouble(k, Double.NaN)
+                    if (dv.isNaN()) throw IllegalArgumentException("宏参数 p.$k 的值必须是数字")
+                    merged[k] = dv
+                }
+            }
             for (i in 0 until arr.length()) {
                 val inner = arr.optJSONObject(i)
                     ?: throw IllegalArgumentException("宏 $name 第 $i 项不是对象")
-                expand(inner, depth + 1, macros, out, anims, binds, ndx, ndy, inMacro = true)
+                expand(
+                    substParams(inner, merged), depth + 1, macros, out, anims, binds, ndx, ndy, inMacro = true,
+                    gRot = if (hasTransform) rot else gRot,
+                    gMirror = if (hasTransform) mirror else gMirror,
+                    gPivX = if (hasTransform) pivX else gPivX,
+                    gPivY = if (hasTransform) pivY else gPivY,
+                    inGroup = inGroup || hasTransform,
+                    pScope = merged,
+                )
             }
             return
         }
         if (type !in KNOWN_TYPES) throw IllegalArgumentException("未知元素类型 $type")
-        out.add(parseEl(o, type, macros, anims, binds, dx, dy, inMacro))
+        out.add(parseEl(o, type, macros, anims, binds, dx, dy, inMacro, gRot, gMirror, gPivX, gPivY))
     }
 
     private fun parseEl(
@@ -257,11 +387,41 @@ internal object HudDsl {
         dx: Float,
         dy: Float,
         inMacro: Boolean,
+        gRot: Float,
+        gMirror: Boolean,
+        gPivX: Float,
+        gPivY: Float,
     ): El {
         val el = El()
         el.type = type
+        // use 组级变换（无组变换时全 0/false：绘制端据此跳过 canvas 变换）
+        el.useRot = gRot
+        el.useMirror = gMirror
+        el.pivX = gPivX
+        el.pivY = gPivY
+        // ── v2 属性表达式：值字符串以 "expr:" 开头 → 运行时每帧求值 ──
+        // 解析期只做适用性/语法/护栏校验并存 AST；数值字段照常读静态值（运行时被求值结果覆盖）。
+        val exprs = HashMap<String, HudExpr.Node>()
+        for (key in o.keys()) {
+            val v = o.opt(key)
+            if (v is String && v.startsWith(HudExpr.PREFIX)) {
+                if (key !in HudExpr.EXPR_ATTRS) {
+                    throw IllegalArgumentException(
+                        "expr: 不适用于 $key（仅 ${HudExpr.EXPR_ATTRS.joinToString("/")}；" +
+                            "content/d/type 等结构字段不支持表达式）",
+                    )
+                }
+                exprs[key] = HudExpr.compile(v.substring(HudExpr.PREFIX.length))
+            }
+        }
+        if (exprs.size > HudExpr.MAX_EXPR_PER_EL) {
+            throw IllegalArgumentException("单元素 expr 属性过多（${exprs.size} > ${HudExpr.MAX_EXPR_PER_EL}）")
+        }
+        el.exprs = exprs
         val zoneName = o.optString("zone", "full").ifBlank { "full" }
         val zone = ZONES[zoneName] ?: throw IllegalArgumentException("未知区域 $zoneName（可选：${ZONES.keys.joinToString("/")}）")
+        el.zoneW = zone[2]
+        el.zoneH = zone[3]
         val zoneLeft = zone[0] + dx
         val zoneTop = zone[1] + dy
         // x/y 相对区域左上角；缺省取区域中心。
@@ -279,8 +439,11 @@ internal object HudDsl {
         el.x2 = clampCoord(zoneLeft + optF(o, "x2", 0f))
         el.y2 = clampCoord(zoneTop + optF(o, "y2", 0f))
         el.r = clampCoord(optF(o, "r", 0f))
+        el.rx = clampCoord(optF(o, "rx", 0f))
+        el.ry = clampCoord(optF(o, "ry", 0f))
         el.w = clampCoord(optF(o, "w", 0f))
         el.h = clampCoord(optF(o, "h", 0f))
+        el.radius = optF(o, "radius", 0f).coerceAtLeast(0f).coerceAtMost(minOf(el.w, el.h) / 2f)
         el.start = optF(o, "start", 0f)
         el.sweep = optF(o, "sweep", 0f)
         el.sides = o.optInt("sides", 0)
@@ -297,7 +460,8 @@ internal object HudDsl {
         el.major = o.optInt("major", 3).coerceIn(2, 10)
         el.interval = optF(o, "interval", 3f).coerceIn(0.8f, 30f)
         when (type) {
-            "arc" -> if (el.sweep == 0f && !o.has("bind")) {
+            // expr 驱动的 sweep/w/r 视为已提供（静态值是缺省 0，运行时被求值覆盖）
+            "arc" -> if (el.sweep == 0f && !o.has("bind") && !exprs.containsKey("sweep")) {
                 throw IllegalArgumentException("arc 需要 sweep（度）")
             }
             "polygon" -> if (el.sides < 3) throw IllegalArgumentException("polygon 需要 sides>=3")
@@ -309,8 +473,8 @@ internal object HudDsl {
                 el.pathDx = zoneLeft
                 el.pathDy = zoneTop
             }
-            "ruler" -> if (el.w <= 0f) throw IllegalArgumentException("ruler 需要 w（总宽 px）")
-            "ping" -> if (el.r <= 0f) throw IllegalArgumentException("ping 需要 r（最大扩散半径）")
+            "ruler" -> if (el.w <= 0f && !exprs.containsKey("w")) throw IllegalArgumentException("ruler 需要 w（总宽 px）")
+            "ping" -> if (el.r <= 0f && !exprs.containsKey("r")) throw IllegalArgumentException("ping 需要 r（最大扩散半径）")
             "text" -> {
                 val c = o.optString("content").trim()
                 if (c.isEmpty() && !o.has("bind")) {
@@ -328,12 +492,45 @@ internal object HudDsl {
                     throw IllegalArgumentException("align 只支持 left/center")
                 }
                 el.align = al
+                // v2 dir:"down" 纵排：逐字符下排（步进 size*1.2），x,y = 首字符锚点，align 控横向
+                val dir = o.optString("dir", "right")
+                if (dir != "right" && dir != "down") {
+                    throw IllegalArgumentException("dir 只支持 right/down（down = 逐字符纵排）")
+                }
+                el.dirDown = dir == "down"
+            }
+            "image" -> {
+                // hud_image 登记的图片资源：w/h = 显示目标框（必填，contain 等比适配居中）
+                val id = o.optString("id").trim()
+                if (id.isEmpty()) {
+                    throw IllegalArgumentException("image 需要 id（先调 hud_image 登记图片，用返回的 id）")
+                }
+                el.imageId = id
+                el.w = optF(o, "w", 0f)
+                el.h = optF(o, "h", 0f)
+                if ((el.w <= 0f && !exprs.containsKey("w")) || (el.h <= 0f && !exprs.containsKey("h"))) {
+                    throw IllegalArgumentException("image 需要 w/h（显示尺寸 px）")
+                }
+                el.w = el.w.coerceIn(8f, SCREEN_W.toFloat())
+                el.h = el.h.coerceIn(8f, SCREEN_H.toFloat())
             }
             "line" -> Unit
             else -> Unit
         }
-        if (type != "text" && (o.has("content") || o.has("size") || o.has("align"))) {
-            throw IllegalArgumentException("content/size/align 仅 text 元素支持（$type 没有）")
+        if (type != "text" && (o.has("content") || o.has("size") || o.has("align") || o.has("dir"))) {
+            throw IllegalArgumentException("content/size/align/dir 仅 text 元素支持（$type 没有）")
+        }
+        if (type != "circle" && (o.has("rx") || o.has("ry"))) {
+            throw IllegalArgumentException("rx/ry 仅 circle 元素支持（椭圆；$type 没有）")
+        }
+        if (type != "rect" && o.has("radius")) {
+            throw IllegalArgumentException("radius 仅 rect 元素支持（圆角；$type 没有）")
+        }
+        if (type != "image" && o.has("id")) {
+            throw IllegalArgumentException("id 仅 image 元素支持（hud_image 登记的资源引用；$type 没有）")
+        }
+        if (type == "image" && (o.has("stroke") || o.has("fillInk") || o.has("width") || o.has("dash"))) {
+            throw IllegalArgumentException("image 不支持 stroke/fillInk/width/dash（墨线体系仅矢量元素）")
         }
         // bind 数据绑定：白名单 + as 映射 + 单场景上限（docs/hud-dsl.md「数据绑定」）
         o.optJSONObject("bind")?.let { bind ->
@@ -393,18 +590,234 @@ internal object HudDsl {
                 el.maxDots = ((right - el.x) / el.step).toInt().coerceIn(1, 16)
             }
         }
-        val anim = o.optJSONObject("anim")
-        if (anim != null) {
-            val at = anim.optString("type")
-            if (at !in KNOWN_ANIMS) throw IllegalArgumentException("未知动画 $at（可选：spin/orbit/pulse/fade）")
-            el.animType = at
-            el.period = optF(anim, "period", 10f).coerceIn(1f, 300f)
-            el.reverse = anim.optBoolean("reverse", false)
-            el.orbitR = clampCoord(optF(anim, "orbitR", 100f))
-            anims[0]++
+        // bindOn 条件显隐："enum键:值" 匹配才显示（与 bind as=enum 置暗互补，docs/hud-dsl.md）
+        o.optString("bindOn").trim().takeIf { it.isNotEmpty() }?.let { bo ->
+            val k = bo.substringBefore(':').trim()
+            val v = bo.substringAfter(':', "").trim()
+            if (k !in BIND_ENUM_KEYS || v.isEmpty()) {
+                throw IllegalArgumentException(
+                    "bindOn 格式 \"key:value\"，key 仅 enum 键（link/ai_state），如 link:connected",
+                )
+            }
+            el.bindOn = bo
         }
+        // 组合动画：单对象或数组（≤2，按实例计数进护栏）
+        el.anims = parseAnims(o, type, el.dashOn, el.dashOff)
+        anims[0] += el.anims.size
         if (type == "ping") anims[0]++ // ping 本身是逐帧动画
         return el
+    }
+
+    /**
+     * anim 解析：单对象或数组（≤2 组合动画，同元素类型不可重复）。
+     * amp/phase/speed 等数值越界一律钳制（对模型宽容，省一轮重试）；结构性错误（未知类型、
+     * 组合超限、适用元素不符、缺失前提）直接拒绝。
+     */
+    private fun parseAnims(o: JSONObject, type: String, dashOn: Float, dashOff: Float): List<Anim> {
+        val raw = o.opt("anim") ?: return emptyList()
+        val items: List<JSONObject> = when (raw) {
+            is JSONObject -> listOf(raw)
+            is JSONArray -> (0 until raw.length()).map {
+                raw.optJSONObject(it) ?: throw IllegalArgumentException("anim[$it] 不是对象")
+            }
+            else -> throw IllegalArgumentException("anim 必须是对象或数组")
+        }
+        if (items.size > 2) throw IllegalArgumentException("组合动画最多 2 个（${items.size} 个）")
+        val out = ArrayList<Anim>(items.size)
+        for ((i, a) in items.withIndex()) {
+            val at = a.optString("type")
+            if (at !in KNOWN_ANIMS) {
+                throw IllegalArgumentException(
+                    "anim[$i] 未知动画 $at（可选：spin/orbit/pulse/fade/scale/glow/dashFlow）",
+                )
+            }
+            if (out.any { it.type == at }) throw IllegalArgumentException("同元素动画类型重复：$at")
+            if (at == "scale" && type !in SCALE_TYPES) {
+                throw IllegalArgumentException("scale 仅适用于 circle/rect/dot/polygon（$type 没有）")
+            }
+            if (at == "orbit" && type == "image") {
+                throw IllegalArgumentException("orbit 不适用于 image（orbit 会以圆点替代元素本体）")
+            }
+            if (at == "glow" && type == "ping") {
+                throw IllegalArgumentException("ping 自带扩散脉冲，不支持 glow")
+            }
+            if (at == "dashFlow") {
+                if (dashOn <= 0f || dashOff <= 0f) {
+                    throw IllegalArgumentException("dashFlow 需要元素带 dash:[on,off]")
+                }
+                if (type in NO_DASHFLOW_TYPES) {
+                    throw IllegalArgumentException("dashFlow 不适用于 $type（需描边图形）")
+                }
+            }
+            out.add(
+                Anim(
+                    type = at,
+                    period = optF(a, "period", 10f).coerceIn(1f, 300f),
+                    phase = optF(a, "phase", 0f).coerceIn(0f, 360f),
+                    reverse = a.optBoolean("reverse", false),
+                    orbitR = clampCoord(optF(a, "orbitR", 100f)),
+                    amp = optF(a, "amp", if (at == "glow") 0.5f else 0.3f).coerceIn(0f, 0.9f),
+                    // fall：y 向匀速循环位移（(t*speed)%zoneH，出底回顶），speed 钳 [10,300]
+                    speed = if (at == "fall") optF(a, "speed", 60f).coerceIn(10f, 300f)
+                    else optF(a, "speed", 30f).coerceIn(1f, 300f),
+                ),
+            )
+        }
+        return out
+    }
+
+    // ── v2 宏实例参数（解析期静态替换；与 RokidLink HudSceneParser 同步）──
+
+    /**
+     * 宏参数静态替换：把元素 JSON 数值属性里 "p.名字"/"p.名字|缺省" 替换为实际数字。
+     * 返回副本 —— 宏定义被多个 use 共享，绝不能原地改；替换后与普通元素无异。
+     * expr 字符串内做 "p.名字" 子串替换（"expr:(t*p.v0)%h" → "expr:(t*60)%h"）；
+     * 递归覆盖 anim（对象/数组）与 dash 数组；其余字段出现 p.* 一律拒绝（结构字段不可参数化）。
+     */
+    private fun substParams(o: JSONObject, scope: Map<String, Double>): JSONObject {
+        val out = JSONObject()
+        for (key in o.keys()) {
+            val v = o.opt(key)
+            when {
+                v is String && v.startsWith(PARAM_PREFIX) -> {
+                    if (key !in P_SUBST_KEYS) {
+                        throw IllegalArgumentException(
+                            "宏参数不支持属性 $key（仅数值字段可参数化；zone/type/content/d 等结构字段不可）",
+                        )
+                    }
+                    out.put(key, resolveParam(v, scope))
+                }
+                v is String && v.startsWith(HudExpr.PREFIX) -> {
+                    if (key !in P_SUBST_KEYS) {
+                        throw IllegalArgumentException(
+                            "宏参数不支持属性 $key（expr 仅支持数值属性）",
+                        )
+                    }
+                    out.put(key, substExprParams(v, scope))
+                }
+                key == "anim" && v is JSONObject -> out.put(key, substParams(v, scope))
+                key == "anim" && v is JSONArray -> {
+                    val arr = JSONArray()
+                    for (i in 0 until v.length()) {
+                        val item = v.optJSONObject(i) ?: throw IllegalArgumentException("anim[$i] 不是对象")
+                        arr.put(substParams(item, scope))
+                    }
+                    out.put(key, arr)
+                }
+                key == "dash" && v is JSONArray -> {
+                    val arr = JSONArray()
+                    for (i in 0 until v.length()) {
+                        val item = v.opt(i)
+                        if (item is String && item.startsWith(PARAM_PREFIX)) arr.put(resolveParam(item, scope))
+                        else arr.put(item)
+                    }
+                    out.put(key, arr)
+                }
+                else -> out.put(key, v)
+            }
+        }
+        return out
+    }
+
+    /** 解析 "p.名字" / "p.名字|缺省数字" → 数值；未提供且无缺省 → 报错并列出名字（回模型自修正） */
+    private fun resolveParam(spec: String, scope: Map<String, Double>): Double {
+        val body = spec.substring(PARAM_PREFIX.length)
+        val name = body.substringBefore('|')
+        if (!name.matches(PARAM_NAME)) {
+            throw IllegalArgumentException("宏参数名非法：$name（[a-z] 开头，字母数字 ≤12 字符）")
+        }
+        scope[name]?.let { return it }
+        if (body.contains('|')) {
+            return body.substringAfter('|').toDoubleOrNull()
+                ?: throw IllegalArgumentException("宏参数缺省值必须是数字：$spec")
+        }
+        throw IllegalArgumentException("宏参数 p.$name 未提供：use 的 p 里给出该参数，或写成 \"$spec|<缺省数字>\"")
+    }
+
+    // expr 体内 p.名字 引用：宽松匹配用于校验非法名，严格匹配用于替换（含 |缺省）
+    private val P_LOOSE = Regex("p\\.[a-zA-Z0-9_]+")
+    private val P_REF_IN_EXPR = Regex("p\\.([a-z][a-zA-Z0-9]{0,11})(\\|-?\\d+(?:\\.\\d+)?)?")
+
+    /** expr 字符串内的宏参数子串替换："expr:(t*p.v0)%h" → "expr:(t*60)%h"；非法名/未提供 → 报错 */
+    private fun substExprParams(src: String, scope: Map<String, Double>): String {
+        for (m in P_LOOSE.findAll(src)) {
+            val name = m.value.substring(2).substringBefore('|')
+            if (!name.matches(PARAM_NAME)) {
+                throw IllegalArgumentException("宏参数名非法：$name（[a-z] 开头，字母数字 ≤12 字符）")
+            }
+        }
+        return P_REF_IN_EXPR.replace(src) { m ->
+            val name = m.groupValues[1]
+            val v = scope[name]
+            when {
+                v != null -> fmtParamNum(v)
+                m.groupValues[2].isNotEmpty() -> m.value.substringAfter('|')
+                else -> throw IllegalArgumentException(
+                    "宏参数 p.$name 未提供：use 的 p 里给出该参数，或写成 \"p.$name|<缺省数字>\"",
+                )
+            }
+        }
+    }
+
+    /** Double → 紧凑数字字面量（整数不带小数点；避免科学计数法进表达式） */
+    private fun fmtParamNum(d: Double): String =
+        if (d == Math.floor(d) && Math.abs(d) < 1e15) d.toLong().toString() else d.toString()
+
+    /** 宏定义静态扫描：校验 p.* 参数名格式 + 每宏引用处数 ≤ 上限（含 anim/dash 内层） */
+    private fun scanMacroParams(arr: JSONArray, macroName: String) {
+        var refs = 0
+        fun walk(o: JSONObject) {
+            for (key in o.keys()) {
+                val v = o.opt(key)
+                if (v is String && v.startsWith(PARAM_PREFIX)) {
+                    val pname = v.substring(PARAM_PREFIX.length).substringBefore('|')
+                    if (!pname.matches(PARAM_NAME)) {
+                        throw IllegalArgumentException(
+                            "宏 $macroName 参数名非法：$pname（[a-z] 开头，字母数字 ≤12 字符）",
+                        )
+                    }
+                    refs++
+                    if (refs > MAX_MACRO_PARAM_REFS) {
+                        throw IllegalArgumentException(
+                            "宏 $macroName 参数引用过多（>$MAX_MACRO_PARAM_REFS），请拆分宏或减少变体",
+                        )
+                    }
+                } else if (v is String && v.startsWith(HudExpr.PREFIX)) {
+                    // expr 体内 p.名字 引用同样计数与校验（docs/hud-dsl-framework.md §1）
+                    for (mm in P_LOOSE.findAll(v)) {
+                        val pname = mm.value.substring(2).substringBefore('|')
+                        if (!pname.matches(PARAM_NAME)) {
+                            throw IllegalArgumentException(
+                                "宏 $macroName 参数名非法：$pname（[a-z] 开头，字母数字 ≤12 字符）",
+                            )
+                        }
+                        refs++
+                        if (refs > MAX_MACRO_PARAM_REFS) {
+                            throw IllegalArgumentException(
+                                "宏 $macroName 参数引用过多（>$MAX_MACRO_PARAM_REFS），请拆分宏或减少变体",
+                            )
+                        }
+                    }
+                } else if (key == "anim" && v is JSONObject) {
+                    walk(v)
+                } else if (key == "anim" && v is JSONArray) {
+                    for (i in 0 until v.length()) walk(v.optJSONObject(i) ?: throw IllegalArgumentException("anim[$i] 不是对象"))
+                } else if (key == "dash" && v is JSONArray) {
+                    for (i in 0 until v.length()) {
+                        val item = v.opt(i)
+                        if (item is String && item.startsWith(PARAM_PREFIX)) {
+                            refs++
+                            if (refs > MAX_MACRO_PARAM_REFS) {
+                                throw IllegalArgumentException("宏 $macroName 参数引用过多（>$MAX_MACRO_PARAM_REFS）")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for (i in 0 until arr.length()) {
+            walk(arr.optJSONObject(i) ?: throw IllegalArgumentException("宏 $macroName 第 $i 项不是对象"))
+        }
     }
 
     private fun validatePath(d: String) {
@@ -428,3 +841,215 @@ internal object HudDsl {
 
     private fun clampCoord(v: Float): Float = v.coerceIn(-50f, 690f)
 }
+
+// ══EXPR-SYNC-BEGIN══
+/**
+ * HUD 属性表达式求值器（v2，docs/hud-dsl.md「属性表达式」）。
+ *
+ * ⚠️ 双端同源段：本对象在 phone-app HudDsl.kt 与 RokidLink HudOverlayController.kt
+ * 各持一份逐字节副本，checkProtocolSynced 校验 EXPR-SYNC 标记区间一致 —— 修改必须两端同步。
+ *
+ * 纯函数、零系统调用、零 import 依赖：跨设备逐位一致优先用 StrictMath（fdlibm 固定算法，
+ * JDK 规范保证全平台同结果）；禁止 Math.sin/pow 等 intrinsic 快路径（跨设备 libm 差异会
+ * 破坏「双端逐位一致」铁律；floor/abs 是精确定义的 IEEE 运算，Math 与 StrictMath 同结果，允许）。
+ * 求值永不抛异常：除零/模零/失败一律取 0（不炸场景）。
+ */
+internal object HudExpr {
+
+    /** expr: 前缀（属性值字符串以此开头 = 运行时每帧求值） */
+    const val PREFIX = "expr:"
+    /** 单条表达式长度上限（字符） */
+    const val MAX_EXPR_CHARS = 48
+    /** 单元素 expr 属性上限 */
+    const val MAX_EXPR_PER_EL = 3
+    /** 全场景含 expr 元素上限（逐帧 CPU 预算） */
+    const val MAX_EXPR_ELEMENTS = 16
+    /** 数字字面量位数上限 */
+    const val MAX_LITERAL_DIGITS = 6
+    /** 括号/调用嵌套深度上限 */
+    const val MAX_DEPTH = 4
+    /** 适用属性白名单（几何 + 透明度 + 弧角；结构字段解析期拒绝） */
+    val EXPR_ATTRS = setOf(
+        "x", "y", "x2", "y2", "r", "rx", "ry", "w", "h", "opacity", "size", "start", "sweep",
+    )
+
+    // 变量与函数索引（AST 内用下标引用；env 数组顺序与此对齐）
+    private const val V_T = 0
+    private const val V_I = 1
+    private const val V_W = 2
+    private const val V_H = 3
+    private const val V_SW = 4
+    private const val V_SH = 5
+    private val VARS = mapOf("t" to V_T, "i" to V_I, "w" to V_W, "h" to V_H, "sw" to V_SW, "sh" to V_SH)
+    // 函数：0=min 1=max 2=floor 3=abs 4=r01 5=sin
+    private val FUNCS = mapOf("min" to 0, "max" to 1, "floor" to 2, "abs" to 3, "r01" to 4, "sin" to 5)
+    private val FUNC_ARITY = intArrayOf(2, 2, 1, 1, 1, 1)
+
+    // AST 节点（轻量）：kind 决定字段语义；二元/函数用 a/b 两子节点
+    internal class Node(val kind: Int, val num: Float = 0f, val id: Int = 0, val a: Node? = null, val b: Node? = null)
+    private const val K_NUM = 0
+    private const val K_VAR = 1
+    private const val K_BIN = 2
+    private const val K_NEG = 3
+    private const val K_FN = 4
+
+    /**
+     * 编译表达式（解析期调用）：语法错误/超护栏抛 IllegalArgumentException（message 回模型自修正）。
+     * [src] 为去掉 "expr:" 前缀的表达式体。
+     */
+    fun compile(src: String): Node {
+        if (src.length > MAX_EXPR_CHARS) {
+            throw IllegalArgumentException("表达式过长（${src.length} > $MAX_EXPR_CHARS）：$src")
+        }
+        val p = intArrayOf(0)
+        val n = parseExpr(src, p, 0)
+        if (p[0] < src.length) {
+            throw IllegalArgumentException("表达式有无法识别的内容 '${src[p[0]]}'：$src")
+        }
+        return n
+    }
+
+    /**
+     * 求值（每帧调用，纯函数，永不抛）：失败/除零/模零 → 0。
+     * env = [t 播放秒, i 元素序号, w zone宽, h zone高, sw 屏宽, sh 屏高]。
+     */
+    fun eval(n: Node, env: FloatArray): Float = when (n.kind) {
+        K_NUM -> n.num
+        K_VAR -> env[n.id]
+        K_NEG -> -eval(n.a!!, env)
+        K_BIN -> {
+            val l = eval(n.a!!, env)
+            val r = eval(n.b!!, env)
+            when (n.id) {
+                0 -> l + r
+                1 -> l - r
+                2 -> l * r
+                3 -> if (r == 0f) 0f else l / r
+                else -> if (r == 0f) 0f else l % r
+            }
+        }
+        else -> { // K_FN
+            val l = eval(n.a!!, env)
+            when (n.id) {
+                0 -> { val r = eval(n.b!!, env); if (l < r) l else r }
+                1 -> { val r = eval(n.b!!, env); if (l > r) l else r }
+                2 -> Math.floor(l.toDouble()).toFloat()
+                3 -> Math.abs(l)
+                5 -> StrictMath.sin(l.toDouble()).toFloat()
+                else -> r01(l, env[V_T])
+            }
+        }
+    }
+
+    /**
+     * r01(n)：确定性伪随机 [0,1) = splitmix32(n*2654435761u + floor(t*10))。
+     * 纯整数散列（UInt 溢出回绕、shr 逻辑右移均跨设备一致）；时间粒度 100ms（10Hz 变化）。
+     */
+    private fun r01(n: Float, t: Float): Float {
+        val k = Math.floor(n.toDouble()).toLong()
+        var z = k.toUInt() * 2654435761u + Math.floor(t * 10.0).toLong().toUInt()
+        z += 0x9E3779B9u
+        z = (z xor (z shr 16)) * 0x21F0AAADu
+        z = (z xor (z shr 15)) * 0x735A2D97u
+        z = z xor (z shr 15)
+        return (z and 0xFFFFFFu).toFloat() / 16777216f
+    }
+
+    // ── 递归下降解析（expr := term (('+'|'-') term)* ；term := unary (('*'|'/'|'%') unary)*）──
+
+    private fun parseExpr(s: String, p: IntArray, depth: Int): Node {
+        if (depth > MAX_DEPTH) throw IllegalArgumentException("表达式嵌套过深（>$MAX_DEPTH）：$s")
+        var n = parseTerm(s, p, depth)
+        while (p[0] < s.length) {
+            val c = s[p[0]]
+            if (c != '+' && c != '-') break
+            p[0]++
+            n = Node(K_BIN, id = if (c == '+') 0 else 1, a = n, b = parseTerm(s, p, depth))
+        }
+        return n
+    }
+
+    private fun parseTerm(s: String, p: IntArray, depth: Int): Node {
+        var n = parseUnary(s, p, depth)
+        while (p[0] < s.length) {
+            val c = s[p[0]]
+            if (c != '*' && c != '/' && c != '%') break
+            p[0]++
+            // id 对齐 eval 的 K_BIN 分派：0=+ 1=- 2=* 3=/ 4=%
+            n = Node(K_BIN, id = if (c == '*') 2 else if (c == '/') 3 else 4, a = n, b = parseUnary(s, p, depth))
+        }
+        return n
+    }
+
+    private fun parseUnary(s: String, p: IntArray, depth: Int): Node {
+        skipWs(s, p)
+        if (p[0] < s.length && s[p[0]] == '-') {
+            p[0]++
+            return Node(K_NEG, a = parseUnary(s, p, depth))
+        }
+        return parsePrimary(s, p, depth)
+    }
+
+    private fun parsePrimary(s: String, p: IntArray, depth: Int): Node {
+        skipWs(s, p)
+        if (p[0] >= s.length) throw IllegalArgumentException("表达式意外结束：$s")
+        val c = s[p[0]]
+        if (c == '(') {
+            p[0]++
+            val n = parseExpr(s, p, depth + 1)
+            skipWs(s, p)
+            if (p[0] >= s.length || s[p[0]] != ')') throw IllegalArgumentException("表达式缺右括号：$s")
+            p[0]++
+            return n
+        }
+        if (c.isDigit()) return parseNumber(s, p)
+        if (c.isLetter()) {
+            // 标识符含字母+数字（函数名如 r01）；数字开头走 parseNumber，"2abc" 会在残留处报错
+            val start = p[0]
+            while (p[0] < s.length && (s[p[0]].isLetter() || s[p[0]].isDigit())) p[0]++
+            val name = s.substring(start, p[0])
+            VARS[name]?.let { return Node(K_VAR, id = it) }
+            val fid = FUNCS[name]
+                ?: throw IllegalArgumentException(
+                    "表达式含未知标识符 '$name'（变量：t/i/w/h/sw/sh；函数：min/max/floor/abs/r01/sin）：$s",
+                )
+            skipWs(s, p)
+            if (p[0] >= s.length || s[p[0]] != '(') throw IllegalArgumentException("函数 $name 后缺 '('：$s")
+            p[0]++
+            val arg1 = parseExpr(s, p, depth + 1)
+            var arg2: Node? = null
+            skipWs(s, p)
+            if (p[0] < s.length && s[p[0]] == ',') {
+                p[0]++
+                arg2 = parseExpr(s, p, depth + 1)
+            }
+            skipWs(s, p)
+            if (p[0] >= s.length || s[p[0]] != ')') throw IllegalArgumentException("函数 $name 缺右括号：$s")
+            p[0]++
+            if (FUNC_ARITY[fid] == 2 && arg2 == null) throw IllegalArgumentException("函数 $name 需要两个参数：$s")
+            if (FUNC_ARITY[fid] == 1 && arg2 != null) throw IllegalArgumentException("函数 $name 只接受一个参数：$s")
+            return Node(K_FN, id = fid, a = arg1, b = arg2)
+        }
+        throw IllegalArgumentException("表达式含非法字符 '$c'：$s")
+    }
+
+    private fun parseNumber(s: String, p: IntArray): Node {
+        val start = p[0]
+        var digits = 0
+        while (p[0] < s.length && (s[p[0]].isDigit() || s[p[0]] == '.')) {
+            if (s[p[0]].isDigit()) digits++
+            p[0]++
+        }
+        val v = s.substring(start, p[0]).toFloatOrNull()
+            ?: throw IllegalArgumentException("表达式数字字面量非法：$s")
+        if (digits > MAX_LITERAL_DIGITS) {
+            throw IllegalArgumentException("表达式数字字面量位数超限（$digits > $MAX_LITERAL_DIGITS）：$s")
+        }
+        return Node(K_NUM, num = v)
+    }
+
+    private fun skipWs(s: String, p: IntArray) {
+        while (p[0] < s.length && s[p[0]] == ' ') p[0]++
+    }
+}
+// ══EXPR-SYNC-END══

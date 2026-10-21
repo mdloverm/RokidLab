@@ -56,8 +56,8 @@ internal object GlassImageUploader {
      */
     private const val MAX_ANIM_BYTES = 300_000
 
-    /** 允许的图片 MIME（固定死三种，见类注释第 2 层过滤） */
-    private val ALLOWED_MIME = setOf("image/jpeg", "image/png", "image/webp")
+    /** 允许的图片 MIME（固定死三种，见类注释第 2 层过滤）；image/jpg 是部分 ROM 对 JPEG 的非标写法 */
+    private val ALLOWED_MIME = setOf("image/jpeg", "image/jpg", "image/png", "image/webp")
 
     /** 编码结果：坏格式与失败必须分开（用户要看到"不支持这种格式"而不是"保存失败"） */
     sealed interface EncodeResult {
@@ -84,9 +84,12 @@ internal object GlassImageUploader {
         }.onFailure { Log.w(TAG, "read failed: ${it.message}") }.getOrNull() ?: return EncodeResult.Failed
 
         // ── 2. 格式校验（真闸门）：outMimeType 不认三种之一直接拒 ──
+        // ⚠️ 归一化后比对（2026-10-21 用户报 WEBP 不认）：outMimeType 写法由各 ROM 解码器
+        //   决定——大小写不稳、JPEG 有返回非标 "image/jpg" 的、有的带 "; ..." 参数尾巴。
+        //   字面严格匹配会把合法图误判 BAD_FORMAT。文件扩展名大小写与本闸门无关。
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, bounds)
-        val mime = bounds.outMimeType
+        val mime = bounds.outMimeType?.trim()?.lowercase()?.substringBefore(';')
         if (mime == null || mime !in ALLOWED_MIME || bounds.outWidth <= 0 || bounds.outHeight <= 0) {
             Log.i(TAG, "reject: mime=$mime size=${bounds.outWidth}x${bounds.outHeight}")
             return EncodeResult.BadFormat

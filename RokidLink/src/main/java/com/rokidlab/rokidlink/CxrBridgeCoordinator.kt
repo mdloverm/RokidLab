@@ -380,6 +380,17 @@ internal class CxrBridgeCoordinator(
             )
             Log.i(TAG, "subscribe(${AiChannel.TOPIC_HUD_DATA}) -> $hudDataResult")
 
+            // 生成式 HUD 图片资源（Cap.HUD）：hud_image 工具登记的主视觉图，
+            // 先推资源、后推引用它的场景 DSL（资源缓存见 HudOverlayController）。
+            val hudImageResult = core.bridge?.subscribe(
+                AiChannel.TOPIC_HUD_IMAGE,
+                CXRServiceBridge.MsgCallback { _, args, _ ->
+                    core.markDownlink()
+                    hud.handleImage(args)
+                }
+            )
+            Log.i(TAG, "subscribe(${AiChannel.TOPIC_HUD_IMAGE}) -> $hudImageResult")
+
             // 图表全屏查看器：手机端把 ECharts 图表渲染成图片下发（Cap.CHART_VIEW），
             // 查看器全屏常驻显示，滑动切换/单击重发/双击退出，见 ChartViewerController。
             val chartPushResult = core.bridge?.subscribe(

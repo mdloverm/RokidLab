@@ -2358,7 +2358,12 @@ private fun executeToolInTurn(
                         val wantsFull = com.rokidlab.phone.ai.ChatFastPath.needsUpgrade(menuContent) ||
                             (com.rokidlab.phone.ai.ToolIntentRouter.isMarkerLike(menuContent) &&
                                 picks.isNullOrEmpty()) ||
-                            (probeRound && menuTrimmed.isEmpty())
+                            (probeRound && menuTrimmed.isEmpty()) ||
+                            // ★ 含 [TOOLS] 标记但一个已知名都没对上（2026-10-21 刷屏事故）：
+                            // 模型回 "glasshud,huddisplay[TOOLS]"（名字连写拼错）——实词开头
+                            // 不满足 isMarkerLike，旧判据漏接 ⇒ 标记复读当正文上屏。
+                            // 有标记=它想要工具，点名解析失败就全量兜底，绝不收尾上屏。
+                            (picks != null && picks.isEmpty())
                         if (wantsFull) {
                             menuModeActive = false
                             menuProbeActive = false
@@ -2432,7 +2437,10 @@ private fun executeToolInTurn(
                     if (probeMode && turn.toolCalls.isEmpty() &&
                         (com.rokidlab.phone.ai.ChatFastPath.needsUpgrade(turn.content) ||
                             turn.content.isNullOrBlank() ||
-                            com.rokidlab.phone.ai.ToolIntentRouter.isMarkerLike(turn.content))
+                            com.rokidlab.phone.ai.ToolIntentRouter.isMarkerLike(turn.content) ||
+                            // ★ 任意位置出现内部标记（2026-10-21 刷屏事故）：实词开头+复读
+                            // 标记的退化回复不满足上面三条，升级兜底绝不把标记播给用户
+                            com.rokidlab.phone.ai.InternalMarkerGuard.containsMarker(turn.content))
                     ) {
                         fastPathActive = false
                         routedToolNames = null

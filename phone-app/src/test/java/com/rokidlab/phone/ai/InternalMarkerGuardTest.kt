@@ -66,6 +66,22 @@ class InternalMarkerGuardTest {
         assertFalse(InternalMarkerGuard.isMarkerOnly(long))
     }
 
+    /** A5 containsMarker：探测轮升级分支的宽松判定（2026-10-21 刷屏事故回归）。 */
+    @Test
+    fun `A5 任意位置含标记都判含`() {
+        // 实词开头 + 标记（真机事故形态：模型点名拼错名 + 复读）——isMarkerLike/isMarkerOnly
+        // 都接不住的形态，containsMarker 必须接住
+        assertTrue(InternalMarkerGuard.containsMarker("glasshud,huddisplay[TOOLS]"))
+        assertTrue(
+            InternalMarkerGuard.containsMarker("glasshud,huddisplay[TOOLS]\n".repeat(15)),
+        )
+        assertTrue(InternalMarkerGuard.containsMarker("我看看…[NEED TOOLS]"))
+        // 无标记/正常文本
+        assertFalse(InternalMarkerGuard.containsMarker("电影推荐：《流浪地球》"))
+        assertFalse(InternalMarkerGuard.containsMarker(null))
+        assertFalse(InternalMarkerGuard.containsMarker(""))
+    }
+
     // ═══════════ stripMarkers：清洗（宽）═══════════
 
     @Test

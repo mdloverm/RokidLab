@@ -1,6 +1,6 @@
 ---
 name: "aiui-dev"
-description: "当用户要求在 Rokid 眼镜上生成/开发/修改 AIUI 智能体应用（.aix：会话卡、全屏交互页、答题器、小游戏等），需要 jsui/wx 组件与 API 参考、调试 AIUI 应用，或按官方设计规范对齐视觉时使用。命中词：AIUI、智能体应用、做个卡片、做个页面、眼镜小游戏、.aix。"
+description: "当用户要求在 Rokid 眼镜上生成/开发/修改 AIUI 智能体应用（.aix：会话卡、全屏交互页、答题器、小游戏等），需要 jsui/wx 组件与 API 参考、调试 AIUI 应用，或按官方设计规范对齐视觉时使用。命中词：AIUI、智能体应用、做个卡片、做个页面、眼镜小游戏、.aix。⚠️ 排他：HUD 悬浮层/HUD 主题/贾维斯风格叠加显示不是 AIUI 应用——一律用 glass_hud 工具（无需打包 .aix），禁止用本技能或 save_code_file 做 HUD。"
 ---
 
 # AIUI Development

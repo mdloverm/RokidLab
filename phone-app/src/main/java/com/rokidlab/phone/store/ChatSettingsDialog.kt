@@ -72,8 +72,13 @@ import kotlinx.coroutines.withContext
 
 private const val TAG = "ChatScreen"
 
-/** 「自定义图」选图器的 MIME 白名单（与 GlassImageUploader.ALLOWED_MIME 同一口径） */
-private val GLASS_IMG_MIME = arrayOf("image/jpeg", "image/png", "image/webp")
+/**
+ * 「自定义图」选图器的 MIME 候选（image 星号通配）：.WEBP 大写扩展名等文件在部分文件
+ * 管理器 getType 为 null/octet-stream，列具体值会被过滤到选不到（2026-10-21 用户报 WEBP 不认）。
+ * 选进来的一切图由 GlassImageUploader 的内容闸门二次把关（GIF/BMP 会被明确拒绝）。
+ * ⚠️ 注释文字里禁止写裸「image/星号」——Kotlin 块注释可嵌套，裸开符会吞掉文件尾。
+ */
+private val GLASS_IMG_MIME = arrayOf("image/*")
 
 // ===== AI 服务设置对话框（对话来源三选一 + 模型供应商 + 按键答题开关）=====
 @Composable

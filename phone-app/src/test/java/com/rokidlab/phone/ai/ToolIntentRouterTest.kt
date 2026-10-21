@@ -238,6 +238,22 @@ class ToolIntentRouterTest {
             setOf("control_music"),
             ToolIntentRouter.parseToolPick("[TOOLS] control_music（用户想听歌）", known),
         )
+        // 2026-10-21 刷屏事故回归：模型把 snake_case 连写点名（真机案例），
+        // 归一化折叠 _/- 后照样点中
+        val hudKnown = known + setOf("glass_hud", "hud_display", "hud_image")
+        assertEquals(
+            setOf("glass_hud", "hud_display"),
+            ToolIntentRouter.parseToolPick("glasshud,huddisplay[TOOLS]", hudKnown),
+        )
+        assertEquals(
+            setOf("glass_hud", "hud_image"),
+            ToolIntentRouter.parseToolPick("glasshud,hudimage[TOOLS]", hudKnown),
+        )
+        // 实词前缀不能把「包含该子串的别的名」误点进来：folded contains 是整名比对
+        assertEquals(
+            setOf("save_code_file"),
+            ToolIntentRouter.parseToolPick("[TOOLS] savecodefile", known),
+        )
     }
 
     @Test

@@ -312,6 +312,29 @@ class AiChannelTest {
         assertEquals("chart_push", AiChannel.CMD_CHART_PUSH)
         assertEquals("rokidlab_chart_resend", AiChannel.TOPIC_CHART_RESEND)
         assertEquals("chart_resend", AiChannel.CMD_CHART_RESEND)
+        assertEquals("rokidlab_hud_image", AiChannel.TOPIC_HUD_IMAGE)
+        assertEquals("hud_image", AiChannel.CMD_HUD_IMAGE)
+    }
+
+    // ── hud_image（HUD 主视觉图片资源）──
+
+    @Test
+    fun `hud_image v1 roundtrip 且 id 或图片缺失时整体丢弃`() {
+        val encoded = AiChannel.encodeHudImage("img1", "BASE64JPEG")
+        assertEquals(
+            listOf(AiChannel.CMD_HUD_IMAGE, "1", "img1", "BASE64JPEG"),
+            encoded,
+        )
+        assertEquals(
+            AiChannel.HudImagePayload("img1", "BASE64JPEG"),
+            AiChannel.decodeHudImage(encoded),
+        )
+        assertNull("版本不符必须整体丢弃", AiChannel.decodeHudImage(listOf(AiChannel.CMD_HUD_IMAGE, "2", "id", "b")))
+        assertNull("id 缺失（引用关联键，不得为空）", AiChannel.decodeHudImage(listOf(AiChannel.CMD_HUD_IMAGE, "1", "", "b")))
+        assertNull("图片数据缺失不得下发空图", AiChannel.decodeHudImage(listOf(AiChannel.CMD_HUD_IMAGE, "1", "id", "")))
+        assertNull(AiChannel.decodeHudImage(listOf(AiChannel.CMD_HUD_IMAGE, "1", "id", null)))
+        assertNull("长度不足（无图片字段）", AiChannel.decodeHudImage(listOf(AiChannel.CMD_HUD_IMAGE, "1", "id")))
+        assertNull(AiChannel.decodeHudImage(listOf("wrong", "1", "id", "b")))
     }
 
     // ── chart_push / chart_resend（图表全屏查看器）──

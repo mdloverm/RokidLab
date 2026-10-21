@@ -1099,6 +1099,8 @@
     <string name="ai_tool_glass_hud_desc">Design glasses HUD via chat (preview / try on / persist)</string>
     <string name="ai_tool_hud_display_name">HUD text display</string>
     <string name="ai_tool_hud_display_desc">Write short text live onto the glasses HUD</string>
+    <string name="ai_tool_hud_image_name">HUD image registry</string>
+    <string name="ai_tool_hud_image_desc">Register an image as the HUD centerpiece</string>
     <string name="ai_tool_search_web_name">Web Search</string>
     <string name="ai_tool_search_web_desc">Search the web</string>
     <string name="ai_tool_fetch_webpage_name">Read Webpage</string>
