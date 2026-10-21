@@ -1,21 +1,19 @@
 {
     "schemaVersion":  1,
     "generatedAt":  "2026-10-15T00:00:00.000Z",
-    "brewVersion":  "4.8",
-    "brewVersionCode":  33,
+    "brewVersion":  "4.9",
+    "brewVersionCode":  34,
     "brewIconUrl":  "",
-    "brewApkUrl":  "https://gitee.com/dlover1314/RokidLab/releases/download/v4.8/RokidLab-v4.8-release.apk",
-    "brewReleaseUrl":  "https://gitee.com/dlover1314/RokidLab/releases/tag/v4.8",
-    "brewNotes":  "生成式 HUD 上眼镜 + hud_display 工具 + 主题管理",
+    "brewApkUrl":  "https://gitee.com/dlover1314/RokidLab/releases/download/v4.9/RokidLab-v4.9-release.apk",
+    "brewReleaseUrl":  "https://gitee.com/dlover1314/RokidLab/releases/tag/v4.9",
+    "brewNotes":  "HUD DSL v2 框架化 + 图片主视觉 + sin 表达式",
     "brewChanges":  [
-                        "生成式 HUD：12 类图形原子 + text，bind 实时数据（电量/链路/AI 状态/计时器/下一日程/未读数）",
-                        "hud_display 工具：AI 可把工具结果直接上屏",
-                        "HUD 主题管理：保存/复用/分享/导入，「应用 ↔ 停止」一键切换",
-                        "聊天 HUD 预览卡：真动画实时预览，所见即眼镜所得",
-                        "群组工具作用域与审批闸门适配",
-                        "全链路审计修复 10 项（生成门禁/存储加锁/审批加固/线程纪律）",
-                        "知识库删除文档增加确认弹窗",
-                        "内嵌眼镜端更新为 4.8 release 包（需重装眼镜端生效）"
+                        "HUD 主题对话式管理：生成/修改/保存/切换，聊天内实时动画预览",
+                        "HUD 图片主视觉：发图或让 AI 找图/生成图两步式上屏，眼镜端自动缓存",
+                        "HUD DSL v2：宏实例参数 + 属性表达式 expr: + fall 下落 + 文字纵排，动效纯配置实现",
+                        "表达式引擎：四则运算 + min/max/floor/abs/sin/r01，跨设备结果一致",
+                        "眼镜端与手机端预览全量同源，新增 EXPR-SYNC 构建门禁",
+                        "内嵌眼镜端更新为 4.9（需重装眼镜端生效）"
                     ],
     "apps":  [
                  {
