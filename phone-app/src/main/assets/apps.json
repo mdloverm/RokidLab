@@ -1,19 +1,19 @@
 {
     "schemaVersion":  1,
-    "generatedAt":  "2026-10-15T00:00:00.000Z",
-    "brewVersion":  "4.9",
-    "brewVersionCode":  34,
+    "generatedAt":  "2026-10-22T00:00:00.000Z",
+    "brewVersion":  "5.0",
+    "brewVersionCode":  35,
     "brewIconUrl":  "",
-    "brewApkUrl":  "https://gitee.com/dlover1314/RokidLab/releases/download/v4.9/RokidLab-v4.9-release.apk",
-    "brewReleaseUrl":  "https://gitee.com/dlover1314/RokidLab/releases/tag/v4.9",
-    "brewNotes":  "HUD DSL v2 框架化 + 图片主视觉 + sin 表达式",
+    "brewApkUrl":  "https://gitee.com/dlover1314/RokidLab/releases/download/v5.0/RokidLab-v5.0-release.apk",
+    "brewReleaseUrl":  "https://gitee.com/dlover1314/RokidLab/releases/tag/v5.0",
+    "brewNotes":  "拍摄录制 + 本地 FFmpeg + 多曲连播",
     "brewChanges":  [
-                        "HUD 主题对话式管理：生成/修改/保存/切换，聊天内实时动画预览",
-                        "HUD 图片主视觉：发图或让 AI 找图/生成图两步式上屏，眼镜端自动缓存",
-                        "HUD DSL v2：宏实例参数 + 属性表达式 expr: + fall 下落 + 文字纵排，动效纯配置实现",
-                        "表达式引擎：四则运算 + min/max/floor/abs/sin/r01，跨设备结果一致",
-                        "眼镜端与手机端预览全量同源，新增 EXPR-SYNC 构建门禁",
-                        "内嵌眼镜端更新为 4.9（需重装眼镜端生效）"
+                        "眼镜端拍摄录制：对话即可让眼镜开始/停止录像",
+                        "本地执行新增 FFmpeg：音视频转码裁剪、图片转格式与缩放",
+                        "拍照/截屏自动落盘，对话内可直接显示与继续处理",
+                        "音乐多曲连播：一次说多个歌名会按顺序依次播放",
+                        "退出眼镜 AI 场景后手机端 TTS 三路同步停止",
+                        "内嵌眼镜端更新为 5.0（需重装眼镜端生效）"
                     ],
     "apps":  [
                  {
