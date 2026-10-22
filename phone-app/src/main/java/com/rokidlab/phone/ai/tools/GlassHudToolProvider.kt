@@ -49,13 +49,13 @@ internal object GlassHudToolProvider : ToolProvider {
      */
     private const val DSL_CHEATSHEET = """HUD 场景 DSL（480x640 单绿屏，绿黑两色体系）。
 顶层：{"v":1,"bg":{"scanline":0.08,"grid":48,"gridOpacity":0.1},"macros":{"宏名":[元素...]},"scene":[元素...]}。
-zone 区域锚点（元素 x,y 相对区域左上角，缺省=区域中心）：top-center(自定义图盒子224x133)/A(表盘左上)/B(表盘右上)/C(底部横带)/full(全屏,默认)。
-元素 type 与专属字段：circle(r 或 rx/ry 椭圆,斜视角轨道) | arc(r,start,sweep) | line(x2,y2) | rect(w,h,radius圆角) | dot(r) | polygon(r,sides) | path(d,支持MLHVQCZ绝对坐标) | use(use=宏名,dx,dy,rot=整组旋转度,mirror=整组水平镜像,绕use定位点,不支持嵌套变换) | brackets(len,inset,四角角标) | ruler(w,step,major) | ping(r,interval,扩散脉冲) | text(content,size(8-48px,默认24),align(left/center)；x,y=文本基线锚点，content或bind必有其一，<=20字符) | image(id,w,h,引用hud_image登记的图)。
-图片主视觉（两步式）：用户给了图（或要搜索/生成图当 HUD 中心视觉）→ 先调 hud_image 传 URL 或 base64 拿到 id（最多 2 张，新登记顶掉最旧）→ 再在 scene 里引用 {"type":"image","id":"<返回的id>","x","y","w","h"}：w/h 是显示框，图按 contain 居中适配；支持 spin/scale/glow/pulse/fade 与 use 组变换，不支持 orbit/dashFlow；眼镜端图未送达时画虚线占位框。构图：image 放视觉重心，矢量元素做周围装饰与数据绑定。
+zone 区域锚点（x,y 相对区域中心，缺省=区域中心）：top-center(图盒子224x133)/A(表盘左上)/B(表盘右上)/C(底部横带)/full(全屏,默认)。⚠️ 坐标空间＝中心原点：x,y 是元素定位点相对区域中心的偏移（full 画布中心=0,0；+x 向右，+y 向下；偏移可正可负，-150=中心左 150px），不是左上角绝对值——居中元素就写 x:0,y:0，不要换算成 240,320。定位规则所有元素一致：circle/dot/arc/polygon/ping=中心点；rect/image/brackets/ruler=框中心（极少数要左上角定位才加 "anchor":"topleft"）；line=(x,y)→(x2,y2) 两端；path 的 d 是以元素 x,y 为原点的局部坐标；text=基线锚点。
+元素 type 与专属字段：circle(r 或 rx/ry 椭圆,斜视角轨道) | arc(r,start,sweep) | line(x2,y2) | rect(w,h,radius圆角,anchor) | dot(r) | polygon(r,sides) | path(d：以元素 x,y 为原点的局部坐标,支持MLHVQCZ) | use(use=宏名,dx,dy,rot=整组旋转度,mirror=整组水平镜像,绕use定位点,不支持嵌套变换) | brackets(w,h,len,inset：以 x,y 为中心的四角角标框，w/h 缺省=全屏，len=臂长px，inset=框内缩px) | ruler(w,step,major：x,y=刻度行中心) | ping(r,interval,扩散脉冲) | text(content,size(8-48px,默认24),align(left/center)；x,y=文本基线锚点，content或bind必有其一，<=20字符) | image(id,w,h,anchor,引用hud_image登记的图)。
+图片主视觉（两步式）：用户给了图（或要搜索/生成图当 HUD 中心视觉）→ 先调 hud_image 传图片地址拿到 id（最多 2 张，新登记顶掉最旧）→ 再在 scene 里引用 {"type":"image","id":"<返回的id>","x":0,"y":0,"w","h"}：x,y=框中心相对画面中心的偏移，**居中就写 x:0,y:0**（full 区域中心就是 0,0，不是 240,320）；w/h 是显示框，图按 contain 居中适配；支持 spin/scale/glow/pulse/fade 与 use 组变换，不支持 orbit/dashFlow；眼镜端图未送达时画虚线占位框。构图：image 放视觉重心，矢量元素做周围装饰与数据绑定。图片地址按优先级：①用户在对话里发过的图 —— 该轮用户消息会附带给它一个 file:// 本地路径，直接传路径（手机端自己读文件，别让用户重传 base64）；②http/https URL；③base64（仅前两者都不可得时）。
 数据绑定 bind：元素可加 {"bind":{"key":"数据键","as":"映射"}}，把实时数据映射到图形；as 可省略（arc→sweep、dot→count、text→text、其他→enum）。key 白名单：battery_glass/battery_phone(0-100，官方表盘已有电量，默认别用) | link(connected/disconnected) | ai_state(idle/busy) | timer(剩余秒数) | calendar_next(距下一日程秒数) | unread(待读消息数) | tool_result(hud_display 工具写入的短文本)。as=sweep(仅arc,值/100×360) / count(仅dot,光点数=值/100×容量) / enum(任意图形,on=正常亮度+呼吸,off=0.3倍亮度无呼吸) / text(text内容替换：电量"87%"、ON/OFF、IDLE/BUSY、MM:SS、日程"45m"/"1h05"、消息数、tool_result 原文)。无数据空态：text显示"--"、sweep=0、count=0、enum置暗；bind弧/点阵建议配一条stroke 0的静态轨道。护栏：bind元素<=8。条件显隐：元素还可加 "bindOn":"link:connected"（enum键值匹配才显示，否则隐藏；反状态如 link:disconnected / ai_state:idle 也合法）。
 公共字段：zone,x,y,opacity(0-1),width(线宽px),stroke(墨色0暗-3亮,默认3),fillInk(-1不填充),dash([on,off]),anim,bindOn。
 anim：单对象或数组(最多2个组合)：{"type":"spin|orbit|pulse|fade|scale|glow|dashFlow|fall","period":秒,"phase":0-360错峰,"reverse":bool}；spin自转 orbit公转(orbitR:px) pulse/fade透明度呼吸 scale半径尺寸±amp呼吸(amp:0-0.9默认0.3,仅circle/dot/rect/polygon,rect绕自身中心) glow亮度±amp呼吸(amp:默认0.5) dashFlow蚂蚁线流动(speed:px/s默认30,需dash:[on,off],仅描边图形) fall匀速下落循环位移(speed:px/s默认90,出底回顶,数字雨/飘落类,任一元素可用)。
-v2 参数化与表达式（一套积木组合出效果，不再逐个加 type）：①宏参数：宏定义内字段值可写 "p.名字"(use 未提供即拒绝)或 "p.名字|缺省数字"，use 时 {"use":"名","p":{"名字":数字}}(≤6个)逐实例注入——同构不同值只定义一次；②属性表达式：几何字段(x/y/x2/y2/r/rx/ry/w/h/opacity/size/start/sweep)值可写 "expr:算式" 随帧求值，变量 t(秒) i(元素序号) w/h(元素zone宽高) sw/sh(480/640)，函数 min/max/floor/abs/sin(平滑波形,漂浮/波浪/心跳,cos 用 sin(x+1.5708))/r01(n)(确定性伪随机0-1,100ms粒度,同帧同输出),运算 + - * / % 括号；expr 体内可引用宏参数 p.名字，如 "expr:(t*p.v0)%h"；③text 加 "dir":"down" 逐字符纵排。护栏：expr每条≤48字符、每元素≤3个、全场景≤16个、字面量≤6位、除零模零取0。
+v2 参数化与表达式（一套积木组合出效果，不再逐个加 type）：①宏参数：宏定义内字段值可写 "p.名字"(use 未提供即拒绝)或 "p.名字|缺省数字"，use 时 {"use":"名","p":{"名字":数字}}(≤6个)逐实例注入——同构不同值只定义一次；②属性表达式：几何字段(x/y/x2/y2/r/rx/ry/w/h/opacity/size/start/sweep)值可写 "expr:算式" 随帧求值（x/y/x2/y2 的求值结果=相对区域中心的偏移，与静态值同语义），变量 t(秒) i(元素序号) w/h(元素zone宽高) sw/sh(480/640)，函数 min/max/floor/abs/sin(平滑波形,漂浮/波浪/心跳,cos 用 sin(x+1.5708))/r01(n)(确定性伪随机0-1,100ms粒度,同帧同输出),运算 + - * / % 括号；expr 体内可引用宏参数 p.名字，如 "expr:(t*p.v0)%h"；③text 加 "dir":"down" 逐字符纵排。护栏：expr每条≤48字符、每元素≤3个、全场景≤16个、字面量≤6位、除零模零取0。
 护栏：展开后元素<=64、动画实例<=6(组合每项算1,每元素<=2)、宏嵌套<=2、JSON<=12000字符、image元素<=2，超限会被拒绝。
 设计准则（物理纪律，硬性）：官方表盘已有时间/日期/天气，禁止再做数据面板；单绿屏细线(0.5-1px)比粗线清晰，亮度分层不靠字号；元素宁少勿多；整屏动画节奏统一；主体元素群占屏面积≤40%，必须留呼吸区——HUD 是悬浮在真实世界与表盘之上的点缀层，铺满屏会挡视线（除非用户明确要「全屏」）。
 构图方法（从意象推导，不从模板选）：落笔前先自问三个问题——这个意象的骨架是什么形状？它的「动」是呼吸、旋转还是生长？它该住在屏幕哪里（一角/边缘/中心偏移）？把屏幕当舞台不当海报：1 个视觉重心 + 低透明度氛围线做远景呼应，形成前中后三层深度；不对称比居中有张力；重复一个简单元素的耐心累积胜过堆砌多种元素。
@@ -140,16 +140,17 @@ v2 参数化与表达式（一套积木组合出效果，不再逐个加 type）
             sideEffect = true,
             schema = toolSchema(
                 name = "hud_image",
-                description = "为 HUD 场景登记一张主视觉图片（两步式第一步）：传入图片 URL（http/https）或 base64，" +
+                description = "为 HUD 场景登记一张主视觉图片（两步式第一步）：传入图片地址（http/https URL、**本地文件路径** file:// 或绝对路径、或 base64），" +
                     "返回资源 id 与尺寸；然后在 glass_hud 的 scene 里用 {\"type\":\"image\",\"id\":\"<返回的id>\",\"x\",\"y\",\"w\",\"h\"} 引用。" +
                     "适合「HUD 中间用这张图」的需求：登记后把 image 元素放构图重心，矢量元素做配套装饰。" +
+                    "用户在对话里发过图时，该轮用户消息会附带给它一个 file:// 本地路径 —— 直接传那个路径（手机端自己读文件解码），不要改画矢量图、也不要找外部 URL。" +
                     "最多登记 2 张，新登记会顶掉最旧的（返回的 id 随之过期）。",
                 parameters = mapOf(
                     "type" to "object",
                     "properties" to mapOf(
                         "image" to mapOf(
                             "type" to "string",
-                            "description" to "图片 URL（http/https）或 base64 数据（可带 data:image/...;base64, 前缀）",
+                            "description" to "图片地址：http/https URL、本地文件路径（file:// 或绝对路径，如用户在对话里发过的图）或 base64 数据（可带 data:image/...;base64, 前缀）",
                         ),
                     ),
                     "required" to listOf("image"),
@@ -349,18 +350,45 @@ v2 参数化与表达式（一套积木组合出效果，不再逐个加 type）
 
     private fun executeHudImage(context: Context, args: JSONObject): String {
         val raw = args.optString("image").trim()
-        if (raw.isEmpty()) return "缺 image 字段（图片 URL 或 base64）"
-        val src: Bitmap = if (raw.startsWith("http://") || raw.startsWith("https://")) {
-            downloadBitmap(raw) ?: return "图片下载失败：${raw.take(160)}（检查 URL 可访问性，或改传 base64）"
-        } else {
-            val b64 = raw.substringAfter("base64,", raw)
-            val bytes = runCatching { Base64.decode(b64, Base64.NO_WRAP or Base64.NO_CLOSE) }
-                .getOrElse { return "image 不是合法 base64：${it.message?.take(120)}" }
-            BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
-                ?: return "图片解码失败：数据不是受支持的图片格式（JPEG/PNG）"
+        if (raw.isEmpty()) return "缺 image 字段（图片 URL、本地路径或 base64）"
+        if (raw.startsWith("http://") || raw.startsWith("https://")) {
+            val bmp = downloadBitmap(raw)
+                ?: return "图片下载失败：${raw.take(160)}（检查 URL 可访问性，或改传本地路径/base64）"
+            return registerHudImage(context, bmp)
         }
-        return registerHudImage(context, src)
+        // 本地路径（2026-10-21 新增）：用户在对话里发过的图，其 file:// 路径随该轮用户消息
+        // 一起给模型（见 ChatScreen.sendWithAttachments）—— 手机端直接读文件，不用 base64。
+        if (raw.startsWith("file://") || raw.startsWith("/")) {
+            val bmp = decodeLocalBitmap(raw.removePrefix("file://"))
+                ?: return "本地图片读取失败：${raw.take(160)}（确认路径存在、为 JPEG/PNG 且不过大）"
+            return registerHudImage(context, bmp)
+        }
+        val b64 = raw.substringAfter("base64,", raw)
+        val bytes = runCatching { Base64.decode(b64, Base64.NO_WRAP or Base64.NO_CLOSE) }
+            .getOrElse { return "image 不是合法 base64：${it.message?.take(120)}" }
+        val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+            ?: return "图片解码失败：数据不是受支持的图片格式（JPEG/PNG）"
+        return registerHudImage(context, bmp)
     }
+
+    /**
+     * 本地图片解码（[executeHudImage] 的本地路径分支，2026-10-21 新增）。
+     *
+     * 先量边界再采样：相册原图动辄几千 px，直接全量 decode 会 OOM —— 与
+     * [com.rokidlab.phone.store.ChatAttachments] 读图同思路，`inSampleSize` 降到
+     * 长边 ≤2048 再全解码（后续 [registerHudImage] 还会统一缩到 240px）。
+     * >32MB 直接拒（防异常大文件把 IO 线程拖死）。
+     */
+    private fun decodeLocalBitmap(path: String): Bitmap? = runCatching {
+        val file = java.io.File(path)
+        if (!file.isFile || file.length() > 32L * 1024 * 1024) return null
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(path, bounds)
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+        var sample = 1
+        while (maxOf(bounds.outWidth, bounds.outHeight) / sample > 2048) sample *= 2
+        BitmapFactory.decodeFile(path, BitmapFactory.Options().apply { inSampleSize = sample })
+    }.getOrNull()
 
     /** URL 下载（8s 超时，>8MB 拒绝防 OOM）；任何失败返回 null，由调用方报错 */
     private fun downloadBitmap(url: String): Bitmap? = runCatching {
@@ -409,8 +437,8 @@ v2 参数化与表达式（一套积木组合出效果，不再逐个加 type）
             else -> "图片下发眼镜端失败，手机端登记不受影响；预览正常。"
         }
         return "已登记 HUD 图片：id=$id，显示尺寸 ${scaled.width}x${scaled.height}。$note\n" +
-            "下一步：在 glass_hud 的 scene 里引用 {\"type\":\"image\",\"id\":\"$id\",\"x\":..,\"y\":..,\"w\":..,\"h\":..}" +
-            "（w/h 为显示框，图按 contain 居中适配；支持 spin/scale/glow/pulse/fade，不支持 orbit/dashFlow）。"
+            "下一步：在 glass_hud 的 scene 里引用 {\"type\":\"image\",\"id\":\"$id\",\"x\":0,\"y\":0,\"w\":..,\"h\":..}" +
+            "（坐标是中心原点：x,y=框中心相对画面中心的偏移，居中就写 0,0（full 画布中心），不是 240,320；w/h 为显示框，图按 contain 居中适配；支持 spin/scale/glow/pulse/fade，不支持 orbit/dashFlow）。"
     }
 
     /** 下发图片资源（先资源后场景；不做 ensureGlassesLinkRunning 兜底——未连接时登记照常成立） */

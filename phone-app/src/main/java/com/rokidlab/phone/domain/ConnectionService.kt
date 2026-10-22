@@ -328,6 +328,21 @@ class ConnectionService(private val session: com.rokidlab.phone.glasses.CxrLHiRo
                 onAiAssistStop = {
                     android.util.Log.i(TAG, "onGlassAiAssistStop: ai_assist scene closed")
                     session.setAiSceneOpen(false)
+                    // 眼镜退出 AI 场景 = 用户不想再听了：立刻停掉手机/眼镜两端播报。
+                    // 此前只复位场景开关，播报中途退出会一路念到自然结束（真机复现）。
+                    // sendCustomCmd 是跨进程调用，放 appScope(Default) 执行，不阻塞 binder 回调线程。
+                    // 取舍：这里只闭麦、不 bump 代际 —— 场景可能在工具流程中短暂关闭，
+                    // abortCurrentAi() 会误杀在途请求；代价是「生成中退出」时晚到的回复仍会起播，
+                    // 若真机复现该场景，再在此改调 abortCurrentAi()。
+                    session.appScope.launch { session.stopSpeak() }
+                },
+                onAiInterrupt = { interrupted ->
+                    // onGlassAiInterrupt 来自 SDK 的 onInterruptAiWake：true 表示本次唤醒/播报被打断，
+                    // 与场景退出同语义闭麦；false 不处理（避免误停）。
+                    if (interrupted) {
+                        android.util.Log.i(TAG, "onGlassAiInterrupt: interrupted -> stop speech")
+                        session.appScope.launch { session.stopSpeak() }
+                    }
                 }
             ))
             session.cxrLink = newLink

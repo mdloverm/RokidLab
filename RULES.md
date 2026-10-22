@@ -854,36 +854,51 @@ proot 容器里的命令（`curl` / `wget` / `apt` / `pip` …）以 **App 自�
 `ProotShell` 的执行路径取**读锁** + `Semaphore(2)`；`install_packages` 走
 `runScript(exclusive = true)` 取**写锁**。少这一条，两条并发 `apt install` 会互相看到半写的 dpkg 状态。
 
-**④ 按需组件（Python / Node.js / Git）—— 两条安装路径 + 一个固定挂载点**
+**④ 按需组件（Python / Node.js / Git / FFmpeg）—— 两条安装路径 + 一个固定挂载点**
 
-设置页「本机执行环境」的三个可选组件（`settings/LocalExecScreen.kt`），安装方式刻意不同：
+设置页「本机执行环境」的四个可选组件（`settings/LocalExecScreen.kt`），安装方式刻意不同：
 
 | 组件 | 安装方式 | 理由 |
 |---|---|---|
 | Python 3 | guest `apt`（`python3` + `ca-certificates`） | 顺带装上证书 ⇒ 之后 https 源可用（解开"首次 apt 只能走 http"的鸡生蛋） |
 | Git | guest `apt`（`git` + **`ca-certificates`**） | 它没有官方静态二进制，手动凑 deb 等于自己重写一遍依赖解析 |
 | Node.js（含 npm/npx） | 官方自包含包下载（`NodeAddon`） | 见下 |
+| FFmpeg（含 ffprobe） | 官方静态二进制下载（`FfmpegAddon`） | 见下 |
 
 - ⚠️ **装 git 不带 `ca-certificates` 是坏的**：`installPackages` 走 `--no-install-recommends`，
   而证书包在 Ubuntu 24.04 里只是 git 的 **Recommends** ⇒ 单独装 git 后 `git clone https://…`
   必然证书校验失败。走 `install_packages` 工具的**模型路径同理**，故该工具的 schema 里已写明要一起装。
-- **Node.js 为什么不走 apt**（三条硬理由）：① 源里是已 EOL 的版本；② `npm` 在 universe 源，
-  还得先让用户开源、多一轮等待；③ apt 装进 rootfs ⇒ **重装环境就一起没了**。
+- **Node.js 为什么不走 apt**（硬理由）：① 源里是已 EOL 的版本；② apt 装进 rootfs ⇒
+  **重装环境就一起没了**。（旧笔记说"npm 在 universe 源要先开源"已过期：实测 24.04.5 rootfs 的
+  `ubuntu.sources` 默认 `Components: main universe restricted multiverse`，universe 本就开着，无需多一轮等待。）
+- **FFmpeg 为什么不走 apt**（三条硬理由，与 Node 同构）：① apt 装约 30 个 deb、落盘约 180 MB，
+  而静态二进制 `ffmpeg` + `ffprobe` 各约 51 MB、共约 102 MB、**体积减半且版本更新**（7.0.2）；
+  ② 静态二进制自带 glibc ⇒ **没有 DNS 解析**，这是它的已知短板（见 §12.21 ⑤ 与 `run_shell` schema），
+  但 apt 装也救不了这点；③ apt 装进 rootfs ⇒ **重装环境就一起没了**。
+- **为什么用 `.gz` 裸二进制而不是 `.tar.gz`/`.tar.xz`**：上游 `eugeneware/ffmpeg-static` 的 release
+  直接发布 gzip 裸二进制（`ffmpeg-linux-arm64.gz` / `ffprobe-linux-arm64.gz`）。用 JVM 自带
+  `GZIPInputStream` 解压 ⇒ 既绕开设备 toybox 不支持 `xz`，也**不依赖 guest 先能用**，比 Node 的
+  `.tar.gz` 路径更干净（代价是二进制本体，无目录树）。
 - **附加组件落在 rootfs 之外**：宿主 `files/proot/extras/` ↔ guest `/opt/extras`
-  （`ProotShell.extrasDir` / `nodeDir`，挂载见 `ensureExtrasBind`），与 rootfs 平级 ⇒ 重装 rootfs 不丢组件。
-  `guestExtraPath` 只在 `bin/node` **在位**时把 `/opt/extras/node/bin` 追加进 guest `PATH`
-  —— 判据是**产物在位**，不是"某个安装流程跑完了"，这样"命令能不能用"只有一处产地。
-- **就绪判定与 rootfs 同一套口径**：产物在位（`bin/node`）+ 版本标记里的版本 == 代码常量，**缺一不可**。
+  （`ProotShell.extrasDir` / `nodeDir` / `ffmpegDir`，挂载见 `ensureExtrasBind`），与 rootfs 平级 ⇒ 重装 rootfs 不丢组件。
+  `guestExtraPath` 按「**产物在位**」拼接：只有 `bin/node` 在位才加 `/opt/extras/node/bin`，
+  只有 `ffmpeg`/`ffprobe` 在位才加 `/opt/extras/ffmpeg/bin` —— 判据是产物在位，不是"某个安装流程跑完了"，
+  这样"命令能不能用"只有一处产地。
+- **就绪判定与 rootfs 同一套口径**：产物在位（`bin/ffmpeg` + `bin/ffprobe`）+ 版本标记里的版本 == 代码常量，**缺一不可**。
   只看产物会把「解压到一半被杀」判成"已装好"，而重装入口只在未就绪分支里 ⇒ 用户**永远修不好**。
-- ⚠️ **版本号与 sha256 必须同改**（`NodeAddon.VERSION` / `SHA256`，rootfs 同理）：只改版本必然校验失败。
-  镜像必须与官方**同字节**才共用同一个 sha256（已实测 node 三个镜像 `Content-Length` 全为 57,824,078）。
-- ⚠️ **Node 归档必须 `.tar.gz`**：设备自带 toybox `tar` 不支持 `J`（去调不存在的 `xz`），用 `.tar.xz`
-  就得先进 guest 用 GNU tar 解 ⇒ 凭空多一条"rootfs 必须先能用"的前置依赖。代价是 58 MB 而非 27 MB。
-- **就位是原子的**：解到同级 `.staging` → 验 `bin/node` → 整体 `rename`；半截目录**不**参与判定。
+- ⚠️ **版本号与 sha256 必须同改**（`FfmpegAddon.VERSION` / 各 `Artifact.sha256`，`NodeAddon.VERSION` / `SHA256`，rootfs 同理）：
+  只改版本必然校验失败。镜像必须与官方**同字节**才共用同一个 sha256
+  （已实测 ffmpeg 三个国内镜像 ghfast.top/gh-proxy.com/ghproxy.net 与 GitHub 逐字节同 sha256）。
+- ⚠️ **FFmpeg 资产记两处**：`FfmpegAddon.VERSION`（代码常量版号）与 `RELEASE_BASE`（GitHub release tag，
+  实测 tag 名为 `b6.1.1`、arm64 资产实为 7.0.2）—— 改版本时**两处都要动**，否则路径 404。
+- **校验三道闸**（`FfmpegAddon.gunzipVerified`）：① 下载器对 gz 做 sha256；② 解压后钉精确字节数
+  （ffmpeg 51,134,160 / ffprobe 50,994,160）；③ 读 ELF 头（magic / 64 位 / 小端 / `e_machine==183` aarch64）。
+  就位后再在 guest 内真跑 `ffmpeg -version` 验证 proot 加载路径（写锁内降级读锁）。
+- **就位是原子的**：解到同级 `.tmp` → 验字节数 + ELF 头 → `setExecutable(true)` → `renameTo`；半截文件**不**参与判定。
 - 组件目录随「删除执行环境」一起走（`ProotInstaller.uninstall` 直接 `rm -rf files/proot/`），不单独留卸载入口。
 - **新增一个可执行组件的清单（缺一条视为未完成）**：
   ① 落地位置（默认 extras，要放 rootfs 内须写明理由）；② `LocalExecScreen` 的卡片；
-  ③ `readStatus` 那次 `probeCommands` 的探测命令（**三个组件合成一条**，别各起一次 proot）；
+  ③ `readStatus` 那次 `probeCommands` 的探测命令（**四个组件合成一条**，别各起一次 proot）；
   ④ 中英 strings（`local_exec_<组件>_*`）；⑤ `run_shell` schema 里"可用组件"那句话
   （模型据此判断该自己 `install_packages` 还是指引用户去设置页）。
 

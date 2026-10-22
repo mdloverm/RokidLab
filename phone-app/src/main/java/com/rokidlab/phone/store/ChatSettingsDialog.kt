@@ -162,6 +162,8 @@ internal fun ChatSettingsDialog(
             glassImgBusy = false
             val msg = when (result) {
                 GlassCustomImage.SaveResult.OK -> R.string.glass_img_saved_toast
+                // 动画图超通道上限 → 已降级存首帧：必须说清"动画没存成"，别让用户以为存了整段动画
+                GlassCustomImage.SaveResult.OK_DEGRADED -> R.string.glass_img_saved_degraded
                 GlassCustomImage.SaveResult.BAD_FORMAT -> R.string.glass_img_bad_format
                 GlassCustomImage.SaveResult.FAILED -> R.string.glass_img_failed
             }

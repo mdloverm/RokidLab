@@ -114,6 +114,9 @@ internal class HudOverlayController(
         /** 元素所在 zone 宽/高（expr 求值 env 的 w/h；fall 循环位移周期） */
         var zoneW = 0f
         var zoneH = 0f
+        /** 元素 base = 区域中心 + use 累计偏移（中心原点坐标系基准；expr 覆盖 x/y 时加回它） */
+        var zoneCx = 0f
+        var zoneCy = 0f
         /** text dir:"down"：逐字符纵向排列 */
         var dirDown = false
         /** 属性表达式 AST（attr → 编译结果；空 = 无表达式。运行时每帧求值覆盖静态值） */
@@ -249,11 +252,11 @@ internal class HudOverlayController(
                 val name = o.optString("use")
                 val arr = macros[name] ?: throw IllegalArgumentException("未定义宏 $name")
                 if (depth >= MAX_MACRO_DEPTH) throw IllegalArgumentException("宏嵌套过深")
-                // ⚠️ 与手机端 HudDsl.expand 同步：use 定位读 x/y（语义同普通元素相对区域左上角）+ dx/dy 增量
+                // ⚠️ 与手机端 HudDsl.expand 同步：use 定位读 x/y（语义同普通元素「相对区域中心的偏移」）+ dx/dy 增量
                 val ndx = dx + optF(o, "dx", 0f) + optF(o, "x", 0f)
                 val ndy = dy + optF(o, "dy", 0f) + optF(o, "y", 0f)
-                // 组级变换：rot/mirror 绕 use 定位点，传播给宏内每个元素（与手机端同步；
-                // 不支持嵌套变换——外层已带 rot/mirror 再带 → 拒绝）
+                // 组级变换：rot/mirror 绕 use 定位点（use 所在 zone 中心 + x/y + dx/dy），
+                // 传播给宏内每个元素（与手机端同步；不支持嵌套变换——外层已带 rot/mirror 再带 → 拒绝）
                 val rot = optF(o, "rot", 0f).coerceIn(-360f, 360f)
                 val mirror = o.optBoolean("mirror", false)
                 val hasTransform = rot != 0f || mirror
@@ -262,8 +265,8 @@ internal class HudOverlayController(
                 }
                 val zoneName = o.optString("zone", "full").ifBlank { "full" }
                 val useZone = ZONES[zoneName] ?: throw IllegalArgumentException("未知区域 $zoneName")
-                val pivX = useZone[0] + ndx
-                val pivY = useZone[1] + ndy
+                val pivX = useZone[0] + useZone[2] / 2f + ndx
+                val pivY = useZone[1] + useZone[3] / 2f + ndy
                 // 宏参数作用域：外层继承、本层 p 同名覆盖（内层优先）；p 值必须为数字
                 // （docs/hud-dsl-framework.md §1：替换统一发生在最外层展开时；与手机端同步）
                 val merged = HashMap(pScope)
@@ -343,16 +346,20 @@ internal class HudOverlayController(
             val zone = ZONES[zoneName] ?: throw IllegalArgumentException("未知区域 $zoneName")
             el.zoneW = zone[2]
             el.zoneH = zone[3]
-            val zoneLeft = zone[0] + dx
-            val zoneTop = zone[1] + dy
-            // ⚠️ 2026-10-20 修：宏内部件缺省 x/y = 0（宏原点）而非区域中心
-            //   （与手机端 HudDsl.parseEl 同步，见彼处注释）
+            // ── 坐标空间：中心原点（2026-10-21 翻转；与手机端 HudDsl.parseEl 同步，勿改回左上角）──
+            // x/y = 元素定位点相对「区域中心」的偏移：0,0 = 区域中心，+x 右，+y 下；缺省 = 0。
+            // 实测两轮模型都按中心原点思维写坐标（x:0,y:0 当画布中心、四角写负数偏移）
+            // ⇒ 旧「左上角绝对值」语义下照片扔角上、负数被 clamp 压糊（截图+日志实锤）。
+            // 宏内部件缺省 0 = use 定位点（2026-10-20 修复在此语义下自动保持）。
+            // zoneCx/zoneCy = base；expr 覆盖 x/y 时结果当偏移加回 base（见 applyExpr）。
             val hasX = o.has("x")
             val hasY = o.has("y")
-            el.x = clampCoord(zoneLeft + (if (hasX) optF(o, "x", 0f) else if (inMacro) 0f else zone[2] / 2f))
-            el.y = clampCoord(zoneTop + (if (hasY) optF(o, "y", 0f) else if (inMacro) 0f else zone[3] / 2f))
-            el.x2 = clampCoord(zoneLeft + optF(o, "x2", 0f))
-            el.y2 = clampCoord(zoneTop + optF(o, "y2", 0f))
+            el.zoneCx = zone[0] + zone[2] / 2f + dx
+            el.zoneCy = zone[1] + zone[3] / 2f + dy
+            el.x = clampCoord(el.zoneCx + (if (hasX) optF(o, "x", 0f) else 0f))
+            el.y = clampCoord(el.zoneCy + (if (hasY) optF(o, "y", 0f) else 0f))
+            el.x2 = clampCoord(el.zoneCx + optF(o, "x2", 0f))
+            el.y2 = clampCoord(el.zoneCy + optF(o, "y2", 0f))
             el.r = clampCoord(optF(o, "r", 0f))
             el.rx = clampCoord(optF(o, "rx", 0f))
             el.ry = clampCoord(optF(o, "ry", 0f))
@@ -385,8 +392,9 @@ internal class HudOverlayController(
                     if (d.isEmpty()) throw IllegalArgumentException("path 需要 d")
                     validatePath(d)
                     el.pathData = d
-                    el.pathDx = zoneLeft
-                    el.pathDy = zoneTop
+                    // d 为以元素 x,y 为原点的局部坐标（2026-10-21 随中心原点翻转，与手机端同步）
+                    el.pathDx = el.x
+                    el.pathDy = el.y
                 }
                 "ruler" -> if (el.w <= 0f && !exprs.containsKey("w")) throw IllegalArgumentException("ruler 需要 w")
                 "ping" -> if (el.r <= 0f && !exprs.containsKey("r")) throw IllegalArgumentException("ping 需要 r")
@@ -400,8 +408,8 @@ internal class HudOverlayController(
                     }
                     el.text = c.ifEmpty { null }
                     el.size = optF(o, "size", 24f).coerceIn(8f, 48f)
-                    // y 缺省（非宏内）= 区域中心 + size/3（x,y 语义 = 文本基线锚点；与手机端同步）
-                    if (!hasY && !inMacro) el.y = clampCoord(zoneTop + zone[3] / 2f + el.size / 3f)
+                    // y 缺省 = 区域中心 + size/3（x,y 语义 = 文本基线锚点；与手机端同步）
+                    if (!hasY) el.y = clampCoord(el.zoneCy + el.size / 3f)
                     val al = o.optString("align", "left")
                     if (al != "left" && al != "center") throw IllegalArgumentException("align 只支持 left/center")
                     el.align = al
@@ -425,7 +433,40 @@ internal class HudOverlayController(
                     el.w = el.w.coerceIn(8f, SCREEN_W.toFloat())
                     el.h = el.h.coerceIn(8f, SCREEN_H.toFloat())
                 }
+                "brackets" -> {
+                    // 四角角标框：x,y = 框中心，w/h = 框大小（缺省 = 所在 zone 大小），
+                    // r（或速查表字段名 len）= 臂长 px，inset = 框整体内缩 px。
+                    // 2026-10-21 修（与手机端同步）：旧实现拿 el.x 当「距屏幕上边距」、
+                    // el.r 当臂长，文档字段 len/inset 没解析 ⇒ 模型写 len:16 实画臂长 0。
+                    if (o.has("len")) el.r = clampCoord(optF(o, "len", el.r))
+                    val bw = if (el.w > 0f) el.w else zone[2].toFloat()
+                    val bh = if (el.h > 0f) el.h else zone[3].toFloat()
+                    val ins = optF(o, "inset", 0f).coerceAtLeast(0f)
+                    el.w = (bw - 2f * ins).coerceAtLeast(2f * el.r + 2f)
+                    el.h = (bh - 2f * ins).coerceAtLeast(2f * el.r + 2f)
+                }
                 else -> Unit
+            }
+            // anchor：box 元素（image/rect/brackets/ruler）定位语义。默认 center：x,y = 框中心
+            // （2026-10-21 起唯一默认，见上方坐标空间说明；历史「左上角」加 anchor:"topleft" opt-out）。
+            //   与手机端 HudDsl.parseEl 同源同步，改这里必须双改。
+            val anchor = o.optString("anchor", "center")
+            if (anchor != "topleft" && anchor != "center") {
+                throw IllegalArgumentException("anchor 只支持 topleft/center（默认 center）")
+            }
+            if (type != "image" && type != "rect" && type != "brackets" && type != "ruler") {
+                if (o.has("anchor")) {
+                    throw IllegalArgumentException("anchor 仅 image/rect/brackets/ruler 支持（$type 的 x,y 语义固定，见速查表）")
+                }
+            } else if (anchor == "topleft") {
+                val badExpr = listOf("x", "y", "w", "h").filter { it in exprs }
+                if (badExpr.isNotEmpty()) {
+                    throw IllegalArgumentException(
+                        "anchor:topleft 不能配 ${badExpr.joinToString("/")} 表达式（每帧求值会覆盖锚点归一化）",
+                    )
+                }
+                el.x = clampCoord(el.x - el.w / 2f)
+                el.y = clampCoord(el.y - el.h / 2f)
             }
             if (type != "text" && (o.has("content") || o.has("size") || o.has("align") || o.has("dir"))) {
                 throw IllegalArgumentException("content/size/align/dir 仅 text 元素支持")
@@ -1038,6 +1079,7 @@ internal class HudOverlayController(
             c.bindKey = el.bindKey; c.bindAs = el.bindAs; c.maxDots = el.maxDots; c.bindOn = el.bindOn
             c.imageId = el.imageId; c.useRot = el.useRot; c.useMirror = el.useMirror
             c.pivX = el.pivX; c.pivY = el.pivY; c.zoneW = el.zoneW; c.zoneH = el.zoneH; c.dirDown = el.dirDown
+            c.zoneCx = el.zoneCx; c.zoneCy = el.zoneCy
             val env = floatArrayOf(
                 tMs / 1000f, idx.toFloat(), el.zoneW, el.zoneH,
                 SCREEN_W.toFloat(), SCREEN_H.toFloat(),
@@ -1045,10 +1087,12 @@ internal class HudOverlayController(
             for ((k, node) in el.exprs) {
                 val v = clampExprAttr(k, HudExpr.eval(node, env))
                 when (k) {
-                    "x" -> c.x = v
-                    "y" -> c.y = v
-                    "x2" -> c.x2 = v
-                    "y2" -> c.y2 = v
+                    // x/y/x2/y2 的 expr 结果 = 相对区域中心的偏移（与静态 x/y 同语义），
+                    // 加回 base 得画布绝对坐标（2026-10-21 中心原点翻转，与手机端同步）
+                    "x" -> c.x = el.zoneCx + v
+                    "y" -> c.y = el.zoneCy + v
+                    "x2" -> c.x2 = el.zoneCx + v
+                    "y2" -> c.y2 = el.zoneCy + v
                     "r" -> c.r = v
                     "rx" -> c.rx = v
                     "ry" -> c.ry = v
@@ -1063,10 +1107,11 @@ internal class HudOverlayController(
             return c
         }
 
-        /** 求值结果钳制：x 轴 [-50,530]、y 轴 [-50,690]、尺寸 [0,690]、opacity [0,1]、size [8,48]（docs §2） */
+        /** 求值结果钳制：x/y 为「相对区域中心的偏移」[-320,320]/[-400,400]（加回 base 后即画布坐标）、
+         * 尺寸 [0,690]、opacity [0,1]、size [8,48]（2026-10-21 随中心原点翻转调整 x/y 量纲，与手机端同步） */
         private fun clampExprAttr(k: String, v: Float): Float = when (k) {
-            "x", "x2" -> v.coerceIn(-50f, 530f)
-            "y", "y2" -> v.coerceIn(-50f, 690f)
+            "x", "x2" -> v.coerceIn(-320f, 320f)
+            "y", "y2" -> v.coerceIn(-400f, 400f)
             "r", "rx", "ry", "w", "h" -> v.coerceIn(0f, 690f)
             "opacity" -> v.coerceIn(0f, 1f)
             "size" -> v.coerceIn(8f, 48f)
@@ -1268,15 +1313,18 @@ internal class HudOverlayController(
                 if (bmp == null) {
                     paint.pathEffect = DashPathEffect(floatArrayOf(6f, 4f), 0f)
                     paint.alpha = (255 * el.opacity * dim).toInt().coerceIn(0, 255)
-                    canvas.drawRect(el.x, el.y, el.x + el.w, el.y + el.h, paint)
+                    // x,y = 框中心（2026-10-21 中心原点；占位框同语义，与手机端同步）
+                    canvas.drawRect(
+                        el.x - el.w / 2f, el.y - el.h / 2f, el.x + el.w / 2f, el.y + el.h / 2f, paint,
+                    )
                     canvas.restore()
                     return
                 }
                 val fit = minOf(el.w / bmp.width, el.h / bmp.height)
                 val bw = bmp.width * fit * geoScale
                 val bh = bmp.height * fit * geoScale
-                val cx = el.x + el.w / 2f
-                val cy = el.y + el.h / 2f
+                val cx = el.x
+                val cy = el.y
                 paint.isFilterBitmap = true
                 paint.alpha = (255 * el.opacity * alphaMul * glowMul * dim)
                     .toInt().coerceIn(0, 255)
@@ -1354,11 +1402,11 @@ internal class HudOverlayController(
                 )
                 "line" -> canvas.drawLine(el.x, el.y, el.x2, el.y2, paint)
                 "rect" -> {
-                    // 尺寸乘 scale 绕矩形自身中心呼吸（scale=1 时与旧左上角语义逐像素一致）
+                    // x,y = 框中心；尺寸乘 scale 绕矩形自身中心呼吸（2026-10-21 中心原点，与手机端同步）
                     val w = el.w * scale
                     val h = el.h * scale
-                    val left = el.x + el.w / 2f - w / 2f
-                    val top = el.y + el.h / 2f - h / 2f
+                    val left = el.x - w / 2f
+                    val top = el.y - h / 2f
                     if (el.radius > 0f) {
                         canvas.drawRoundRect(left, top, left + w, top + h, el.radius, el.radius, paint)
                     } else {
@@ -1380,15 +1428,18 @@ internal class HudOverlayController(
                 }
                 "path" -> canvas.drawPath(buildPath(el.pathData ?: "", el.pathDx, el.pathDy), paint)
                 "brackets" -> {
-                    val inset = el.x
+                    // 四角角标框：x,y = 框中心，w/h = 框大小，r = 臂长（2026-10-21 重写，与手机端同步：
+                    // 旧实现 inset=el.x、固定在屏幕四角且忽略 w/h/y，模型写的框尺寸全被丢弃）
                     val len = el.r
-                    val w = SCREEN_W.toFloat()
-                    val h = SCREEN_H.toFloat()
+                    val left = el.x - el.w / 2f
+                    val top = el.y - el.h / 2f
+                    val right = el.x + el.w / 2f
+                    val bottom = el.y + el.h / 2f
                     val path = Path()
-                    path.moveTo(inset, inset + len); path.lineTo(inset, inset); path.lineTo(inset + len, inset)
-                    path.moveTo(w - inset - len, inset); path.lineTo(w - inset, inset); path.lineTo(w - inset, inset + len)
-                    path.moveTo(inset, h - inset - len); path.lineTo(inset, h - inset); path.lineTo(inset + len, h - inset)
-                    path.moveTo(w - inset - len, h - inset); path.lineTo(w - inset, h - inset); path.lineTo(w - inset, h - inset - len)
+                    path.moveTo(left, top + len); path.lineTo(left, top); path.lineTo(left + len, top)
+                    path.moveTo(right - len, top); path.lineTo(right, top); path.lineTo(right, top + len)
+                    path.moveTo(left, bottom - len); path.lineTo(left, bottom); path.lineTo(left + len, bottom)
+                    path.moveTo(right - len, bottom); path.lineTo(right, bottom); path.lineTo(right, bottom - len)
                     canvas.drawPath(path, paint)
                 }
                 "ruler" -> {
@@ -1397,7 +1448,8 @@ internal class HudOverlayController(
                     while (i * el.step <= el.w) {
                         val tall = i % el.major == 0
                         val th = if (tall) 7f else 4f
-                        val tx = el.x + i * el.step
+                        // x,y = 刻度行中心：从 x-w/2 起向右排（2026-10-21 中心原点，与手机端同步）
+                        val tx = el.x - el.w / 2f + i * el.step
                         path.moveTo(tx, el.y)
                         path.lineTo(tx, el.y + th)
                         i++

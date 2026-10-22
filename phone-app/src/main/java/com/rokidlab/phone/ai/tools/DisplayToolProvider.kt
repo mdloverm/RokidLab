@@ -17,10 +17,12 @@ import com.rokidlab.phone.glasses.AiChannel
 import com.rokidlab.phone.glasses.ChartGlassPush
 import com.rokidlab.phone.glasses.GlassesHandshake
 import com.rokidlab.phone.glasses.LinkProtocol
+import com.rokidlab.phone.platform.ProotShell
 import com.rokidlab.phone.store.ChatStateHolder
 import com.rokidlab.phone.util.decodeSampledBitmap
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
 
@@ -30,6 +32,9 @@ import java.net.URL
  *
  * 实现要点：
  * - 不返回 Markdown / 文本给模型：模型拿到的是**如实的状态文本**（含眼镜端是否同步成功）。
+ * - 图片来源两种：http/https 直链，或容器内文件（`/mnt/lab`、`/mnt/download`，如拍照落盘与
+ *   ffmpeg 产物）。本地路径经 [ProotShell.hostFileForGuestPath] 解析成宿主文件后**直接读盘**，
+ *   手机气泡与眼镜下发的字节都取自同一份文件，不经网络。
  * - 真正产生手机端 UI 副作用的是 ChatStateHolder.addImage —— 把带 imageUrl 的 ChatMsg 加进全局
  *   消息列表，[ChatBubble] 检测到 imageUrl 时通过 [com.rokidlab.phone.store.ChatImageCache] 异步下载并渲染。
  * - ChatStateHolder 是 Compose 快照线程，工具运行在 worker 线程（见 ToolGateway.call），必须切主线程写入。
@@ -52,11 +57,18 @@ internal object DisplayToolProvider : ToolProvider {
             sideEffect = true,
             schema = toolSchema(
                 name = "show_image",
-                description = "显示一张图片：默认渲染在手机端对话气泡里；若眼镜已连接，会同时同步到眼镜端悬浮显示（约 12 秒后自动消失）。当用户说“显示图片”“显示封面”“给我看张图”“把刚才那张图发出来”时调用。若用户给了图片链接就传 imageUrl；若用户只说“显示封面”或想看在播歌曲的封面，可以不传 imageUrl，会自动显示当前播放歌曲的封面。",
+                description = "显示一张图片：默认渲染在手机端对话气泡里；若眼镜已连接，会同时同步到眼镜端悬浮显示（约 12 秒后自动消失）。" +
+                    "当用户说“显示图片”“显示封面”“给我看张图”“把刚才那张图发出来”时调用。" +
+                    "imageUrl 支持两种：① http/https 直链；② 容器内文件路径（/mnt/lab/、/mnt/download/ 下已存在的图片，如拍照落盘、ffmpeg 处理后产物），" +
+                    "本地文件**不需要**先上传，直接传容器路径即可。" +
+                    "若用户只说“显示封面”或想看在播歌曲的封面，可以不传 imageUrl，会自动显示当前播放歌曲的封面。",
                 parameters = mapOf(
                     "type" to "object",
                     "properties" to mapOf(
-                        "imageUrl" to mapOf("type" to "string", "description" to "图片的可访问直链（http/https）。用户没给链接时可省略，仅在播放歌曲时会退回显示当前歌曲封面。"),
+                        "imageUrl" to mapOf(
+                            "type" to "string",
+                            "description" to "图片地址：http/https 直链，或容器内路径（/mnt/lab/xxx.jpg、/mnt/download/xxx.png）。用户没给时可省略，仅在播放歌曲时会退回显示当前歌曲封面。",
+                        ),
                         "caption" to mapOf("type" to "string", "description" to "图片下方的说明文字（可选），如“这是一只小狗”。"),
                     ),
                 ),
@@ -131,26 +143,30 @@ internal object DisplayToolProvider : ToolProvider {
             }
         }
         if (rawUrl.isEmpty()) {
-            return "没有可显示的图片：请提供图片链接，或先播放一首歌"
+            return "没有可显示的图片：请提供图片链接或 /mnt/lab/ 下的图片路径，或先播放一首歌"
         }
-        // 仅放行 http/https，避免加载本地 file:// 等高风险协议
+        // 两种来源：http/https 直链，或容器内文件（/mnt/lab、/mnt/download，如拍照落盘 / ffmpeg 产物）。
+        // 本地路径解析成宿主文件：气泡直接读盘（ChatImageCache 对非 http 路径走本地读，与聊天附件同通道）、
+        // 眼镜端直接读字节，都不走网络。
         val normalized = rawUrl.lowercase()
-        if (!(normalized.startsWith("http://") || normalized.startsWith("https://"))) {
-            return "图片链接不合法（仅支持 http/https）"
+        val isHttp = normalized.startsWith("http://") || normalized.startsWith("https://")
+        val localFile = if (isHttp) null else ProotShell.hostFileForGuestPath(context, rawUrl)
+        if (!isHttp && localFile == null) {
+            return "图片路径不合法（仅支持 http/https 链接，或 /mnt/lab/、/mnt/download/ 下已存在的图片文件）"
         }
         val mainHandler = Handler(Looper.getMainLooper())
         mainHandler.post {
             ChatStateHolder.addImage(
                 isUser = false,
-                imageUrl = rawUrl,
+                imageUrl = localFile?.absolutePath ?: rawUrl,
                 caption = caption.ifBlank { "图片" },
             )
         }
-        Log.i(TAG, "show_image queued: $rawUrl caption='$caption'")
+        Log.i(TAG, "show_image queued: ${localFile?.absolutePath ?: rawUrl} caption='$caption'")
         // 同步镜像到眼镜端悬浮图片层（手机端显示为主，眼镜端失败不影响手机端）。
         // ★ 必须把眼镜端结果如实回给模型：旧实现无论成败都返回「已显示图片」，
         //   于是眼镜没连/没跑 RokidLink 时模型照样说"已显示"，用户看到的是"说了没反应"。
-        return when (val push = pushImageToGlasses(context, rawUrl, caption.ifBlank { "图片" })) {
+        return when (val push = pushImageToGlasses(context, rawUrl, caption.ifBlank { "图片" }, localFile)) {
             GlassesPush.OK ->
                 if (caption.isNotBlank()) "已显示图片（手机端 + 眼镜端）：$caption" else "已显示图片（手机端 + 眼镜端）"
             GlassesPush.NOT_CONNECTED -> "已在手机端显示图片；眼镜端未连接，未能同步到眼镜"
@@ -179,7 +195,12 @@ internal object DisplayToolProvider : ToolProvider {
      *   CXR 自定义指令**只有 RokidLink 订阅着才能收到**，进程不在 = 指令石沉大海；
      *   而它在 `adb install -r` 之后是 `stopped=true`（无 BOOT_COMPLETED），不拉起来本功能必然"说了没反应"。
      */
-    private fun pushImageToGlasses(context: Context, imageUrl: String, caption: String): GlassesPush {
+    private fun pushImageToGlasses(
+        context: Context,
+        imageUrl: String,
+        caption: String,
+        localFile: File? = null,
+    ): GlassesPush {
         // 注意：本方法**同步**执行（下载 + 压缩 + 下发），以便把真实结果回给模型。
         // 工具本身运行在 worker 线程（见 ToolGateway.call），不会卡主线程。
         var capSupport = GlassesHandshake.supports(LinkProtocol.Cap.SHOW_IMAGE)
@@ -204,7 +225,7 @@ internal object DisplayToolProvider : ToolProvider {
             Log.i(TAG, "glasses not connected, skip glasses push (capSupport=$capSupport)")
             return GlassesPush.NOT_CONNECTED
         }
-        val b64 = encodeForGlasses(imageUrl) ?: return GlassesPush.FAILED
+        val b64 = encodeForGlasses(imageUrl, localFile) ?: return GlassesPush.FAILED
         val target = link
         val targetSession = session
         return runCatching {
@@ -227,22 +248,28 @@ internal object DisplayToolProvider : ToolProvider {
         }.onFailure { Log.w(TAG, "push image to glasses failed: ${it.message}") }.getOrDefault(GlassesPush.FAILED)
     }
 
-    /** 下载图片并按眼镜端通道规格压成 Base64 JPEG；失败/过大返回 null（静默跳过眼镜端）。 */
-    private fun encodeForGlasses(imageUrl: String): String? {
+    /**
+     * 取图并按眼镜端通道规格压成 Base64 JPEG；失败/过大返回 null（静默跳过眼镜端）。
+     *
+     * @param localFile 非 null 时直接读本地文件（容器 /mnt/lab、/mnt/download 的宿主路径），
+     *   不走网络 —— 拍照落盘、ffmpeg 产物都由此下发。
+     */
+    private fun encodeForGlasses(imageUrl: String, localFile: File? = null): String? {
         // 若正是当前播放歌曲的封面，直接复用播放器已下好的 Bitmap（320px），省一次网络往返。
         val cached = MusicPlayerController.currentCoverBitmap
             ?.takeIf { imageUrl == MusicPlayerController.currentCoverUrl }
         val raw = cached ?: runCatching {
-            val conn = (URL(imageUrl).openConnection() as HttpURLConnection).apply {
-                connectTimeout = 6000
-                readTimeout = 10000
-            }
             // 采样解码（M12）：下游 compressToBase64 最大只缩到 480（超限再降 320），
             // 全量解码远端大图（可能是几 MB 的原图）纯浪费；1024 上限下幂二采样
             // 实际落在 [512,1024]，缩到 480 质量无损。流先读字节供 bounds 探测。
-            val bytes = conn.inputStream.use { it.readBytes() }
+            val bytes = localFile?.readBytes() ?: (URL(imageUrl).openConnection() as HttpURLConnection).apply {
+                connectTimeout = 6000
+                readTimeout = 10000
+            }.inputStream.use { it.readBytes() }
             decodeSampledBitmap(bytes, 1024)
-        }.onFailure { Log.w(TAG, "glasses image download failed: ${it.message}") }.getOrNull()
+        }.onFailure {
+            Log.w(TAG, "glasses image load failed (${localFile?.absolutePath ?: imageUrl}): ${it.message}")
+        }.getOrNull()
             ?: return null
         var out = compressToBase64(raw, 480, 80)
         if (out.length > MAX_B64_CHARS) out = compressToBase64(raw, 320, 65)

@@ -217,6 +217,17 @@ object ProotShell {
     /** node 是否在位（以 `bin/node` 为锚；版本一致性由 [NodeAddon.isInstalled] 负责） */
     fun nodeReady(ctx: Context): Boolean = File(nodeDir(ctx), "bin/node").exists()
 
+    /** FFmpeg 组件的安装目录（= [FfmpegAddon] 解压后的落地位置：`bin/ffmpeg` + `bin/ffprobe`） */
+    fun ffmpegDir(ctx: Context): File = File(extrasDir(ctx), "ffmpeg")
+
+    /** ffmpeg 是否在位（以 `bin/ffmpeg` 为锚；版本一致性由 [FfmpegAddon.isInstalled] 负责）。
+     *  **只认 ffmpeg 不认 ffprobe**：PATH 里要能跑的是 ffmpeg；探测工具（ffprobe）缺失时
+     *  [FfmpegAddon.isInstalled] 会判"未就绪"，设置页给重装入口，两者判据分开。 */
+    fun ffmpegReady(ctx: Context): Boolean = File(ffmpegDir(ctx), "bin/ffmpeg").exists()
+
+    /** ffprobe 是否在位（媒体信息探测用；安装完整性判据见 [FfmpegAddon.isInstalled]） */
+    fun ffprobeReady(ctx: Context): Boolean = File(ffmpegDir(ctx), "bin/ffprobe").exists()
+
     /**
      * 挂载附加组件目录（幂等，每次执行前跑一遍：rootfs 重装后 guest 挂载点会一起被删）。
      *
@@ -234,14 +245,20 @@ object ProotShell {
     }.getOrNull()
 
     /**
-     * 附加组件追加到 guest `PATH` 的目录。
+     * 附加组件追加到 guest `PATH` 的目录（按序拼到 [GUEST_PATH] 之后）。
      *
      * ⚠️ 判据是**目录/二进制是否在位**，不是"某个安装流程是否跑完"：这样命令里的
-     * `node` 与"装没装"只有一处产地，也不会因为标记文件缺失就被静默摘掉。
+     * `node` / `ffmpeg` 与"装没装"只有一处产地，也不会因为标记文件缺失就被静默摘掉。
      * 没装时返回空串 —— PATH 里塞不存在的目录只会让排查时多一层困惑。
+     *
+     * 新增组件（如日后的 ImageMagick）在这里加一行即可，三个执行入口
+     * （[runScriptLocked] / [runScriptInteractive] / [startResident]）共用本函数。
      */
     private fun guestExtraPath(ctx: Context): String =
-        if (nodeReady(ctx)) "$GUEST_EXTRAS/node/bin" else ""
+        listOfNotNull(
+            if (nodeReady(ctx)) "$GUEST_EXTRAS/node/bin" else null,
+            if (ffmpegReady(ctx)) "$GUEST_EXTRAS/ffmpeg/bin" else null,
+        ).joinToString(":")
 
     // ═══════════════════ 共享文件夹（/mnt/lab ↔ 下载/Lab）═══════════════════
 
@@ -277,6 +294,63 @@ object ProotShell {
         } else {
             File(ctx.getExternalFilesDir(null) ?: ctx.filesDir, SHARE_DIR_NAME)
         }
+
+    /**
+     * 把字节写入共享盘（[sharedHostDir]），返回 guest 内可用的绝对路径（`/mnt/lab/<fileName>`）。
+     *
+     * 供「拍照/截屏落盘」这类手机侧产文件的能力使用：写的是宿主真实目录，
+     * 容器内经 `/mnt/lab` 直读 —— 与 proot 绑定（[ensureShareBind]）是同一目录，
+     * 「所有文件访问」授予与否两种状态下都成立。
+     * 失败返回 null（落盘是增强项，不能拖垮调用方主流程，调用方自行降级为不带路径）。
+     */
+    fun saveToShare(ctx: Context, fileName: String, bytes: ByteArray): String? = runCatching {
+        val host = sharedHostDir(ctx)
+        if (!host.exists() && !host.mkdirs()) return null
+        File(host, fileName).writeBytes(bytes)
+        "$GUEST_SHARE/$fileName"
+    }.getOrNull()
+
+    /**
+     * guest 路径 → 宿主真实文件。仅接受 [GUEST_SHARE]（`/mnt/lab`）与 [GUEST_DOWNLOAD]
+     * （`/mnt/download`）两个挂载点下的**已存在文件**；其余前缀、目录、越界（`..` 穿越）、
+     * download 未授权（[canUsePublicDownload] 为 false 时该挂载点根本不存在）一律返回 null。
+     *
+     * 供 show_image 这类要读「容器里那个文件」的手机侧能力做解析；结果只读使用。
+     * 不要求 proot 装没装 —— 解析的是宿主目录，容器从未跑过也能读。
+     */
+    fun hostFileForGuestPath(ctx: Context, guestPath: String): File? = runCatching {
+        val (root, rel) = guestMountOf(guestPath, canUsePublicDownload()) ?: return null
+        val base = if (root == ShareRoot.LAB) sharedHostDir(ctx)
+        else Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+        // 越界防护：.. 或符号链接逃出根目录一律拒绝
+        val f = File(base, rel).canonicalFile
+        if (!f.path.startsWith(base.canonicalFile.path + File.separator)) return null
+        if (!f.isFile) return null
+        f
+    }.getOrNull()
+
+    /** 共享盘的两个挂载点（[guestMountOf] 的返回类型） */
+    internal enum class ShareRoot { LAB, DOWNLOAD }
+
+    /**
+     * 纯前缀解析：guest 路径 → (挂载点, 相对路径)。**不含任何文件系统访问**，
+     * 越界与存在性判断留给调用方（见 [hostFileForGuestPath]）。
+     *
+     * 单独抽出来是为了可单测：路径白名单是本功能唯一的安全边界，
+     * 用纯函数钉住它，避免以后有人"顺手"放宽成任意绝对路径。
+     *
+     * @param downloadMounted `/mnt/download` 只在授予「所有文件访问」时存在，未挂载时必须拒绝
+     * @return null = 不在任何白名单挂载点下（含根目录本身、`/mnt/labx` 这类同前缀不同目录）
+     */
+    internal fun guestMountOf(guestPath: String, downloadMounted: Boolean): Pair<ShareRoot, String>? {
+        val p = guestPath.trim()
+        return when {
+            p.startsWith("$GUEST_SHARE/") -> ShareRoot.LAB to p.removePrefix(GUEST_SHARE)
+            downloadMounted && p.startsWith("$GUEST_DOWNLOAD/") ->
+                ShareRoot.DOWNLOAD to p.removePrefix(GUEST_DOWNLOAD)
+            else -> null
+        }
+    }
 
     /**
      * 准备共享挂载：建好宿主目录与 guest 挂载点，返回 `host:guest` 形式的 proot `-b` 参数。
@@ -909,6 +983,7 @@ object ProotShell {
         echo "os: $(sed -n 's/^PRETTY_NAME=//p' /etc/os-release 2>/dev/null)"
         echo "python: $(command -v python3 || echo '未安装')"
         echo "node: $(command -v node || echo '未安装')"
+        echo "ffmpeg: $(command -v ffmpeg || echo '未安装')"
         echo "git: $(command -v git || echo '未安装')"
         echo "java: $(command -v java || echo '未安装')"
         echo "core: $(for c in curl wget unzip zip xz jq; do command -v ${'$'}c >/dev/null 2>&1 && printf '%s ' "${'$'}c"; done)"

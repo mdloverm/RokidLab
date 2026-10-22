@@ -519,6 +519,7 @@
     <string name="chat_media_pause">暂停</string>
     <string name="chat_media_playing">正在播放</string>
     <string name="chat_media_loading">加载中…</string>
+    <string name="chat_media_fullscreen">全屏播放</string>
     <!-- 输入栏供应商 / 模型选择面板 -->
     <string name="chat_provider_pick_title">供应商与模型</string>
     <string name="chat_provider_pick_empty">尚未配置供应商，先到「管理供应商」添加</string>
@@ -1163,6 +1164,12 @@
     <string name="ai_tool_snapshot_container_desc">保存当前 Linux 环境的全部内容（已装软件与文件）</string>
     <string name="ai_tool_restore_container_name">恢复环境快照</string>
     <string name="ai_tool_restore_container_desc">把 Linux 环境恢复到最近一次快照（会覆盖当前内容，先经你确认）</string>
+    <string name="ai_tool_ffmpeg_probe_name">媒体信息探测</string>
+    <string name="ai_tool_ffmpeg_probe_desc">读取音视频或图片的格式、尺寸、编码等信息</string>
+    <string name="ai_tool_ffmpeg_convert_name">FFmpeg 转换</string>
+    <string name="ai_tool_ffmpeg_convert_desc">转换、压缩、剪辑音视频，也支持图片转格式与缩放</string>
+    <string name="ai_tool_record_glasses_name">眼镜录像</string>
+    <string name="ai_tool_record_glasses_desc">用眼镜摄像头录制一段视频并传回手机「下载/Lab」，说「开始录像」「停止录像」即用</string>
     <string name="chat_preview_bar_label">网页预览运行中</string>
     <string name="chat_preview_bar_open">打开</string>
     <string name="chat_preview_stop">停止服务</string>
@@ -1901,8 +1908,9 @@
     <string name="glass_img_saving">正在保存…</string>
     <string name="glass_img_saved">已保存图片（%1$d KB），点此可更换</string>
     <string name="glass_img_saved_toast">已保存，打开眼镜端助手时显示</string>
+    <string name="glass_img_saved_degraded">动画图片超过 300KB 上限，已保存首帧（静态）</string>
     <string name="glass_img_bad_format">仅支持 jpeg / webp / png 图片</string>
-    <string name="glass_img_failed">保存失败（图片过大或读取异常）</string>
+    <string name="glass_img_failed">保存失败（无法读取或解码该图片）</string>
     <string name="chat_speaker_play">播放</string>
     <string name="export_compat_diag_desc">导出机型、ROM、蓝牙等信息用于反馈</string>
     <!-- 双端录像（乐奇工具页） -->
@@ -1964,6 +1972,9 @@
     <string name="local_exec_java_name">Java (OpenJDK 21)</string>
     <string name="local_exec_java_hint">编译运行 Java 程序 · 下载约 82 MB、装后约 290 MB，需数分钟</string>
     <string name="local_exec_java_ready_hint">可编译与运行 Java 程序</string>
+    <string name="local_exec_ffmpeg_name">FFmpeg</string>
+    <string name="local_exec_ffmpeg_hint">音视频转码/压缩/剪辑/抽音频 · 下载约 51 MB、装后约 102 MB</string>
+    <string name="local_exec_ffmpeg_ready_hint">已就绪：聊天里可直接让 AI 处理音视频</string>
     <string name="local_exec_addon_install">安装</string>
     <string name="local_exec_enable">开通</string>
     <string name="local_exec_apt_update">更新软件源</string>

@@ -5,35 +5,43 @@ import android.content.Intent
 import android.os.Bundle
 import android.util.Log
 import android.widget.Toast
+import androidx.activity.OnBackPressedCallback
 import androidx.activity.compose.setContent
 import androidx.appcompat.app.AppCompatActivity
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.slideInVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.darkColorScheme
-import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
@@ -42,7 +50,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -73,9 +83,19 @@ import com.rokidlab.phone.design.BrewTextBright
  *  - 「确定」但既没勾也没填 → 按「跳过」处理（用户实质上没有作答）。
  *
  * ## 界面形态（2026-10-12 用户要求）
- * 由 `AlertDialog` 改为**底部弹层**（`Theme.RokidLabPhone.BottomSheet` 的透明全屏窗口 +
- * Compose `ModalBottomSheet`，与「任务计划」浮层同一套样式）。窗口透明且不可浮动 ⇒
- * 弹层下面能直接看到聊天界面，"从底部弹出"的层次关系成立。
+ * 透明全屏窗口 + 内容自己贴底，遮罩由 Compose 层画 ⇒ 弹层下面能直接看到聊天界面，
+ * "从底部弹出"的层次关系成立（窗口级 dim 已在 [R.style.Theme_RokidLabPhone_BottomSheet] 关掉，
+ * 避免双重变暗）。
+ *
+ * ## 弹层为什么画在 Activity 自己的窗口里（2026-10-21 修，键盘不弹）
+ * 原实现用 Material3 `ModalBottomSheet`：它会**另开一个 WindowManager 子窗口**
+ * （`TYPE_APPLICATION_PANEL`，token 挂本 Activity 的 window token）浮在 Activity 之上。
+ * 该子窗口在**透明 Activity 宿主**下拿不到输入法焦点 —— 自由输入框点了键盘不弹
+ * （用户实测：AI 要选型时想自己打字，输入法死活不出来）。这是 Material3
+ * ModalBottomSheet 的已知问题族（独立窗口 + 输入法焦点），换主题/加 flag 都治不了根。
+ * 现改为在 Activity 主窗口内自绘（遮罩 + 贴底卡片 + 底部滑入动画），**全页只有一个窗口**，
+ * 窗口本身 `adjustResize` 且可聚焦 ⇒ 输入法行为与普通页面一致。
+ * 视觉保持不变：黑 32% 遮罩、28dp 顶圆角、BrewPanel 卡片、32x4 拖拽条。
  *
  * ## 回执恰好一次
  * [onDestroy] 与按钮两条路都可能走到：answered 标志保证只回一次；没作答就消失
@@ -143,6 +163,12 @@ class AskUserActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // 返回键消费：与原 ModalBottomSheet（shouldDismissOnBackPress=true + onDismissRequest={}）等价 ——
+        // 下滑/点遮罩/系统返回都不关闭本页，用户只能作答或显式点「跳过」。
+        // 「没作答就消失」只保留给系统回收：onDestroy 按「没问到」回报，绝不冒充「用户跳过」。
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() { /* 不可取消：与原 setCancelable(false) 一致 */ }
+        })
         val previous = active
         if (previous != null && previous !== this) {
             Log.i(TAG, "another ask screen is active, skip this launch")
@@ -245,123 +271,168 @@ class AskUserActivity : AppCompatActivity() {
 /**
  * 选项卡的底部弹层（[AskUserActivity] 唯一的界面）。
  *
- * 与原 `AlertDialog` 版本**语义完全等价**：多选 = 勾选行，单选 = 圆点行，allow_free_text 附输入框；
- * 「确定」时自由输入优先于勾选项；既没勾也没填 → 按「跳过」处理。
+ * 自绘实现（2026-10-21，替代 Material3 ModalBottomSheet，原因见 [AskUserActivity] KDoc：
+ * ModalBottomSheet 的独立子窗口在透明 Activity 宿主下不弹输入法）：
+ * 遮罩 + 贴底卡片 + 底部滑入，全部画在 Activity 自己的窗口里。
  *
- * ⚠️ `onDismissRequest` 刻意**什么都不做**：原实现是 `setCancelable(false)`（必须作答），
- * 这里保持同一约束 —— 下滑/点遮罩不关闭，用户只能选「跳过」显式放弃。
+ * 与 ModalBottomSheet 版本**语义完全等价**：多选 = 勾选行，单选 = 圆点行，
+ * allow_free_text 附输入框；「确定」时自由输入优先于勾选项；既没勾也没填 → 按「跳过」处理。
+ *
+ * ⚠️ 遮罩**不可点**、下滑/返回不关闭：原实现是 `setCancelable(false)`（必须作答），
+ * 这里保持同一约束 —— 用户只能选「跳过」显式放弃。
  */
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun AskUserSheet(
     question: AskUser.Question,
     onResult: (declined: Boolean, selected: List<String>, freeText: String) -> Unit,
 ) {
-    val sheetState = rememberModalBottomSheetState()
-    val multiPicked = remember { mutableStateListOf<Int>() }
-    var singlePicked by remember { mutableStateOf(-1) }
-    var freeText by remember { mutableStateOf("") }
+    BoxWithConstraints(Modifier.fillMaxSize()) {
+        val multiPicked = remember { mutableStateListOf<Int>() }
+        var singlePicked by remember { mutableStateOf(-1) }
+        var freeText by remember { mutableStateOf("") }
 
-    ModalBottomSheet(
-        onDismissRequest = { /* 不可取消：与原 setCancelable(false) 一致 */ },
-        sheetState = sheetState,
-        containerColor = BrewPanel,
-        contentColor = BrewText,
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(start = 18.dp, end = 18.dp, bottom = 24.dp),
+        // 遮罩：与 BottomSheetDefaults.ScrimColor 同值（黑 32%）。
+        // 窗口级 dim 已在主题里关掉（避免双重变暗），这层是唯一的暗化。
+        // 刻意不加 clickable：不可点遮罩关闭（必须显式作答或跳过）。
+        Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.32f)))
+
+        var shown by remember { mutableStateOf(false) }
+        LaunchedEffect(Unit) { shown = true }
+        AnimatedVisibility(
+            visible = shown,
+            enter = slideInVertically(initialOffsetY = { it }) + fadeIn(),
+            modifier = Modifier.align(Alignment.BottomCenter),
         ) {
-            Text(
-                text = stringResource(R.string.ask_user_title),
-                color = BrewTextBright,
-                fontSize = 15.sp,
-                fontWeight = FontWeight.Medium,
-            )
-            Spacer(Modifier.height(6.dp))
-            Text(text = question.text, color = BrewText, fontSize = 13.sp, lineHeight = 18.sp)
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    // 键盘弹起时坐在键盘上方（透明宿主下 adjustResize 已生效时这层是 0，双保险）
+                    .imePadding()
+                    // 候选项多（上限 8）时卡片也不出窗；键盘场景同理
+                    .heightIn(max = maxHeight - 32.dp)
+                    .clip(RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp))
+                    .background(BrewPanel)
+                    .padding(start = 18.dp, end = 18.dp, bottom = 24.dp),
+            ) {
+                // 拖拽条（视觉占位，规格同 ModalBottomSheet 默认：32x4、onSurfaceVariant 40%）
+                Box(
+                    modifier = Modifier.fillMaxWidth().padding(vertical = 22.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(width = 32.dp, height = 4.dp)
+                            .clip(RoundedCornerShape(2.dp))
+                            .background(BrewDim.copy(alpha = 0.4f)),
+                    )
+                }
 
-            if (question.options.isNotEmpty()) {
-                Spacer(Modifier.height(10.dp))
-                question.options.forEachIndexed { i, o ->
-                    val picked = if (question.multiSelect) multiPicked.contains(i) else singlePicked == i
-                    OptionRow(
-                        label = o.label,
-                        hint = o.hint,
-                        multi = question.multiSelect,
-                        picked = picked,
-                        onToggle = {
-                            if (question.multiSelect) {
-                                if (multiPicked.contains(i)) multiPicked.remove(i) else multiPicked.add(i)
-                            } else {
-                                singlePicked = i
+                // 可滚动内容区：候选项多时内部滚动，按钮行固定在卡片底部
+                Column(
+                    modifier = Modifier
+                        .weight(1f, fill = false)
+                        .verticalScroll(rememberScrollState()),
+                ) {
+                    Text(
+                        text = stringResource(R.string.ask_user_title),
+                        color = BrewTextBright,
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    Text(text = question.text, color = BrewText, fontSize = 13.sp, lineHeight = 18.sp)
+
+                    if (question.options.isNotEmpty()) {
+                        Spacer(Modifier.height(10.dp))
+                        question.options.forEachIndexed { i, o ->
+                            val picked = if (question.multiSelect) multiPicked.contains(i) else singlePicked == i
+                            OptionRow(
+                                label = o.label,
+                                hint = o.hint,
+                                multi = question.multiSelect,
+                                picked = picked,
+                                onToggle = {
+                                    if (question.multiSelect) {
+                                        if (multiPicked.contains(i)) multiPicked.remove(i) else multiPicked.add(i)
+                                    } else {
+                                        singlePicked = i
+                                    }
+                                },
+                            )
+                        }
+                    }
+
+                    if (question.allowFreeText) {
+                        Spacer(Modifier.height(10.dp))
+                        val keyboardController = LocalSoftwareKeyboardController.current
+                        var freeFocused by remember { mutableStateOf(false) }
+                        OutlinedTextField(
+                            value = freeText,
+                            onValueChange = { freeText = it },
+                            singleLine = true,
+                            placeholder = {
+                                Text(
+                                    text = stringResource(R.string.ask_user_free_hint),
+                                    color = BrewDim,
+                                    fontSize = 12.sp,
+                                )
+                            },
+                            colors = OutlinedTextFieldDefaults.colors(
+                                focusedBorderColor = BrewBorder,
+                                unfocusedBorderColor = BrewBorder,
+                                focusedTextColor = BrewText,
+                                unfocusedTextColor = BrewText,
+                                cursorColor = BrewSuccess,
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                // 兜底：焦点到手后显式请求一次输入法。正常情况下点文本框系统会自己弹，
+                                // 但本页宿主是透明 Activity，个别 ROM 下不自动抬 —— 显式 show() 补上。
+                                .onFocusChanged { freeFocused = it.isFocused },
+                        )
+                        LaunchedEffect(freeFocused) {
+                            if (freeFocused) keyboardController?.show()
+                        }
+                    }
+                }
+
+                Spacer(Modifier.height(14.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    TextButton(onClick = { onResult(true, emptyList(), "") }) {
+                        Text(
+                            text = stringResource(R.string.ask_user_skip),
+                            color = BrewMuted,
+                            fontSize = 13.sp,
+                        )
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    Button(
+                        onClick = {
+                            val free = freeText.trim()
+                            val selected = when {
+                                question.multiSelect -> multiPicked.sorted().map { question.options[it].label }
+                                singlePicked >= 0 -> listOf(question.options[singlePicked].label)
+                                else -> emptyList()
+                            }
+                            when {
+                                // 用户打了字 = 想要自定义答案（即便也勾了项）
+                                free.isNotEmpty() -> onResult(false, emptyList(), free)
+                                selected.isNotEmpty() -> onResult(false, selected, "")
+                                // 既没勾也没填就点「确定」：实质上没有作答，按显式跳过处理
+                                else -> onResult(true, emptyList(), "")
                             }
                         },
-                    )
-                }
-            }
-
-            if (question.allowFreeText) {
-                Spacer(Modifier.height(10.dp))
-                OutlinedTextField(
-                    value = freeText,
-                    onValueChange = { freeText = it },
-                    singleLine = true,
-                    placeholder = {
-                        Text(
-                            text = stringResource(R.string.ask_user_free_hint),
-                            color = BrewDim,
-                            fontSize = 12.sp,
-                        )
-                    },
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedBorderColor = BrewBorder,
-                        unfocusedBorderColor = BrewBorder,
-                        focusedTextColor = BrewText,
-                        unfocusedTextColor = BrewText,
-                        cursorColor = BrewSuccess,
-                    ),
-                    modifier = Modifier.fillMaxWidth(),
-                )
-            }
-
-            Spacer(Modifier.height(14.dp))
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.End,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                TextButton(onClick = { onResult(true, emptyList(), "") }) {
-                    Text(
-                        text = stringResource(R.string.ask_user_skip),
-                        color = BrewMuted,
-                        fontSize = 13.sp,
-                    )
-                }
-                Spacer(Modifier.width(8.dp))
-                Button(
-                    onClick = {
-                        val free = freeText.trim()
-                        val selected = when {
-                            question.multiSelect -> multiPicked.sorted().map { question.options[it].label }
-                            singlePicked >= 0 -> listOf(question.options[singlePicked].label)
-                            else -> emptyList()
-                        }
-                        when {
-                            // 用户打了字 = 想要自定义答案（即便也勾了项）
-                            free.isNotEmpty() -> onResult(false, emptyList(), free)
-                            selected.isNotEmpty() -> onResult(false, selected, "")
-                            // 既没勾也没填就点「确定」：实质上没有作答，按显式跳过处理
-                            else -> onResult(true, emptyList(), "")
-                        }
-                    },
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = BrewSuccess,
-                        contentColor = Color.White,
-                    ),
-                ) {
-                    Text(text = stringResource(R.string.ask_user_ok), fontSize = 13.sp)
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = BrewSuccess,
+                            contentColor = Color.White,
+                        ),
+                    ) {
+                        Text(text = stringResource(R.string.ask_user_ok), fontSize = 13.sp)
+                    }
                 }
             }
         }

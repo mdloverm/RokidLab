@@ -1017,7 +1017,16 @@ internal fun ChatModule(app: LabApplication) {
         pendingFile = null
         quoted = null
         input = ""
-        dispatchAi(text, turnBefore, contextText = context, imageBase64 = img?.base64Jpeg)
+        // 模型可见文本带上图片本地路径（气泡已用原始 text 加过，这里只影响发给模型的内容）：
+        // 模型看得见 base64 载荷、却不知道图落在哪 —— 于是"HUD 用这张图"时它只能给
+        // 「重画矢量图 / 找外部 URL」两条弯路（2026-10-21 用户实测）。带上 file:// 路径后，
+        // hud_image 等接受本地路径的工具可直接引用；路径随用户消息进历史，后续轮也能引用。
+        val modelText = if (img != null) {
+            text + "\n（刚发送图片的本地路径：${img.fileUrl}；要把这张图用于 HUD 等场景时，直接把这个路径传给接受本地路径的工具，如 hud_image）"
+        } else {
+            text
+        }
+        dispatchAi(modelText, turnBefore, contextText = context, imageBase64 = img?.base64Jpeg)
     }
 
     /**

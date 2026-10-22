@@ -63,13 +63,20 @@ internal object MediaToolProvider : ToolProvider {
             statusText = "正在处理音乐播放…",
             schema = toolSchema(
                 name = "control_music",
-                description = "控制手机上的音乐播放，一个工具管两种意图。action=\"play\"：播放指定歌曲（用户说「播放某某歌」「来一首某歌」「放首某某的歌」）——必须给 songName，会联网搜索并直接播放。action=\"stop\"：停止当前播放（用户说「停止播放」「别放了」「停一下」「不听了」）。",
+                description = "控制手机上的音乐播放，一个工具管两种意图。action=\"play\"：播放指定歌曲（用户说「播放某某歌」「来一首某歌」「放首某某的歌」）——必须给 songNames 或 songName，会联网搜索并直接播放。" +
+                    "★ 用户一次说了多首歌（「播放晴天、稻香、七里香」）时，必须把**全部歌名按顺序**放进 songNames，只调一次本工具：传一首或分多次调用都只会留下最后一首在播。" +
+                    "action=\"stop\"：停止当前播放（用户说「停止播放」「别放了」「停一下」「不听了」），同时清空未播队列。",
                 parameters = mapOf(
                     "type" to "object",
                     "properties" to mapOf(
                         "action" to mapOf("type" to "string", "enum" to listOf("play", "stop"), "description" to "play=播放指定歌曲；stop=停止当前播放"),
-                        "songName" to mapOf("type" to "string", "description" to "action=play 时的歌曲名称，如「晴天」「海阔天空」"),
-                        "artist" to mapOf("type" to "string", "description" to "可选，歌手名，用于同名歌曲消歧，如「周杰伦」"),
+                        "songNames" to mapOf(
+                            "type" to "array",
+                            "items" to mapOf("type" to "string"),
+                            "description" to "要按顺序播放的歌名数组。用户只点一首时也可只传这一项（单元素数组），多首必须全部列出，如 [\"晴天\",\"稻香\",\"七里香\"]",
+                        ),
+                        "songName" to mapOf("type" to "string", "description" to "单首歌名（兼容旧参数）；有多首时请改用 songNames，否则只会播一首"),
+                        "artist" to mapOf("type" to "string", "description" to "可选，歌手名，仅单曲消歧用，如「周杰伦」"),
                     ),
                     "required" to listOf("action"),
                 ),
@@ -163,20 +170,47 @@ internal object MediaToolProvider : ToolProvider {
                     "已停止播放音乐"
                 }
                 "play" -> {
-                    val songName = args.optString("songName").trim()
-                    if (songName.isEmpty()) return "请告诉我要播放哪首歌（action=play 需要 songName）"
+                    // 一次可点播多首：优先读 songNames（新参数），兼容旧的单个 songName。
+                    // 用户说「播放晴天、稻香、七里香」时，模型必须把三首都放进 songNames ——
+                    // 只传一首（或连调三次本工具）会让后续曲目覆盖前一首，正是用户反馈的"只放一首"。
+                    val names = args.optJSONArray("songNames")?.let { arr ->
+                        (0 until arr.length()).map { arr.optString(it).trim() }.filter { it.isNotEmpty() }
+                    }.orEmpty().ifEmpty {
+                        listOfNotNull(args.optString("songName").trim().takeIf { it.isNotEmpty() })
+                    }
+                    if (names.isEmpty()) {
+                        return "请告诉我要播放哪首歌（action=play 需要 songNames 或 songName）"
+                    }
                     val artist = args.optString("artist").trim()
-                    val song = KuwoMusicApi.search(songName, artist.ifBlank { null })
-                        ?: return "没有找到歌曲《$songName》${
-                            if (artist.isNotBlank()) "（歌手：$artist）" else ""
+                    // 逐首搜索：单曲时 artist 参与消歧；多曲时 artist 不分摊（用户报的是"这些歌"，
+                    // 歌手只对单曲点播有意义，硬套到每首反而会把同名歌搜错）。
+                    val multi = names.size > 1
+                    val songs = mutableListOf<KuwoMusicApi.Song>()
+                    val missing = mutableListOf<String>()
+                    for (n in names) {
+                        val s = KuwoMusicApi.search(n, if (multi) null else artist.ifBlank { null })
+                        if (s == null) missing += n else songs += s
+                    }
+                    val missingNote = if (missing.isEmpty()) "" else
+                        "；没找到：${missing.joinToString("、")}"
+                    if (songs.isEmpty()) {
+                        return "没有找到歌曲《${missing.joinToString("、")}》${
+                            if (!multi && artist.isNotBlank()) "（歌手：$artist）" else ""
                         }，请换个歌名试试"
-                    // play() 现在**阻塞到就绪或失败**并返回如实结果。
-                    // 旧实现只回「已开始播放」而不看真实播放状态，MediaPlayer 建源失败（what=-38）
-                    // 时仍然报成功 —— 用户听到的现象是"歌没播"，真机踩过。
-                    MusicPlayerController.play(
-                        context, song.playUrl, song.name, song.artist, song.lyrics,
-                        album = song.album, cover = song.cover,
-                    )
+                    }
+                    // playQueue 会**阻塞到首曲就绪或失败**并返回如实结果：旧实现只回「已开始播放」，
+                    // MediaPlayer 建源失败（what=-38）时照样报成功 —— 用户听到的是"歌没播"，真机踩过。
+                    val result = MusicPlayerController.playQueue(context, songs)
+                    when {
+                        !multi -> result
+                        result.startsWith("播放失败") -> result
+                        // 多曲：如实回报已起播哪首 + 队列里还有哪些（失败的不算进去）
+                        else -> {
+                            val queued = songs.drop(1).joinToString("、") { it.name }
+                            val tail = if (queued.isBlank()) "" else "；接着会播：$queued"
+                            "$result$tail$missingNote"
+                        }
+                    }
                 }
                 // ★ 显式拒绝（2026-10-17 审计修）：原先 play 藏在 else 里 —— 模型传
                 //   action="pause"（想暂停，schema 里没有这个值）或任何拼错的值都会

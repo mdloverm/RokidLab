@@ -234,15 +234,18 @@ internal object HudRenderer {
             if (bmp == null) {
                 paint.pathEffect = DashPathEffect(floatArrayOf(6f, 4f), 0f)
                 paint.alpha = (255 * el.opacity * dim).toInt().coerceIn(0, 255)
-                canvas.drawRect(el.x, el.y, el.x + el.w, el.y + el.h, paint)
+                // x,y = 框中心（2026-10-21 中心原点；占位框同语义）
+                canvas.drawRect(
+                    el.x - el.w / 2f, el.y - el.h / 2f, el.x + el.w / 2f, el.y + el.h / 2f, paint,
+                )
                 canvas.restore()
                 return
             }
             val fit = minOf(el.w / bmp.width, el.h / bmp.height)
             val bw = bmp.width * fit * geoScale
             val bh = bmp.height * fit * geoScale
-            val cx = el.x + el.w / 2f
-            val cy = el.y + el.h / 2f
+            val cx = el.x
+            val cy = el.y
             paint.isFilterBitmap = true
             paint.alpha = (255 * el.opacity * alphaMul * glowMul * dim)
                 .toInt().coerceIn(0, 255)
@@ -320,11 +323,11 @@ internal object HudRenderer {
             )
             "line" -> canvas.drawLine(el.x, el.y, el.x2, el.y2, paint)
             "rect" -> {
-                // 尺寸乘 scale 绕矩形自身中心呼吸（scale=1 时与旧左上角语义逐像素一致）
+                // x,y = 框中心；尺寸乘 scale 绕矩形自身中心呼吸（2026-10-21 中心原点）
                 val w = el.w * scale
                 val h = el.h * scale
-                val left = el.x + el.w / 2f - w / 2f
-                val top = el.y + el.h / 2f - h / 2f
+                val left = el.x - w / 2f
+                val top = el.y - h / 2f
                 if (el.radius > 0f) {
                     canvas.drawRoundRect(left, top, left + w, top + h, el.radius, el.radius, paint)
                 } else {
@@ -346,15 +349,18 @@ internal object HudRenderer {
             }
             "path" -> canvas.drawPath(buildPath(el.pathData ?: "", el.pathDx, el.pathDy), paint)
             "brackets" -> {
-                val inset = el.x
+                // 四角角标框：x,y = 框中心，w/h = 框大小，r = 臂长（2026-10-21 重写：
+                // 旧实现 inset=el.x、固定在屏幕四角且忽略 w/h/y，模型写的框尺寸全被丢弃）
                 val len = el.r
-                val w = HudDsl.SCREEN_W.toFloat()
-                val h = HudDsl.SCREEN_H.toFloat()
+                val left = el.x - el.w / 2f
+                val top = el.y - el.h / 2f
+                val right = el.x + el.w / 2f
+                val bottom = el.y + el.h / 2f
                 val path = Path()
-                path.moveTo(inset, inset + len); path.lineTo(inset, inset); path.lineTo(inset + len, inset)
-                path.moveTo(w - inset - len, inset); path.lineTo(w - inset, inset); path.lineTo(w - inset, inset + len)
-                path.moveTo(inset, h - inset - len); path.lineTo(inset, h - inset); path.lineTo(inset + len, h - inset)
-                path.moveTo(w - inset - len, h - inset); path.lineTo(w - inset, h - inset); path.lineTo(w - inset, h - inset - len)
+                path.moveTo(left, top + len); path.lineTo(left, top); path.lineTo(left + len, top)
+                path.moveTo(right - len, top); path.lineTo(right, top); path.lineTo(right, top + len)
+                path.moveTo(left, bottom - len); path.lineTo(left, bottom); path.lineTo(left + len, bottom)
+                path.moveTo(right - len, bottom); path.lineTo(right, bottom); path.lineTo(right, bottom - len)
                 canvas.drawPath(path, paint)
             }
             "ruler" -> {
@@ -363,7 +369,8 @@ internal object HudRenderer {
                 while (i * el.step <= el.w) {
                     val tall = i % el.major == 0
                     val th = if (tall) 7f else 4f
-                    val tx = el.x + i * el.step
+                    // x,y = 刻度行中心：从 x-w/2 起向右排（2026-10-21 中心原点）
+                    val tx = el.x - el.w / 2f + i * el.step
                     path.moveTo(tx, el.y)
                     path.lineTo(tx, el.y + th)
                     i++
@@ -441,6 +448,7 @@ internal object HudRenderer {
         c.bindKey = el.bindKey; c.bindAs = el.bindAs; c.maxDots = el.maxDots; c.bindOn = el.bindOn
         c.imageId = el.imageId; c.useRot = el.useRot; c.useMirror = el.useMirror
         c.pivX = el.pivX; c.pivY = el.pivY; c.zoneW = el.zoneW; c.zoneH = el.zoneH; c.dirDown = el.dirDown
+        c.zoneCx = el.zoneCx; c.zoneCy = el.zoneCy
         val env = floatArrayOf(
             tMs / 1000f, idx.toFloat(), el.zoneW, el.zoneH,
             HudDsl.SCREEN_W.toFloat(), HudDsl.SCREEN_H.toFloat(),
@@ -448,10 +456,12 @@ internal object HudRenderer {
         for ((k, node) in el.exprs) {
             val v = clampExprAttr(k, HudExpr.eval(node, env))
             when (k) {
-                "x" -> c.x = v
-                "y" -> c.y = v
-                "x2" -> c.x2 = v
-                "y2" -> c.y2 = v
+                // x/y/x2/y2 的 expr 结果 = 相对区域中心的偏移（与静态 x/y 同语义），
+                // 加回 base 得到画布绝对坐标（2026-10-21 中心原点翻转，双端同步）
+                "x" -> c.x = el.zoneCx + v
+                "y" -> c.y = el.zoneCy + v
+                "x2" -> c.x2 = el.zoneCx + v
+                "y2" -> c.y2 = el.zoneCy + v
                 "r" -> c.r = v
                 "rx" -> c.rx = v
                 "ry" -> c.ry = v
@@ -466,10 +476,11 @@ internal object HudRenderer {
         return c
     }
 
-    /** 求值结果钳制：x 轴 [-50,530]、y 轴 [-50,690]、尺寸 [0,690]、opacity [0,1]、size [8,48]（docs §2） */
+    /** 求值结果钳制：x/y 轴为「相对区域中心的偏移」[-320,320]/[-400,400]（加回 base 后即画布坐标）、
+     * 尺寸 [0,690]、opacity [0,1]、size [8,48]（docs §2；2026-10-21 随中心原点翻转调整 x/y 量纲） */
     private fun clampExprAttr(k: String, v: Float): Float = when (k) {
-        "x", "x2" -> v.coerceIn(-50f, 530f)
-        "y", "y2" -> v.coerceIn(-50f, 690f)
+        "x", "x2" -> v.coerceIn(-320f, 320f)
+        "y", "y2" -> v.coerceIn(-400f, 400f)
         "r", "rx", "ry", "w", "h" -> v.coerceIn(0f, 690f)
         "opacity" -> v.coerceIn(0f, 1f)
         "size" -> v.coerceIn(8f, 48f)

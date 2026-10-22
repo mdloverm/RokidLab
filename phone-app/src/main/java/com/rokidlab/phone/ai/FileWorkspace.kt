@@ -63,6 +63,21 @@ object FileWorkspace {
     /** 路径段规则：与 `WebTools.writeProjectFile` 逐字一致 */
     private val PATH_SEGMENT = Regex("^[\\w\\-\\u4e00-\\u9fa5][\\w.\\- \\u4e00-\\u9fa5]{0,80}$")
 
+    /**
+     * 可被剥掉的「Download 前缀」等价写法（长前缀在前，避免被短前缀截断）。
+     *
+     * 模型给的路径可能来自好几个坐标系：聊天卡片显示的是宿主绝对路径、容器工具说的是
+     * `/mnt/lab/...`、文件管理器里看到的是 `Download/Lab/...` —— 它们指向同一个文件。
+     */
+    private val DOWNLOAD_PREFIXES = listOf(
+        "/storage/emulated/0/Download/",
+        "/storage/self/primary/Download/",
+        "/sdcard/Download/",
+        "/mnt/sdcard/Download/",
+        "Download/",
+        "download/",
+    )
+
     // ═══════════════════════════════════════════════════════
     // 路径归一
     // ═══════════════════════════════════════════════════════
@@ -839,13 +854,22 @@ object FileWorkspace {
     }
 
     private fun deleteDownload(context: Context, project: String, path: String): String {
-        val rel = path.trim().replace('\\', '/').trim('/')
+        // ★ 路径归一（2026-10-22 修）：模型几乎总是沿用**容器路径** `/mnt/lab/x.mp4`
+        //   （ffmpeg / run_shell / 录像工具全程都这么说话，schema 里也是这个形态），
+        //   而这里是"相对 Download"的语义 ⇒ 旧实现拿 `mnt/lab/x.mp4` 去拼
+        //   `Download/mnt/lab/` 前缀匹配，永远落空，用户看到的现象就是
+        //   **卡片里明明有视频（预览正常），说删除却回"下载目录里没有"**。
+        //   归一化把所有等价写法收敛到同一个相对路径，判据只此一处。
+        val rel = normalizeDownloadRel(path)
+            ?: return "删除失败：路径不合法或不支持（$path）。只支持下载目录内的路径，" +
+                "可写 `Lab/文件名`、`/mnt/lab/文件名` 或 `Download/Lab/文件名`"
         if (rel.isEmpty()) return "删除失败：path 不能为空（不允许清空下载目录）"
         val segs = splitRel(rel) ?: return "删除失败：路径不合法（$rel）"
         // ★ 护栏文件保护（2026-10-09）：`下载/RokidLab规则.md` 的内容会被逐轮注入 system
         //   prompt，是模型自己遵守的约定 —— 允许它删/改等于允许它修改自己的行为准则
         //   （对应 Muse 的「agent 不能改写自己运行的规则」）。其余几条写入路径经核查不可达，
         //   只有 delete 这一条真的能碰到它，理由与核查表见 [PromptGuardrails] 的类注释。
+        //   ⚠️ 必须在**归一化之后**判：否则 `/mnt/lab/RokidLab规则.md` 换个写法就绕过去了。
         if (PromptGuardrails.isGuardedDownloadPath(rel)) {
             return PromptGuardrails.refuseDeleteMessage(rel)
         }
@@ -855,10 +879,16 @@ object FileWorkspace {
             val matched = queryDownloads(context, relDir).filter { it.name == segs.last() }
             val dirMatched = queryDownloads(context, "${Environment.DIRECTORY_DOWNLOADS}/$rel/")
             val targets = matched + dirMatched
-            if (targets.isEmpty()) return "下载目录里没有「$rel」"
-            var n = 0
-            targets.forEach { if (deleteDownloadsUri(context, it)) n++ }
-            if (n > 0) "已从下载目录删除「$rel」（$n 个文件），不可恢复" else "删除「$rel」失败"
+            if (targets.isNotEmpty()) {
+                var n = 0
+                targets.forEach { if (deleteDownloadsUri(context, it)) n++ }
+                if (n > 0) return "已从下载目录删除「$rel」（$n 个文件），不可恢复"
+            }
+            // ★ 回退：MediaStore 里没有这一行 ≠ 文件不存在（2026-10-22）
+            //   容器写 /mnt/lab 与 ADB 拉文件都走内核 write()，绕开 MediaProvider；
+            //   [LabMediaScan] 的补索引是**异步尽力而为**，扫漏/尚未完成都是常态。
+            //   AI 刚"看见"的文件就在这里，凭索引缺失判"不存在"是错的 —— 按真实路径再判一次。
+            deleteDownloadFromDisk(context, rel, segs)
         } else {
             val file = File(legacyDownloadRoot(context), rel)
             if (!file.exists()) return "下载目录里没有「$rel」"
@@ -867,6 +897,99 @@ object FileWorkspace {
             }.getOrDefault(false)
             if (ok) "已从下载目录删除「$rel」，不可恢复" else "删除「$rel」失败"
         }
+    }
+
+    /**
+     * 把各种等价写法的路径归一成「相对 Download 的路径」（`Lab/x.mp4` 这种）。
+     *
+     * 支持的输入形态（都是同一个文件的说法）：
+     * | 输入 | 归一结果 |
+     * |---|---|
+     * | `Lab/x.mp4`（原生相对路径） | `Lab/x.mp4` |
+     * | `/mnt/lab/x.mp4`（容器共享盘） | `Lab/x.mp4` |
+     * | `/sdcard/Download/Lab/x.mp4` / `/storage/emulated/0/Download/...` | `Lab/x.mp4` |
+     * | `Download/Lab/x.mp4` | `Lab/x.mp4` |
+     *
+     * @return null = 无法归一（空、指向共享目录根、含非法段、`..` 穿越等）
+     *
+     * ⚠️ **安全边界没变**：归一只是把前缀换成同一个坐标系，结果仍必须是 Download 下的
+     * 相对路径，`splitRel` 照旧拒绝对路径段与 `..`。指向 Download 之外的绝对路径
+     * （如 `/sdcard/DCIM/x.jpg`）不是被"放行"，而是剥前缀后变成一个 Download 下不存在的
+     * 相对路径 ⇒ 查不到也删不掉。
+     */
+    internal fun normalizeDownloadRel(path: String): String? {
+        var p = path.trim().replace('\\', '/')
+        if (p.isEmpty()) return null
+        // 容器共享盘：/mnt/lab/x ≡ Download/Lab/x
+        val guest = com.rokidlab.phone.platform.ProotShell.GUEST_SHARE
+        val shareName = com.rokidlab.phone.platform.ProotShell.SHARE_DIR_NAME
+        if (p == guest || p == "$guest/") return null  // 指向整个共享目录：删除请求一律拒绝
+        if (p.startsWith("$guest/")) {
+            p = "$shareName/" + p.removePrefix("$guest/")
+        } else {
+            for (prefix in DOWNLOAD_PREFIXES) {
+                if (p.startsWith(prefix, ignoreCase = true)) {
+                    p = p.substring(prefix.length)
+                    break
+                }
+            }
+        }
+        p = p.trim('/')
+        if (p.isEmpty()) return null
+        val segs = splitRel(p) ?: return null
+        if (segs.isEmpty()) return null
+        return segs.joinToString("/")
+    }
+
+    /**
+     * 从真实文件系统删除（MediaStore 没有该行时的回退路径）。
+     *
+     * 为什么要兜这一层：见 [deleteDownload] 里"回退"那段注释 —— 索引缺失是常态而非异常。
+     * 失败时把"存在但删不掉"与"真的不存在"分开说，别让模型对用户编造原因。
+     */
+    private fun deleteDownloadFromDisk(context: Context, rel: String, segs: List<String>): String {
+        val publicRoot = runCatching {
+            Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+        }.getOrNull()
+        val shareStatus = runCatching {
+            com.rokidlab.phone.platform.ProotShell.shareStatus(context)
+        }.getOrNull()
+        val shareRoot = shareStatus?.hostPath?.takeIf { it.isNotBlank() }?.let { File(it) }
+        val shareName = com.rokidlab.phone.platform.ProotShell.SHARE_DIR_NAME
+
+        val candidates = buildList {
+            // ① 严格按归一化路径
+            publicRoot?.let { add(File(it, rel)) }
+            // ② 共享盘降级到 App 私有目录时（未授「所有文件访问」），真实文件在 shareRoot 里
+            if (shareRoot != null &&
+                shareRoot.absolutePath != File(publicRoot, shareName).absolutePath
+            ) {
+                add(File(shareRoot, segs.drop(1).joinToString("/")))
+            }
+            // ③ 只给了文件名（模型常见写法）：在共享盘根里按名字找
+            //    MediaStore 的宽松前缀匹配能兜住这种情况，但**恰好在我们最需要它的场景失效**
+            //    （容器/ADB 直写的文件根本没有索引行）⇒ 这里必须自己也兜一次。
+            if (segs.size == 1) {
+                shareRoot?.let { add(File(it, rel)) }
+            }
+        }.distinctBy { it.absolutePath }
+
+        for (f in candidates) {
+            if (!f.exists()) continue
+            val ok = runCatching {
+                if (f.isDirectory) f.deleteRecursively() else f.delete()
+            }.getOrDefault(false)
+            if (ok) {
+                Log.i(TAG, "deleteDownloadFromDisk: deleted ${f.absolutePath} (MediaStore had no row)")
+                // 删掉后把这次变更同步给索引，避免残留一条指向空文件的记录
+                runCatching { LabMediaScan.scanLabOutputs(context) }
+                return "已从下载目录删除「${f.name}」，不可恢复"
+            }
+            Log.w(TAG, "deleteDownloadFromDisk: exists but delete failed: ${f.absolutePath}")
+            return "删除「$rel」失败：文件确实存在，但没有写权限（请确认已授予「所有文件访问」权限）"
+        }
+        // 全都没找到：把「下载目录里没有」和「共享目录里也没有」分开说，便于用户自查
+        return "下载目录里没有「$rel」"
     }
 
     // ═══════════════════════════════════════════════════════

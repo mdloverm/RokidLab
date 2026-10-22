@@ -207,7 +207,7 @@ internal fun ChatImageCard(url: String) {
 
 /** 标题栏 30dp 图标位；[saving] 时显示小转圈替代图标。 */
 @Composable
-private fun HeaderGlyph(
+internal fun HeaderGlyph(
     enabled: Boolean,
     onClick: () -> Unit,
     icon: androidx.compose.ui.graphics.vector.ImageVector?,

@@ -127,8 +127,8 @@ class HudBindDslTest {
     fun `bind count 点阵容量按区域右缘算`() {
         val el = parse("""{"type":"dot","x":10,"y":10,"bind":{"key":"battery_phone"}}""").elements.single()
         assertEquals("count", el.bindAs)
-        // full 区右缘 480，x=10、step 默认 48 → 容量 (480-10)/48 = 9
-        assertEquals(9, el.maxDots)
+        // full 区右缘 480；x=10 是中心原点偏移 ⇒ 画布 250；step 默认 48 → 容量 (480-250)/48 = 4
+        assertEquals(4, el.maxDots)
     }
 
     // ── HudBind 取值解释 ──
@@ -402,9 +402,9 @@ class HudBindDslTest {
         val el = scene.elements.single()
         assertEquals(45f, el.useRot, 1e-6f)
         org.junit.Assert.assertTrue(el.useMirror)
-        // 锚点 = full 原点(0,0) + use x/y
-        assertEquals(100f, el.pivX, 1e-6f)
-        assertEquals(50f, el.pivY, 1e-6f)
+        // 锚点 = use 所在 zone 中心(full=240,320) + use x/y（2026-10-21 中心原点）
+        assertEquals(340f, el.pivX, 1e-6f)
+        assertEquals(370f, el.pivY, 1e-6f)
     }
 
     @Test

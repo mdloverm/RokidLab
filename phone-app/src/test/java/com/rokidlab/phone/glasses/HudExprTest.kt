@@ -214,8 +214,9 @@ class HudExprTest {
         )
         val els = scene.elements
         assertEquals(2, els.size)
-        assertEquals(32f, els[0].x, 1e-4f)
-        assertEquals(64f, els[1].x, 1e-4f)
+        // use 无 x/y ⇒ base = full 中心 240；p.x 替换值 + base 即画布坐标（2026-10-21 中心原点）
+        assertEquals(272f, els[0].x, 1e-4f)
+        assertEquals(304f, els[1].x, 1e-4f)
         // expr 体内 p.v0 已替换成数字（求值 = (t*60)%h）
         assertEquals((0.5f * 60f) % 640f, HudExpr.eval(els[0].exprs.getValue("y"), env(t = 0.5f, h = 640f)), 1e-3f)
     }
@@ -228,7 +229,7 @@ class HudExprTest {
                 "scene":[{"type":"use","use":"col","p":{"x":50}}]}""",
         )
         val el = s.elements.single()
-        assertEquals(50f, el.x, 1e-4f)
+        assertEquals(290f, el.x, 1e-4f) // 240(base) + 50(p.x)
         assertEquals((2f * 90f) % 640f, HudExpr.eval(el.exprs.getValue("y"), env(t = 2f, h = 640f)), 1e-3f)
     }
 
@@ -240,7 +241,7 @@ class HudExprTest {
                 "macros":{"col":[{"type":"dot","x":"p.x|20","y":100,"opacity":"p.dim|0.8"}]},
                 "scene":[{"type":"use","use":"col","p":{"x":50}}]}""",
         )
-        assertEquals(50f, s.elements[0].x, 1e-4f)
+        assertEquals(290f, s.elements[0].x, 1e-4f) // 240(base) + 50(p.x)
         assertEquals(0.8f, s.elements[0].opacity, 1e-4f)
         // 未提供且无缺省 → 拒绝
         assertThrows(IllegalArgumentException::class.java) {
@@ -266,8 +267,9 @@ class HudExprTest {
                 "scene":[{"type":"use","use":"outer","p":{"a":3}}]}""",
         )
         // inner 的 p.a=7 覆盖外层 3；outer 自身元素用外层 3
-        assertEquals(7f, s.elements[0].x, 1e-4f)
-        assertEquals(3f, s.elements[1].x, 1e-4f)
+        // 嵌套 use 均无 x/y ⇒ base 一路是 full 中心 240（2026-10-21 中心原点）
+        assertEquals(247f, s.elements[0].x, 1e-4f)
+        assertEquals(243f, s.elements[1].x, 1e-4f)
     }
 
     @Test

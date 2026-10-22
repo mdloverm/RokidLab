@@ -516,6 +516,7 @@
     <string name="chat_media_pause">Pause</string>
     <string name="chat_media_playing">Playing</string>
     <string name="chat_media_loading">Loading…</string>
+    <string name="chat_media_fullscreen">Fullscreen</string>
     <!-- Provider / model picker panel in the input bar -->
     <string name="chat_provider_pick_title">Providers &amp; Models</string>
     <string name="chat_provider_pick_empty">No provider configured yet. Add one in Manage Providers</string>
@@ -1156,6 +1157,12 @@
     <string name="ai_tool_snapshot_container_desc">Save the entire Linux environment (installed packages and files)</string>
     <string name="ai_tool_restore_container_name">Restore Environment</string>
     <string name="ai_tool_restore_container_desc">Restore the Linux environment to the latest snapshot (overwrites current state; asks you first)</string>
+    <string name="ai_tool_ffmpeg_probe_name">Media info probe</string>
+    <string name="ai_tool_ffmpeg_probe_desc">Read format, size and codecs of audio, video or image files</string>
+    <string name="ai_tool_ffmpeg_convert_name">FFmpeg convert</string>
+    <string name="ai_tool_ffmpeg_convert_desc">Convert, compress and trim media; also converts and resizes images</string>
+    <string name="ai_tool_record_glasses_name">Glasses recording</string>
+    <string name="ai_tool_record_glasses_desc">Record a video with the glasses camera and send it back to the phone (Download/Lab); say "start recording" / "stop recording"</string>
     <string name="chat_preview_bar_label">Web preview running</string>
     <string name="chat_preview_bar_open">Open</string>
     <string name="chat_preview_stop">Stop service</string>
@@ -1892,8 +1899,9 @@
     <string name="glass_img_saving">Saving…</string>
     <string name="glass_img_saved">Image saved (%1$d KB), tap to replace</string>
     <string name="glass_img_saved_toast">Saved; it shows when you open the glasses assistant</string>
+    <string name="glass_img_saved_degraded">Animated image exceeds the 300KB limit; saved the first frame (static) instead</string>
     <string name="glass_img_bad_format">jpeg / webp / png only</string>
-    <string name="glass_img_failed">Save failed (image too large or unreadable)</string>
+    <string name="glass_img_failed">Save failed (image unreadable or undecodable)</string>
     <string name="chat_speaker_play">Play</string>
     <string name="export_compat_diag_desc">Export device, ROM and Bluetooth info for reports</string>
     <!-- Dual recording (Leqi Tools page) -->
@@ -1955,6 +1963,9 @@
     <string name="local_exec_java_name">Java (OpenJDK 21)</string>
     <string name="local_exec_java_hint">Compile and run Java · about 82 MB download, 290 MB installed, takes minutes</string>
     <string name="local_exec_java_ready_hint">Ready to compile and run Java programs</string>
+    <string name="local_exec_ffmpeg_name">FFmpeg</string>
+    <string name="local_exec_ffmpeg_hint">Transcode, compress, trim or extract audio from media · ~51 MB download, ~102 MB installed</string>
+    <string name="local_exec_ffmpeg_ready_hint">Ready: ask the AI to process audio/video right in chat</string>
     <string name="local_exec_addon_install">Install</string>
     <string name="local_exec_enable">Enable</string>
     <string name="local_exec_apt_update">Updating package index</string>

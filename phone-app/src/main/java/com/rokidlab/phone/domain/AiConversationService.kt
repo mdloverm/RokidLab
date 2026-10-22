@@ -2863,13 +2863,16 @@ private fun executeToolInTurn(
                                     )
                                 }
                             }
-                            // ★ 输出直播 + 耗时（2026-10-12 对标 Codex）：shell/script 是 sideEffect 工具
-                            //   ⇒ 恒走串行泳道（本线程直接执行），执行前装 ThreadLocal sink，
-                            //   逐行输出在此**节流**（≥500ms）刷回 RUNNING 命令卡 —— 用户能看着
-                            //   输出滚出来，而不是盯着一圈转圈猜。finally 清 sink 兜底（同线程）。
+                            // ★ 输出直播 + 耗时（2026-10-12 对标 Codex）：shell/script/ffmpeg_convert
+                            //   是 sideEffect 工具 ⇒ 恒走串行泳道（本线程直接执行），执行前装
+                            //   ThreadLocal sink，逐行输出在此**节流**（≥500ms）刷回 RUNNING
+                            //   命令卡 —— 用户能看着输出滚出来，而不是盯着一圈转圈猜。finally
+                            //   清 sink 兜底（同线程）。ffmpeg_convert 的直播行由
+                            //   [FfmpegToolProvider] 从 `-progress pipe:1` 译成"已处理 mm:ss"。
                             val execT0 = android.os.SystemClock.elapsedRealtime()
                             val liveTool = tc.name == com.rokidlab.phone.ai.tools.ShellToolProvider.TOOL_RUN ||
-                                tc.name == "run_script"
+                                tc.name == "run_script" ||
+                                tc.name == com.rokidlab.phone.ai.tools.FfmpegToolProvider.TOOL_CONVERT
                             if (liveTool) {
                                 val liveBuf = StringBuilder()
                                 var lastPush = 0L
@@ -4280,6 +4283,31 @@ private fun executeToolInTurn(
     }
 
     /**
+     * 只停播报、不作废在途生成：停掉手机端与眼镜端正在播放的语音。
+     *
+     * 覆盖三条播放通道：
+     *  - 眼镜端离线 TTS：下发 tts_stop，RokidLink 侧 TtsPlaybackHelper.stop() 作废分块；
+     *  - 手机端云萌音色：VoiceBroadcast 代际号作废 AudioTrack；
+     *  - 眼镜端 PCM 流：tts_pcm ctrl=stop 立即静音。
+     *
+     * 用于「眼镜 AI 场景退出」等只需要闭麦、不需要取消请求的场景；
+     * 用户主动叫停请用 [abortCurrentAi]（额外 bump 代际 + 撤确认框）。
+     */
+    fun stopSpeak() {
+        // 与下行主链路串行由 stopTtsOnGlass 内部（session.aiCmdLock）保证
+        session.stopTtsOnGlass()
+        // 云萌 PCM 流同步打断：手机端 AudioTrack 作废 + 眼镜端 PcmStreamPlayer 立即静音
+        VoiceBroadcast.cancel()
+        runCatching {
+            session.cxrLink?.let { l ->
+                val caps = Caps()
+                caps.write("stop")
+                l.sendCustomCmd(LinkProtocol.TOPIC_TTS_PCM_CTRL, caps)
+            }
+        }
+    }
+
+    /**
      * 取消当前正在运行的 Lab AI 请求（用户关闭助手/停止播报时调用）。
      * 实现 = bump 代际号 + **cancel 生成协程**：
      *  - 代际号：deepSeekBody 在每轮工具循环/下行检查点比较 generation != aiGenSeq 后自弃；
@@ -4305,17 +4333,8 @@ private fun executeToolInTurn(
         // 收尾「过程」：被打断的请求不会再有第二段（OK/FAILED）事件，不兜底的话
         // 聊天窗口里会永远挂着一个转圈的「进行中」步骤，看起来像卡死
         traceFinishSink?.invoke(true)
-        // 同步通知眼镜端停止正在播放的语音（tts_stop 下行通道）
-        session.stopTtsOnGlass()
-        // 云萌 PCM 流同步打断：手机端 AudioTrack 作废 + 眼镜端 PcmStreamPlayer 立即静音
-        VoiceBroadcast.cancel()
-        runCatching {
-            session.cxrLink?.let { l ->
-                val caps = Caps()
-                caps.write("stop")
-                l.sendCustomCmd(LinkProtocol.TOPIC_TTS_PCM_CTRL, caps)
-            }
-        }
+        // 同步停掉三路播报（眼镜离线 TTS / 手机云萌 AudioTrack / 眼镜 PCM 流）
+        stopSpeak()
     }
 
     /** 注册眼镜端语音对话的 UI 回调（乐奇聊天界面进入时调用）：

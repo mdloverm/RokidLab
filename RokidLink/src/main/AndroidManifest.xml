@@ -15,6 +15,18 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+    <!-- 眼镜摄像头录像（CameraRecordingController）：Camera1 + MediaRecorder 输出 mp4。
+         运行时授权走**标准弹窗**：MainActivity 启动时在蓝牙权限框之后链式申请
+         CAMERA + RECORD_AUDIO（一次只弹一个，避免互相取消），用户在眼镜屏幕上点「允许」，
+         授权持久生效。`adb pm grant` 只是开发机的快捷方式，分发给普通用户不依赖它；
+         未授权时录像如实回报，用户在眼镜上打开一次 RokidLink 即可补授。 -->
+    <uses-permission android:name="android.permission.CAMERA" />
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <!-- 录像专用前台服务（CameraRecordingService，类型 camera|microphone）：
+         Android 11+ AppOps 对 CAMERA 是 MODE_FOREGROUND，必须有该类型 FGS 才算
+         "前台使用" ⇒ 否则 Camera.open 报 "disabled by policy"（真机定论）。 -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CAMERA" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
     <!-- 「自定义图」需要知道官方助手页是否在前台：Rokid 眼镜助手页就是桌面表盘页
          （com.rokid.os.sprite.launcher/.main.SpriteMainActivity），而 CXR SDK 只给连接态、
          getRunningTasks 在 API 32 只返回自己 ⇒ 唯一可用途径是 UsageStats 的
@@ -149,6 +161,13 @@
             android:name=".BtTunnelService"
             android:exported="false"
             android:foregroundServiceType="connectedDevice" />
+
+        <!-- 录像专用前台服务：只在录像期间挂起（CameraRecordingController start/stop 配对），
+             AppOps 的 CAMERA MODE_FOREGROUND 检查靠它的 camera|microphone 类型放行 -->
+        <service
+            android:name=".CameraRecordingService"
+            android:exported="false"
+            android:foregroundServiceType="camera|microphone" />
 
         <!-- 断线自愈重启接收器：KeyButtonService 检测到 cxr-service 分发路由 stale 后
              经 AlarmManager 触发自杀重启（仅本应用内部广播，故 exported=false） -->

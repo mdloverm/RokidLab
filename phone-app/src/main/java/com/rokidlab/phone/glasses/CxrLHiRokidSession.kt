@@ -14,6 +14,7 @@ import com.rokidlab.phone.network.*
 import com.rokidlab.phone.settings.*
 import com.rokidlab.phone.store.*
 import com.rokidlab.phone.util.*
+import com.rokidlab.phone.ai.GlassesRecordChannel
 import com.rokidlab.phone.ai.ToolRegistry
 import com.rokidlab.phone.ai.AiuiProject
 import com.rokidlab.phone.connection.ChannelPriority
@@ -564,6 +565,9 @@ class CxrLHiRokidSession(
     ) = aiConversation.sendAiTextMessage(text, onResult, onReply, contextText, interruptOfficialFirst, skipTtsAudioFinished, showAsrResult, localTakeover, instruction, recordHistory, onDelta, onTrace, readOnlyTools, imageBase64, sessionPrompt, onGeneration)
 
     fun abortCurrentAi() = aiConversation.abortCurrentAi()
+
+    /** 只停播报、不作废在途生成（眼镜 AI 场景退出时调用），语义见 AiConversationService.stopSpeak */
+    fun stopSpeak() = aiConversation.stopSpeak()
 
     /** 当前 AI 代际（拍照答题回退 OCR 前的"我是否还是最新请求"判据） */
     fun currentAiGeneration(): Long = aiConversation.currentAiGeneration()
@@ -1264,6 +1268,15 @@ class CxrLHiRokidSession(
                         if (!confirmId.isNullOrBlank()) {
                             toolConfirm.onResult(confirmId, f.getOrNull(1) == "yes")
                         }
+                    }
+                    LinkProtocol.TOPIC_RECORD_RESULT -> {
+                        // 眼镜摄像头录像结果（Cap.RECORD）：binder 线程只解码+投递，
+                        // 拉文件/产物登记由等待方（GlassesRecordToolProvider）在自己的线程做。
+                        val f = capsToFieldList(data)
+                        GlassesRecordChannel.onResult(
+                            f.getOrNull(0).orEmpty(),
+                            f.getOrNull(1).orEmpty(),
+                        )
                     }
                     AiChannel.TOPIC_CHART_RESEND -> {
                         // 图表查看器单击重发（Cap.CHART_VIEW）：按 chartId 从最近推送缓存

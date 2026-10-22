@@ -59,6 +59,10 @@ internal class CxrBridgeCoordinator(
     /** 环境音监听（官方字幕链路白嫖）：跨断线重连持有会话状态与看门狗，见其文档 */
     private val ambient = AmbientListenController(core)
 
+    /** 眼镜摄像头录像（真 Camera1+MediaRecorder）：SDK 无录像接口、系统 RecordingService
+     *  是 system 私有 ⇒ 自建录制（2026-10-22 探查定论，见 CameraRecordingController 文档）。 */
+    private val recorder = CameraRecordingController(core)
+
     /**
      * 官方助手页在场探测 —— 「自定义图」常驻显示的**唯一触发源**。
      *
@@ -290,6 +294,8 @@ internal class CxrBridgeCoordinator(
                 core.markDownlink()
                 // 空闲常开保活：聆听中时刷新 15min 失联看门狗（手机崩溃/失联后 ping 停止，自然到期关麦）
                 ambient.onPhoneAlive()
+                // 录像中时刷新 3min 失联看门狗（摄像头隐私兜底比麦克风更严）
+                recorder.onPhoneAlive()
                 Log.i(TAG, "Received ping — downlink route healthy")
             })
             Log.i(TAG, "subscribe(${AiChannel.TOPIC_PING}) -> $pingResult")
@@ -444,6 +450,17 @@ internal class CxrBridgeCoordinator(
                 }
             )
             Log.i(TAG, "subscribe(${LinkProtocol.TOPIC_AMBIENT_CTRL}) -> $ambientCtrlResult")
+
+            // 眼镜摄像头录像控制（Cap.RECORD）：start/stop/status 下行，结果经
+            // TOPIC_RECORD_RESULT 上行，文件拉回与产物登记在手机端 GlassesRecordToolProvider。
+            val recordCtrlResult = core.bridge?.subscribe(
+                LinkProtocol.TOPIC_RECORD_CTRL,
+                CXRServiceBridge.MsgCallback { _, args, _ ->
+                    core.markDownlink()
+                    recorder.handleCtrl(args)
+                },
+            )
+            Log.i(TAG, "subscribe(${LinkProtocol.TOPIC_RECORD_CTRL}) -> $recordCtrlResult")
 
             // 离线 TTS PCM 流（B 方案）：手机端合成 → CXR 下发 → 本地 AudioTrack 播放。
             // ctrl 通道管生命周期，PCM 通道喂流，见 PcmStreamPlayer。
@@ -713,6 +730,9 @@ internal class CxrBridgeCoordinator(
 
     /** 服务销毁：断开 CXR 连接并清空桥接 */
     fun onDestroy() {
+        // 录像强制停录释放摄像头：半装配/录到一半的服务销毁若不清，camera 句柄泄漏
+        // 会让后续所有录像/拍照（含 assistserver 拍照）一直 camera_busy
+        recorder.shutdown()
         assistantPage.stop()
         runCatching { core.bridge?.disconnectCXRDevice() }
         core.bridge = null

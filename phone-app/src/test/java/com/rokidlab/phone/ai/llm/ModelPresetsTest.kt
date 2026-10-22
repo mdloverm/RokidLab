@@ -17,7 +17,7 @@ import org.junit.Test
  * 只有用户发现"这个模型怎么突然不能看图了"才会暴露。
  *
  * 本测试锁两类东西：
- *  1. **已知事实**（DeepSeek 官方 chat/reasoner 都不吃图；视觉家族要认出来）；
+ *  1. **已知事实**（DeepSeek 官方 chat/reasoner 都不吃图、flash 系（V4.1 Flash 起）原生多模态；视觉家族要认出来）；
  *  2. **失败方向的不对称性** —— 未知必须是"未知"而不是"不支持"，
  *     因为把未知当不支持会**平白剥夺**用户已有的能力（详见 [ModelPresets.VISION_MARKERS] 注释）。
  */
@@ -78,6 +78,33 @@ class ModelPresetsTest {
         // 内置能力表与请求路径同口径（设置页展示用）
         assertTrue(ModelPresets.lookup("doubao-seed-1.6-250615")!!.supportsThinkingDisable)
         assertFalse(ModelPresets.lookup("doubao-pro-32k")!!.supportsThinkingDisable)
+    }
+
+    @Test
+    fun `A4 deepseek-flash 系原生多模态且 1M 窗口，旧别名一并收编`() {
+        // ★ 2026-10-22 回归：V4.1 Flash（deepseek-flash，2026-09-10 上线）起官方 API
+        //   原生多模态。修订前通用档一刀切 image=false，flash 用户的「图像理解」开关
+        //   被置灰 —— 本来能用的能力被平白剥夺，正是 VISION_MARKERS 注释里
+        //   "写错 false 代价不对称"要防的那类错误。
+        //   本用例锁三类事实：①flash 系吃图 + 1M 窗口；②旧别名仍路由到 V4.1 Flash；
+        //   ③无视觉的其余 deepseek 档（chat / v4-pro）与 reasoner 不因新规则漂移。
+        listOf(
+            "deepseek-flash", "DeepSeek-V4.1-Flash-1017",
+            "deepseek-v4-flash", "deepseek-v4-flash-vision-exp",
+        ).forEach { name ->
+            val caps = ModelPresets.lookup(name)
+            assertNotNull("$name 必须命中 flash 专属规则（排在通用档前）", caps)
+            assertEquals("$name 是 V4.1 Flash，原生多模态", true, caps!!.supportsImage)
+            assertTrue("$name 支持工具调用", caps.supportsTools)
+            assertTrue("$name 可关思考（非推理专用）", caps.supportsThinkingDisable)
+            assertEquals("$name 官方口径 1M 上下文", 1_000_000, caps.contextWindow)
+        }
+        // flash 是混合思考模型：任务轮自动开思考的准入不能漏（漏了 agent 轮白跑）
+        assertTrue(ModelPresets.prefersThinking("deepseek-flash"))
+        // 不误伤：官方定价页口径 v4-pro / chat 无视觉，reasoner 仍不支持工具调用
+        assertEquals(false, ModelPresets.lookup("deepseek-v4-pro")!!.supportsImage)
+        assertEquals(false, ModelPresets.lookup("deepseek-chat")!!.supportsImage)
+        assertFalse(ModelPresets.lookup("deepseek-reasoner")!!.supportsTools)
     }
 
     // ═══════════ B. 视觉家族识别 ═══════════

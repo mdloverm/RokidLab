@@ -60,6 +60,8 @@ internal object HudDsl {
     private val SCALE_TYPES = setOf("circle", "rect", "dot", "polygon")
     /** dashFlow 不适用元素（非描边：dot 恒填充、text/ping 有独立分支、image 是位图） */
     private val NO_DASHFLOW_TYPES = setOf("dot", "text", "ping", "image")
+    /** box 元素：x,y = 框中心（可加 anchor:"topleft" opt-out 回左上角；见坐标空间说明） */
+    private val BOX_TYPES = setOf("image", "rect", "brackets", "ruler")
 
     /** 单场景 image 元素上限（hud_image 登记的主视觉图） */
     const val MAX_IMAGES = 2
@@ -150,6 +152,9 @@ internal object HudDsl {
         /** 元素所在 zone 宽/高（expr 求值 env 的 w/h；fall 循环位移周期） */
         var zoneW = 0f
         var zoneH = 0f
+        /** 元素 base = 区域中心 + use 累计偏移（中心原点坐标系的定位基准；expr 覆盖 x/y 时加回它） */
+        var zoneCx = 0f
+        var zoneCy = 0f
         /** text dir:"down"：逐字符纵向排列 */
         var dirDown = false
         /** 属性表达式 AST（attr → 编译结果；空 = 无表达式。运行时每帧求值覆盖静态值） */
@@ -325,11 +330,11 @@ internal object HudDsl {
             if (depth >= MAX_MACRO_DEPTH) {
                 throw IllegalArgumentException("宏嵌套过深（>$MAX_MACRO_DEPTH）：$name")
             }
-            // ⚠️ 2026-10-20 修：use 的定位要读 x/y（语义同普通元素的"相对区域左上角"）。
+            // ⚠️ 2026-10-20 修：use 的定位要读 x/y（语义同普通元素的「相对区域中心的偏移」）。
             //   此前只读 dx/dy，"x":70 这类定位被静默丢弃 ⇒ 宏部件全部堆到区域中心。
             val ndx = dx + optF(o, "dx", 0f) + optF(o, "x", 0f)
             val ndy = dy + optF(o, "dy", 0f) + optF(o, "y", 0f)
-            // 组级变换：rot/mirror 绕 use 定位点（use 自身 zone 原点 + x/y + dx/dy），
+            // 组级变换：rot/mirror 绕 use 定位点（use 所在 zone 中心 + x/y + dx/dy），
             // 传播给宏内每个元素；不支持嵌套变换（外层已带 rot/mirror 再带 → 拒绝）。
             val rot = optF(o, "rot", 0f).coerceIn(-360f, 360f)
             val mirror = o.optBoolean("mirror", false)
@@ -340,8 +345,8 @@ internal object HudDsl {
             val zoneName = o.optString("zone", "full").ifBlank { "full" }
             val useZone = ZONES[zoneName]
                 ?: throw IllegalArgumentException("未知区域 $zoneName（可选：${ZONES.keys.joinToString("/")}）")
-            val pivX = useZone[0] + ndx
-            val pivY = useZone[1] + ndy
+            val pivX = useZone[0] + useZone[2] / 2f + ndx
+            val pivY = useZone[1] + useZone[3] / 2f + ndy
             // 宏参数作用域：外层继承、本层 p 同名覆盖（内层优先）；p 值必须为数字
             // （docs/hud-dsl-framework.md §1：替换统一发生在最外层展开时）
             val merged = HashMap(pScope)
@@ -422,22 +427,24 @@ internal object HudDsl {
         val zone = ZONES[zoneName] ?: throw IllegalArgumentException("未知区域 $zoneName（可选：${ZONES.keys.joinToString("/")}）")
         el.zoneW = zone[2]
         el.zoneH = zone[3]
-        val zoneLeft = zone[0] + dx
-        val zoneTop = zone[1] + dy
-        // x/y 相对区域左上角；缺省取区域中心。
-        // ⚠️ 2026-10-20 修：宏内部件（经 use 展开进来）缺省 x/y 必须是 0（宏原点），
-        //   而不是区域中心——此前「眼睛」宏的圆点全被放到区域中心、线段从中心拉到
-        //   use 偏移点，画面出现贯穿半屏的长斜线（手机/眼镜同源同病）。
+        // ── 坐标空间：中心原点（2026-10-21 翻转；勿改回「左上角绝对值」）──
+        // x/y = 元素定位点相对「区域中心」的偏移：0,0 = 区域中心，+x 向右，+y 向下；
+        // 缺省 x/y = 0（即区域中心）。旧语义是「相对区域左上角的绝对值」，实测两轮
+        // 模型都按中心原点思维写坐标（把 x:0,y:0 当画布中心、四角装饰写 ±152/±236
+        // 负数偏移）⇒ 照片被扔到左上角、负数偏移被 clampCoord 压糊在角上
+        // （设备截图 + 会话日志实锤，2026-10-21）。翻成中心原点后，模型的自然写法
+        // 即正确写法。宏内部件缺省 0 = use 定位点——2026-10-20「眼睛宏圆点堆到
+        // 区域中心」的修复在此语义下自动保持（base 即定位点）。
+        // zoneCx/zoneCy = base（区域中心 + use 累计偏移 dx/dy）；expr 运行时覆盖
+        // x/y 时把结果当偏移加回 base（见 HudRenderer.applyExpr，双端同步）。
         val hasX = o.has("x")
         val hasY = o.has("y")
-        el.x = clampCoord(
-            zoneLeft + (if (hasX) optF(o, "x", 0f) else if (inMacro) 0f else zone[2] / 2f),
-        )
-        el.y = clampCoord(
-            zoneTop + (if (hasY) optF(o, "y", 0f) else if (inMacro) 0f else zone[3] / 2f),
-        )
-        el.x2 = clampCoord(zoneLeft + optF(o, "x2", 0f))
-        el.y2 = clampCoord(zoneTop + optF(o, "y2", 0f))
+        el.zoneCx = zone[0] + zone[2] / 2f + dx
+        el.zoneCy = zone[1] + zone[3] / 2f + dy
+        el.x = clampCoord(el.zoneCx + (if (hasX) optF(o, "x", 0f) else 0f))
+        el.y = clampCoord(el.zoneCy + (if (hasY) optF(o, "y", 0f) else 0f))
+        el.x2 = clampCoord(el.zoneCx + optF(o, "x2", 0f))
+        el.y2 = clampCoord(el.zoneCy + optF(o, "y2", 0f))
         el.r = clampCoord(optF(o, "r", 0f))
         el.rx = clampCoord(optF(o, "rx", 0f))
         el.ry = clampCoord(optF(o, "ry", 0f))
@@ -470,8 +477,11 @@ internal object HudDsl {
                 if (d.isEmpty()) throw IllegalArgumentException("path 需要 d 字段")
                 validatePath(d)
                 el.pathData = d
-                el.pathDx = zoneLeft
-                el.pathDy = zoneTop
+                // d 为以元素 x,y 为原点的局部坐标（2026-10-21 随中心原点翻转：
+                // 旧语义 pathDx=zone 左上角、d 被当画布绝对值，模型按「局部原点」
+                // 写 d 全部跑偏——笑脸/爱心全糊在画布角上）
+                el.pathDx = el.x
+                el.pathDy = el.y
             }
             "ruler" -> if (el.w <= 0f && !exprs.containsKey("w")) throw IllegalArgumentException("ruler 需要 w（总宽 px）")
             "ping" -> if (el.r <= 0f && !exprs.containsKey("r")) throw IllegalArgumentException("ping 需要 r（最大扩散半径）")
@@ -485,8 +495,8 @@ internal object HudDsl {
                 }
                 el.text = c.ifEmpty { null }
                 el.size = optF(o, "size", 24f).coerceIn(8f, 48f)
-                // y 缺省（非宏内）= 区域中心 + size/3（x,y 语义 = 文本基线锚点）
-                if (!hasY && !inMacro) el.y = clampCoord(zoneTop + zone[3] / 2f + el.size / 3f)
+                // y 缺省 = 区域中心 + size/3（x,y 语义 = 文本基线锚点）
+                if (!hasY) el.y = clampCoord(el.zoneCy + el.size / 3f)
                 val al = o.optString("align", "left")
                 if (al != "left" && al != "center") {
                     throw IllegalArgumentException("align 只支持 left/center")
@@ -514,8 +524,42 @@ internal object HudDsl {
                 el.w = el.w.coerceIn(8f, SCREEN_W.toFloat())
                 el.h = el.h.coerceIn(8f, SCREEN_H.toFloat())
             }
+            "brackets" -> {
+                // 四角角标框：x,y = 框中心，w/h = 框大小（缺省 = 所在 zone 大小），
+                // r（或速查表字段名 len）= 臂长 px，inset = 框整体内缩 px。
+                // 2026-10-21 修：旧实现拿 el.x 当「距屏幕上边距」、el.r 当臂长，
+                // 文档字段 len/inset 根本没解析 ⇒ 模型按速查表写 len:16 实画臂长 0，
+                // 角标凭空消失（截图实锤：四角什么都没有）。
+                if (o.has("len")) el.r = clampCoord(optF(o, "len", el.r))
+                val bw = if (el.w > 0f) el.w else zone[2].toFloat()
+                val bh = if (el.h > 0f) el.h else zone[3].toFloat()
+                val ins = optF(o, "inset", 0f).coerceAtLeast(0f)
+                el.w = (bw - 2f * ins).coerceAtLeast(2f * el.r + 2f)
+                el.h = (bh - 2f * ins).coerceAtLeast(2f * el.r + 2f)
+            }
             "line" -> Unit
             else -> Unit
+        }
+        // anchor：box 元素（image/rect/brackets/ruler）定位语义。默认 center：x,y = 框中心
+        // （2026-10-21 起为唯一默认，见上方坐标空间说明；历史「左上角」行为加
+        // anchor:"topleft" opt-out）。与眼镜端 HudOverlayController.parseEl 同源同步。
+        val anchor = o.optString("anchor", "center")
+        if (anchor != "topleft" && anchor != "center") {
+            throw IllegalArgumentException("anchor 只支持 topleft/center（默认 center）")
+        }
+        if (type !in BOX_TYPES) {
+            if (o.has("anchor")) {
+                throw IllegalArgumentException("anchor 仅 image/rect/brackets/ruler 支持（$type 的 x,y 语义固定，见速查表）")
+            }
+        } else if (anchor == "topleft") {
+            val badExpr = listOf("x", "y", "w", "h").filter { it in exprs }
+            if (badExpr.isNotEmpty()) {
+                throw IllegalArgumentException(
+                    "anchor:topleft 不能配 ${badExpr.joinToString("/")} 表达式（每帧求值会覆盖锚点归一化）",
+                )
+            }
+            el.x = clampCoord(el.x - el.w / 2f)
+            el.y = clampCoord(el.y - el.h / 2f)
         }
         if (type != "text" && (o.has("content") || o.has("size") || o.has("align") || o.has("dir"))) {
             throw IllegalArgumentException("content/size/align/dir 仅 text 元素支持（$type 没有）")

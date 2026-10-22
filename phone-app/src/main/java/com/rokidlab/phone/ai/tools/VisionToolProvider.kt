@@ -12,7 +12,11 @@ import com.rokidlab.phone.ai.ToolRegistry
 import com.rokidlab.phone.ai.ToolRisk
 import com.rokidlab.phone.ai.llm.LlmRegistry
 import com.rokidlab.phone.app.LabApplication
+import com.rokidlab.phone.platform.ProotShell
 import org.json.JSONObject
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 /**
  * VisionToolProvider —— 「看画面」域：把**眼镜相机**变成模型可主动调用的能力。
@@ -91,13 +95,26 @@ internal object VisionToolProvider : ToolProvider {
      *
      * @param source     图片来源措辞（「眼镜画面」/「手机屏幕」），直接写进给模型的回报
      * @param noTextHint 只能转文字且一个字都没识别到时的建议（不同来源该说的话不同）
+     * @param filePrefix 落盘文件名前缀（look / screen），见 [ProotShell.saveToShare]
      */
     internal fun deliverImage(
         context: Context,
         jpeg: ByteArray,
         source: String,
         noTextHint: String,
+        filePrefix: String,
     ): String {
+        // 落盘到共享盘（/mnt/lab）：模型可以拿这个 guest 路径继续处理（show_image 显示 /
+        // ffmpeg 改图）。失败不拦主流程 —— 看图/OCR 是本体，落盘只是增强，降级为不回报路径。
+        val savedPath = ProotShell.saveToShare(
+            context,
+            "${filePrefix}_${SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date())}.jpg",
+            jpeg,
+        )
+        val savedNote = if (savedPath != null) {
+            "原图已存到 $savedPath（容器路径），之后可用 show_image 显示它或用 ffmpeg 处理它。"
+        } else ""
+
         // 出图路径判定 —— 与 PhotoQuizFlow 共用同一个决策入口，避免两套口径漂移
         val app = context.applicationContext as? LabApplication
         val cfg = runCatching { app?.cxrL?.getAiConfig() }.getOrNull()
@@ -109,7 +126,7 @@ internal object VisionToolProvider : ToolProvider {
                 pendingImage.set(b64)
                 Log.i(TAG, "deliverImage: vision path, source=$source, jpeg=${jpeg.size}B")
                 return "已拍下$source，图片会随本条消息一起交给你。请直接看图回答用户刚才的问题；" +
-                    "若图中关键信息看不清，如实说明，不要猜。"
+                    "若图中关键信息看不清，如实说明，不要猜。$savedNote"
             }
         }
 
@@ -138,9 +155,9 @@ internal object VisionToolProvider : ToolProvider {
                 else -> "画面里没有识别到文字"
             }
             "已拍下$source，但不能描述画面内容：$reason$why。" +
-                "请如实告诉用户你只能看到文字、看不到画面内容，并建议：$noTextHint"
+                "请如实告诉用户你只能看到文字、看不到画面内容，并建议：$noTextHint$savedNote"
         } else {
-            "已拍下$source，识别到的文字如下$why：\n$text"
+            "已拍下$source，识别到的文字如下$why：\n$text$savedNote"
         }
     }
 
@@ -174,7 +191,9 @@ internal object VisionToolProvider : ToolProvider {
                     "（不要一律问，这类请求多数自带端线索）。" +
                     "⚠️ 本工具需要眼镜在线：没有连接眼镜时它会明确告诉你「连不上眼镜」，" +
                     "此时要如实说明「需要连接眼镜我才能看到」，**绝对不要**说成「没有相机权限」——" +
-                    "那是错误的原因，会误导用户去改没用的设置。",
+                    "那是错误的原因，会误导用户去改没用的设置。" +
+                    "拍到的原图会落盘为 /mnt/lab/look_<时间>.jpg：用户要「把刚才拍的图显示出来/改图/抠图」时，" +
+                    "拿这个路径调 show_image 或 ffmpeg 工具即可，不需要重新拍。",
                 parameters = mapOf(
                     "type" to "object",
                     "properties" to mapOf(
@@ -209,6 +228,7 @@ internal object VisionToolProvider : ToolProvider {
             jpeg = jpeg,
             source = "眼镜画面",
             noTextHint = "换一个支持看图的模型，或在聊天设置里开启「图像理解」。**不要**编造画面里有什么。",
+            filePrefix = "look",
         )
     }
 }

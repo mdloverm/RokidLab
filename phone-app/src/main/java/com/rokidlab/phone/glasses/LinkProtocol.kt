@@ -69,6 +69,18 @@ object LinkProtocol {
     /** 控制下行：caps[0] = "start" / "stop"。眼镜端据此开/关官方字幕链路（远场麦）。 */
     const val TOPIC_AMBIENT_CTRL = "rokidlab_ambient_ctrl"
 
+    // ── 眼镜摄像头录像控制（手机端 → 眼镜端）──
+    /** 控制下行：caps[0] = "start" / "stop" / "status"。眼镜端 CameraRecordingController 响应。 */
+    const val TOPIC_RECORD_CTRL = "rokidlab_record_ctrl"
+
+    /**
+     * 结果上行（眼镜端 → 手机端）：caps = [事件, JSON 载荷]。
+     * 事件 "started" / "stopped" / "error" / "status"；载荷 JSON：path（眼镜端文件绝对路径，
+     * stop 成功时必有）、durationSec、bytes、error（失败原因）。
+     * stop 成功后手机端凭 path 走 ADB 把 mp4 拉回「下载/Lab」。
+     */
+    const val TOPIC_RECORD_RESULT = "rokidlab_record_result"
+
     // ── 离线 TTS PCM 流（手机端 → 眼镜端，B 方案）──
     /**
      * PCM 音频数据下行：caps[0] = 16k/mono/16bit PCM 原始字节（TYPE_BYTES），流式分块
@@ -149,8 +161,10 @@ object LinkProtocol {
         const val PROCESS_TIMELINE = 1 shl 9
         /** 支持生成式 HUD 悬浮层（[AiChannel.TOPIC_HUD_CTRL]，场景 DSL 解释渲染） */
         const val HUD = 1 shl 10
+        /** 支持眼镜摄像头录像（[TOPIC_RECORD_CTRL] / [TOPIC_RECORD_RESULT]） */
+        const val RECORD = 1 shl 11
         /** 当前版本眼镜端默认能力全集 */
-        const val ALL = TOOL_CONFIRM or LYRIC_OVERLAY or AIUI_HOST or SELF_HEAL_PING or SHOW_IMAGE or OPEN_APP or AMBIENT_LISTEN or TTS_PCM or CHART_VIEW or PROCESS_TIMELINE or HUD
+        const val ALL = TOOL_CONFIRM or LYRIC_OVERLAY or AIUI_HOST or SELF_HEAL_PING or SHOW_IMAGE or OPEN_APP or AMBIENT_LISTEN or TTS_PCM or CHART_VIEW or PROCESS_TIMELINE or HUD or RECORD
     }
 
     /**

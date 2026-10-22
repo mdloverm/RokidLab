@@ -45,14 +45,14 @@ class MainActivity : Activity() {
     private var showUi = false
 
     /**
-     * BLUETOOTH_CONNECT 授权请求在途：为 true 时禁止「隐形自退后台」。
+     * 运行时权限申请在途（蓝牙框或摄像头/麦克风框）：为 true 时禁止「隐形自退后台」。
      *
      * 隐形实例（!showUi）聚焦后约 2.3s 就 finish()，会把系统权限弹框一并取消 —— 真机实证
      * （2026-09-28 重装眼镜端）：13:00:28 弹出申请 → 13:00:33 finish() → 授权/拒绝回调
      * 均未触发，权限始终未授予；随之 BT 隧道 listen 抛 SecurityException、ASR 推送通道
      * 整条起不来（环境音/按键答题文字全推不上手机）。等用户答复后再退后台。
      */
-    private var btPermissionPending = false
+    private var runtimePermissionPending = false
 
     // 网络状态实时监听（WiFi/以太网）
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
@@ -158,6 +158,47 @@ class MainActivity : Activity() {
             }
         }
 
+        /** 摄像头+麦克风运行时权限申请请求码（眼镜摄像头录像 CameraRecordingController 用） */
+        private const val REQ_CAMERA_AUDIO = 201
+
+        /**
+         * 检查并申请摄像头/麦克风运行时权限（CAMERA + RECORD_AUDIO）。
+         *
+         * 眼镜摄像头录像（CameraRecordingController）依赖这两个权限；卸载重装/首次安装后
+         * 运行时授权被清空，Service 无法发起运行时权限请求，只能在 Activity 内申请。
+         * 与蓝牙权限**链式**申请（蓝牙框答复后才弹本框）：两个 requestPermissions 叠发
+         * 会互相取消前一个（同 [btConnectGrantedOnce] 注释里 2026-09-28 的实测教训）。
+         *
+         * @return 是否发起了权限申请（弹框在眼镜屏幕上，用户用镜腿触控板点「允许」）
+         */
+        @JvmStatic
+        fun requestCameraAudioPermissionsIfNeeded(activity: Activity): Boolean {
+            val needed = arrayOf(
+                android.Manifest.permission.CAMERA,
+                android.Manifest.permission.RECORD_AUDIO,
+            ).filter { activity.checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
+            if (needed.isEmpty()) return false
+            android.util.Log.i(TAG, "CAMERA/RECORD_AUDIO not granted, requesting runtime permission")
+            activity.requestPermissions(needed.toTypedArray(), REQ_CAMERA_AUDIO)
+            return true
+        }
+
+        /** 处理摄像头/麦克风权限申请结果（供 MainActivity 使用；拒绝不重试，下次冷启动再申请） */
+        @JvmStatic
+        fun handleCameraAudioPermissionResult(requestCode: Int, grantResults: IntArray) {
+            if (requestCode != REQ_CAMERA_AUDIO) return
+            val grantedCount = grantResults.count { it == PackageManager.PERMISSION_GRANTED }
+            if (grantedCount == grantResults.size && grantResults.isNotEmpty()) {
+                android.util.Log.i(TAG, "CAMERA/RECORD_AUDIO granted — glasses recording available")
+            } else {
+                android.util.Log.w(
+                    TAG,
+                    "CAMERA/RECORD_AUDIO partially/fully denied (granted=$grantedCount/${grantResults.size})" +
+                        " — recording unavailable until user re-opens MainActivity"
+                )
+            }
+        }
+
         /** PhoneMirrorActivity 启动时发出的广播 Action，用于关闭本页面 */
         const val ACTION_FINISH_MAIN = "com.rokidlab.rokidlink.FINISH_MAIN"
 
@@ -224,8 +265,13 @@ class MainActivity : Activity() {
 
         // 蓝牙运行时权限（重装后会被清空）：缺失时蓝牙隧道/ASR push/WiFi adb 全部不可用，
         // 需在 Activity 内申请。授权后 BtTunnelService 的 3s 重试会自动恢复隧道，无需重启。
-        // 申请在途时锁定本页不自动 finish，否则弹框会被跟着取消（见 btPermissionPending）
-        btPermissionPending = requestBluetoothConnectPermissionIfNeeded(this)
+        // 申请在途时锁定本页不自动 finish，否则弹框会被跟着取消（见 runtimePermissionPending）
+        runtimePermissionPending = requestBluetoothConnectPermissionIfNeeded(this)
+        // 链式第二段：蓝牙无需弹框才在这里申请摄像头/麦克风；否则等蓝牙结果回调里接着弹
+        // （两个 requestPermissions 叠发会互相取消前一个框，必须串行）
+        if (!runtimePermissionPending) {
+            runtimePermissionPending = requestCameraAudioPermissionsIfNeeded(this)
+        }
 
         // 兜底：若 3 秒内未收到窗口焦点（眼镜 ROM 可能不回调 onWindowFocusChanged），直接启动服务
         Handler(Looper.getMainLooper()).postDelayed({
@@ -235,7 +281,7 @@ class MainActivity : Activity() {
                 // 延迟 finish：给服务 onCreate/startForeground 留出时间，
                 // 避免 app 立即退后台导致 startForeground 被系统拒绝
                 // （实测日志：Service.startForeground() not allowed due to bg restriction）
-                if (!showUi && !btPermissionPending) Handler(Looper.getMainLooper()).postDelayed({
+                if (!showUi && !runtimePermissionPending) Handler(Looper.getMainLooper()).postDelayed({
                     runCatching { finish() }
                 }, 2000)
             }
@@ -302,8 +348,8 @@ class MainActivity : Activity() {
                 // finish() 只移除本（隐形）实例，显示实例不受影响。
                 // 延迟 2s 再 finish：给服务 onCreate/startForeground 留出时间，
                 // 否则 app 立即退后台导致 startForeground 被 bg restriction 拒绝。
-                // btPermissionPending 时先不退：退后台会把权限弹框一起取消（见字段注释）
-                if (!showUi && !btPermissionPending) Handler(Looper.getMainLooper()).postDelayed({
+                // runtimePermissionPending 时先不退：退后台会把权限弹框一起取消（见字段注释）
+                if (!showUi && !runtimePermissionPending) Handler(Looper.getMainLooper()).postDelayed({
                     runCatching { finish() }
                 }, 2000)
             }, 300)
@@ -361,19 +407,31 @@ class MainActivity : Activity() {
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         handleBluetoothPermissionResult(this, requestCode, grantResults)
-        if (requestCode == REQ_BLUETOOTH_CONNECT) {
-            // 用户已答复：解除「不自动退后台」锁定。隐形实例此时才退后台，
-            // 否则它会一直占着顶层（本页正是为申请权限才留在前台）。
-            btPermissionPending = false
-            if (!showUi) Handler(Looper.getMainLooper()).postDelayed({
-                runCatching { finish() }
-            }, 500)
-            // 授权成功但服务尚未运行时补启；已在运行时由 3s 重试自动恢复隧道
-            if (btConnectGrantedOnce && !isServiceRunning(BtTunnelService::class.java)) {
-                Log.i(TAG, "Starting BtTunnelService after permission granted")
-                runCatching { BtTunnelService.start(this) }
+        handleCameraAudioPermissionResult(requestCode, grantResults)
+        when (requestCode) {
+            REQ_BLUETOOTH_CONNECT -> {
+                // 授权成功但服务尚未运行时补启；已在运行时由 3s 重试自动恢复隧道
+                if (btConnectGrantedOnce && !isServiceRunning(BtTunnelService::class.java)) {
+                    Log.i(TAG, "Starting BtTunnelService after permission granted")
+                    runCatching { BtTunnelService.start(this) }
+                }
+                // 链式申请：蓝牙框答复后接着弹摄像头/麦克风框（一次只弹一个，避免互相取消）
+                if (requestCameraAudioPermissionsIfNeeded(this)) return
+                releaseRuntimePermissionPending()
             }
+            REQ_CAMERA_AUDIO -> releaseRuntimePermissionPending()
         }
+    }
+
+    /**
+     * 权限链全部答复完：解除「不自动退后台」锁定。隐形实例此时才退后台，
+     * 否则它会一直占着顶层（本页正是为申请权限才留在前台）。
+     */
+    private fun releaseRuntimePermissionPending() {
+        runtimePermissionPending = false
+        if (!showUi) Handler(Looper.getMainLooper()).postDelayed({
+            runCatching { finish() }
+        }, 500)
     }
 
     private fun startSetup() {

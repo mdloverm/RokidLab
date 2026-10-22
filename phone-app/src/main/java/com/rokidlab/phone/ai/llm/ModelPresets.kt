@@ -60,7 +60,8 @@ internal object ModelPresets {
      * 这里**宁可多收**：命中视觉标记的结论是"支持图像"，猜错的表现是"发图失败 → 自动回退 OCR"，
      * 与改造前完全一致、用户无感；而漏收的结论是"不支持图像"→ 开关被置灰、
      * 用户**平白丢掉一个本来能用的能力**。两类错误的代价不对称，所以取宽。
-     * （反过来，对"确定不支持"的家族如 deepseek-chat 才敢写死 false —— 那是已知事实。）
+     * （反过来，对"确定不支持"的家族如 deepseek-chat 才敢写死 false —— 那是已知事实。
+     * 例外是 deepseek-flash 系：2026-09-10 起官方 API 原生多模态，单独一条规则，见下。）
      */
     private val VISION_MARKERS = listOf(
         "-vl", "vl:", "vl-", "vision", "llava", "bakllava", "moondream",
@@ -69,9 +70,6 @@ internal object ModelPresets {
     )
 
     private val PRESETS: List<Preset> = listOf(
-        // ── DeepSeek：官方在线 API 的 chat/reasoner 都**不支持**图像输入，
-        //    这条是本次改造最直接的收益：以前用户开「图像理解」+ deepseek-chat，
-        //    必然白跑一轮（服务端 400 → 回退 OCR），现在开关直接置灰并说明原因。
         Preset(
             match = { m -> m.contains("deepseek") && (m.contains("reasoner") || m.contains("-r1") || m.contains("r1-")) },
             family = "deepseek-reasoner",
@@ -81,6 +79,26 @@ internal object ModelPresets {
             tools = false,
             thinkingDisable = false,
         ),
+        // ── DeepSeek flash 系（V4.1 Flash，2026-09-10 上线）：官方 API 模型名
+        //    `deepseek-flash`，**原生多模态 + 1M 上下文 + 工具调用**，默认思考、
+        //    可关（官方定价页：thinking 默认开、non-thinking 可用）。旧名
+        //    `deepseek-v4-flash` / `deepseek-v4-flash-vision-exp` 已下线但临时
+        //    路由到 V4.1 Flash，按同一条规则收。
+        //    ⚠️ 必须排在下面通用 deepseek 档之前：通用档 image=false 会把 flash
+        //    用户的「图像理解」开关置灰 —— 本来能用的能力被平白剥夺，正是
+        //    [VISION_MARKERS] 注释里"写错 false 代价不对称"要防的那类错误
+        //    （2026-10-22 修订：此前全家族一刀切 false，对 flash 系已过期）。
+        Preset(
+            match = { m -> m.contains("deepseek") && m.contains("flash") },
+            family = "deepseek-flash",
+            contextWindow = 1_000_000,
+            image = true,
+            tools = true,
+            thinkingDisable = true,
+        ),
+        // ── DeepSeek 其余在线档（chat / v4 / v4-pro）：官方口径**不支持**图像输入
+        //    （定价页明确 v4-pro 无视觉），写死 false 是已知事实 —— 用户开「图像理解」
+        //    + 这些模型，开关直接置灰并说明原因，省掉服务端 400 → 回退 OCR 的白跑一轮。
         Preset(
             match = { it.contains("deepseek") },
             family = "deepseek",

@@ -363,7 +363,13 @@ internal object FilesToolProvider : ToolProvider {
                             "description" to "工作区，默认 project",
                         ),
                         "project" to mapOf("type" to "string", "description" to "项目名。project 作用域下 path 留空 = 删除整个项目"),
-                        "path" to mapOf("type" to "string", "description" to "要删除的相对路径；留空（配合 project）= 删除整个项目"),
+                        "path" to mapOf(
+                            "type" to "string",
+                            "description" to "要删除的路径（相对路径）；留空（配合 project）= 删除整个项目。" +
+                                "scope=\"downloads\" 时可写 `Lab/文件名`，也接受 `/mnt/lab/文件名`" +
+                                "（容器路径，与 ffmpeg/run_shell 的说法一致）或 `Download/Lab/文件名`——" +
+                                "三者等价，不要因为「看起来是绝对路径」而改写文件名",
+                        ),
                     ),
                     "required" to emptyList<String>(),
                 ),

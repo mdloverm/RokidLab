@@ -99,6 +99,36 @@ object MusicPlayerController {
     /** 串行化 play/stop 的操作锁：工具并发执行时防止双音轨叠加与 MediaPlayer 泄漏（B2） */
     private val opLock = Any()
 
+    /** 队列里的一首歌：与 [play] 的参数一一对应，缓冲后续曲目用 */
+    private data class QueueItem(
+        val url: String,
+        val title: String,
+        val artist: String,
+        val lyrics: List<KuwoMusicApi.LyricLine>,
+        val album: String,
+        val cover: String,
+    )
+
+    /**
+     * 待播队列（不含正在播的那首）。**只在 [opLock] 内读写**。
+     *
+     * 用户一次点播多首（「播放晴天、稻香、七里香」）时，只有当前曲目交给 MediaPlayer，
+     * 其余排队；播完自动接下首（[advanceOrFinishLocked]）。
+     */
+    private val queue = ArrayDeque<QueueItem>()
+
+    /** 队列模式是否启用：true = 播完自动接下一首 */
+    private var queueActive = false
+
+    /**
+     * 播放代际：每次 play/playQueue/stop 自增。
+     *
+     * 队列换歌发生在子线程（下载要几秒），期间用户可能已说「停止」或点了别的歌；
+     * 换歌线程启动前校验代际，变了就放弃 —— 否则会出现「说停之后又自己唱起来」。
+     */
+    @Volatile
+    private var playGeneration = 0
+
     fun isPlaying(): Boolean = player?.isPlaying == true
 
     /**
@@ -152,74 +182,142 @@ object MusicPlayerController {
         val appCtx = context.applicationContext
         return synchronized(opLock) {
             stop()
-            currentTitle = title
-            currentArtist = artist
-            currentAlbum = album
-            currentLyrics = lyrics
-            // 异步下载封面（不阻塞播放；下载完成后 setArt + 强制重推元数据让眼镜端音乐页刷新封面）
-            currentCoverUrl = cover
-            currentCoverBitmap = null
-            AvrcpLyricBridge.setArt(null)
-            if (cover.isNotBlank()) loadCoverAsync(cover)
-            isLoading = true
+            startItemLocked(appCtx, QueueItem(url, title, artist, lyrics, album, cover))
+        }
+    }
 
-            val local = runCatching { fetchAudioToCache(appCtx, url) }.getOrElse { e ->
-                Log.w(TAG, "audio download failed: ${e.message}")
-                null
-            }
-            if (local == null) {
-                isLoading = false
-                "播放失败：音频下载失败，请稍后再试"
-            } else {
-                requestAudioFocus(appCtx)
-                val mp = MediaPlayer()
-                player = mp
-                try {
-                    mp.setAudioAttributes(
-                        AudioAttributes.Builder()
-                            .setUsage(AudioAttributes.USAGE_MEDIA)
-                            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-                            .build()
-                    )
-                    mp.setDataSource(local.absolutePath)
-                    mp.setOnCompletionListener { p ->
-                        Log.i(TAG, "music completed")
-                        if (player === p) {
-                            stopLyricsInternal()
-                            player = null
-                            isLoading = false
-                            runCatching { p.release() }
-                            abandonAudioFocus()
-                        }
-                    }
-                    mp.setOnErrorListener { p, what, extra ->
-                        Log.e(TAG, "music error: what=$what extra=$extra")
-                        if (player === p) {
-                            stopLyricsInternal()
-                            player = null
-                            isLoading = false
-                            runCatching { p.release() }
-                            abandonAudioFocus()
-                        }
-                        true
-                    }
-                    // 本地文件：同步 prepare，异常可直接捕获并如实上报（不再假成功）
-                    mp.prepare()
-                    mp.start()
-                    isLoading = false
-                    Log.i(TAG, "music playing: $title - $artist (local=${local.length()}B)")
-                    // 对齐汽水音乐「车载蓝牙歌词」：播放一开始即建立 AVRCP 会话并自动推送歌词，
-                    // 眼镜端无需用户再说「显示歌词」即可自动获取歌词。
-                    onPlaybackStarted(appCtx)
-                    val artistPart = if (artist.isNotBlank()) " - $artist" else ""
-                    "已开始播放《$title》$artistPart"
-                } catch (e: Exception) {
-                    Log.e(TAG, "music start failed: ${e.message}")
-                    isLoading = false
+    /**
+     * 依次播放多首歌（用户一次点播多首，如「播放晴天、稻香、七里香」）。
+     *
+     * 首曲立即开始，其余入队，播完自动接下首；任何一次 [play]/[playQueue]/[stop]
+     * 都会先作废整条旧队列 —— 与用户"换一批歌"的直觉一致。
+     *
+     * @return 首曲的结果（与 [play] 同格式）；后续曲目与队列信息由工具层回报
+     */
+    fun playQueue(context: Context, songs: List<KuwoMusicApi.Song>): String {
+        if (songs.isEmpty()) return "没有可播放的歌曲"
+        val appCtx = context.applicationContext
+        val items = songs.map { QueueItem(it.playUrl, it.name, it.artist, it.lyrics, it.album, it.cover) }
+        return synchronized(opLock) {
+            stop()
+            queue.addAll(items.drop(1))
+            queueActive = queue.isNotEmpty()
+            startItemLocked(appCtx, items.first())
+        }
+    }
+
+    /**
+     * 开始播放一首歌。调用方必须持有 [opLock]，并已装好队列（[queue] / [queueActive]）。
+     *
+     * 仍然是"下载到本地再 prepare"（真机 what=-38 的修复），所以会阻塞调用线程数秒；
+     * 工具层本来就在 worker 线程调用，可直接阻塞。
+     */
+    private fun startItemLocked(appCtx: Context, item: QueueItem): String {
+        currentTitle = item.title
+        currentArtist = item.artist
+        currentAlbum = item.album
+        currentLyrics = item.lyrics
+        // 异步下载封面（不阻塞播放；下载完成后 setArt + 强制重推元数据让眼镜端音乐页刷新封面）
+        currentCoverUrl = item.cover
+        currentCoverBitmap = null
+        AvrcpLyricBridge.setArt(null)
+        if (item.cover.isNotBlank()) loadCoverAsync(item.cover)
+        isLoading = true
+
+        val local = runCatching { fetchAudioToCache(appCtx, item.url) }.getOrElse { e ->
+            Log.w(TAG, "audio download failed: ${e.message}")
+            null
+        }
+        if (local == null) {
+            isLoading = false
+            queue.clear()
+            queueActive = false
+            return "播放失败：音频下载失败，请稍后再试"
+        }
+        requestAudioFocus(appCtx)
+        val mp = MediaPlayer()
+        player = mp
+        try {
+            mp.setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                    .build()
+            )
+            mp.setDataSource(local.absolutePath)
+            mp.setOnCompletionListener { p ->
+                Log.i(TAG, "music completed")
+                if (player === p) {
+                    stopLyricsInternal()
                     player = null
-                    runCatching { mp.release() }
+                    isLoading = false
+                    runCatching { p.release() }
                     abandonAudioFocus()
-                    "播放失败：" + (e.message ?: e.javaClass.simpleName)
+                    // 队列模式下自动接下首；没有下一首就是自然结束
+                    advanceOrFinish(appCtx)
+                }
+            }
+            mp.setOnErrorListener { p, what, extra ->
+                Log.e(TAG, "music error: what=$what extra=$extra")
+                if (player === p) {
+                    stopLyricsInternal()
+                    player = null
+                    isLoading = false
+                    runCatching { p.release() }
+                    abandonAudioFocus()
+                    // 单曲出错就整批放弃：继续放队列只会让用户听到"报错后自己又唱起来"
+                    synchronized(opLock) {
+                        queue.clear()
+                        queueActive = false
+                    }
+                }
+                true
+            }
+            // 本地文件：同步 prepare，异常可直接捕获并如实上报（不再假成功）
+            mp.prepare()
+            mp.start()
+            isLoading = false
+            Log.i(TAG, "music playing: ${item.title} - ${item.artist} (local=${local.length()}B)")
+            // 对齐汽水音乐「车载蓝牙歌词」：播放一开始即建立 AVRCP 会话并自动推送歌词，
+            // 眼镜端无需用户再说「显示歌词」即可自动获取歌词。
+            onPlaybackStarted(appCtx)
+            val artistPart = if (item.artist.isNotBlank()) " - ${item.artist}" else ""
+            return "已开始播放《${item.title}》$artistPart"
+        } catch (e: Exception) {
+            Log.e(TAG, "music start failed: ${e.message}")
+            isLoading = false
+            player = null
+            runCatching { mp.release() }
+            abandonAudioFocus()
+            queue.clear()
+            queueActive = false
+            return "播放失败：" + (e.message ?: e.javaClass.simpleName)
+        }
+    }
+
+    /**
+     * 一曲播完：有队列就异步接下一首，否则结束。
+     *
+     * 两个约束：
+     *  - 换歌要下载（数秒），不能在主线程做 —— onCompletion 就在主线程；
+     *  - 也不能在回调里抢 [opLock]：持锁方可能正在下载，会把主线程卡住（ANR 风险）。
+     *    所以只把"取下一首 + 起播"整体丢进子线程。
+     *  - 启动前校验 [playGeneration]：期间用户已说「停止」或点了别的歌，就放弃这次续播。
+     */
+    private fun advanceOrFinish(appCtx: Context) {
+        val gen = playGeneration
+        namedThread("music-queue", start = true) {
+            synchronized(opLock) {
+                if (gen != playGeneration) return@synchronized
+                val next = if (queueActive && queue.isNotEmpty()) {
+                    queue.removeFirst()
+                } else {
+                    queueActive = false
+                    null
+                }
+                if (next != null) {
+                    runCatching { startItemLocked(appCtx, next) }
+                        .onFailure { Log.w(TAG, "queue advance failed: ${it.message}") }
                 }
             }
         }
@@ -340,9 +438,14 @@ object MusicPlayerController {
         }.getOrDefault(raw)
     }
 
-    /** 停止并释放当前播放器，清空歌曲信息与音频焦点；同时退出歌词模式（MediaSession 复用不释放） */
+    /** 停止并释放当前播放器，清空歌曲信息、待播队列与音频焦点；同时退出歌词模式（MediaSession 复用不释放） */
     fun stop() {
         synchronized(opLock) {
+            // 先作废队列与代际：正在子线程换歌的那一趟会自行放弃（advanceOrFinish 里有校验），
+            // 否则用户说「停止」后，下一首仍会在几秒后自己唱起来。
+            queue.clear()
+            queueActive = false
+            playGeneration++
             stopLyricsInternal()
             pushStoppedState()
             val p = player ?: run {

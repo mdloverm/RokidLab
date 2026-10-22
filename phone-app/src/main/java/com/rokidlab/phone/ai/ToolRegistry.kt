@@ -269,6 +269,8 @@ object ToolRegistry {
         com.rokidlab.phone.ai.tools.RunToolProvider,
         com.rokidlab.phone.ai.tools.WebPreviewToolProvider,
         com.rokidlab.phone.ai.tools.ScriptToolProvider,
+        com.rokidlab.phone.ai.tools.FfmpegToolProvider,
+        com.rokidlab.phone.ai.tools.GlassesRecordToolProvider,
         com.rokidlab.phone.ai.tools.AiuiToolProvider,
         com.rokidlab.phone.ai.tools.PhoneToolProvider,
         com.rokidlab.phone.ai.tools.StatusToolProvider,

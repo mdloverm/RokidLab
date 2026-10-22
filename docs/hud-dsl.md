@@ -29,7 +29,7 @@
 
 ## 区域锚点（zone）
 
-元素坐标默认相对 `zone` 矩形**左上角**；缺省 `x`/`y` 时取区域中心。区域矩形针对官方表盘页实测（480×640）：
+元素坐标默认相对 `zone` 矩形**中心**；缺省 `x`/`y` 时取区域中心。区域矩形针对官方表盘页实测（480×640）：
 
 | zone | left | top | width | height | 说明 |
 |---|---|---|---|---|---|
@@ -38,6 +38,17 @@
 | `B` | 356 | 10 | 118 | 180 | 表盘右上空闲区 |
 | `C` | 6 | 552 | 468 | 80 | 状态栏下方横带 |
 | `full` | 0 | 0 | 480 | 640 | 全屏（默认） |
+
+⚠️ **坐标空间 = 中心原点（2026-10-21 翻转，勿改回左上角）**：`x,y` 是元素定位点相对**区域中心**的偏移
+（`full` 画布中心 = 0,0；+x 向右，+y 向下；偏移可正可负，-150 = 中心左 150px），不是左上角绝对值。
+旧语义是「相对区域左上角的绝对值」，实测两轮模型都按中心原点思维写坐标（把 `x:0,y:0` 当画布中心、
+四角装饰写 ±152/±236 负数偏移）⇒ 照片被扔到左上角、负数偏移被 clampCoord 压糊在角上
+（设备截图 + 会话日志实锤）。翻成中心原点后，模型的自然写法即正确写法。
+
+**定位规则所有元素一致**：`circle`/`dot`/`arc`/`polygon`/`ping` = 中心点；
+`rect`/`image`/`brackets`/`ruler` = 框中心（极少数要左上角定位才加 `"anchor":"topleft"` opt-out）；
+`line` = (x,y)→(x2,y2) 两端；`path` 的 `d` 是以元素 x,y 为原点的局部坐标；`text` = 基线锚点。
+宏内部件缺省 x/y = use 定位点（2026-10-20 修复在此语义下自动保持）。
 
 ## 元素（type）
 
@@ -48,28 +59,45 @@
 |---|---|---|
 | `circle` | `r` 或 `rx`/`ry` | 圆环（stroke）；`rx`/`ry` 定义椭圆（缺省 = r，斜视角轨道用） |
 | `arc` | `r`、`start`(度,0=正上)、`sweep`(度) | 弧段 |
-| `line` | `x2`、`y2` | 线段（x,y → x2,y2） |
-| `rect` | `w`、`h`、`radius`(圆角 px，缺省 0) | 矩形（x,y = 左上角） |
+| `line` | `x2`、`y2` | 线段（(x,y) → (x2,y2)，两端同为相对区域中心的偏移） |
+| `rect` | `w`、`h`、`radius`(圆角 px，缺省 0)、`anchor`(topleft) | 矩形（x,y = 框中心；`anchor:"topleft"` 时 x,y = 框左上角） |
 | `dot` | `r` | 实心圆点 |
 | `polygon` | `r`、`sides`(≥3) | 正多边形（外接圆半径，x,y = 圆心） |
-| `path` | `d` | SVG 路径（支持 M/L/H/V/C/Q/Z 绝对坐标，相对 zone） |
-| `use` | `use`(宏名)、`dx`/`dy`(可选偏移)、`rot`(整组旋转度)、`mirror`(整组水平镜像) | 展开宏（宏内元素带各自 zone/x/y，加 dx/dy 平移）；rot/mirror 绕 use 定位点（use 自身 zone 原点+x/y+dx/dy）做整组变换，不支持嵌套变换 |
-| `brackets` | `len`(臂长)、`inset`(边距) | 四角 L 形角标（全屏定位，忽略 zone） |
-| `ruler` | `w`、`step`(刻度间距)、`major`(长刻度间隔) | 水平刻度尺（x,y = 左端点） |
+| `path` | `d` | SVG 路径（支持 M/L/H/V/C/Q/Z；`d` 为以元素 x,y 为原点的**局部坐标**） |
+| `use` | `use`(宏名)、`dx`/`dy`(可选偏移)、`rot`(整组旋转度)、`mirror`(整组水平镜像) | 展开宏（宏内元素带各自 zone/x/y，加 dx/dy 平移）；rot/mirror 绕 use 定位点（use 所在 zone 中心+x/y+dx/dy）做整组变换，不支持嵌套变换 |
+| `brackets` | `w`/`h`(框大小，缺省=全屏)、`len`(臂长 px)、`inset`(框内缩 px) | 四角 L 形角标框（x,y = 框中心；旧实现固定屏幕四角且忽略 w/h/y，2026-10-21 重写） |
+| `ruler` | `w`、`step`(刻度间距)、`major`(长刻度间隔) | 水平刻度尺（x,y = 刻度行中心，从 x-w/2 向右排） |
 | `ping` | `r`(最大扩散半径)、`interval`(秒) | 扩散脉冲（必须带 anim 外的 interval） |
 | `text` | `content`、`size`(px,8–48,默认24)、`align`(left/center,默认left)、`dir`(down=逐字符纵排,步进 size×1.2,x,y 为首字符锚点) | 文本（x,y = 基线锚点；content 或 bind 必有其一，≤20 字符） |
-| `image` | `id`、`w`、`h` | 位图主视觉（x,y = 显示框左上角；图按 contain 居中适配 w×h 框；id 为 `hud_image` 工具登记的资源 id；不支持 stroke/fillInk/width/dash） |
+| `image` | `id`、`w`、`h`、`anchor`(topleft) | 位图主视觉（x,y = 显示框中心，图按 contain 居中适配 w×h 框；`anchor:"topleft"` 时 x,y = 框左上角；居中构图直接写 x:0,y:0，免手算；id 为 `hud_image` 工具登记的资源 id；不支持 stroke/fillInk/width/dash） |
 
 ### 图片主视觉（hud_image 两步式）
 
 位图不内嵌 DSL（12 000 字符护栏装不下图片），走**先资源后场景**两步：
 
-1. 模型调 `hud_image` 工具传图片 URL（http/https）或 base64 → 手机端等比缩到长边 ≤240px、
+1. 模型调 `hud_image` 工具传图片地址（http/https URL、**本地文件路径** `file://` 或绝对路径、或 base64）→ 手机端等比缩到长边 ≤240px、
    JPEG q80 编码，登记进 2 槽 LRU 表（id 自增 `img1`/`img2`…，新登记顶掉最旧 = 旧 id 过期），
    并经 `TOPIC_HUD_IMAGE` 先行下发眼镜端缓存；
-2. 在 `glass_hud` 的 scene 里引用 `{"type":"image","id":"img1","x","y","w","h"}`。
-   实时下发点（preview/try/apply）解析时校验 id 已登记，未登记直接拒绝（报错回给模型）；
+2. 在 `glass_hud` 的 scene 里引用 `{"type":"image","id":"img1","x":0,"y":0,"w","h"}`
+   （x,y = 框中心相对画面中心的偏移，居中就写 0,0）。实时下发点（preview/try/apply）解析时校验 id 已登记，未登记直接拒绝（报错回给模型）；
    主题库等离线场景不校验（保存时不检查，占位框兜底）。
+
+**本地路径优先（2026-10-21）**：用户在对话里发过的图，其 `file://` 路径会随该轮用户消息
+一起附带给模型（见 `ChatScreen.sendWithAttachments`）——模型直接把这个路径传给 `hud_image`，
+手机端读文件解码（先量边界再 `inSampleSize` 采样防 OOM，>32MB 拒）。
+不再需要用户重传 base64，也不需要把本地图改画成矢量图或去找外部 URL。
+
+**锚点 anchor（2026-10-21 随中心原点翻转改版）**：所有元素 x,y 语义统一为「元素定位点相对
+区域中心的偏移」，box 元素（rect/image/brackets/ruler）的定位点 = 框**中心**——这正是模型的
+自然写法（居中写 0,0），2026-10-21 之前它是框左上角，导致两轮实测错位。极少数场景要按左上角
+定位时，显式写 `"anchor":"topleft"`（此时 x,y = 框左上角）。约束：`anchor` 仅
+image/rect/brackets/ruler 支持（其他 type 写即拒）；不能与 x/y/w/h 的 `expr:` 表达式同用
+（每帧求值会覆盖解析期的锚点归一化）。两端解析器（手机 `HudDsl.parseEl` /
+眼镜 `HudOverlayController.parseEl`）同源实现，必须双改。
+
+⚠️ **存量主题影响**：2026-10-21 之前的已存主题按旧「左上角绝对值」语义保存，翻转后会整体位移
+（如 full 区域 x=240,y=320 旧=画布中心、新=中心右下方 240px 外）——让模型重新生成，
+或 `load` 后把坐标改为中心偏移量再 `save` 同名覆盖。
 
 **主题持久化**：`save` 时场景引用的登记图随主题落盘为 `image_<id>.jpg` 副本（`filesDir/hud_themes/<id>/`）；
 `use` / 主题管理页「应用」会先**按原 id 回灌**手机登记表并重推眼镜端缓存（先资源后场景），
@@ -216,7 +244,7 @@ miss 时画虚线占位框、不拒绝场景）。
 
 ### 属性表达式 expr:（时间维）
 
-几何字段值可写 `"expr:算式"`，每帧求值覆盖静态几何（copy-on-draw，不改解析本体）：适用 `x/y/x2/y2/r/rx/ry/w/h/opacity/size/start/sweep`，其余字段拒绝。
+几何字段值可写 `"expr:算式"`，每帧求值覆盖静态几何（copy-on-draw，不改解析本体）：适用 `x/y/x2/y2/r/rx/ry/w/h/opacity/size/start/sweep`，其余字段拒绝。`x/y/x2/y2` 的求值结果 = **相对区域中心的偏移**（与静态值同语义，运行时加回 zone 基准；2026-10-21 中心原点翻转后同步改）。
 
 - 变量（env = [t, i, w, h, sw, sh]）：`t`(秒) `i`(元素序号) `w`/`h`(元素 zone 宽高) `sw`/`sh`(480/640)
 - 函数：`min(a,b)` `max(a,b)` `floor(x)` `abs(x)` `sin(x)`（平滑波形：漂浮/波浪/心跳类运动；`cos(x)` 用 `sin(x+1.5708)` 表达）`r01(n)`（确定性伪随机 0–1，100ms 时间粒度，双端一致；驱动明暗/位置的逐元素错落）。`sin` 走 `StrictMath`（fdlibm 固定算法，跨设备逐位一致）——禁用 `Math.sin` 等 intrinsic 快路径（libm 差异破坏铁律）

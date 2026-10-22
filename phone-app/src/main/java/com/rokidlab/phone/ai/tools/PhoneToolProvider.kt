@@ -625,6 +625,7 @@ internal object PhoneToolProvider : ToolProvider {
                     source = shot.source,
                     // 截图里没识别到文字时，别让模型去建议"开图像理解"以外的东西 —— 那就是唯一原因
                     noTextHint = "换一个支持看图的模型，或在聊天设置里开启「图像理解」。**不要**编造屏幕内容。",
+                    filePrefix = "screen",
                 )
             }
 

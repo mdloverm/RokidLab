@@ -26,7 +26,8 @@ import java.io.File
  * ## 存储形态
  * app 私有目录下的**原始字节**（不是 Base64 文本——落盘是二进制、每次要发时才编码，
  * 避免长期占空间也避免文本被 prefs 序列化二次处理）。按格式分两个文件名：
- * - [FILE_NAME_JPEG] 静态图（jpeg/png/静态 webp 都压成 JPEG 存）；
+ * - [FILE_NAME_JPEG] 静态图（jpeg/png/静态 webp 都压成 JPEG 存；**动画 webp 超通道
+ *   上限时也降级存首帧 JPEG**，见 GlassImageUploader 类注释）；
  * - [FILE_NAME_WEBP] 动画 WebP **原始字节**（透传保动画，见 [GlassImageUploader]）。
  *
  * 两者互斥：保存新图成功后删掉另一种格式的旧文件，`hasImage`/取图按现存文件判断。
@@ -38,7 +39,14 @@ internal object GlassCustomImage {
     private const val FILE_NAME_JPEG = "custom_image.jpg"
     private const val FILE_NAME_WEBP = "custom_image.webp"
 
-    enum class SaveResult { OK, BAD_FORMAT, FAILED }
+    /**
+     * 保存结果三态 + 降级态：
+     * - [OK] 存好（动画图透传或静态图压缩）；
+     * - [OK_DEGRADED] 动画图超通道上限、已降级为**首帧静态图**（用户要被告知"动画没存成"）；
+     * - [BAD_FORMAT] 格式不支持；
+     * - [FAILED] 读取/解码失败等真异常。
+     */
+    enum class SaveResult { OK, OK_DEGRADED, BAD_FORMAT, FAILED }
 
     // ── 开关与图状态 ────────────────────────────────────────────────
 
@@ -72,11 +80,13 @@ internal object GlassCustomImage {
      * 选图 → 编码 → 落盘。**阻塞调用，必须在 IO 线程执行**。
      *
      * 只存不推：显示时机由眼镜端助手页 presence 决定（见类注释）。
-     * 动画 WebP 原样落盘（保动画），其余压成 JPEG；成功后删掉另一种格式的旧文件。
+     * 动画 WebP 原样落盘（保动画），超上限降级首帧 JPEG；其余压成 JPEG；
+     * 成功后删掉另一种格式的旧文件。
      */
     fun saveFromUri(ctx: Context, uri: Uri): SaveResult =
         when (val r = GlassImageUploader.encode(ctx, uri)) {
             is GlassImageUploader.EncodeResult.Ok -> {
+                // 动画透传 → webp 文件；降级首帧/静态 → jpg 文件（互斥，见 storedFile）
                 val target = File(
                     ctx.applicationContext.filesDir,
                     if (r.animated) FILE_NAME_WEBP else FILE_NAME_JPEG,
@@ -91,12 +101,23 @@ internal object GlassCustomImage {
                     .isSuccess
                 if (ok) {
                     if (stale.isFile) runCatching { stale.delete() }
-                    Log.i(TAG, "custom image saved: ${bytes.size} bytes (${r.width}x${r.height}, animated=${r.animated})")
+                    Log.i(
+                        TAG,
+                        "custom image saved: ${bytes.size} bytes (${r.width}x${r.height}, " +
+                            "animated=${r.animated}, degradedFromAnim=${r.degradedFromAnim})",
+                    )
                 }
-                if (ok) SaveResult.OK else SaveResult.FAILED
+                when {
+                    !ok -> SaveResult.FAILED
+                    r.degradedFromAnim -> SaveResult.OK_DEGRADED
+                    else -> SaveResult.OK
+                }
             }
             GlassImageUploader.EncodeResult.BadFormat -> SaveResult.BAD_FORMAT
-            GlassImageUploader.EncodeResult.Failed -> SaveResult.FAILED
+            is GlassImageUploader.EncodeResult.Failed -> {
+                Log.w(TAG, "encode failed: ${r.reason}")
+                SaveResult.FAILED
+            }
         }
 
     // ── 对眼镜端应答 ────────────────────────────────────────────────

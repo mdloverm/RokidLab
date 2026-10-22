@@ -4,6 +4,7 @@ import com.rokidlab.phone.R
 import com.rokidlab.phone.access.LabAccessibility
 import com.rokidlab.phone.design.*
 import com.rokidlab.phone.platform.ExecResult
+import com.rokidlab.phone.platform.FfmpegAddon
 import com.rokidlab.phone.platform.NodeAddon
 import com.rokidlab.phone.platform.ProotInstaller
 import com.rokidlab.phone.platform.ProotShell
@@ -29,6 +30,7 @@ import androidx.compose.material.icons.outlined.Code
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.FolderShared
 import androidx.compose.material.icons.outlined.IntegrationInstructions
+import androidx.compose.material.icons.outlined.Movie
 import androidx.compose.material.icons.outlined.Public
 import androidx.compose.material.icons.outlined.Terminal
 import androidx.compose.material3.CircularProgressIndicator
@@ -57,7 +59,8 @@ import java.util.concurrent.atomic.AtomicBoolean
  * 「本机执行环境」设置页 —— 按**使用流程**纵向排布：
  *
  * 1. 装环境（未装时唯一主动作；rootfs 下载有阶段 + 百分比进度，可取消）；
- * 2. 按需装组件（Python / Git 走 apt、Node.js 走下载，都有流式进度）；
+ * 2. 按需装组件（Python / Git / Java 走 apt，Node.js / FFmpeg 走下载，uv / remi 走 pip，
+ *    都有流式进度；两个下载型大件给「取消」）；
  * 3. 共享文件夹（一键跳系统授权）；
  * 4. 检测 / 删除（低频操作收在底部）。
  *
@@ -65,7 +68,7 @@ import java.util.concurrent.atomic.AtomicBoolean
  * 失败原因留在屏幕上（[errorMsg]），不吞掉。
  */
 
-private enum class Task { NONE, INSTALL, PYTHON, NODE, GIT, UV, REMI, JAVA, SELFTEST, UNINSTALL }
+private enum class Task { NONE, INSTALL, PYTHON, NODE, GIT, UV, REMI, FFMPEG, JAVA, SELFTEST, UNINSTALL }
 
 /**
  * 一张组件卡在安装中要显示的东西。
@@ -323,6 +326,29 @@ internal fun LocalExecScreen(onBack: () -> Unit) {
         }
     }
 
+    // ── 下载安装 FFmpeg 组件（ffmpeg + ffprobe 静态二进制，51 MB，给「取消」）──
+    // 与 Node.js 同一条下载路径（多镜像 + sha256 + 独占锁），UI 侧复用同一套阶段文案。
+    fun installFfmpeg() {
+        if (task != Task.NONE) return
+        task = Task.FFMPEG
+        scope.launch {
+            errorMsg = null
+            report = null
+            addon = null
+            cancelFlag.set(false)
+            val cap = FfmpegAddon.install(
+                ctx,
+                onProgress = { s, p -> addon = AddonProgress(p, stageLabel(ctx, s, p)) },
+                isCancelled = { cancelFlag.get() },
+            )
+            if (!cancelFlag.get()) {
+                cap.reasonOrNull?.let { errorMsg = ctx.getString(R.string.local_exec_state_failed, it) }
+            }
+            status = readStatus(ctx)
+            task = Task.NONE
+        }
+    }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -505,6 +531,26 @@ internal fun LocalExecScreen(onBack: () -> Unit) {
                 progress = if (task == Task.REMI) addon else null,
                 enabled = task == Task.NONE,
                 onInstall = { installRemi() },
+            )
+
+            Spacer(Modifier.height(10.dp))
+
+            // ── FFmpeg（ffmpeg + ffprobe 静态二进制）：音视频处理的专用组件。
+            //    走下载而非 apt：apt 装 ffmpeg 要拉约 30 个 deb（装后约 180 MB），
+            //    静态二进制两个文件共 102 MB，且版本更新（7.0.2 vs 源的 6.1.1）。
+            //    51 MB 属大件，与 Node.js 一样给「取消」 ──
+            AddonCard(
+                icon = Icons.Outlined.Movie,
+                title = ctx.getString(R.string.local_exec_ffmpeg_name),
+                hint = ctx.getString(
+                    if (status.ffmpegReady) R.string.local_exec_ffmpeg_ready_hint
+                    else R.string.local_exec_ffmpeg_hint,
+                ),
+                ready = status.ffmpegReady,
+                progress = if (task == Task.FFMPEG) addon else null,
+                enabled = task == Task.NONE,
+                onInstall = { installFfmpeg() },
+                onCancel = { cancelFlag.set(true) },
             )
 
             Spacer(Modifier.height(10.dp))
@@ -1000,6 +1046,7 @@ private data class StatusSnapshot(
     val uvReady: Boolean = false,
     val remiReady: Boolean = false,
     val javaReady: Boolean = false,
+    val ffmpegReady: Boolean = false,
     val sharePublic: Boolean = false,
     val accessOn: Boolean = false,
 ) {
@@ -1022,7 +1069,7 @@ private data class StatusSnapshot(
 private suspend fun readStatus(ctx: Context): StatusSnapshot = withContext(Dispatchers.IO) {
     val installed = ProotInstaller.isInstalled(ctx)
     val share = ProotShell.shareStatus(ctx)
-    val probe = if (installed) ProotShell.probeCommands(ctx, listOf("python3", "node", "git", "uv", "java")) else emptyMap()
+    val probe = if (installed) ProotShell.probeCommands(ctx, listOf("python3", "node", "git", "uv", "java", "ffmpeg")) else emptyMap()
     // remi 是 pip 包不是命令，command -v 探测不到 ⇒ python 就绪后单独 import 试一次
     val remiReady = probe["python3"] == true &&
         ProotShell.runCommand(ctx, "python3 -c 'import remi'").ok
@@ -1037,6 +1084,7 @@ private suspend fun readStatus(ctx: Context): StatusSnapshot = withContext(Dispa
         uvReady = probe["uv"] == true,
         remiReady = remiReady,
         javaReady = probe["java"] == true,
+        ffmpegReady = probe["ffmpeg"] == true,
         sharePublic = share.publicDownload,
         accessOn = LabAccessibility.isEnabled(ctx),
     )
