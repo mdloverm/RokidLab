@@ -1,19 +1,20 @@
 {
     "schemaVersion":  1,
-    "generatedAt":  "2026-10-22T00:00:00.000Z",
-    "brewVersion":  "5.0",
-    "brewVersionCode":  35,
+    "generatedAt":  "2026-10-25T00:00:00.000Z",
+    "brewVersion":  "5.1",
+    "brewVersionCode":  36,
     "brewIconUrl":  "",
-    "brewApkUrl":  "https://gitee.com/dlover1314/RokidLab/releases/download/v5.0/RokidLab-v5.0-release.apk",
-    "brewReleaseUrl":  "https://gitee.com/dlover1314/RokidLab/releases/tag/v5.0",
-    "brewNotes":  "拍摄录制 + 本地 FFmpeg + 多曲连播",
+    "brewApkUrl":  "https://gitee.com/dlover1314/RokidLab/releases/download/v5.1/RokidLab-v5.1-release.apk",
+    "brewReleaseUrl":  "https://gitee.com/dlover1314/RokidLab/releases/tag/v5.1",
+    "brewNotes":  "眼镜 WiFi 配置 + 版本门控 + HUD 主题定时",
     "brewChanges":  [
-                        "眼镜端拍摄录制：对话即可让眼镜开始/停止录像",
-                        "本地执行新增 FFmpeg：音视频转码裁剪、图片转格式与缩放",
-                        "拍照/截屏自动落盘，对话内可直接显示与继续处理",
-                        "音乐多曲连播：一次说多个歌名会按顺序依次播放",
-                        "退出眼镜 AI 场景后手机端 TTS 三路同步停止",
-                        "内嵌眼镜端更新为 5.0（需重装眼镜端生效）"
+                        "眼镜 WiFi 配置：设置页直接为眼镜配置与手机同网的 WiFi，投屏/文件管理前先检查",
+                        "眼镜端版本门控：两端版本比对，旧版在首页显示更新横幅",
+                        "HUD 主题定时/情景联动：按时间段或电量、AI 状态自动切换主题",
+                        "一句话快路：放歌等高频动作与查询直接执行，不再多走两轮模型",
+                        "AI 后台任务排队：定时自主任务不再打断正在进行的对话",
+                        "眼镜端省电：灭屏停轮询、暂停 IMU 采样、停 HUD 帧循环",
+                        "内嵌眼镜端更新为 5.1（需重装眼镜端生效）"
                     ],
     "apps":  [
                  {
