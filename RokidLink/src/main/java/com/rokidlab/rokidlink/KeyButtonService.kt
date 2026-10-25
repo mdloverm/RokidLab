@@ -59,6 +59,7 @@ class KeyButtonService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        instance = this
         // 按依赖顺序装配协调器（见类注释拆分说明）
         core = KeyServiceCore(this)
         overlays = GlassesOverlayController(this, core)
@@ -97,7 +98,7 @@ class KeyButtonService : Service() {
         // 蓝牙运行时权限缺失（典型：CXR-L 重装眼镜端后授权被清空）时拉起 MainActivity 申请。
         // Service 自己不能弹运行时权限框；只在本进程存活期内未提示过时尝试一次，避免反复跳页。
         keepAlive.ensureBluetoothPermissionOrPrompt()
-        keepAlive.registerScreenOnReceiver()
+        keepAlive.registerScreenStateReceiver()
         keepAlive.acquireWakeLock()
         keepAlive.startHeartbeat()
         // 常驻服务周期心跳（Alarm，5min）：进程被 LMK 回收 / app idle 停服务后自我恢复。
@@ -124,8 +125,21 @@ class KeyButtonService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
+    /**
+     * 压测直推入口（HudDebugReceiver 调用）：解析 DSL 直接上屏，绕过 CXR 桥与手机端。
+     * 用于 scripts/hud_stress.py 硬件摸底；act 语义与 hud_ctrl 协议一致。
+     */
+    internal fun debugApplyHud(dsl: String, act: String) {
+        if (!::hud.isInitialized) {
+            Log.w(TAG, "debugApplyHud: hud not initialized (service still creating?)")
+            return
+        }
+        hud.debugApply(dsl, act)
+    }
+
     override fun onDestroy() {
         Log.i(TAG, "Service destroying")
+        instance = null
         core.mainHandler.removeCallbacksAndMessages(null)
         // 显式置空待执行的自动续听引用（removeCallbacksAndMessages 已撤掉队列，这里同步清状态）
         aiTakeover.onDestroy()
@@ -136,7 +150,7 @@ class KeyButtonService : Service() {
         // 停止本地接管执行器（openAiSession 等含 sleep 的任务不再继续）
         core.shutdown()
         keyRoutes.unregisterKeyReceiver()
-        keepAlive.unregisterScreenOnReceiver()
+        keepAlive.unregisterScreenStateReceiver()
         keepAlive.releaseWakeLock()
         keyRoutes.releaseQuizWakeLocks()
         overlays.release()
@@ -163,6 +177,13 @@ class KeyButtonService : Service() {
 
     companion object {
         internal const val TAG = "KeyButtonService"
+
+        /**
+         * 进程内单例引用（HudDebugReceiver 等外部入口直达本服务；销毁即清，防泄漏）。
+         * 只在本进程内存里有效，不跨进程——广播接收器与本服务同进程，够用。
+         */
+        @Volatile
+        internal var instance: KeyButtonService? = null
 
         /** 短命销毁计数持久化键：服务启动后短时间内反复被销毁时累加 */
         private const val KEY_SHORT_LIVED_DESTROY_COUNT = "short_lived_destroy_count"

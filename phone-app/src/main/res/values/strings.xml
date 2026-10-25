@@ -247,8 +247,19 @@
     <string name="guide_permissions_manual">需手动开启</string>
     <string name="guide_permissions_next">已全部开启，下一步</string>
     <string name="guide_permissions_pending">还有 %1$d 项未开启</string>
-    <string name="guide_step4_title_local">第六步：配置眼镜 WiFi</string>
-    <string name="guide_step4_desc">为眼镜设置与手机 WiFi 网络</string>
+    <!-- 眼镜 WiFi 配置页（2026-10-24 redesign 从引导步退役迁出，设置页/乐奇工具页共用） -->
+    <string name="glasses_wifi_config_title">配置眼镜 WiFi</string>
+    <string name="glasses_wifi_config_desc">为眼镜设置与手机相同的 WiFi 网络</string>
+    <string name="settings_glasses_wifi_title">眼镜 WiFi</string>
+    <string name="settings_glasses_wifi_connected">已连接到 %1$s</string>
+    <string name="settings_glasses_wifi_not_configured">尚未配置</string>
+    <string name="glasses_wifi_needed_hint">投屏 / 文件管理需要眼镜先连接 WiFi</string>
+    <string name="glasses_wifi_needed_action">去配置</string>
+    <!-- 眼镜端版本落后（主页横幅 + 设置页警示态，替代旧「安装步每次启动恒出现」） -->
+    <string name="link_update_banner_title">眼镜端需要更新</string>
+    <string name="link_update_banner_desc">手机端已更新，眼镜端 RokidLink 仍是旧版，部分功能可能不工作</string>
+    <string name="link_update_banner_action">立即更新</string>
+    <string name="settings_rokidlink_outdated_hint">版本较旧，建议更新</string>
     <string name="wifi_ssid_label">WiFi 名称</string>
     <string name="wifi_password_label">WiFi 密码</string>
     <string name="wifi_password_prefilled">已自动填入该网络保存的密码</string>
@@ -1316,6 +1327,26 @@
     <string name="hud_theme_import_bad">导入失败：不是有效的 .hudtheme 主题包</string>
     <string name="hud_theme_import_read_fail">导入失败：无法读取所选文件</string>
     <string name="hud_theme_dsl_bad">主题数据不合法</string>
+    <string name="hud_theme_sched_btn">定时 / 情景联动</string>
+    <string name="hud_theme_sched_title">定时 / 情景联动</string>
+    <string name="hud_theme_sched_enable">开启后按规则自动切换主题</string>
+    <string name="hud_theme_sched_add">添加规则</string>
+    <string name="hud_theme_sched_empty">还没有规则。添加后到点或满足条件即自动切换</string>
+    <string name="hud_theme_sched_rule_time">每天 %1$s – %2$s</string>
+    <string name="hud_theme_sched_rule_state">当 %1$s</string>
+    <string name="hud_theme_sched_edit_title">编辑规则</string>
+    <string name="hud_theme_sched_kind_time">定时</string>
+    <string name="hud_theme_sched_kind_state">情景</string>
+    <string name="hud_theme_sched_theme">主题</string>
+    <string name="hud_theme_sched_theme_pick">点下面已有主题快速填入</string>
+    <string name="hud_theme_sched_start">开始（HH:mm）</string>
+    <string name="hud_theme_sched_end">结束（HH:mm）</string>
+    <string name="hud_theme_sched_cond">条件（如 ai_state:busy、battery_phone:&lt;=20）</string>
+    <string name="hud_theme_sched_cond_hint">bindOn 同款语法：enum 键写 key:值，数值键写 key:比较符值</string>
+    <string name="hud_theme_sched_time_bad">时间格式不对，用 HH:mm（如 22:00）</string>
+    <string name="hud_theme_sched_save">保存规则</string>
+    <string name="hud_theme_sched_saved">规则已保存</string>
+    <string name="hud_theme_sched_delete_rule">删除规则</string>
     <string name="aiui_manage_title">AIUI 应用管理</string>
     <string name="aiui_manage_upload_btn">上传本地 .aix 到眼镜</string>
     <string name="aiui_manage_empty">还没有 AIUI 应用。\n可以让乐奇帮你生成一个，或点上方按钮上传本地 .aix</string>
@@ -1903,11 +1934,11 @@
     <string name="voice_pick_auditioning">试听中…</string>
     <!-- 自定义图（AI 设置页入口，音色管理按钮上方；开关+选图存手机，眼镜助手页才显示） -->
     <string name="glass_img_title">自定义图</string>
-    <string name="glass_img_desc">选一张图，打开眼镜端助手时显示在屏幕上方</string>
+    <string name="glass_img_desc">选一张图，在眼镜主界面或语音助手时显示在屏幕上方</string>
     <string name="glass_img_pick">选择图片</string>
     <string name="glass_img_saving">正在保存…</string>
     <string name="glass_img_saved">已保存图片（%1$d KB），点此可更换</string>
-    <string name="glass_img_saved_toast">已保存，打开眼镜端助手时显示</string>
+    <string name="glass_img_saved_toast">已保存，在眼镜主界面或语音助手时显示</string>
     <string name="glass_img_saved_degraded">动画图片超过 300KB 上限，已保存首帧（静态）</string>
     <string name="glass_img_bad_format">仅支持 jpeg / webp / png 图片</string>
     <string name="glass_img_failed">保存失败（无法读取或解码该图片）</string>

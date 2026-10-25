@@ -23,7 +23,10 @@ import java.util.concurrent.atomic.AtomicBoolean
  *  - 眼镜端回调线程禁止阻塞（历史教训）：传感器回调只做「降频 + 缓冲」，
  *    发送全部走独立 imu-send 执行器，且忙时**丢批**（遥测语义，保新鲜度不保全量）；
  *  - 20Hz 远低于原始采样能力（GAME ~50Hz），省电且蓝牙带宽 ~1KB/s 无压力；
- *  - 断连时手机端会调用 stop（CxrBridgeCoordinator.onDisconnected），采样停止省电。
+ *  - 断连时手机端会调用 stop（CxrBridgeCoordinator.onDisconnected），采样停止省电；
+ *  - 灭屏宽限自动停流（2026-10-24 省电实测：batterystats 归因 sensors=5.55mAh，App 侧
+ *    最大单项）：息屏超过 [SCREEN_OFF_STOP_GRACE_MS] 自动停，亮屏且手机端开过流则恢复。
+ *    手机端查询/审批路径有 stale 懒重启兜底，规则引擎 tick 遇数据陈旧空转不误触发。
  */
 internal class HeadImuService(
     private val service: KeyButtonService,
@@ -37,9 +40,46 @@ internal class HeadImuService(
         private const val BATCH_INTERVAL_MS = 500L
         /** 传感器事件降频下限：两次入样至少间隔 45ms（防 GAME 档实际频率高于预期） */
         private const val MIN_SAMPLE_INTERVAL_MS = 45L
+        /**
+         * 灭屏自动停流宽限（2026-10-24 省电实测驱动，见类注释）。
+         * 息屏超过该时长且手机端没有新指令就停流让传感器休眠，亮屏恢复。
+         * 取 2min：覆盖「亮屏→灭屏→又亮屏」的正常交互间隙，只砍长时待机。
+         */
+        private const val SCREEN_OFF_STOP_GRACE_MS = 120_000L
     }
 
     private var sensorManager: SensorManager? = null
+
+    /**
+     * 手机端指令态：true = 最近一条控制指令是 imu_start。
+     * 灭屏自动停流**不清**此位 —— 亮屏时据此恢复「手机端本来开着」的流。
+     */
+    @Volatile
+    private var userEnabled = false
+
+    /** 灭屏自动停流的宽限任务（亮屏 / 手机端重新开流 / stop 时取消） */
+    @Volatile
+    private var autoStopTask: Runnable? = null
+
+    init {
+        // 灭屏宽限自动停流、亮屏恢复（见 [SCREEN_OFF_STOP_GRACE_MS] 与类注释）：
+        //  - 灭屏：流在跑就摆宽限定时器，超时自动停（传感器休眠）；
+        //  - 亮屏：手机端开过流（userEnabled）就自动恢复，用户无感；
+        //  - 手机端 imu_start 会经 start()→refreshAutoStop 重摆宽限 —— 灭屏期间的按需
+        //    查询/审批因此能拿到一段宽限数据，不会一查就被停。
+        // addListener 立即回放当前屏幕态：灭屏中被创建时直接进入宽限逻辑，不会先漏采一轮。
+        ScreenStateHub.addListener { on ->
+            if (on) {
+                cancelAutoStop()
+                if (userEnabled && !running) {
+                    Log.i(TAG, "screen on: resuming imu stream (phone had it enabled)")
+                    start()
+                }
+            } else {
+                refreshAutoStop()
+            }
+        }
+    }
 
     /** 采集运行中（volatile：start/stop 来自 CXR 回调线程，传感器回调读） */
     @Volatile
@@ -152,10 +192,12 @@ internal class HeadImuService(
             return
         }
         scheduleBatch()
+        userEnabled = true
+        refreshAutoStop()
         Log.i(TAG, "imu stream started (20Hz, batch=${BATCH_INTERVAL_MS}ms)")
     }
 
-    /** 停止采集（幂等）：反注册传感器 + 停定时器 + 清缓冲 */
+    /** 停止采集（幂等）：反注册传感器 + 停定时器 + 清缓冲。userEnabled 不动（自动停流靠它恢复） */
     fun stop() {
         if (!running) return
         running = false
@@ -164,6 +206,7 @@ internal class HeadImuService(
         runCatching { sensorManager?.unregisterListener(sensorListener) }
         sensorManager = null
         synchronized(batch) { batch.clear() }
+        cancelAutoStop()
         Log.i(TAG, "imu stream stopped")
     }
 
@@ -177,9 +220,35 @@ internal class HeadImuService(
     fun handleControl(args: Caps?) {
         when (AiChannel.decodeImuControl(capsToStrings(args))) {
             true -> start()
-            false -> stop()
+            false -> {
+                userEnabled = false // 手机端显式停流：亮屏后不自动恢复
+                stop()
+            }
             null -> Log.w(TAG, "imu ctrl: rejected invalid/unsupported payload")
         }
+    }
+
+    /**
+     * 按当前屏幕状态重摆自动停定时：亮屏不摆；灭屏且流在跑 = 宽限 [SCREEN_OFF_STOP_GRACE_MS] 后自动停。
+     * 手机端每次 imu_start 也会走到这里 —— 灭屏期间的按需查询因此能拿到一段宽限数据。
+     * 任务体内二次校验 running/isScreenOn：过期任务（亮屏后、停流后）安全空转。
+     */
+    private fun refreshAutoStop() {
+        cancelAutoStop()
+        if (!running || ScreenStateHub.isScreenOn) return
+        val task = Runnable {
+            autoStopTask = null
+            if (!running || ScreenStateHub.isScreenOn) return@Runnable
+            Log.i(TAG, "imu auto-stop: screen off > ${SCREEN_OFF_STOP_GRACE_MS}ms, releasing sensors")
+            stop()
+        }
+        autoStopTask = task
+        core.mainHandler.postDelayed(task, SCREEN_OFF_STOP_GRACE_MS)
+    }
+
+    private fun cancelAutoStop() {
+        autoStopTask?.let { core.mainHandler.removeCallbacks(it) }
+        autoStopTask = null
     }
 
     /** 批量上行定时器：500ms 取走缓冲成一批发送，自续期到 running=false */

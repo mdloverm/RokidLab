@@ -12,7 +12,7 @@ import org.junit.Test
  *  1. 表达式求值器：优先级/括号/一元负号/函数；变量 env；除零模零 → 0；求值永不抛；
  *  2. r01 确定性：同输入恒同输出；10Hz 时间粒度；输出 [0,1)；
  *  3. fall vs expr 等价锚点：(t*speed)%h 帧采样一致（验证求值器正确性）；
- *  4. 解析护栏：长度/字面量位数/嵌套深度/每元素 ≤3/全场景 ≤16/不适用属性拒绝；
+ *  4. 解析护栏：长度/字面量位数/嵌套深度/每元素 ≤3/全场景 ≤48/不适用属性拒绝；
  *  5. 宏参数：替换、缺省 |、未提供拒绝、嵌套继承、p 非数字拒绝、引用处数上限；
  *  6. fall 动画解析（speed 钳 [10,300]）+ text dir:down 纵排字段；
  *  7. expr 元素计入 hasAnim（眼镜端需要跑 ticker）。
@@ -80,6 +80,26 @@ class HudExprTest {
         // 漂移：t=1.5708 时 sin≈1 → 中点下方 40px
         assertEquals(360f, ev("h/2+sin(t)*40", env(t = 1.5708f, h = 640f)), 1e-3f)
         assertThrows(IllegalArgumentException::class.java) { compile("sin(1,2)") }
+    }
+
+    @Test
+    fun `cos 与 pow StrictMath 跨设备一致`() {
+        // cos：StrictMath fdlibm 固定算法（与 sin 同铁律）
+        assertEquals(1f, ev("cos(0)"), 1e-6f)
+        assertEquals(-1f, ev("cos(3.14159)"), 1e-4f)
+        // cos(x) ≡ sin(x+1.5708)（等价锚点，防两函数实现漂移）
+        for (x in listOf(0f, 0.5f, 1f, 2f, 3f, 6.28f)) {
+            assertEquals(ev("sin($x+1.5708)"), ev("cos($x)"), 1e-4f)
+        }
+        // pow：整数幂精确；分数/负幂可用（抛物线/缓动）
+        assertEquals(1024f, ev("pow(2,10)"), 1e-3f)
+        assertEquals(0.25f, ev("pow(2,-2)"), 1e-4f)
+        assertEquals(9f, ev("pow(t%10,2)", env(t = 3f)), 1e-3f) // 加速落体 (t*s)%h 的近亲
+        // pow(0,负) = Inf → 归 0（求值永不炸）
+        assertEquals(0f, ev("pow(0,-1)"), 1e-4f)
+        // 参数个数：pow 必须两个
+        assertThrows(IllegalArgumentException::class.java) { compile("pow(2)") }
+        assertThrows(IllegalArgumentException::class.java) { compile("cos(1,2)") }
     }
 
     @Test
@@ -175,14 +195,14 @@ class HudExprTest {
     }
 
     @Test
-    fun `全场景含 expr 元素超 16 拒绝`() {
-        val els = (0 until 17).joinToString(",") {
+    fun `全场景含 expr 元素超 48 拒绝`() {
+        val els = (0 until 49).joinToString(",") {
             """{"type":"dot","x":"expr:t*$it","y":10}"""
         }
         assertThrows(IllegalArgumentException::class.java) {
             HudDsl.parse("""{"v":1,"scene":[$els]}""")
         }
-        val ok = (0 until 16).joinToString(",") {
+        val ok = (0 until 48).joinToString(",") {
             """{"type":"dot","x":"expr:t*$it","y":10}"""
         }
         HudDsl.parse("""{"v":1,"scene":[$ok]}""")

@@ -13,7 +13,9 @@ import kotlinx.coroutines.withContext
 import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.IOException
+import java.net.InetAddress
 import java.net.InetSocketAddress
+import java.net.NetworkInterface
 import java.net.ServerSocket
 import java.net.Socket
 import java.util.UUID
@@ -80,6 +82,44 @@ class ConnectionRouteManager(private val context: Context) {
 
         /** 线路缓存有效期：命中缓存直接复用上次线路，避免每轮重复 WiFi 探测（2s 超时） */
         private const val ROUTE_CACHE_TTL_MS = 60_000L
+
+        /**
+         * 收集本机所有非回环网卡的 IP（字符串形式，便于比较用户输入的 glassesIp）。
+         *
+         * 2026-10-24 用户报障驱动：手机只连 WiFi（无蜂窝）时，路由器若把同一地址分给手机和眼镜
+         * （DHCP 租约混乱/路由重启重分配/眼镜历史静态残留），Lab 启动后对 glassesIp 的高频探测
+         * 会把 ARP 冲突显形化——网关 ARP 表被眼镜应答刷新，手机下行流量被网关发给眼镜，
+         * 用户看到"WiFi 连着但没网"。探测前先排除"目标是本机自己"的情形。
+         *
+         * 放 companion 供 JVM 单测直接调用（NetworkInterface 在 JVM/Android 行为一致）。
+         */
+        internal fun collectOwnAddresses(): Set<String> =
+            runCatching {
+                NetworkInterface.getNetworkInterfaces().asSequence()
+                    .filter { it.isUp && !it.isLoopback }
+                    .flatMap { it.inetAddresses.asSequence() }
+                    .mapNotNull { addr -> addr?.hostAddress?.takeIf { it.isNotEmpty() } }
+                    .toSet()
+            }.getOrDefault(emptySet())
+
+        /**
+         * 目标 IP 是否命中本机地址（含 IPv4/IPv6 与可能的 zone 形式差异：比对时剥掉 zone 后缀）。
+         * 解析失败（非法 IP）一律按"不是本机"处理——不拦截探测，保持旧行为。
+         */
+        internal fun looksLikeOwnAddress(ip: String): Boolean {
+            val normalized = ip.substringBefore('%').trim()
+            if (normalized.isEmpty()) return false
+            val own = collectOwnAddresses()
+            if (normalized in own) return true
+            // 数值等价兜底：点分十进制逐段数值比对（容错前导零写法）
+            val targetParts = normalized.split('.').takeIf { it.size == 4 }
+                ?.mapNotNull { it.toIntOrNull() } ?: return false
+            if (targetParts.size != 4 || targetParts.any { it !in 0..255 }) return false
+            return own.any { ownIp ->
+                val parts = ownIp.split('.')
+                parts.size == 4 && parts.mapNotNull { it.toIntOrNull() } == targetParts
+            }
+        }
     }
 
     private val tunnel = BtTunnelClient(context)
@@ -142,7 +182,18 @@ class ConnectionRouteManager(private val context: Context) {
             //    于是这些功能 100% 被判「WiFi 不可达」→ 永远回落蓝牙隧道（"切到 WiFi 也走不了 WiFi"）。
             //    现在：目标端口通 → 直接用；目标端口没通但 adbd 通 → 仍选 WiFi（乐观），
             //    真实连接失败由调用方降级到蓝牙隧道重试一次（见 AiuiProject / PhoneMirrorService）。
-            if (wifiIp.isNotBlank() && (probeTcp(wifiIp, wifiPort) || probeWifiHost(wifiIp))) {
+            if (wifiIp.isNotBlank() && looksLikeOwnAddress(wifiIp)) {
+                // 2026-10-24 防护：目标 IP 是手机自己的地址 ⇒ 手机与眼镜疑似 DHCP 撞车（路由器把
+                // 同一地址分给了两台设备）。此时继续探测等于向"自己+眼镜"同时发 ARP，会加剧
+                // ARP 表震荡（用户报障"手机只连 WiFi 时启动 Lab 后没网、有几率"的机制）——
+                // 跳过 WiFi 探测直接走蓝牙，并把冲突嫌疑写进日志面板让人看得见。
+                Log.w(TAG, "probe target $wifiIp is a local address of this phone — suspected IP conflict, skip WiFi probe")
+                LogCollector.w(
+                    TAG,
+                    "眼镜 IP $wifiIp 与手机本机地址相同，疑似路由器 DHCP 撞车（这就是手机没网的原因）。" +
+                        "已跳过 WiFi 线路走蓝牙。请在路由器后台给眼镜做 MAC 地址绑定或重排 DHCP 池。",
+                )
+            } else if (wifiIp.isNotBlank() && (probeTcp(wifiIp, wifiPort) || probeWifiHost(wifiIp))) {
                 Log.i(TAG, "Route: WiFi $wifiIp:$wifiPort")
                 val route = ConnectionRoute.Wifi(wifiIp, wifiPort)
                 routeCache[key] = CachedRoute(route, now)
@@ -239,6 +290,45 @@ class ConnectionRouteManager(private val context: Context) {
         true
     } catch (_: Exception) {
         false
+    }
+
+    /**
+     * 收集本机所有非回环网卡的 IP（字符串形式，便于比较用户输入的 glassesIp）。
+     *
+     * 2026-10-24 用户报障驱动：手机只连 WiFi（无蜂窝）时，路由器若把同一地址分给手机和眼镜
+     * （DHCP 租约混乱/路由重启重分配/眼镜历史静态残留），Lab 启动后对 glassesIp 的高频探测
+     * 会把 ARP 冲突显形化——网关 ARP 表被眼镜应答刷新，手机下行流量被网关发给眼镜，
+     * 用户看到"WiFi 连着但没网"。探测前先排除"目标是本机自己"的情形。
+     *
+     * internal 供单测：JVM/Android 都保证至少有一个非回环地址（有网络栈就有）。
+     */
+    internal fun collectOwnAddresses(): Set<String> =
+        runCatching {
+            NetworkInterface.getNetworkInterfaces().asSequence()
+                .filter { it.isUp && !it.isLoopback }
+                .flatMap { it.inetAddresses.asSequence() }
+                .mapNotNull { addr -> addr?.hostAddress?.takeIf { it.isNotEmpty() } }
+                .toSet()
+        }.getOrDefault(emptySet())
+
+    /**
+     * 目标 IP 是否命中本机地址（含 IPv4/IPv6 与可能的 zone 形式差异：比对时剥掉 zone 后缀）。
+     * 解析失败（非法 IP）一律按"不是本机"处理——不拦截探测，保持旧行为。
+     */
+    internal fun looksLikeOwnAddress(ip: String): Boolean {
+        val normalized = ip.substringBefore('%').trim()
+        if (normalized.isEmpty()) return false
+        val own = collectOwnAddresses()
+        if (normalized in own) return true
+        // 数值等价兜底：`192.168.001.168` 与 `192.168.1.168` 等价（前导零按八进制解析的坑
+        // 这里不展开——眼镜 IP 都是用户手输或眼镜上报的点分十进制，数值比对覆盖十进制即可）
+        val targetParts = normalized.split('.').takeIf { it.size == 4 }
+            ?.mapNotNull { it.toIntOrNull() } ?: return false
+        if (targetParts.size != 4 || targetParts.any { it !in 0..255 }) return false
+        return own.any { ownIp ->
+            val parts = ownIp.split('.')
+            parts.size == 4 && parts.mapNotNull { it.toIntOrNull() } == targetParts
+        }
     }
 
     /**

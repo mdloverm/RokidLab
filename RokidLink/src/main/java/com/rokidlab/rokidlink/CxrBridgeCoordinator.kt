@@ -49,6 +49,36 @@ internal class CxrBridgeCoordinator(
         private const val SELF_HEAL_MIN_GAP_MS = 15 * 60_000L
         /** 降级路径（无助手页探测）请求自定义图的最小间隔：对话每轮十几帧，不节流会刷爆链路 */
         private const val CUSTOM_IMG_REQ_THROTTLE_MS = 30_000L
+
+        /**
+         * 语音助手活动窗口：ASR/TTS 帧到达后视为「助手正在交互」的时长。
+         * 取 90s 覆盖「用户说完→长回复播报→思考→下一轮」的完整间隔；
+         * 用户 90s 不出声视为离开助手，自定义图收起（watcher 不可用时的收起依据）。
+         * ⚠️ 不能取太长：离开助手去别的界面，窗口还热会让图在那些界面继续挂。
+         */
+        private const val ASSISTANT_WINDOW_MS = 90_000L
+
+        /**
+         * 收图防抖：watcher 判 hidden 后等这么久再收，给语音助手窗口接上的机会
+         * （助手打开瞬间主界面先失焦，ASR 帧 ~几百 ms 后才到）。防「图闪一下」。
+         */
+        private const val HIDE_DEBOUNCE_MS = 2_500L
+
+        /**
+         * 本进程启动时刻（[android.os.SystemClock.elapsedRealtime]，单调钟）——
+         * 随 HELLO 第 4 字段上报，手机端据此识别「眼镜端进程重启/重装过」。
+         *
+         * 为什么需要它：行为类开关（连续对话/按键答题）的**真值源在手机端 prefs**，
+         * 执行器是眼镜端 prefs。眼镜端 RokidLink 重装（引导/设置页的"先卸后装"）
+         * 会清掉它的 prefs ⇒ `chat_continue_dialog` 回落默认 **true** ⇒
+         * 手机端开关显示"关"、眼镜端却仍在连续对话（2026-10-24 用户实测）。
+         * 开关只在用户点击时推一次，此前没有任何补推机制。
+         * 进程重启后该值必然变化 ⇒ 手机端见到新值即重推一遍开关状态。
+         *
+         * 放 companion 而非实例字段：Coordinator 随 Service 重建，进程内只初始化一次，
+         * 语义正好是"进程世代"（旧手机端只读前 3 字段，忽略第 4 字段，无兼容问题）。
+         */
+        private val PROCESS_START_AT_MS = android.os.SystemClock.elapsedRealtime()
     }
 
     /** 是否处于「断线武装」状态：onDisconnected 置 true，重连成功后启动观察窗口。
@@ -64,25 +94,50 @@ internal class CxrBridgeCoordinator(
     private val recorder = CameraRecordingController(core)
 
     /**
-     * 官方助手页在场探测 —— 「自定义图」常驻显示的**唯一触发源**。
+     * 官方助手页（眼镜主界面/桌面表盘）在场探测 —— 「自定义图」显示的触发源之一。
      *
-     * 语义（用户 2026-10-14 明确）：开关打开并存好图后，**推图当下不显示**；
-     * 只有眼镜端助手页在前台才显示，且**不设任何自动隐藏超时**（不要 60s 闪没）。
+     * 语义（用户 2026-10-14 明确，2026-10-24 修订）：开关打开并存好图后，
+     * **推图当下不显示**；只有眼镜**主界面**在前台、或**语音助手**正在交互时才显示，
+     * 主界面常驻**不设自动隐藏超时**（不要 60s 闪没）；两个场景都不满足就收起。
      *
-     * 探测不可用（缺 `PACKAGE_USAGE_STATS`，手机端 appops 没下发）时降级为
-     * [requestCustomImageIfNotVisible]：对话频道一有帧就补要一次图 ——
-     * 覆盖不到「打开助手还没出声」，但保证功能不完全瘫掉。
+     * 显示决策统一走 [syncCustomImageVisibility]（并集判定见
+     * [AssistantPageWatcher.shouldShowCustomImage]）：
+     * - 主界面：watcher 回调驱动；
+     * - 语音助手：ASR/TTS 帧刷新的「活动窗口」驱动（官方助手界面没有可靠的
+     *   Activity 类名可匹配，用户开口/助手说话是唯一可得的在场证据）。
+     *
+     * 探测不可用（缺 `PACKAGE_USAGE_STATS`，手机端 appops 没下发）时 watcher 回调
+     * 永不到来 ⇒ 只剩活动窗口一条路：对话期间显示、过期收起（降级语义，
+     * 不再"挂上就永不收"——那是 2026-10-24 用户报「全部界面都显示」的根因）。
      */
     private val assistantPage = AssistantPageWatcher(service, core) { visibleNow ->
-        if (visibleNow) requestCustomImage() else overlays.hideImage()
+        assistantPageVisible = visibleNow
+        // hidden 不立即收：语音助手打开的瞬间主界面先失焦（AiuiActivity 盖上来），
+        // ASR 窗口随后就到，立即收会造成"图闪一下再回来"。防抖留给窗口接上。
+        syncCustomImageVisibility(debounceHideMs = HIDE_DEBOUNCE_MS)
     }
 
     /** watcher 只启动一次（initCxrBridge 可能被重连路径重复调用） */
     private var assistantPageStarted = false
 
-    /** 降级路径的请求节流时刻（binder 线程读写） */
-    @Volatile
+    /** 主界面可见性（watcher 回调，仅主线程读写；null = 尚不知道） */
+    private var assistantPageVisible: Boolean? = null
+
+    /** custom_img_req 节流时刻（仅主线程读写，见 requestCustomImageThrottled） */
     private var lastCustomImgReqAt = 0L
+
+    /**
+     * 语音助手活动窗口截止时刻（仅主线程读写）：
+     * 眼镜端收到官方 ASR 文字 / TTS 播报帧时刷新到 now + [ASSISTANT_WINDOW_MS]。
+     * 过期 = 助手不在交互 ⇒ 收起自定义图（watcher 不可用时的唯一收起路径）。
+     */
+    private var assistantActiveUntilMs = 0L
+
+    /** 语音助手窗口过期检查任务（到期重跑 sync；ASR 帧会重排它） */
+    private val assistantWindowExpire = Runnable { syncCustomImageVisibility() }
+
+    /** 收图防抖任务（watcher 判 hidden 时延后收，见 assistantPage 回调注释） */
+    private val hideImageDebounced = Runnable { syncCustomImageVisibility() }
 
     /** 重连成功时刻：观察窗口起点，窗口内无下行则判定路由失效 */
     @Volatile
@@ -200,8 +255,8 @@ internal class CxrBridgeCoordinator(
             }
 
             val ttsResult = core.bridge?.subscribe(KeyButtonService.TTS_TOPIC, CXRServiceBridge.MsgCallback { _, args, _ ->
-                // 降级触发：助手页探测不可用时，TTS 播报＝助手正在被使用
-                requestCustomImageIfNotVisible()
+                // 语音助手活动证据：助手正在播报 ⇒ 刷新「自定义图」显示窗口
+                markAssistantActive()
                 aiTakeover.handleTtsPlay(args)
             })
             Log.i(TAG, "subscribe(${KeyButtonService.TTS_TOPIC}) -> $ttsResult")
@@ -267,8 +322,9 @@ internal class CxrBridgeCoordinator(
             // 订阅 "Ai" 频道：拦截官方 AI 链路的 ASR 文字，改用 Lab 模型回复。
             // 广播式路由，与 AssistServer 的订阅不冲突（已真机验证）。
             val aiResult = core.bridge?.subscribe(KeyButtonService.AI_TOPIC, CXRServiceBridge.MsgCallback { _, args, _ ->
-                // 降级触发：助手页探测不可用时，ASR 到达＝助手页已在前台
-                requestCustomImageIfNotVisible()
+                // 语音助手活动证据：用户开口（ASR）才刷新「自定义图」显示窗口；
+                // 手机端远程指令帧不算，否则任意界面遥控眼镜都会把图呼出来
+                markAssistantActiveIfSpeaking(args)
                 aiTakeover.handleAiChannel(args)
             })
             Log.i(TAG, "subscribe(${KeyButtonService.AI_TOPIC}) -> $aiResult")
@@ -365,7 +421,7 @@ internal class CxrBridgeCoordinator(
             Log.i(TAG, "subscribe(${AiChannel.TOPIC_IMAGE_HIDE}) -> $imageHideResult")
 
             // 生成式 HUD 控制（Cap.HUD）：手机端 glass_hud 工具下发场景 DSL，
-            // try=12s 试戴 / apply=常驻 / hide=收起，解释渲染见 HudOverlayController。
+            // try=60s 试戴 / apply=常驻 / hide=收起，解释渲染见 HudOverlayController。
             val hudCtrlResult = core.bridge?.subscribe(
                 AiChannel.TOPIC_HUD_CTRL,
                 CXRServiceBridge.MsgCallback { _, args, _ ->
@@ -533,10 +589,13 @@ internal class CxrBridgeCoordinator(
     // ──────────────────────────────────────────────
 
     /**
-     * 上报本端协议版本与能力位（caps = [version, capsBitmask, linkVersion]）。
+     * 上报本端协议版本与能力位（caps = [version, capsBitmask, linkVersion, processStartAt]）。
      *
-     * 手机端据此免探测获知眼镜端能力；旧版手机端会忽略未知 topic，无副作用。
+     * 手机端据此免探测获知眼镜端能力；旧版手机端会忽略未知 topic/字段，无副作用。
      * 服务就绪时主动调用一次，并对 [LinkProtocol.TOPIC_HELLO_REQ] 应答。
+     *
+     * 第 4 字段 [PROCESS_START_AT_MS]：进程启动标记，手机端据此在眼镜端重启/重装后
+     * 重推行为类开关（连续对话/按键答题的真值在手机端，眼镜端 prefs 可能已丢）。
      */
     internal fun announceHello() {
         val b = core.bridge ?: run {
@@ -551,8 +610,9 @@ internal class CxrBridgeCoordinator(
             caps.write(LinkProtocol.PROTOCOL_VERSION.toString())
             caps.write(LinkProtocol.Cap.ALL.toString())
             caps.write(linkVersion)
+            caps.write(PROCESS_START_AT_MS.toString())
             val r = b.sendMessage(LinkProtocol.TOPIC_HELLO, caps)
-            Log.i(TAG, "hello sent: version=${LinkProtocol.PROTOCOL_VERSION} caps=0x${LinkProtocol.Cap.ALL.toString(16)} linkVersion=$linkVersion -> $r")
+            Log.i(TAG, "hello sent: version=${LinkProtocol.PROTOCOL_VERSION} caps=0x${LinkProtocol.Cap.ALL.toString(16)} linkVersion=$linkVersion procStart=$PROCESS_START_AT_MS -> $r")
         }.onFailure { Log.e(TAG, "announceHello failed", it) }
     }
 
@@ -711,21 +771,80 @@ internal class CxrBridgeCoordinator(
     }
 
     /**
-     * 降级触发（助手页探测不可用时）：对话频道有活动就补要一次图。
-     * 已有图 / 刚要过 ⇒ 什么都不做：重复要图等于重复发几十 KB Base64。
+     * 「自定义图」显示决策唯一入口（主线程）。
+     *
+     * 判定（并集，见 [AssistantPageWatcher.shouldShowCustomImage]）：
+     * - 主界面在前台（watcher）→ 显示；常驻不自动收（原语义）；
+     * - 语音助手活动窗口热（ASR/TTS 帧刷新）→ 显示；
+     * - 都否 → 收起。
+     *
+     * @param debounceHideMs > 0 时，收起动作延后这么久再确认一次（watcher 判 hidden
+     *   的调用点用）：期间 ASR 窗口接上就撤销收图，防助手打开瞬间图闪。
      */
-    private fun requestCustomImageIfNotVisible() {
-        // ★ 2026-10-17 二轮审计修：isImageVisible 读的是 View 状态，而本方法由 AI/TTS
-        //   回调线程直调 —— 与「回调不碰 View 树」纪律对齐，把判定整个挪到主线程
-        //   （发送本身线程安全，见 requestCustomImage 的自起线程）。
-        //   顺带 lastCustomImgReqAt 从此只在主线程读写，节流判定也免了并发竞争。
-        core.mainHandler.post {
-            if (overlays.isImageVisible()) return@post
-            val now = System.currentTimeMillis()
-            if (now - lastCustomImgReqAt < CUSTOM_IMG_REQ_THROTTLE_MS) return@post
-            lastCustomImgReqAt = now
-            requestCustomImage()
+    private fun syncCustomImageVisibility(debounceHideMs: Long = 0L) {
+        core.mainHandler.removeCallbacks(hideImageDebounced)
+        if (AssistantPageWatcher.shouldShowCustomImage(
+                assistantPageVisible,
+                System.currentTimeMillis() < assistantActiveUntilMs,
+            )
+        ) {
+            // 图已挂着就不重复要：每次要图 = 手机端重发几十 KB Base64。
+            // 但图**要不到**时（开关关着/没存图，isImageVisible 恒 false）每帧都会走到
+            // 这里 —— 所以节流必须保留，否则一轮对话几十帧 ASR 会刷爆链路。
+            if (!overlays.isImageVisible()) requestCustomImageThrottled()
+        } else if (debounceHideMs > 0L) {
+            core.mainHandler.postDelayed(hideImageDebounced, debounceHideMs)
+        } else {
+            overlays.hideImage()
+            // 收起即清节流：否则「助手→主界面」来回切时，回主界面那次要图会被
+            // 30s 节流挡住，用户看到图半天回不来。节流真正要防的是"要不到图"
+            // （开关关着/没存图）时的每帧重发，那种场景不会走到这个分支。
+            lastCustomImgReqAt = 0L
         }
+    }
+
+    /** 要图节流（仅主线程读写）：30s 内多次 sync 只发一次 custom_img_req */
+    private fun requestCustomImageThrottled() {
+        val now = System.currentTimeMillis()
+        if (now - lastCustomImgReqAt < CUSTOM_IMG_REQ_THROTTLE_MS) return
+        lastCustomImgReqAt = now
+        requestCustomImage()
+    }
+
+    /**
+     * 标记「语音助手正在交互」：刷新活动窗口并重排过期检查。
+     *
+     * 调用源 = 官方 AI/TTS 频道的**用户侧**帧（ASR 文字 / 助手播报）——
+     * 手机端远程下发的指令帧（KeyDown_Client / TTS_Result 重放等）不算，
+     * 否则用户在任意界面用手机遥控眼镜也会把图呼出来。
+     *
+     * 线程：由 CXR 回调线程直调，全部读写经 mainHandler.post 落到主线程。
+     */
+    private fun markAssistantActive() {
+        core.mainHandler.post {
+            assistantActiveUntilMs = System.currentTimeMillis() + ASSISTANT_WINDOW_MS
+            core.mainHandler.removeCallbacks(assistantWindowExpire)
+            // 窗口到期后再确认一次：届时若 watcher 也不可见 ⇒ 收图
+            core.mainHandler.postDelayed(assistantWindowExpire, ASSISTANT_WINDOW_MS + 500L)
+            syncCustomImageVisibility()
+        }
+    }
+
+    /**
+     * AI 频道帧分类：只有**用户开口**（ASR_Result / ASR_End，且非 Lab 下行重放）
+     * 才算「语音助手在场」证据。其他帧（KeyDown_Client / TTS_Result / 心跳）
+     * 可能是手机端远程指令，不刷新窗口。
+     */
+    private fun markAssistantActiveIfSpeaking(args: Caps?) {
+        val cmd = runCatching { args?.at(0) }
+            .getOrNull()
+            ?.takeIf { it.type() == Caps.Value.TYPE_STRING }
+            ?.getString()
+            ?: return
+        if (cmd != "ASR_Result" && cmd != "ASR_End") return
+        // Lab 下行序列里的重放帧不是用户开口（downlinkUntilMs 与 AiTakeoverCoordinator 同源）
+        if (System.currentTimeMillis() < core.downlinkUntilMs) return
+        markAssistantActive()
     }
 
     /** 服务销毁：断开 CXR 连接并清空桥接 */
@@ -734,6 +853,8 @@ internal class CxrBridgeCoordinator(
         // 会让后续所有录像/拍照（含 assistserver 拍照）一直 camera_busy
         recorder.shutdown()
         assistantPage.stop()
+        core.mainHandler.removeCallbacks(assistantWindowExpire)
+        core.mainHandler.removeCallbacks(hideImageDebounced)
         runCatching { core.bridge?.disconnectCXRDevice() }
         core.bridge = null
     }

@@ -56,18 +56,19 @@ internal class RokidLinkController(private val activity: MainActivity) {
     internal fun checkRokidLinkInstallation() {
         val app = activity.application as LabApplication
         // 跳过持久化缓存兜底——每次都等 SDK 查询结果，避免卸载后仍显示"已安装"
-        
+
         // 运行时缓存：有结果直接用
         if (app.rokidLinkInstalled != null) {
             activity.screenMirrorState = activity.screenMirrorState.copy(rokidLinkInstalled = app.rokidLinkInstalled)
             activity.phoneMirrorState = activity.phoneMirrorState.copy(rokidLinkInstalled = app.rokidLinkInstalled)
             activity.fileManagerState = activity.fileManagerState.copy(rokidLinkInstalled = app.rokidLinkInstalled)
+            syncPrerequisitesRokidLink(app.rokidLinkInstalled)
             return
         }
-        
+
         // SDK 查询
         if (!activity.cxrL.hasAuthorization()) return
-        
+
         if (isCheckingRokidLink) return
         isCheckingRokidLink = true
 
@@ -85,6 +86,7 @@ internal class RokidLinkController(private val activity: MainActivity) {
                     activity.screenMirrorState = activity.screenMirrorState.copy(rokidLinkInstalled = installed)
                     activity.phoneMirrorState = activity.phoneMirrorState.copy(rokidLinkInstalled = installed)
                     activity.fileManagerState = activity.fileManagerState.copy(rokidLinkInstalled = installed)
+                    syncPrerequisitesRokidLink(installed)
                     if (!installed) {
                         // 未安装时重置 running 状态
                         activity.screenMirrorState = activity.screenMirrorState.copy(rokidLinkRunning = false)
@@ -97,6 +99,22 @@ internal class RokidLinkController(private val activity: MainActivity) {
                 }
             )
         }
+    }
+
+    /**
+     * 把安装探测结果同步进引导前置条件（2026-10-24 启动引导 redesign）。
+     *
+     * - `true`（已安装）→ 引导放行，并借机刷新版本比对（横幅/警示卡）；
+     * - `false`（确认未安装）→ 引导拦截在 INSTALL_LINK（首次装机场景）；
+     * - `null`（查询失败/未知）→ 不动（保持既有值，探测失败不打扰）。
+     *
+     * 此前该结果只写三个镜像状态，引导步的 rokidLinkInstalled 恒为 false 不落盘、
+     * 每次启动都走安装步 —— 用户反馈烦，现改为探测驱动。
+     */
+    private fun syncPrerequisitesRokidLink(installed: Boolean?) {
+        if (installed == null) return
+        activity.prerequisitesState = activity.prerequisitesState.copy(rokidLinkInstalled = installed)
+        activity.refreshLinkUpdateState()
     }
 
     /**
@@ -166,6 +184,12 @@ internal class RokidLinkController(private val activity: MainActivity) {
                                 isInstallingRokidLink = false
                             )
                             (activity.application as LabApplication).setRokidLinkInstalled(installed)
+                            // 安装成功即刷新引导放行态与版本比对（设置页/商店安装入口不经引导回执）
+                            syncPrerequisitesRokidLink(installed)
+                            // 装的正是内置 APK ⇒ 眼镜端即最新：直接清落后横幅，
+                            // 不等眼镜端下次 HELLO 重报（装完 RokidLink 未必重启，没有新通告
+                            // 横幅会一直挂到下次握手 —— 用户刚更新完还看到"需要更新"）
+                            if (installed) activity.linkUpdateAvailable = false
                             activity.updateBusy(false)
                             if (installed) {
                                 activity.settingsReinstallError = null

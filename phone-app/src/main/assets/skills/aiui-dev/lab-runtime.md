@@ -217,7 +217,8 @@ page { width: 450px; height: 360px; background-color: #000000FF; overflow: hidde
 
 **不开放的只有 6 个**：`open_aiui_app`（页面打开自己＝自指递归）、`list_sessions` / `read_session` / `session_trace`（会读到用户的全部会话与完整事件流，页面是第三方制品不该能批量枚举导出）、`research_subtask`（只读子代理）/ `execute_subtask`（**write 型子代理**，能写本机状态——比 research_subtask 更危险，2026-10-02 加入）。调它们只会收到明确的拒绝文案，**别把它当成工具名写错**。
 ⚠️ `shell` 域与 `screen` 域是**带闸门开放**（2026-10-01 起）：能调用，但**每一次都会先向用户弹确认**，用户同意才执行、问不到用户（眼镜/手机都无确认通道）直接拒。页面里调用它们**不会**立刻执行——回调会等到用户点头或超时拒绝；⚠️ 超时可能较长（等用户确认），不要在页面里连续重试刷确认框。
-　· **`shell` 域全部 14 个**：`run_shell`、`install_packages`、`restore_container`、`snapshot_container`、`save_script`、`list_scripts`、`run_script`、`delete_script`、`start_web_preview`、`stop_web_preview`、`list_runs`、`read_run_output`、`write_run_input`、`stop_run`
+　· **`shell` 域全部 16 个**：`run_shell`、`install_packages`、`restore_container`、`snapshot_container`、`save_script`、`list_scripts`、`run_script`、`delete_script`、`start_web_preview`、`stop_web_preview`、`list_runs`、`read_run_output`、`write_run_input`、`stop_run`、`ffmpeg_convert`、`ffmpeg_probe`
+　　（2026-10-23 审计修：此前写"14 个"，漏了后进 shell 域的 `ffmpeg_convert` / `ffmpeg_probe`。⚠️ **这个数字会随新增工具继续漂**——判据以页面里 `list_tools` 的实时清单为准，文档数字只是当时的快照。）
 　· **`screen` 域全部 5 个**：`read_screen`、`tap_screen`、`swipe_screen`、`press_key`、`type_text`
 　　（按域表述而非逐个点名，是为了以后新增工具时不会再漂——逐个列举的那一版已经漏过6 个。）
 　　⚠️ `delete_knowledge_doc`、`manage_glasses_app` 是**确认闸门 BLOCK 级**工具：它们出现在清单里，但页面路径必然被拒（不可恢复的操作只对对话中本人在场开放）。不确定现在能调什么，调 `list_tools` 拿一份实时清单。

@@ -65,6 +65,8 @@ import kotlinx.coroutines.withContext
 
 private const val PREFS_NAME = "rokidbrew_preferences"
 private const val PREF_ROKID_HOST_APP = "rokid_host_app"
+/** 眼镜端 WiFi 已配置过（记录 SSID，仅作"配过一次"的事实，不再作为启动拦截条件） */
+private const val PREF_WIFI_CONFIGURED_SSID = "glasses_wifi_configured_ssid"
 
 class MainActivity : AppCompatActivity() {
     private companion object {
@@ -101,6 +103,18 @@ class MainActivity : AppCompatActivity() {
     internal var refreshDialogSuccess by mutableStateOf(false)
     internal var refreshDialogMessage by mutableStateOf("")
     internal var prerequisitesState by mutableStateOf(PrerequisitesState())
+    /**
+     * 眼镜端 RokidLink 落后于手机端内置版本（2026-10-24 redesign）。
+     *
+     * true 时主页顶部显示可关闭的更新横幅 + 设置页 RokidLink 卡变警示色；
+     * 安装成功 / 版本追平后置 false。三态判定在 [LinkVersionGate]：任一側版本缺失为
+     * null（不打扰），这里折叠成"确定落后才 true"。
+     */
+    internal var linkUpdateAvailable by mutableStateOf(false)
+    /** 是否展示「眼镜 WiFi 配置」浮层（设置页卡 + 投屏/文件管理页按需入口共用） */
+    internal var showGlassesWifiConfig by mutableStateOf(false)
+    /** 眼镜端 WiFi 已配置到的 SSID（null = 未配过）；仅用于设置页卡展示，不参与任何拦截 */
+    internal var glassesWifiSsid by mutableStateOf<String?>(null)
     internal var screenMirrorState by mutableStateOf(ScreenMirrorState())
     internal var phoneMirrorState by mutableStateOf(PhoneMirrorState())
     internal var fileManagerState by mutableStateOf(FileManagerState())
@@ -284,6 +298,8 @@ class MainActivity : AppCompatActivity() {
         // 判断是否为首次启动（SharedPreferences 中无保存的 hostApp id）
         val prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
         val isFirstRun = prefs.getString(PREF_ROKID_HOST_APP, null) == null
+        // 眼镜端 WiFi 历史配置记录（仅展示用，redesign 后不参与启动拦截）
+        glassesWifiSsid = prefs.getString(PREF_WIFI_CONFIGURED_SSID, null)?.takeIf { it.isNotBlank() }
         // 初始化前置条件状态：首次用户从步骤1开始，老用户恢复进度
         prerequisitesState = PrerequisitesState(
             hostApp = if (isFirstRun) null else selectedHostApp,
@@ -291,12 +307,11 @@ class MainActivity : AppCompatActivity() {
             // 权限步实测：全部已开 → 这一步不出现（老用户不会被引导拦住）；
             // 只要有缺项，就在「安装眼镜端应用」之前先过这一步（AppPermission 是唯一事实来源）
             permissionsReady = AppPermission.missing(this, AppPermission.onboardingPermissions()).isEmpty(),
-            // 「安装眼镜端应用」/「配置眼镜 WiFi」两步每次启动都各出现一次，刻意不落盘：
-            //  · 装：两端没有版本比对（眼镜端是旧版只会静默降级，表现为"某些功能不工作"），
-            //    手机端更新后必须重装眼镜端，忘了没人提醒；
-            //  · 网：用户可能就是想换一个 WiFi。
-            rokidLinkInstalled = false,
-            wifiConfigured = false,
+            // 「安装眼镜端应用」步：2026-10-24 redesign 前每次启动恒 false（刻意不落盘），用户烦；
+            // 现在改探测后置位 —— false 才拦截（首次装机），已装/未知都放行；
+            // 眼镜端是否落后于内置版本改由主页横幅 + 设置页警示卡提醒（refreshLinkUpdateState）。
+            // 初值 null = 探测未完成，按"放行不打扰"处理（老用户冷启动不会被拦在安装步）。
+            rokidLinkInstalled = null,
         )
         
         // 检查是否有从FileManagerActivity传来的APK安装请求
@@ -322,6 +337,8 @@ class MainActivity : AppCompatActivity() {
             },
             initialHostApp = selectedHostApp,
             authLauncher = authLauncher::launch,
+            // 版本比对联动：眼镜端 HELLO 握手刷新（每次服务就绪都上报）即重算「眼镜端是否落后」
+            onGlassesHello = { _ -> refreshLinkUpdateState() },
             // 长驻任务作用域：保活场景下 ASR 推送/轮询不随 Activity 销毁取消
             appScope = (application as LabApplication).appScope,
         )
@@ -334,6 +351,8 @@ class MainActivity : AppCompatActivity() {
         }
         // 启动时同步 RokidLink 安装状态（含缓存命中 + SDK 查询两种路径）
         checkRokidLinkInstallation()
+        // 版本比对：眼镜端握手可能还没到（onGlassesHello 会再刷一次），这里先按已知信息算一轮
+        refreshLinkUpdateState()
         apps = runCatching { BrewIndex.loadInitial(this) }.getOrDefault(emptyList())
         log(getString(R.string.log_loaded_apps, apps.size))
         refreshCachedGlassesInstallStates(apps)
@@ -660,8 +679,9 @@ class MainActivity : AppCompatActivity() {
             mirrorSourceSelected = false,
             authorized = false,
             permissionsReady = AppPermission.missing(this, AppPermission.onboardingPermissions()).isEmpty(),
-            rokidLinkInstalled = false,
-            wifiConfigured = false,
+            // 安装步改为探测后置位：null = 未知（等 checkRokidLinkInstallation 回执），
+            // 眼镜端确认未安装才会拦截在 INSTALL_LINK；不强制重走（redesign 2026-10-24）
+            rokidLinkInstalled = null,
         )
         log(getString(R.string.log_guide_step))
         Toast.makeText(this@MainActivity, this@MainActivity.getString(R.string.reset_guide), Toast.LENGTH_SHORT).show()
@@ -670,21 +690,52 @@ class MainActivity : AppCompatActivity() {
     /**
      * 眼镜端应用：安装成功 或 用户主动跳过 → 让引导往下走。
      *
-     * 刻意**不落盘**：这一步是每次启动的提醒 —— 两端没有版本比对（眼镜端是旧版时只会静默降级，
-     * 表现为"某些功能不工作"），手机端更新后需重装眼镜端，忘了装没人提醒，所以冷启动一律从这一步开始。
+     * 2026-10-24 redesign：此前刻意**不落盘**（每次启动都从这一步开始，旧版没人提醒所以宁可勤问）；
+     * 现在该步改由探测驱动（眼镜端确认未安装才出现），版本落后改由主页横幅 / 设置页警示卡提醒
+     * （[refreshLinkUpdateState]，单一事实来源 = 实时版本比对，不落任何"已确认"状态）。
      */
     internal fun markRokidLinkInstalled() {
         prerequisitesState = prerequisitesState.copy(rokidLinkInstalled = true)
+        // 安装的正是内置 APK ⇒ 眼镜端即最新：直接清横幅，不等眼镜端下次 HELLO 重报
+        // （装完 RokidLink 未必重启，没有新通告横幅会一直挂到下次握手）
+        linkUpdateAvailable = false
     }
 
     /**
-     * 眼镜 WiFi：配置下发成功 或 用户主动跳过 → 让引导往下走。
+     * 重算「眼镜端 RokidLink 是否落后于手机端内置版本」。
      *
-     * 同样**不落盘**：这一步每次启动都出现，用户可能就是想换一个网络；
-     * 记住进度反而会挡掉"换 WiFi"这个正当需求（该步自带扫描列表 + 手动输入，随时可换）。
+     * 三态判定在 [LinkVersionGate.needsUpdate]：true = 落后（亮横幅）；false = 一致或反超；
+     * null = 任一側版本缺失（眼镜离线未握手 / 内置 APK 读不到）⇒ **不打扰**（宁漏勿扰）。
+     *
+     * 调用时机：onCreate 一轮（握手可能还没到）、每次 HELLO 握手刷新（onGlassesHello，
+     *  binder 线程）、安装成功后（markRokidLinkInstalled）。内部切 IO：首次探测要解
+     *  APK 读 versionName（assets 拷贝 + getPackageArchiveInfo，此后每进程 memoize）。
      */
-    internal fun markWifiConfigured() {
-        prerequisitesState = prerequisitesState.copy(wifiConfigured = true)
+    internal fun refreshLinkUpdateState() {
+        lifecycleScope.launch {
+            val available = withContext(Dispatchers.IO) {
+                LinkVersionGate.needsUpdate(
+                    LinkVersionGate.bundledVersion(this@MainActivity),
+                    GlassesHandshake.linkVersion,
+                ) == true
+            }
+            linkUpdateAvailable = available
+        }
+    }
+
+    /**
+     * 眼镜 WiFi 配置成功：记录 SSID（供设置页卡展示「已连接到 XXX」）。
+     *
+     * 2026-10-24 redesign：WiFi 从启动引导步退役为按需入口，这里只做事实记录，
+     * **不再放行任何引导步**（也不再有"跳过 WiFi"这种语义）。
+     */
+    internal fun markGlassesWifiConfigured(ssid: String) {
+        val trimmed = ssid.trim()
+        glassesWifiSsid = trimmed.takeIf { it.isNotEmpty() }
+        getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+            .edit()
+            .putString(PREF_WIFI_CONFIGURED_SSID, glassesWifiSsid)
+            .apply()
     }
 
     // ════════════════════════════════════════════════════════════════

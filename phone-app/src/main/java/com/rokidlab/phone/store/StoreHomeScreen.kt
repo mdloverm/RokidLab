@@ -60,6 +60,12 @@ internal data class StoreUiState(
     val isInstallingLocalApk: Boolean = false,
     val localApkInstallProgress: Int = 0,
     val localApkInstallStatus: String = "",
+    // 眼镜端 RokidLink 版本落后于内置版本（2026-10-24 redesign）→ 主页横幅 + 设置页警示态
+    val linkUpdateAvailable: Boolean = false,
+    // 「眼镜 WiFi 配置」浮层可见性（设置页卡 / 乐奇工具页按需入口共用）
+    val showGlassesWifiConfig: Boolean = false,
+    // 眼镜端 WiFi 已配置到的 SSID（null = 未配过；仅设置页卡展示）
+    val glassesWifiSsid: String? = null,
 )
 
 // ===== UI 操作回调 =====
@@ -135,6 +141,11 @@ internal data class StoreActions(
     val onSendKeyButtonConfig: (String, String, String, String, (Boolean) -> Unit) -> Unit = { _, _, _, _, _ -> },
     // 引导 — 发送 WiFi 配置到眼镜
     val onSendWifiConfig: ((String, String, (Boolean, String?) -> Unit) -> Unit)? = null,
+    // 眼镜端 RokidLink 更新（redesign 2026-10-24）——主页横幅「立即更新」/ 设置页重装共用
+    val onUpdateRokidLink: (() -> Unit)? = null,
+    // 「眼镜 WiFi 配置」浮层开/关（设置页卡 + 乐奇工具页按需入口共用）
+    val onOpenGlassesWifiConfig: (() -> Unit)? = null,
+    val onCloseGlassesWifiConfig: (() -> Unit)? = null,
     // 引导 — 安装 RokidLink 到眼镜
     val onInstallLink: ((onComplete: (Boolean) -> Unit) -> Unit)? = null,
     // 引导 — 跳过当前步骤
@@ -157,6 +168,8 @@ internal fun BrewPhoneApp(
     var showingFeaturedList by remember { mutableStateOf(false) }
     var appListExpanded by remember { mutableStateOf(false) }
     var updateSheetVisible by remember { mutableStateOf(false) }
+    // 版本更新横幅：会话内可关（下次启动重新出现 —— 温和提醒，不落"已读"）
+    var linkBannerDismissed by rememberSaveable { mutableStateOf(false) }
     val ctx = LocalContext.current
     
     val showGuide = !state.prerequisites.canInstallApps
@@ -182,7 +195,6 @@ internal fun BrewPhoneApp(
                 onSelectMirrorSource = actions.onSelectMirrorSource,
                 onAuthorize = actions.onAuthorize,
                 onInstallLink = actions.onInstallLink,
-                onSendWifiConfig = actions.onSendWifiConfig,
                 // 权限步的「下一步」与「跳过」是同一个动作：离开本步（逐项拉起已在步内自闭环）
                 onPermissionsDone = actions.onSkipGuideStep,
                 onSkip = actions.onSkipGuideStep,
@@ -208,9 +220,21 @@ internal fun BrewPhoneApp(
                 updateSheetVisible = updateSheetVisible,
                 onUpdateSheetVisibleChange = { updateSheetVisible = it },
                 app = app,
+                linkBannerDismissed = linkBannerDismissed,
+                onLinkBannerDismiss = { linkBannerDismissed = true },
             )
         }
         
+    // 「眼镜 WiFi 配置」全屏浮层（2026-10-24 redesign 从引导步抽出）：
+    // 设置页常驻卡与乐奇工具页（投屏 / 文件管理）按需入口共用；自带 BackHandler，
+    // 注册晚于下方导航 BackHandler（LIFO）⇒ 打开时系统返回先关本层，不误触发退出确认。
+    if (state.showGlassesWifiConfig) {
+        GlassesWifiConfigScreen(
+            onSendWifiConfig = actions.onSendWifiConfig,
+            onClose = { actions.onCloseGlassesWifiConfig?.invoke() },
+        )
+    }
+
     var showExitDialog by remember { mutableStateOf(false) }
     
     // 退出确认对话框
@@ -246,7 +270,11 @@ internal fun BrewPhoneApp(
     
     if (!showGuide) {
         BackHandler(enabled = true) {
-            if (currentPage != NavPage.STORE || selectedApp != null || showingFeaturedList || updateSheetVisible) {
+            // WiFi 配置浮层打开时，系统返回先关浮层（与 DetailSheet / UpdateSheet 同规：
+            // 外层 BackHandler 显式枚举所有浮层态，不依赖注册顺序）
+            if (state.showGlassesWifiConfig) {
+                actions.onCloseGlassesWifiConfig?.invoke()
+            } else if (currentPage != NavPage.STORE || selectedApp != null || showingFeaturedList || updateSheetVisible) {
                 currentPage = NavPage.STORE
                 selectedApp = null
                 showingFeaturedList = false
@@ -289,6 +317,8 @@ private fun MainInterface(
     updateSheetVisible: Boolean,
     onUpdateSheetVisibleChange: (Boolean) -> Unit,
     app: LabApplication,
+    linkBannerDismissed: Boolean = false,
+    onLinkBannerDismiss: () -> Unit = {},
 ) {
     val ctx = LocalContext.current
     val lists = remember(state.apps, query, categoryFilter) {
@@ -343,6 +373,9 @@ private fun MainInterface(
                     onAppListExpandedChange = onAppListExpandedChange,
                     onSelectApp = onSelectedAppChange,
                     onUpdateOpen = { onUpdateSheetVisibleChange(true) },
+                    linkUpdateAvailable = state.linkUpdateAvailable && !linkBannerDismissed,
+                    onUpdateRokidLink = { actions.onUpdateRokidLink?.invoke() },
+                    onDismissLinkUpdate = onLinkBannerDismiss,
                 )
                     NavPage.CHAT -> ChatModule(app = app)
                     NavPage.LEQI_TOOLS -> LeqiToolsModule(

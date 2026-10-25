@@ -9,7 +9,20 @@
 1. **原子层足够低**：只有几何/发光原语，不固化任何风格词汇——风格全部由宏（macros）组合表达，宏随场景一起下发，眼镜端永不升级即可渲染新风格。
 2. **单绿屏物理约束**：所有颜色收敛为 4 档「墨色」（ink 0–3），由绿屏物理特性决定，DSL 不允许出现任意色值。
 3. **护栏优先**：解释器在解析期就拒绝超限场景，防止把眼镜拖死。
-4. **风格多样性由提示词层负责**：DSL 与解释器不感知风格；`glass_hud` 工具 cheatsheet 只给语法骨架不给视觉示例（2026-10-21 定稿：视觉示例是模型趋同的锚，预设风格轮盘同样是框）——风格完全交给模型按用户意愿自由创作，唯一要求是连续生成不自我重复。构图用「物理纪律硬约束（主体群≤屏 40% + 留呼吸区，防铺满屏挡视线）+ 方法论软引导（从意象推导构图、舞台三层深度）」，都不限制风格内容。改风格策略只动 cheatsheet，不动本协议。
+4. **风格多样性由提示词层负责**：DSL 与解释器不感知风格；**改风格策略不动本协议**。
+   - 2026-10-21 定稿「cheatsheet 只给语法骨架不给视觉示例」——初衷防趋同，但 2026-10-24 用户实测「不管什么风格，出来的 HUD 都差不多」：零视觉锚点反而把产出拉向先验收均值（同心圆 + brackets + 扫描线的「默认科幻脸」），语法骨架里的 bg 默认值被照抄，且无反同构机制（「连续生成必须不同」一句话压不住 in-context 自我模仿）。
+   - 2026-10-24 修订（cheatsheet 结构重排）：**创作契约前置**（立意三问 + 默认套路黑名单 + bg 按意象定制 + 构图范式轮换清单 + 多样性铁律）+ **正交构图示例矩阵**（三个极小片段：阵列重复/极简单线/角落栖息，只示范构图差异、明示禁止照抄）。防趋同的正确解法既不是「不给示例」（拉向均值）也不是「给唯一示例」（单一锚点），而是差异极大的多锚点 + 黑名单。
+   - 2026-10-25 修订（用户四连实测反馈，全部落在提示词层与工具层，未动 DSL/协议/渲染）：
+     - 「让做很多动画还是做不了/不会组合」⇒ 契约⑤的克制被模型当成硬顶。cheatsheet 新增【动画编排】段：预算明示（48 实例/128 元素/16000 字符）+ 组合模式（每元素≤2，spin+glow/orbit+pulse/dashFlow+fall…）+ 编排三法（分组错峰 phase/类型混搭/宏实例化）+ 明确「用户要求丰富时契约让位」。
+     - 「不主动找答案/不主动看参考」⇒ 能力与提示双缺口：fetch_webpage 原先剥掉所有标签、模型拿不到页面图片 URL（`WebTools.extractImageUrls` 现按 ≤8 张 http/https 直链列出，懒加载属性优先于占位 src）；system prompt 新增【创作先找参考】条款（设计/创作任务+具体风格词 ⇒ 先 search_web，要不要检索取决于模型有没有把握、不取决于用户提没提）；cheatsheet 图片节补「search_web→fetch_webpage→hud_image」工作流。hud_image 的 URL 下载同步改走 NetGuard（引导模型传网页图 URL 后，裸连会成为内网探测旁路）。
+     - 「预览/保存跟设计有出入」⇒ 根因是 glass_hud 无状态（scene 每次重传、模型重新生成即漂移）。新增 lastScene 记忆（内存 + `filesDir/hud_last_scene.json`）：try/apply/save 不传 scene 即零出入沿用上一次设计；`pickSceneJson` 纯函数由单测钉住（参数优先、缺省沿用、都没有返回 null）。
+   - 2026-10-25 **skill 化改造**（用户定调：DSL 做框架，设计规范做成可升级 skill，代码与规范各改各的，参考 aiui-dev 的技能模式）：创作规范从 Kotlin 字符串常量（改一轮要编译+打包+装机，眼镜端还要 CXR 通道）迁入**内置技能 `hud-design`**（`phone-app/src/main/assets/skills/hud-design/SKILL.md`，经 `load_skill` 按需加载），上游 = gitee 独立仓库（dlover1314/rokidlab-hud-skill），设置页技能管理可「同步官方」拉新版。**三源分工**（谁是源，防双写漂移）：
+     | 层 | 载体 | 拍什么 | 为什么在这 |
+     |---|---|---|---|
+     | 协议/语法 | `HudDsl.kt` + `glass_hud` 工具描述里的最小语法集 | 语法契约、限额、校验 | 与解析器同版本；上游 skill 与 App 解析器错配会写出被拒的 DSL ⇒ **版本强耦合，不进独立仓库** |
+     | 风格/规范 | `assets/skills/hud-design/SKILL.md`（gitee 可升级） | 创作契约/黑名单/构图范式/多样性铁律/动画编排/参考工作流/正交示例 | 演进频率远高于协议；改规范不再需要改代码发版 |
+     | 开发者文档 | 本文件 | 双端契约、字段语义 | 不随包进模型 |
+   - 示例语法由 `HudCheatsheetTest` 防腐烂（改坏示例即测试红——模型会照抄示例，示例错了比没有示例更糟）；另钉住：技能正文 ≤12000 字符全文加载阈值、技能名与 glass_hud 描述的 `load_skill(name="hud-design")` 纪律互相咬合。
 
 ## 顶层结构
 
@@ -68,12 +81,12 @@
 | `brackets` | `w`/`h`(框大小，缺省=全屏)、`len`(臂长 px)、`inset`(框内缩 px) | 四角 L 形角标框（x,y = 框中心；旧实现固定屏幕四角且忽略 w/h/y，2026-10-21 重写） |
 | `ruler` | `w`、`step`(刻度间距)、`major`(长刻度间隔) | 水平刻度尺（x,y = 刻度行中心，从 x-w/2 向右排） |
 | `ping` | `r`(最大扩散半径)、`interval`(秒) | 扩散脉冲（必须带 anim 外的 interval） |
-| `text` | `content`、`size`(px,8–48,默认24)、`align`(left/center,默认left)、`dir`(down=逐字符纵排,步进 size×1.2,x,y 为首字符锚点) | 文本（x,y = 基线锚点；content 或 bind 必有其一，≤20 字符） |
-| `image` | `id`、`w`、`h`、`anchor`(topleft) | 位图主视觉（x,y = 显示框中心，图按 contain 居中适配 w×h 框；`anchor:"topleft"` 时 x,y = 框左上角；居中构图直接写 x:0,y:0，免手算；id 为 `hud_image` 工具登记的资源 id；不支持 stroke/fillInk/width/dash） |
+| `text` | `content`、`size`(px,8–48,默认24)、`align`(left/center,默认left)、`dir`(down=逐字符纵排,步进 size×1.2,x,y 为首字符锚点) | 文本（x,y = 基线锚点；content 或 bind 必有其一，≤20 字符；**P1-1：content 支持 `\n` 显式换行，≤4 行、每行 ≤20 字符，中文可用**——行距 size×1.2，align 逐行生效；不做自动 wrap：measureText 跨设备有 1 字级差异，双端不一致。字形以眼镜端系统字体为准，小字号中文可读性待实测） |
+| `image` | `id`、`w`、`h`、`anchor`(topleft)、`mask`(circle)、`blend`(screen) | 位图主视觉（x,y = 显示框中心，图按 contain 居中适配 w×h 框；`anchor:"topleft"` 时 x,y = 框左上角；居中构图直接写 x:0,y:0，免手算；id 为 `hud_image` 工具登记的资源 id；不支持 stroke/fillInk/width/dash；mask/blend 见「图片主视觉」节） |
 
 ### 图片主视觉（hud_image 两步式）
 
-位图不内嵌 DSL（12 000 字符护栏装不下图片），走**先资源后场景**两步：
+位图不内嵌 DSL（16 000 字符护栏装不下图片），走**先资源后场景**两步：
 
 1. 模型调 `hud_image` 工具传图片地址（http/https URL、**本地文件路径** `file://` 或绝对路径、或 base64）→ 手机端等比缩到长边 ≤240px、
    JPEG q80 编码，登记进 2 槽 LRU 表（id 自增 `img1`/`img2`…，新登记顶掉最旧 = 旧 id 过期），
@@ -94,6 +107,13 @@
 image/rect/brackets/ruler 支持（其他 type 写即拒）；不能与 x/y/w/h 的 `expr:` 表达式同用
 （每帧求值会覆盖解析期的锚点归一化）。两端解析器（手机 `HudDsl.parseEl` /
 眼镜 `HudOverlayController.parseEl`）同源实现，必须双改。
+
+**蒙版与混合（2026-10-25 P1-3，仅 image）**：
+- `"mask":"circle"`：圆形蒙版，直径 = min(w,h)（随 scale 动画呼吸缩放）；缓存 miss 的占位框
+  仍是矩形虚线框。头像/圆形主视觉用。
+- `"blend":"screen"`：位图与已绘内容 Screen 叠印——位图黑区透出下层墨线、亮区加亮，
+  做图文叠印层次（配 ink 0 暗轨/线稿底效果明显）。
+- 两个字段仅 image 支持（其他 type 写即拒），值白名单外解析期拒绝；双端渲染同源。
 
 ⚠️ **存量主题影响**：2026-10-21 之前的已存主题按旧「左上角绝对值」语义保存，翻转后会整体位移
 （如 full 区域 x=240,y=320 旧=画布中心、新=中心右下方 240px 外）——让模型重新生成，
@@ -136,27 +156,50 @@ text 显示 `--`，sweep=0、count=0、enum 置暗（0.3 倍亮度、无呼吸�
 | `battery_phone` | percent | 0–100 | `85%` | ⚠️ 同上 |
 | `link` | enum | connected / disconnected | `ON` / `OFF` | |
 | `ai_state` | enum | idle / busy | `IDLE` / `BUSY` | busy = 正在思考/调工具 |
+| `music` | enum | playing / paused | `PLAY` / `PAUSE` | 10s 轮询；HUD 活动窗口内才采集（2026-10-25 P1-2） |
 | `timer` | number | 剩余秒数（0=无） | `MM:SS`（本地走秒） | |
 | `calendar_next` | number | 距下一日程秒数（空=2h 内无日程） | `45m` / `1h05`（本地走秒） | 30 分钟粒度刷新 + 走秒补齐；精确日程看 get_calendar |
 | `unread` | number | 待摘要通知数（空=无） | 条数（不走秒） | 消息摘要开关开启才采集 |
+| `gps_speed` | number | km/h（空=无定位） | 取整条数 | 5s/5m GPS 订阅；权限缺失/室内无 fix 显示 `--` |
+| `gps_bearing` | number | 度 0–359（空=无定位） | 八方位 `N/NE/E/SE/S/SW/W/NW` | 同上 |
+| `steps` | number | 今日步数（按本地日切基线） | 条数 | 需身体活动权限；不支持计步传感器显示 `--` |
 | `tool_result` | text | 自由短文本（≤20 字符） | 原文 | `hud_display` 工具写入（AI 显式控制，非自动推送） |
 
 **as 映射**（`as` 可省略，按元素类型推断：arc→sweep、dot→count、text→text、其他→enum）：
 
 | as | 适用元素 | 映射规则 | key 类型限制 |
 |---|---|---|---|
-| `sweep` | arc | sweep = 值/100×360（钳 0–360） | percent |
-| `count` | dot | 光点数 = 值/100×容量（向右排布，间距 `step`，暗点画轨道） | percent |
-| `enum` | 任意图形 | on（connected/busy）= 正常亮度+呼吸；off = 0.3 倍亮度、无呼吸 | enum |
+| `sweep` | arc | sweep = 值/满量程×360（钳 0–360） | percent 或 number+max |
+| `count` | dot | 光点数 = 值/满量程×容量（向右排布，间距 `step`，暗点画轨道） | percent 或 number+max |
+| `bar` | rect | 比例填充条：clip 裁剪填充宽 = w×值/满量程（`barFill` 墨色 0–3 默认 3；轨道用元素自身 stroke/fillInk 画） | percent 或 number+max |
+| `progress` | line | 按比例描绘：从 (x,y) 画到 (x2,y2) 的值比例处（静态轨道另画一条 line） | percent 或 number+max |
+| `enum` | 任意图形 | on（connected/busy/playing）= 正常亮度+呼吸；off = 0.3 倍亮度、无呼吸 | enum |
 | `text` | text | 文本替换为显示值（见上表） | 全部 |
 
+`bar`/`progress` 必须显式写 `as`（推断表不含它们）；`bar` 可配 `"barFill":0-3` 指定填充墨色
+（仅 as=bar 的 rect 有效，越界钳制）。
+
+**满量程 max（2026-10-25 P1-2）**：比例映射（sweep/count/bar/progress）的 100% 基准。percent 键
+恒 100（显式写 `max` 拒绝）；number 键量程各异（km/h、度、步数）**必须显式** `"max": 2..999999`
+（如 `{"key":"gps_speed","as":"bar","max":120}` = 120km/h 满量程）；as=text/enum 不按比例，给 max 拒绝。
+缺 max 的 number 键比例映射解析期拒绝并提示「只要原值显示请用 as=text」。
+
 护栏：单场景 bind 元素 ≤ 8；bind 元素建议配一条 ink 0 的静态轨道（弧/点阵底下），无数据时不至于空白。
-文本一律 ASCII 短词（绿端美学，免双语资源）；设计准则同前——官方表盘已有时间/电量，勿重复做数据面板。
+文本短句优先（绿端美学；2026-10-25 P1-1 起放开中文，`\n` 最多 4 行）；设计准则同前——官方表盘已有时间/电量，勿重复做数据面板。
 
 **条件显隐（bindOn）**：元素加 `"bindOn": "link:connected"`——enum 键当前值等于指定值时显示，
 否则整元素隐藏（数据未到达时也隐藏）。与 `bind as=enum`（置暗）互补：bindOn 管「在不在」，
-enum 管「亮不亮」。key 仅限 enum 键（link/ai_state），值任意状态串（`link:disconnected`、
-`ai_state:idle` 等反状态均合法）。
+enum 管「亮不亮」。key 仅限 enum 键（link/ai_state/music），值任意状态串（`link:disconnected`、
+`ai_state:idle`、`music:paused` 等反状态均合法）。
+
+**bindOn 数值阈值（2026-10-25 P0-1）**：`"bindOn": "timer:<300"`——键后直接跟比较符与阈值
+（写法 `key:比较符值`），条件满足才显示（无数据/非数值 → 隐藏）。比较符 `</<=/>/>=/==/!=`
+（`<=` 优先于 `<` 匹配）；键限 percent/number 类（battery_glass/battery_phone/timer/calendar_next/
+unread/gps_speed/gps_bearing/steps）。
+典型用法：`battery_phone:<=20` 低电量告警弧、`unread:>0` 有新消息才亮、`timer:<300` 倒计时紧迫态、
+`gps_speed:>60` 超速才亮、`music:playing` 只在放音乐时显示。
+相等比较（`key:值`）仍仅 enum 键；数值键误写相等（如 `timer:300`）解析期拒绝并提示阈值写法。
+求值逻辑 `HudBind.matchOn`（手机）↔ `bindOnMatch`（眼镜）同源双副本。
 
 ### 动画（anim）
 
@@ -176,7 +219,7 @@ enum 管「亮不亮」。key 仅限 enum 键（link/ai_state），值任意状�
 | `glow` | `amp`(0–0.9，默认 0.5) | 亮度 ±amp 呼吸 | 除 ping 外 |
 | `dashFlow` | `speed`(px/s，1–300，默认 30) | 虚线蚂蚁线沿路径流动（需元素带 `dash`:[on,off]） | 描边图形（非 dot/text/ping/image） |
 
-护栏：动画实例总数 ≤ 6（数组每项算 1 个实例，每元素 ≤ 2）；同元素动画类型不可重复；
+护栏：动画实例总数 ≤ 48（数组每项算 1 个实例，每元素 ≤ 2）；同元素动画类型不可重复；
 不适用组合与缺失前提（如 dashFlow 无 dash）解析期拒绝。
 
 ## 墨色（stroke / fillInk）
@@ -192,10 +235,10 @@ enum 管「亮不亮」。key 仅限 enum 键（link/ai_state），值任意状�
 
 | 项 | 上限 |
 |---|---|
-| 展开后元素总数 | 64 |
-| 动画实例数（每元素 ≤2 组合） | 6 |
+| 展开后元素总数 | 128 |
+| 动画实例数（每元素 ≤2 组合） | 48 |
 | `use` 嵌套深度 | 2 |
-| dslJson 字符数 | 12 000 |
+| dslJson 字符数 | 16 000 |
 | bind 元素数 | 8 |
 | text 内容长度 | 20 字符 |
 | image 元素数 | 2 |
@@ -205,16 +248,26 @@ enum 管「亮不亮」。key 仅限 enum 键（link/ai_state），值任意状�
 
 `AiChannel.TOPIC_HUD_CTRL = "rokidlab_hud_ctrl"`，载荷 `[cmd, version, action, dslJson]`：
 
-- `try`：眼镜端 12s 试戴（自动收起）
+- `try`：眼镜端 60s 试戴（自动收起；2026-10-25 用户要求由 12s 调长，`TRY_ON_MS`）
 - `apply`：常驻（直到 `hide`）
 - `hide`：收起（dslJson 空串）
 
 手机端 `preview` 动作只渲染本地预览卡，不下发。
 
+预览卡时间轴（2026-10-25 P1-4，纯手机端）：预览画布下方一行「播放/暂停 + 0–30s 滑块 + 时刻
+读数」——拖动滑块即暂停并把 t 钉到该时刻（`HudRenderer.renderFrame` 本来就按 t 画，核对任意
+动画中间帧），点播放从当前 t 继续；播放超过 30s 滑块钉在末端（动画继续播，拖动即定位）。
+对话预览卡 / 全屏 / 主题管理预览三个面共用同一画布组件，自动获得时间轴。协议零改、眼镜端零改。
+
 数据下行：`AiChannel.TOPIC_HUD_DATA = "rokidlab_hud_data"`，载荷 `[cmd, version, count, k1, v1, …]`
 （事件驱动小包+节流，只发变化的键；眼镜端存 dataMap，更新即重绘。键白名单见「数据绑定」表）。
 重连时手机端全量重发（`HudDataHub.resendAll`），新会话的眼镜端 dataMap 不缺历史键。
 `tool_result` 键由 `hud_display` 工具写入（AI 显式把工具结果/状态词上屏），其余键由手机端系统状态采集。
+
+采集键启停（2026-10-25 P1-2）：gps_speed/gps_bearing/steps/music 由手机端按需采集——场景绑定这些键
+⇒ 采集器常开；未绑定则活动窗口兜底（glass_hud 下发/hud_display 后续期 10 分钟），`hide` 或空闲超时即停
+并清数据（HUD 显示空态，不留过期值）。定位/身体活动权限缺失时静默跳过对应采集器（不弹权限框，
+授权后下次窗口自动续上）。
 
 图片资源下行：`AiChannel.TOPIC_HUD_IMAGE = "rokidlab_hud_image"`，载荷 `[cmd, version, id, base64Jpeg]`
 （`hud_image` 工具下发，**必须先于引用它的 hud_ctrl 场景到达**；眼镜端 2 槽 LRU 缓存，
@@ -247,10 +300,10 @@ miss 时画虚线占位框、不拒绝场景）。
 几何字段值可写 `"expr:算式"`，每帧求值覆盖静态几何（copy-on-draw，不改解析本体）：适用 `x/y/x2/y2/r/rx/ry/w/h/opacity/size/start/sweep`，其余字段拒绝。`x/y/x2/y2` 的求值结果 = **相对区域中心的偏移**（与静态值同语义，运行时加回 zone 基准；2026-10-21 中心原点翻转后同步改）。
 
 - 变量（env = [t, i, w, h, sw, sh]）：`t`(秒) `i`(元素序号) `w`/`h`(元素 zone 宽高) `sw`/`sh`(480/640)
-- 函数：`min(a,b)` `max(a,b)` `floor(x)` `abs(x)` `sin(x)`（平滑波形：漂浮/波浪/心跳类运动；`cos(x)` 用 `sin(x+1.5708)` 表达）`r01(n)`（确定性伪随机 0–1，100ms 时间粒度，双端一致；驱动明暗/位置的逐元素错落）。`sin` 走 `StrictMath`（fdlibm 固定算法，跨设备逐位一致）——禁用 `Math.sin` 等 intrinsic 快路径（libm 差异破坏铁律）
+- 函数：`min(a,b)` `max(a,b)` `floor(x)` `abs(x)` `sin(x)` `cos(x)`（平滑波形：漂浮/波浪/心跳类运动；均走 `StrictMath` fdlibm 固定算法，跨设备逐位一致）`pow(a,b)`（幂：加速落体/抛物线/缓动；NaN/Inf 归 0）`r01(n)`（确定性伪随机 0–1，100ms 时间粒度，双端一致；驱动明暗/位置的逐元素错落）。`sin`/`cos`/`pow` 禁用 `Math` intrinsic 快路径（libm 差异破坏铁律）；`cos(x)` 与 `sin(x+1.5708)` 等价（测试锚点）
 - 运算：`+ - * / %`、一元负号、括号；优先级 `* / %` 高于 `+ -`
 - 永不抛：除零/模零/求值错误一律归 0；语法错误解析期拒绝
-- 护栏：每条 ≤48 字符、每元素 ≤3 个 expr 属性、全场景 ≤16 个、数字字面量 ≤6 位、嵌套深度 ≤4
+- 护栏：每条 ≤48 字符、每元素 ≤3 个 expr 属性、全场景 ≤48 个、数字字面量 ≤6 位、嵌套深度 ≤4
 - 求值结果钳制：x/x2 ∈ [-50,530]、y/y2 ∈ [-50,690]、r/rx/ry/w/h ∈ [0,690]、opacity ∈ [0,1]、size ∈ [8,48]、start ∈ [-360,720]、sweep ∈ [0,360]
 - 带 expr 的元素计入 hasAnim（眼镜端 ticker 常跑）；同一表达式同帧同输出，静态缩略图（t=0）与逐帧预览共用解析结果
 

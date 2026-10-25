@@ -17,10 +17,15 @@ import okhttp3.RequestBody.Companion.toRequestBody
  * 为什么单独建类型而不是抛裸 `IOException`：调用方需要按状态码做不同处置 ——
  * 4xx（密钥失效 / 余额不足 / 模型不存在 / 参数非法）**重试多少次都不会成功**，
  * 必须立刻停手并把可行动的提示给用户；5xx 与超时才是值得退避重试的瞬时故障。
+ *
+ * @param headers 响应头（小写键名）。默认空 = 不关心头的调用方行为不变；
+ *   429/503 的退避重试要读 `retry-after`（服务端明示的等待时长），见
+ *   [com.rokidlab.phone.ai.BackoffPolicy]。
  */
 class HttpStatusException(
     val code: Int,
     val body: String,
+    val headers: Map<String, String> = emptyMap(),
 ) : java.io.IOException("HTTP $code: ${body.take(400)}")
 
 /**
@@ -232,7 +237,8 @@ object HttpClient {
             if (response.code !in 200..299) {
                 // 先把错误体读完再抛：直接 throw 会丢掉 body，而 body 里才是真正的原因
                 val text = runCatching { stream.bufferedReader().use { it.readText() } }.getOrDefault("")
-                throw HttpStatusException(response.code, text)
+                // 响应头一并带上：429/503 的 retry-after 只在头里，退避重试要用
+                throw HttpStatusException(response.code, text, response.headers.toHeaderMap())
             }
             stream.bufferedReader().use { reader ->
                 while (true) {

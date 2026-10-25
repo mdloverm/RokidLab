@@ -312,6 +312,31 @@ class GoldenAgentEvalTest {
     }
 
     @Test
+    fun `C13 行动授权总则在位且 run_shell 条款按闸门收窄`() {
+        // 2026-10-23 虚拟推演诊断后落地：准则区此前只有"警惕型"条款（防编造/防注入/必须
+        // 编译验证），缺"授权干活"基调 ⇒ 模型行为保守（出建议不动手、逐个调原子工具
+        // 不做批量组合、干完加免责尾巴）。四条总则把基调掰成"警惕 + 负责"。
+        val full = service.buildSystemMessage().getString("content")
+        assertTrue("缺行动授权总则", full.contains("【把任务干完，别只出建议】"))
+        assertTrue("缺可逆放权条款", full.contains("【可逆的放手做】"))
+        assertTrue("缺批量组合纪律", full.contains("【批量活组合着干】"))
+        assertTrue("缺干净收尾条款", full.contains("【干完了直接汇报】"))
+
+        // 批量组合条款点名 run_shell ⇒ 必须挂闸门：没下发就不能引导模型去调它（白耗一轮）
+        val slim = service.buildSystemMessage(availableTools = setOf(ToolRegistry.TOOL_CODE_FILE)).getString("content")
+        assertFalse("run_shell 未下发时不得点名引导", slim.contains("【批量活组合着干】"))
+        assertTrue("通用授权总则不随装配收窄", slim.contains("【把任务干完，别只出建议】"))
+
+        // 探测轮（中间档人设）也要有轻量授权 —— 推演显示探测轮正是"放不开"高发地
+        val probe = service.buildMenuProbeSystemMessage().getString("content")
+        assertTrue("探测轮人设缺行动授权", probe.contains("优先用手头工具直接开做"))
+
+        // 本地模式无工具，不得出现任何授权条款（else 分支外，天然隔离，这里锁住）
+        val local = service.buildSystemMessage(localMode = true).getString("content")
+        assertFalse("本地模式不得出现行动授权", local.contains("【把任务干完"))
+    }
+
+    @Test
     fun `C8 历史消息按序组装进 messages`() {
         // chatTurn(userMessage, history) 的组装顺序：system → history → user。
         // 改造前这里直接驱动 AgentSessionHistory；现在事件流是唯一权威，

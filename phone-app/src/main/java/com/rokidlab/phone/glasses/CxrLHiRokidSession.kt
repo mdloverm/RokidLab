@@ -53,6 +53,8 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.Dispatchers
 import java.util.ArrayDeque
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import org.json.JSONArray
 import org.json.JSONObject
 import kotlinx.coroutines.runBlocking
@@ -68,6 +70,14 @@ class CxrLHiRokidSession(
     /** 长驻任务作用域（Application 级）：ASR 推送/轮询等不随 Activity 销毁取消。
      *  配合保活前台服务，Activity 退后台/销毁后语音链路仍持续运行。 */
     internal val appScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Default),
+    /**
+     * 眼镜端 HELLO 握手通告回调（linkVersion，可能为 null）。
+     *
+     * 2026-10-24 启动引导 redesign：版本比对需要在**每次握手刷新时**重算
+     * 「眼镜端是否落后于内置版本」——连接建立后眼镜端服务就绪即上报，
+     * 只在 onCreate 算一次会 race（握手可能还没到）。
+     */
+    private var onGlassesHello: ((String?) -> Unit)? = null,
 ) {
     // ── Activity 泄漏防护 ──
     // 本会话由 LabApplication（应用级单例）持有，若强引用 Activity，
@@ -89,6 +99,7 @@ class CxrLHiRokidSession(
         onStatus = { msg -> LogCollector.i(TAG, msg) }
         onBusyChanged = { }
         onConnectionChanged = { }
+        onGlassesHello = null
         Log.i(TAG, "UI callbacks detached (keep-alive background mode)")
     }
     companion object {
@@ -138,6 +149,8 @@ class CxrLHiRokidSession(
 
         /** 等待 HELLO 应答的窗口；与 GlassesHandshake.LEGACY_DETECT_DELAY_MS 同量级 */
         private const val PROBE_ACK_TIMEOUT_MS = 4_000L
+        /** 开关补推（HELLO 世代同步）等眼镜端回执的上限：复用链路是同步回执，全链路重建路径最多 ~10s 超时，取 12s 兜底 */
+        private const val SWITCH_SYNC_TIMEOUT_MS = 12_000L
 
         /** pidof 命令超时。比通用 15s 短：探针宁可快速放弃，也不要占着 ADB 会话 */
         private const val PROBE_PIDOF_TIMEOUT_MS = 6_000
@@ -229,6 +242,31 @@ class CxrLHiRokidSession(
     /** CXR appStart 兜底的退避截止时刻（见 [CXR_LAUNCH_BACKOFF_MS]）。0 = 可立即尝试。 */
     @Volatile
     private var nextCxrLaunchAtMs = 0L
+
+    // ── 行为类开关的眼镜端同步水位（手机端=真值源，眼镜端=执行器）──
+    //
+    // 背景（2026-10-24 用户实测「连续对话关了还能连续对话」）：开关状态存在两地 —
+    // 手机端 prefs（UI 读它）与眼镜端 prefs（AiTakeoverCoordinator 读它）。此前的唯一
+    // 同步渠道是「用户点击开关时推一次」，没有任何补推机制。于是：
+    //   ① 眼镜端 RokidLink 重装（引导/设置页的先卸后装）清掉它的 prefs
+    //      ⇒ chat_continue_dialog 回落默认 **true**，手机端显示"关"、眼镜端照旧续听；
+    //   ② 点击时的那一次下发失败（链路半开 / cxr-service 路由 stale）也不会自愈。
+    // 现在：HELLO 握手带上眼镜端进程启动标记（LinkProtocol.TOPIC_HELLO 第 4 字段），
+    // 见到新世代（或开关值变脏）就用轻量通道补推一遍（见 [syncBehaviorSwitchesToGlasses]）。
+    //
+    // 各字段语义：null=尚未推过/上次失败（下次 HELLO 必推）；非 null=该值已确认送达。
+    /** 最近一次成功推到眼镜端的「连续对话」开关值 */
+    @Volatile
+    private var continueDialogSynced: Boolean? = null
+    /** 最近一次成功推到眼镜端的「按键答题」开关值 */
+    @Volatile
+    private var keyQuizSynced: Boolean? = null
+    /** 最近一次成功同步时对应的眼镜端进程启动标记（HELLO 第 4 字段；null=旧版眼镜端未上报） */
+    @Volatile
+    private var syncedServiceStartAt: Long? = null
+    /** 补推进行中标志：HELLO 可能连来多条（探针应答），避免并发重复推 */
+    @Volatile
+    private var switchSyncInFlight = false
     /** 「拍照问 AI」图片回调超时兜底（takePhoto 成功但图片回调永不到达时复位状态） */
     /** 使用同步锁保护操作状态 */
     internal val operationLock = Any()
@@ -520,8 +558,13 @@ class CxrLHiRokidSession(
         deviceControl.sendKeyButtonConfig(shortPkg, shortActivity, longPkg, longActivity, onResult)
     fun sendWifiConfig(ssid: String, password: String, onResult: ((Boolean, String?) -> Unit)? = null) =
         deviceControl.sendWifiConfig(ssid, password, onResult)
-    fun sendKeyQuizConfig(enabled: Boolean, onResult: ((Boolean) -> Unit)? = null) =
-        deviceControl.sendKeyQuizConfig(enabled, onResult)
+    fun sendKeyQuizConfig(enabled: Boolean, onResult: ((Boolean) -> Unit)? = null) {
+        deviceControl.sendKeyQuizConfig(enabled, onResult = { ok ->
+            // 同步水位：送达才记值；失败置 null（脏）⇒ 下次 HELLO 补推
+            keyQuizSynced = if (ok) enabled else null
+            onResult?.invoke(ok)
+        })
+    }
     /** 下发「连续对话」开关到眼镜端。手机端本地持久化放在这里（而不是只在 DeviceControlService）：
      *  眼镜不在线 / 前置条件不满足时，用户的选择同样要记住，下次设置页打开能读回。 */
     fun sendContinueDialogConfig(enabled: Boolean, onResult: ((Boolean) -> Unit)? = null) {
@@ -530,7 +573,77 @@ class CxrLHiRokidSession(
                 .putBoolean(KEY_KEY_CONTINUE_DIALOG, enabled)
                 .apply()
         }
-        deviceControl.sendContinueDialogConfig(enabled, onResult)
+        deviceControl.sendContinueDialogConfig(enabled, onResult = { ok ->
+            // 同步水位：送达才记值；失败置 null（脏）⇒ 下次 HELLO 补推
+            continueDialogSynced = if (ok) enabled else null
+            onResult?.invoke(ok)
+        })
+    }
+
+    /**
+     * 行为类开关补推：把手机端 prefs 里的开关真值推到眼镜端执行器。
+     *
+     * **为什么需要**：眼镜端 RokidLink 重装（引导/设置页「先卸后装」）会清掉它的
+     * SharedPreferences，`chat_continue_dialog` 回落默认 **true** —— 手机端开关显示
+     * "关"、眼镜端却继续多轮免唤醒（2026-10-24 用户实测）。此外点击时那一次下发
+     * 若失败（链路半开 / cxr-service 分发路由 stale）也无人补刀。
+     * 本方法在两种时机被触发：眼镜端进程换代（HELLO 第 4 字段变化）、开关值变脏。
+     *
+     * 走**轻量通道**（allowFullReconnect=false）：只复用现有链路直发，失败就留给
+     * 下一次 HELLO（探针 60s 一轮）重试 —— 后台同步绝不可以拆掉在途会话。
+     */
+    /**
+     * 等一次开关下发的回执。DeviceControlService 的 sendXxxConfig 都是「异步 deliver」式
+     * （返回 Unit，结果只从 onResult 回调出来），这里用 latch 同步等：
+     * 复用链路路径在调用线程内同步回执（latch 提前放开，await 立即返回）；
+     * 全链路重建路径回执在 SDK 回调线程。超时（兜底）按失败处理——水位保持脏，留给下次 HELLO。
+     */
+    private fun awaitSwitchDeliver(send: ((Boolean) -> Unit) -> Unit): Boolean {
+        val latch = CountDownLatch(1)
+        var result = false
+        send { ok ->
+            result = ok
+            latch.countDown()
+        }
+        latch.await(SWITCH_SYNC_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+        return result
+    }
+
+    private fun syncBehaviorSwitchesToGlasses(serviceStartAt: Long?) {
+        if (switchSyncInFlight) return
+        val epochChanged = serviceStartAt != null && syncedServiceStartAt != serviceStartAt
+        val contDirty = continueDialogSynced != isContinueDialogEnabled()
+        val quizDirty = keyQuizSynced != isKeyQuizEnabled()
+        if (!epochChanged && !contDirty && !quizDirty) return
+        switchSyncInFlight = true
+        appScope.launch(Dispatchers.IO) {
+            try {
+                // 在协程内、发送前一刻重读真值：缩小「用户刚点过开关」与本次补推的竞态窗口
+                val cont = isContinueDialogEnabled()
+                val quiz = isKeyQuizEnabled()
+                val epochChangedNow = serviceStartAt != null && syncedServiceStartAt != serviceStartAt
+                if (epochChangedNow || continueDialogSynced != cont) {
+                    val ok = awaitSwitchDeliver {
+                        deviceControl.sendContinueDialogConfig(cont, allowFullReconnect = false, onResult = it)
+                    }
+                    if (ok) continueDialogSynced = cont
+                    Log.i(TAG, "switch sync: continue dialog -> $cont (ok=$ok, epochChanged=$epochChangedNow)")
+                }
+                if (epochChangedNow || keyQuizSynced != quiz) {
+                    val ok = awaitSwitchDeliver {
+                        deviceControl.sendKeyQuizConfig(quiz, allowFullReconnect = false, onResult = it)
+                    }
+                    if (ok) keyQuizSynced = quiz
+                    Log.i(TAG, "switch sync: key quiz -> $quiz (ok=$ok, epochChanged=$epochChangedNow)")
+                }
+                // 两个都送达才认下这个世代；任一失败则留着，下次 HELLO 重推
+                if (epochChangedNow && continueDialogSynced == cont && keyQuizSynced == quiz) {
+                    syncedServiceStartAt = serviceStartAt
+                }
+            } finally {
+                switchSyncInFlight = false
+            }
+        }
     }
     fun stopApp(packageName: String, onStopResult: ((Boolean) -> Unit)? = null) =
         deviceControl.stopApp(packageName, onStopResult)
@@ -562,7 +675,9 @@ class CxrLHiRokidSession(
         sessionPrompt: String? = null,
         /** 代际回调（抢占代际号分配后同步回调），语义见 [com.rokidlab.phone.domain.AiConversationService.sendAiTextMessage] */
         onGeneration: ((Long) -> Unit)? = null,
-    ) = aiConversation.sendAiTextMessage(text, onResult, onReply, contextText, interruptOfficialFirst, skipTtsAudioFinished, showAsrResult, localTakeover, instruction, recordHistory, onDelta, onTrace, readOnlyTools, imageBase64, sessionPrompt, onGeneration)
+        /** 忙时顺延（后台到达专用），语义见 [com.rokidlab.phone.domain.AiConversationService.sendAiTextMessage] */
+        queueIfBusy: Boolean = false,
+    ) = aiConversation.sendAiTextMessage(text, onResult, onReply, contextText, interruptOfficialFirst, skipTtsAudioFinished, showAsrResult, localTakeover, instruction, recordHistory, onDelta, onTrace, readOnlyTools, imageBase64, sessionPrompt, onGeneration, queueIfBusy)
 
     fun abortCurrentAi() = aiConversation.abortCurrentAi()
 
@@ -787,6 +902,10 @@ class CxrLHiRokidSession(
     @Volatile
     private var glassesBalExemptConfirmed = false
 
+    /** 本次会话是否已给眼镜端下发过 get_usage_stats（独立 gate，见下方下发处注释） */
+    @Volatile
+    private var glassesUsageStatsIssued = false
+
     /**
      * 授予并**复核**眼镜端 `SYSTEM_ALERT_WINDOW`（Android 12+ 后台启动限制 BAL 豁免）。
      *
@@ -797,10 +916,29 @@ class CxrLHiRokidSession(
      * 唯一可靠的解法就是让 RokidLink 拿到该 appop（或改用 ADB 直启，见 AiuiFrontendController）。
      * （RokidLink 不再持有任何常驻可见 Activity：透明保活层会抢占官方 Launcher 的顶层
      * resumed 身份，导致眼镜官方触摸板/乐奇控制失灵。）
+     *
+     * ⚠️ 历史事故（2026-10-24 用户报「自定义图全部情况下都显示」根因）：
+     * usage-stats 下发原本放在 BAL 已授权的早退 return **之后** ⇒ 存量设备
+     * （BAL 早就 allow）永远拿不到 `get_usage_stats`，眼镜端助手页探测降级成
+     * 「对话即显示」且永不收起。⇒ 两个 appop 的 gate 必须互相独立，且下发先于早退。
      */
     internal fun ensureGlassesBackgroundLaunchAllowed(client: com.rokidlab.phone.adb.AdbShellClient) {
-        if (glassesBalExemptConfirmed) return
         val pkg = "com.rokidlab.rokidlink"
+        // 「自定义图」要用 UsageStats 探测官方助手页是否在前台（眼镜端 AssistantPageWatcher）。
+        // 与 SYSTEM_ALERT_WINDOW 同为 appops 特殊权限，同一处下发；拿不到时眼镜端会
+        // 高声告警并降级为「对话活动触发」，所以失败只记日志不阻塞链路。
+        // 成功才置位（通道偶发失败时下次再试），且**先于下面的 BAL 早退**。
+        if (!glassesUsageStatsIssued) {
+            when (val u = com.rokidlab.phone.platform.ShellOps.grantUsageStats(client, pkg)) {
+                is com.rokidlab.phone.platform.Capability.Available -> {
+                    glassesUsageStatsIssued = true
+                    Log.i(TAG, "glasses usage-stats grant issued (自定义图助手页探测)")
+                }
+                is com.rokidlab.phone.platform.Capability.Unavailable ->
+                    Log.w(TAG, "grant glasses usage-stats failed (自定义图将降级为对话活动触发): ${u.reason}")
+            }
+        }
+        if (glassesBalExemptConfirmed) return
         when (val cur = com.rokidlab.phone.platform.ShellOps.isSystemAlertWindowAllowed(client, pkg)) {
             is com.rokidlab.phone.platform.Capability.Available ->
                 if (cur.value) {
@@ -822,15 +960,6 @@ class CxrLHiRokidSession(
             }
             is com.rokidlab.phone.platform.Capability.Unavailable ->
                 Log.w(TAG, "grant glasses BAL exemption failed: ${g.reason}")
-        }
-        // 「自定义图」要用 UsageStats 探测官方助手页是否在前台（眼镜端 AssistantPageWatcher）。
-        // 与 SYSTEM_ALERT_WINDOW 同为 appops 特殊权限，同一处下发；拿不到时眼镜端会
-        // 高声告警并降级为「对话活动触发」，所以失败只记日志不阻塞链路。
-        when (val u = com.rokidlab.phone.platform.ShellOps.grantUsageStats(client, pkg)) {
-            is com.rokidlab.phone.platform.Capability.Available ->
-                Log.i(TAG, "glasses usage-stats grant issued (自定义图助手页探测)")
-            is com.rokidlab.phone.platform.Capability.Unavailable ->
-                Log.w(TAG, "grant glasses usage-stats failed (自定义图将降级为对话活动触发): ${u.reason}")
         }
     }
 
@@ -1210,15 +1339,22 @@ class CxrLHiRokidSession(
             override fun onUnInstallAppResult(success: Boolean) {}
             override fun onOpenAppResult(success: Boolean) {
                 // CUSTOMAPP 会话就绪（appStart 成功 = 自定义指令路由打通）：
-                // 自动开启眼镜端 IMU 头动数据流（默认关，随会话拉起；断连时眼镜端自动停）。
+                // 自动开启眼镜端 IMU 头动数据流。**按需开启**（2026-10-24 省电优化，真机实测
+                // 眼镜端 sensors=5.55mAh 为 App 侧最大单项）：唯一连续消费者是头动规则引擎，
+                // 无规则时常开纯浪费 —— 查询/审批路径有 stale 懒重启兜底（ensureStream /
+                // GlassToolConfirmChannel），规则 0→N 时由 set_motion_rule 落库处补发 imu_start。
                 // 开流失败不重试 —— 工具查询侧有懒重启兜底（缓冲 stale > 5s 时重发 imu_start）。
                 if (success) {
                     // v2：随数据流启动头动规则引擎（无规则时 tick 空转，代价可忽略）
                     MotionRuleEngine.init(appContext)
                     MotionRuleEngine.start()
                     appScope.launch(Dispatchers.IO) {
-                        val r = deviceControl.sendImuControl(true)
-                        Log.i(TAG, "imu_start on session open -> $r")
+                        if (MotionRuleEngine.rules().isNotEmpty()) {
+                            val r = deviceControl.sendImuControl(true)
+                            Log.i(TAG, "imu_start on session open (rules armed) -> $r")
+                        } else {
+                            Log.i(TAG, "imu_start skipped on session open: no motion rules armed")
+                        }
                     }
                 }
             }
@@ -1296,11 +1432,19 @@ class CxrLHiRokidSession(
                         }
                     }
                     LinkProtocol.TOPIC_HELLO -> {
-                        // 插播 B：眼镜端协议版本/能力通告（caps = [version, capsBitmask, linkVersion]）
+                        // 插播 B：眼镜端协议版本/能力通告
+                        // （caps = [version, capsBitmask, linkVersion, processStartAt]）
                         val f = capsToFieldList(data)
                         val ver = f.getOrNull(0)?.toIntOrNull() ?: 0
                         val caps = f.getOrNull(1)?.toIntOrNull() ?: 0
+                        // 第 4 字段：眼镜端进程启动标记（2026-10-24 新增；旧版眼镜端不带上 → null）
+                        val serviceStartAt = f.getOrNull(3)?.toLongOrNull()
                         GlassesHandshake.onHello(ver, caps, f.getOrNull(2))
+                        // 版本比对联动：握手刷新即重算「眼镜端是否落后」（启动引导 redesign）
+                        runCatching { onGlassesHello?.invoke(GlassesHandshake.linkVersion) }
+                        // 行为类开关收敛：见到新的进程世代（眼镜端重启/重装过，prefs 可能已丢）
+                        // 就把手机端真值补推一遍（详见 syncBehaviorSwitchesToGlasses）
+                        syncBehaviorSwitchesToGlasses(serviceStartAt)
                     }
                     AI_ASR_POLL_CMD -> {
                         val text = parseAiAsrPollText(data)

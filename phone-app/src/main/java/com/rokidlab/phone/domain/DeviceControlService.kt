@@ -1,3 +1,9 @@
+// Rokid SDK 的 CXRLink.sendCustomCmd 自带「注意 Caps 体积」的废弃标记（DeprecationLevel.WARNING），
+// 但这是当前唯一的下行通道（CUSTOMAPP 会话 + IMediaStreamService Binder AIDL），
+// 替代 API CxrSession 属新 session 架构，迁移=重写连接层，短期内不可能替换，故整文件抑制该告警。
+// （与 CxrLHiRokidSession.kt 同决策；2026-10-24 补：Phase 3 拆域时本文件漏继承。）
+@file:Suppress("DEPRECATION")
+
 package com.rokidlab.phone.domain
 
 import android.content.pm.PackageManager
@@ -388,7 +394,15 @@ class DeviceControlService(private val session: com.rokidlab.phone.glasses.CxrLH
      * 下发「按键答题」开关到眼镜端。
      * 开关打开后：短按镜腿按键 = 拍照问AI（覆盖原自定义按键短按），长按不受影响。
      */
-    fun sendKeyQuizConfig(enabled: Boolean, onResult: ((Boolean) -> Unit)? = null) {
+    fun sendKeyQuizConfig(
+        enabled: Boolean,
+        /** false = 轻量模式：只走复用链路直发，不重建会话（语义同 [sendContinueDialogConfig] 同名参数）。
+         *  刻意排在 onResult 之前：onResult 必须是最后一个形参，调用方 trailing lambda 才绑得对
+         *  （2026-10-24：allowFullReconnect 曾插在 onResult 之后，trailing lambda 被绑到
+         *  Boolean 参数上，编译期 Function1 vs Boolean）。 */
+        allowFullReconnect: Boolean = true,
+        onResult: ((Boolean) -> Unit)? = null,
+    ) {
         // onResult 防重：超时 onFailure 与迟到的 appStart 回调都可能触发，保证只通知一次
         var resultDelivered = false
         fun deliver(success: Boolean) {
@@ -403,6 +417,7 @@ class DeviceControlService(private val session: com.rokidlab.phone.glasses.CxrLH
         }
         val targetHostApp = session.hostApp
         if (!session.hasGlassesOperationPrerequisites(targetHostApp, requestAuthorizationIfMissing = true)) {
+            Log.w(TAG, "sendKeyQuizConfig: prerequisites not met, config NOT delivered (enabled=$enabled)")
             deliver(false)
             return
         }
@@ -420,12 +435,23 @@ class DeviceControlService(private val session: com.rokidlab.phone.glasses.CxrLH
             Log.i(TAG, "sendKeyQuizConfig: reuse existing link, sendCustomCmd(${AiChannel.TOPIC_KEY_QUIZ}, enabled=$enabled) -> $r")
             if (r == 0) {
                 deliver(true)
-                session.onBusyChanged(false)
+                // 轻量模式（HELLO 补推）不清 busy：此时可能有他人在途操作，
+                // 后台同步一条配置不该把别人的忙态抹掉。
+                if (allowFullReconnect) session.onBusyChanged(false)
+                return
+            }
+            if (!allowFullReconnect) {
+                Log.w(TAG, "sendKeyQuizConfig: light sync only, reuse send failed (r=$r) — give up (will retry on next hello)")
+                deliver(false)
                 return
             }
             // 复用失败（如 CUSTOMAPP 会话尚未 appStart，自定义指令还路由不到眼镜端）：
             // 退回完整流程重建链路后下发。
             Log.w(TAG, "sendKeyQuizConfig: reuse failed (r=$r), fall back to full connect")
+        } else if (!allowFullReconnect) {
+            Log.w(TAG, "sendKeyQuizConfig: light sync only, link not ready — give up (will retry on next hello)")
+            deliver(false)
+            return
         }
 
         session.onBusyChanged(true)
@@ -489,7 +515,21 @@ class DeviceControlService(private val session: com.rokidlab.phone.glasses.CxrLH
      * 决策点刻意放在眼镜端 —— 只有它拿得到 TTS 真实播完的时刻（ITtsListener.onTtsStop）；
      * 手机端下发 tts_play 后没有播放进度，按文本长度估算会提前开麦，把播报尾音收进麦克风。
      */
-    fun sendContinueDialogConfig(enabled: Boolean, onResult: ((Boolean) -> Unit)? = null) {
+    fun sendContinueDialogConfig(
+        enabled: Boolean,
+        /**
+         * false = 轻量模式：只走「复用现有链路直发」，链路不就绪/直发失败即放弃，
+         * **不走** connectAndRunCustomAppOperation 全链路重建。
+         *
+         * 供 HELLO 补推等后台同步用：重建会 session.cleanup() 拆掉在途会话
+         * （3~5s 内 ASR 推送通道与 ADB 隧道不可用），后台同步不该有这代价。
+         * 用户点击开关仍用默认 true（要可靠送达，宁可重建）。
+         *
+         * 刻意排在 onResult 之前：onResult 必须是最后一个形参，trailing lambda 才绑得对。
+         */
+        allowFullReconnect: Boolean = true,
+        onResult: ((Boolean) -> Unit)? = null,
+    ) {
         // onResult 防重：超时 onFailure 与迟到的回调都可能触发，保证只通知一次
         var resultDelivered = false
         fun deliver(success: Boolean) {
@@ -501,6 +541,9 @@ class DeviceControlService(private val session: com.rokidlab.phone.glasses.CxrLH
         // 保证「眼镜不在线 / 前置条件不满足」时用户的选择依然被记住（本类只负责下发到眼镜端）。
         val targetHostApp = session.hostApp
         if (!session.hasGlassesOperationPrerequisites(targetHostApp, requestAuthorizationIfMissing = true)) {
+            // 2026-10-24：这条路径此前完全静默（无日志、无回执），「开关关了但眼镜端
+            // 仍在连续对话」的取证只能靠猜。前置条件不满足 = 配置**没有**下发。
+            Log.w(TAG, "sendContinueDialogConfig: prerequisites not met, config NOT delivered (enabled=$enabled)")
             deliver(false)
             return
         }
@@ -519,7 +562,16 @@ class DeviceControlService(private val session: com.rokidlab.phone.glasses.CxrLH
                 deliver(true)
                 return
             }
+            if (!allowFullReconnect) {
+                Log.w(TAG, "sendContinueDialogConfig: light sync only, reuse send failed (r=$r) — give up (will retry on next hello)")
+                deliver(false)
+                return
+            }
             Log.w(TAG, "sendContinueDialogConfig: reuse failed (r=$r), fall back to full connect")
+        } else if (!allowFullReconnect) {
+            Log.w(TAG, "sendContinueDialogConfig: light sync only, link not ready — give up (will retry on next hello)")
+            deliver(false)
+            return
         }
 
         session.onBusyChanged(true)

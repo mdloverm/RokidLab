@@ -77,6 +77,11 @@ class LabApplication : Application() {
     // 单一数据源：投屏 / 手机镜像 / 文件管理 / ADB 工具 共用同一个眼镜 IP，
     // 任一界面修改都会同步到所有界面（修复「四个输 IP 的地方互不连通」问题）。
     private val GLASSES_IP_KEY = "glasses_ip"
+
+    /** 最近一次已报警的冲突 IP（IP 冲突早预警去重用，见 [setGlassesIp]） */
+    @Volatile
+    private var lastConflictWarnedIp: String? = null
+
     var glassesIp: String = "192.168.1.168"
         private set
     /** 可观察眼镜 IP：Compose 输入框读此 state，眼镜端 WiFi 接通后自动推送新 IP 触发重组回填（免手动输入）。
@@ -545,6 +550,8 @@ class LabApplication : Application() {
         com.rokidlab.phone.glasses.GlassesProcessBridge.attach(this)
         // HUD 数据中枢：注册手机电量广播等系统级采集（docs/hud-dsl.md「数据绑定」）
         com.rokidlab.phone.glasses.HudDataHub.attach(this)
+        // HUD 主题定时/情景联动（2026-10-25 P0-3；默认关闭，用户在设计页开启后才自动切主题）
+        com.rokidlab.phone.glasses.HudThemeScheduler.attach(this)
         // calendar_next 首刷（内部走后台线程查询日历；后续随 30 分钟自检链刷新）
         runCatching {
             com.rokidlab.phone.proactive.CalendarBriefing.get(this).refreshHud()
@@ -639,6 +646,23 @@ class LabApplication : Application() {
     /** 统一设置眼镜 IP：所有模块共用，写入单一数据源并同步历史键 */
     fun setGlassesIp(ip: String) {
         glassesIp = ip
+        // 2026-10-24 IP 冲突早预警：眼镜自报 / 用户输入的 IP 命中手机本机地址 = 实锤 DHCP 撞车
+        // （路由器把同一地址分给了手机和眼镜）。此时手机"WiFi 连着却没网"的机制已经成立——
+        // 网关 ARP 表在两台设备间震荡。在这里报警比等 resolve() 探测时拦截更早、更确定：
+        // 眼镜端读的是自己网卡的地址，它报出了手机的 IP 就说明冲突已经发生，不是猜测。
+        // 去重：同一冲突 IP 只报一次，防眼镜周期性自报刷屏。
+        if (ip.isNotBlank() && ip != lastConflictWarnedIp &&
+            ConnectionRouteManager.looksLikeOwnAddress(ip)
+        ) {
+            lastConflictWarnedIp = ip
+            Log.w(TAG, "glasses IP $ip equals a local address of this phone — confirmed IP conflict")
+            LogCollector.w(
+                TAG,
+                "检测到 IP 冲突：眼镜 IP $ip 与手机本机地址相同（路由器 DHCP 把同一地址分给了两台设备）。" +
+                    "这就是手机\"连着 WiFi 却没网\"的原因。请在路由器后台给手机做 MAC 地址绑定，" +
+                    "或清理 DHCP 租约表后让两台设备重新获取地址。",
+            )
+        }
         // 眼镜端上报 / 用户输入均为可信来源 → 标记已确认
         if (ip.isNotBlank()) glassesIpConfirmed = true
         // 同步可观察 state：眼镜端推送新 IP 时四个已打开的输入框自动重组回填

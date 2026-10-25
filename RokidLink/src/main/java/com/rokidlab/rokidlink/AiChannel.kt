@@ -295,7 +295,7 @@ object AiChannel {
 
     // ── 生成式 HUD 控制（手机端 → 眼镜端）──
     // 手机端对话里经 glass_hud 工具生成/下发 HUD 场景 DSL，眼镜端解释渲染为悬浮层。
-    // action：try = 12s 试戴；apply = 常驻；hide = 收起（preview 只在手机端本地预览，不下发）。
+    // action：try = 60s 试戴；apply = 常驻；hide = 收起（preview 只在手机端本地预览，不下发）。
     // dslJson 为场景 DSL（见 docs/hud-dsl.md），hide 时可为空串。
     const val TOPIC_HUD_CTRL = "rokidlab_hud_ctrl"
     const val CMD_HUD_CTRL = "hud_ctrl"
@@ -363,7 +363,7 @@ object AiChannel {
 
     // ── HUD 图片资源（手机端 → 眼镜端）──
     // hud_image 工具登记的 HUD 主视觉图：**先推资源、后推引用它的场景 DSL**
-    // （DSL 里 image 元素只带 id，不内嵌 base64 —— 12000 字符护栏装不下图片）。
+    // （DSL 里 image 元素只带 id，不内嵌 base64 —— 16000 字符护栏装不下图片）。
     // 能力：随 Cap.HUD（旧眼镜端不订阅本 topic，自然忽略）。
     const val TOPIC_HUD_IMAGE = "rokidlab_hud_image"
     const val CMD_HUD_IMAGE = "hud_image"

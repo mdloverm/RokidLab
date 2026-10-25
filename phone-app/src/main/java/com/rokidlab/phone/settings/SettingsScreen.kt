@@ -157,10 +157,31 @@ internal fun SettingsScreen(
         SectionTitle(ctx.getString(R.string.glasses_services), BrewMagenta)
         Spacer(modifier = Modifier.height(12.dp))
 
+        // RokidLink 状态卡：版本落后时变警示色（redesign 2026-10-24，此前无版本比对、
+        // 只能每次启动都走安装步；现在落后态在这里与主页横幅双入口提醒）
         SettingsCard(
             title = "RokidLink",
-            content = if (state.screenMirrorState.rokidLinkInstalled == true) ctx.getString(R.string.installed) else ctx.getString(R.string.not_installed),
-            color = if (state.screenMirrorState.rokidLinkInstalled == true) BrewCoral else BrewWarning,
+            content = when {
+                state.screenMirrorState.rokidLinkInstalled != true -> ctx.getString(R.string.not_installed)
+                state.linkUpdateAvailable -> ctx.getString(R.string.settings_rokidlink_outdated_hint)
+                else -> ctx.getString(R.string.installed)
+            },
+            color = when {
+                state.screenMirrorState.rokidLinkInstalled != true -> BrewWarning
+                state.linkUpdateAvailable -> BrewWarning
+                else -> BrewCoral
+            },
+            onClick = if (state.linkUpdateAvailable) ({ actions.onUpdateRokidLink?.invoke() }) else null,
+        )
+        Spacer(modifier = Modifier.height(12.dp))
+        // 眼镜 WiFi 常驻卡（redesign 2026-10-24 从引导步退役迁出）：投屏 / 文件管理 / ADB 都依赖它
+        SettingsCard(
+            title = ctx.getString(R.string.settings_glasses_wifi_title),
+            content = state.glassesWifiSsid
+                ?.let { ctx.getString(R.string.settings_glasses_wifi_connected, it) }
+                ?: ctx.getString(R.string.settings_glasses_wifi_not_configured),
+            color = if (state.glassesWifiSsid != null) BrewSuccess else BrewCyan,
+            onClick = { actions.onOpenGlassesWifiConfig?.invoke() },
         )
         Spacer(modifier = Modifier.height(12.dp))
         SettingsCard(

@@ -14,12 +14,18 @@ import com.rokidlab.phone.app.LabApplication
 import com.rokidlab.phone.demo.DemoRecordManager
 import com.rokidlab.phone.design.*
 import com.rokidlab.phone.permission.AppPermission
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -54,6 +60,11 @@ internal fun LeqiToolsModule(
     val ctx = LocalContext.current
     val isCasting = state.phoneMirrorState.isMirroring
     val scope = rememberCoroutineScope()
+    // 眼镜 WiFi 就绪判据（redesign 2026-10-24）：glassesIpConfirmed 不是 Compose state，
+    // 借订阅 glassesIpState 覆盖"IP 上报到达"时刻（setGlassesIp 内先写 confirmed 再写 state，
+    // 重组时读到的必是同步后的值）；未就绪 = 眼镜没连 WiFi，投屏/文件管理/ADB 都会失败
+    val glassesIp by app.glassesIpState
+    val glassesWifiReady = app.glassesIpConfirmed && glassesIp.isNotBlank()
 
     /**
      * 取得 ADB 会话 —— 复用全 App 唯一共享会话（`app.cxrL.getAdbShellClient()`）。
@@ -93,6 +104,39 @@ internal fun LeqiToolsModule(
             color = BrewTeal,
         )
         Spacer(modifier = Modifier.height(24.dp))
+
+        // WiFi 未就绪内联入口（redesign 2026-10-24）：投屏 / 文件管理 / ADB 全走 WiFi 直连，
+        // 眼镜没连网时与其让用户对着"连接失败"猜原因，不如直接给配置入口
+        if (!glassesWifiReady) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(BrewWarning.copy(alpha = 0.12f))
+                    .border(width = 1.dp, color = BrewWarning, shape = RoundedCornerShape(12.dp))
+                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = ctx.getString(R.string.glasses_wifi_needed_hint),
+                    color = BrewText.copy(alpha = 0.8f),
+                    fontSize = 12.sp,
+                    modifier = Modifier.weight(1f),
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = ctx.getString(R.string.glasses_wifi_needed_action),
+                    color = BrewWarning,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable { actions.onOpenGlassesWifiConfig?.invoke() }
+                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                )
+            }
+            Spacer(modifier = Modifier.height(16.dp))
+        }
 
         // ────────── 投屏 ──────────
         SectionLabel(ctx.getString(R.string.section_mirror), BrewCyan)

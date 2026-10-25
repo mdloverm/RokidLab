@@ -44,6 +44,17 @@ object GlassesHandshake {
         private set
 
     /**
+     * 眼镜端 RokidLink 的版本号（HELLO 第 3 字段，versionName）。
+     *
+     * 2026-10-24 启动引导 redesign：版本比对的数据源。此前该字段只被打日志、
+     * 从未存储 ⇒ 手机端无法知道眼镜端是新版还是旧版，只能每次启动都问「要不要重装」。
+     * null = 尚未握手 / 旧版眼镜端未上报（v1 无能力协商）。
+     */
+    @Volatile
+    var linkVersion: String? = null
+        private set
+
+    /**
      * 最近一次收到握手通告的时刻（0 = 从未收到）。
      *
      * **为什么除了 [known] 还需要它**：[known] 一旦为 true 就再不复位（除了 [reset]），
@@ -62,6 +73,7 @@ object GlassesHandshake {
         caps = capsBitmask
         known = true
         legacy = false
+        this.linkVersion = linkVersion?.takeIf { it.isNotBlank() && it != "-" }
         lastHelloAtMs = System.currentTimeMillis()
         Log.i(TAG, "hello: version=$ver caps=0x${capsBitmask.toString(16)} linkVersion=${linkVersion ?: "-"}")
     }
@@ -72,6 +84,7 @@ object GlassesHandshake {
         legacy = true
         version = LinkProtocol.PROTOCOL_VERSION_V1
         caps = LinkProtocol.Cap.NONE
+        linkVersion = null
         Log.w(TAG, "no hello within ${LEGACY_DETECT_DELAY_MS}ms -> legacy glasses (v1, no capability negotiation)")
     }
 
@@ -90,6 +103,7 @@ object GlassesHandshake {
         caps = 0
         known = false
         legacy = false
+        linkVersion = null
         lastHelloAtMs = 0L
     }
 
@@ -103,7 +117,7 @@ object GlassesHandshake {
 
     /** 供日志/诊断面板展示。 */
     fun describe(): String = when {
-        known -> "v$version caps=0x${caps.toString(16)}"
+        known -> "v$version caps=0x${caps.toString(16)} link=${linkVersion ?: "-"}"
         legacy -> "v1(legacy, no caps)"
         else -> "unknown"
     }

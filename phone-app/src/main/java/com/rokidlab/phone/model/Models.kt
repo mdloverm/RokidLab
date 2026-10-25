@@ -503,7 +503,8 @@ enum class GuideStep {
     /** 权限步：装机前把手机侧权限一次性逐项开齐（见 AppPermission 总表） */
     PERMISSIONS,
     INSTALL_LINK,
-    CONFIGURE_WIFI,
+    // CONFIGURE_WIFI 已于 2026-10-24 redesign 退役出启动链路：WiFi 配置改为
+    // 「设置页常驻卡 + 投屏/文件管理页按需入口」（GlassesWifiConfigScreen 复用）。
     READY
 }
 
@@ -520,8 +521,16 @@ data class PrerequisitesState(
      * 与其他步骤一致**不做持久化** —— 缺权限时下次启动仍会重新提示，正是这一步存在的意义。
      */
     val permissionsReady: Boolean = true,
-    val rokidLinkInstalled: Boolean = false,
-    val wifiConfigured: Boolean = false,
+    /**
+     * 眼镜端 RokidLink 安装状态（三态，与 queryInstalledApps 回执一致）：
+     *  - `true`：眼镜端确认已安装 → 引导放行；
+     *  - `false`：眼镜端确认**未安装** → 引导拦截在 INSTALL_LINK（首次装机场景）；
+     *  - `null`：未知（探测未完成 / 查询失败 / 眼镜离线）→ **放行不打扰**。
+     *
+     * 2026-10-24 redesign 前是「每次启动恒 false」的布尔（两步都刻意不落盘、每次重走），
+     * 用户反馈烦；现在改为探测后置位 + 版本比对（LinkVersionGate），旧版提醒走主页横幅。
+     */
+    val rokidLinkInstalled: Boolean? = null,
 ) {
     val currentGuideStep: GuideStep
         get() = when {
@@ -529,11 +538,10 @@ data class PrerequisitesState(
             !mirrorSourceSelected -> GuideStep.SELECT_MIRROR_SOURCE
             !authorized -> GuideStep.AUTHORIZE
             !permissionsReady -> GuideStep.PERMISSIONS
-            !rokidLinkInstalled -> GuideStep.INSTALL_LINK
-            !wifiConfigured -> GuideStep.CONFIGURE_WIFI
+            rokidLinkInstalled == false -> GuideStep.INSTALL_LINK
             else -> GuideStep.READY
         }
-    
+
     val canInstallApps: Boolean
         get() = currentGuideStep == GuideStep.READY
 }

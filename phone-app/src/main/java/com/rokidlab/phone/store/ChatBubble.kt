@@ -57,6 +57,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -78,6 +79,7 @@ import androidx.compose.ui.unit.sp
 import com.rokidlab.phone.R
 import com.rokidlab.phone.ai.AgentStep
 import com.rokidlab.phone.ai.ToolRegistry
+import com.rokidlab.phone.ai.tools.GlassHudToolProvider
 import com.rokidlab.phone.design.BrewAmber
 import com.rokidlab.phone.design.BrewBg
 import com.rokidlab.phone.design.BrewBorder
@@ -93,7 +95,9 @@ import com.rokidlab.phone.design.BrewSuccess
 import com.rokidlab.phone.design.BrewText
 import com.rokidlab.phone.design.BrewTextBright
 import com.rokidlab.phone.platform.InteractiveRunManager
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 // ===== 对话气泡 =====
 @Composable
@@ -136,6 +140,9 @@ internal fun ChatBubble(
      */
     typing: Boolean = false,
 ) {
+    val ctx = LocalContext.current
+    // HUD 预览卡「关闭」用：收起眼镜端是 Binder 下行（可能含拉活等待），必须离开主线程
+    val previewCloseScope = rememberCoroutineScope()
     val isUser = msg.isUser
     val haptic = LocalHapticFeedback.current
     fun hapticTick() = haptic.performHapticFeedback(HapticFeedbackType.LongPress)
@@ -207,7 +214,23 @@ internal fun ChatBubble(
                         TypingDots()
                     }
                     // 图片消息：先渲染图片卡片（仅手机端；眼镜端 TTS/显示不受影响）
-                    msg.imageUrl?.let { url -> ChatImageCard(url) }
+                    msg.imageUrl?.let { url ->
+                        ChatImageCard(
+                            url = url,
+                            // HUD 预览卡的「关闭」= 摘掉手机端预览 + 同时收起眼镜端 HUD
+                            // （2026-10-25 用户要求）。hideHud 幂等：眼镜没在显示也无害。
+                            onClose = if (url.startsWith("hud://")) {
+                                {
+                                    ChatStateHolder.dismissHudPreview(msg.id)
+                                    previewCloseScope.launch(Dispatchers.IO) {
+                                        GlassHudToolProvider.hideHud(ctx)
+                                    }
+                                }
+                            } else {
+                                null
+                            },
+                        )
+                    }
                     // 文件消息（用户上传 / AI 产出）：文件卡，形态与图片一致
                     msg.filePath?.let { path ->
                         ChatFileCard(

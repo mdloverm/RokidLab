@@ -12,6 +12,7 @@ import com.rokidlab.phone.ai.AgentSessionManager
 import com.rokidlab.phone.ai.AgentStep
 import com.rokidlab.phone.ai.GroupToolScope
 import com.rokidlab.phone.ai.mcp.McpRegistry
+import com.rokidlab.phone.ai.tools.GlassHudToolProvider
 import com.rokidlab.phone.ai.writeTextFileAtomically
 import com.rokidlab.phone.util.LogCollector
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -858,6 +859,44 @@ internal object ChatStateHolder {
         messages.removeAt(idx)
         if (deadTurn != null && deadTurn > 0) {
             com.rokidlab.phone.ai.AgentSessionManager.dropFromTurn(deadTurn)
+        }
+        persistAll()
+        touchSession()
+    }
+
+    /**
+     * 关闭手机端 HUD 预览卡（2026-10-25 用户要求：「预览只有放大没有关闭」）。
+     *
+     * 只认 `hud://` 预览消息（[GlassHudToolProvider.postPreviewToChat] 落的户）——
+     * 普通图片/文件消息传进来直接忽略，这条路摸不到它们。
+     *
+     * 两种落点（[addImage] 的合并逻辑决定预览图挂在哪儿）：
+     *  - 独立预览消息（非用户、无过程、正文空或只是 caption）⇒ 整条移除；
+     *  - 合并进 AI 回复气泡的（本轮锚点在，图挂在那条上）⇒ 只摘 imageUrl 留正文，
+     *    caption 占位文案一并清掉（图没了它也没有存在意义）。
+     *
+     * ⚠️ 与 [deleteMessage] 的差别：**不查 [blockedByGenerating]**。预览卡多半在模型
+     * 还在输出时就出现（工具轮里落的户），生成期禁删会让关闭按钮变成死键——用户点了
+     * 没反应比"一轮两卡"更糟。锚点安全照查（摘到锚点先 [forgetTraceAnchor]）。
+     * 事件流不受影响：预览消息 turn=null（[addImage] 不传轮号），没有轮可作废。
+     */
+    fun dismissHudPreview(id: Long) = runOnMain {
+        val idx = messages.indexOfFirst { it.id == id }
+        if (idx < 0) return@runOnMain
+        val m = messages[idx]
+        if (m.imageUrl?.startsWith("hud://") != true) return@runOnMain
+        val previewOnly = !m.isUser && m.trace.isEmpty() &&
+            (m.content.isBlank() || m.content == GlassHudToolProvider.HUD_PREVIEW_CAPTION)
+        if (previewOnly) {
+            // 整条就是预览卡：移除（锚点检查同 deleteMessage，防悬空锚点）
+            if (m.id == traceAnchorId) forgetTraceAnchor()
+            messages.removeAt(idx)
+        } else {
+            // 合并进回复气泡：只摘图（caption 是占位文案，一并清）
+            val content = if (m.content == GlassHudToolProvider.HUD_PREVIEW_CAPTION) "" else m.content
+            val stripped = m.copy(imageUrl = null, content = content)
+            messages[idx] = stripped
+            persist(stripped)
         }
         persistAll()
         touchSession()

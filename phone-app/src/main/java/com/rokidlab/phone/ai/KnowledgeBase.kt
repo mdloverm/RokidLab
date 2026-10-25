@@ -613,13 +613,20 @@ object KnowledgeBase {
             Log.w(TAG, "vector recall skipped: $embedded chunks > $VECTOR_SCAN_MAX_CHUNKS scan guard")
             return emptyList()
         }
-        // 每查询一次远程嵌入调用；失败向上抛，由 searchHits 统一兜底为纯 BM25
-        val qv = EmbeddingClient.embed(
-            snap.baseUrl,
-            EmbeddingSettings.apiKey(context),
-            snap.model,
-            listOf(query),
-        ).vectors.firstOrNull() ?: return emptyList()
+        // 每查询一次远程嵌入调用；失败向上抛，由 searchHits 统一兜底为纯 BM25。
+        // ★ 2026-10-23：改走 QueryVectorCache —— 同一轮里记忆事实/教训两路检索会以同一
+        //   (baseUrl, model, query) 再次嵌入，线程内缓存让三次调用收敛为一次网络 RTT
+        //   （查询向量是纯读取产物，缓存不改变任何返回语义；失败不落缓存，降级路不变）。
+        val qv = com.rokidlab.phone.ai.embedding.QueryVectorCache.getOrEmbed(
+            snap.baseUrl, snap.model, query,
+        ) {
+            EmbeddingClient.embed(
+                snap.baseUrl,
+                EmbeddingSettings.apiKey(context),
+                snap.model,
+                listOf(query),
+            ).vectors.firstOrNull()
+        } ?: return emptyList()
 
         val all = ArrayList<VecCandidate>(embedded)
         database.rawQuery(

@@ -275,7 +275,8 @@ internal class GlassesOverlayController(
         }
         runCatching { imageWm?.updateViewLayout(container, update) }
             .onFailure { Log.w(TAG, "updateViewLayout(image overlay) failed: ${it.message}") }
-        // 生命周期：persist = 常驻不自动隐藏（自定义图，只在助手页离开 / 收到 image_hide 时收起）；
+        // 生命周期：persist = 不自动隐藏（自定义图，只在「主界面离开且语音助手窗口过期」、
+        // 或收到 image_hide 时收起，见 CxrBridgeCoordinator.syncCustomImageVisibility）；
         // 否则 12s 自动隐藏（AI 工具推图、歌曲封面链路的老行为，零变化）。
         core.mainHandler.removeCallbacks(hideImageRunnable)
         if (!persist) {
@@ -296,8 +297,10 @@ internal class GlassesOverlayController(
      * 移除悬浮图片层。
      *
      * 对外公开两个用途：① 手机端开关关掉时经 `image_hide` 指令收起；
-     * ② 助手页离开前台时收起（见 `AssistantPageWatcher`）。
-     * persist 常驻图**没有超时兜底**（用户明确不要 60s 闪没），收起只认这两条显式信号。
+     * ② 主界面离开前台**且**语音助手活动窗口过期时收起（决策见
+     *    `CxrBridgeCoordinator.syncCustomImageVisibility`，判定纯函数在
+     *    `AssistantPageWatcher.shouldShowCustomImage`）。
+     * persist 常驻图**没有无脑超时兜底**（用户明确不要 60s 闪没），收起只认这两类显式信号。
      */
     fun hideImage() {
         core.mainHandler.removeCallbacks(hideImageRunnable)

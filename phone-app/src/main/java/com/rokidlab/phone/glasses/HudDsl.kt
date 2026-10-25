@@ -16,12 +16,15 @@ import org.json.JSONObject
  */
 internal object HudDsl {
 
-    const val MAX_ELEMENTS = 64
-    const val MAX_ANIMS = 6
+    // 2026-10-24 硬件摸底（scripts/hud_stress.py，RG-glasses 60Hz 实测）后调档：
+    const val MAX_ELEMENTS = 128
+    const val MAX_ANIMS = 48
     const val MAX_MACRO_DEPTH = 2
-    const val MAX_JSON_CHARS = 12_000
+    const val MAX_JSON_CHARS = 16_000
     const val MAX_BIND_ELEMENTS = 8
     const val MAX_TEXT_CHARS = 20
+    /** text 多行上限（2026-10-25 P1-1：content 支持 \n 显式换行；每行仍 ≤MAX_TEXT_CHARS） */
+    const val MAX_TEXT_LINES = 4
 
     // ── v2 宏实例参数（docs/hud-dsl-framework.md §1：解析期静态替换，零运行时开销）──
     /** 单宏定义 p.* 引用处上限 */
@@ -70,16 +73,21 @@ internal object HudDsl {
     // ── bind 数据键白名单（docs/hud-dsl.md「数据绑定」同表；键类型决定 as 映射合法性）──
     /** percent 键：0–100 数值（as=sweep/count/text） */
     val BIND_PERCENT_KEYS = setOf("battery_glass", "battery_phone")
-    /** enum 键：字符串状态（as=enum/text）；on 值 = link:connected / ai_state:busy */
-    val BIND_ENUM_KEYS = setOf("link", "ai_state")
+    /** enum 键：字符串状态（as=enum/text）；on 值 = link:connected / ai_state:busy / music:playing */
+    val BIND_ENUM_KEYS = setOf("link", "ai_state", "music")
     /**
-     * number 键：秒数/计数（as=text；秒数类走秒由渲染端按接收锚点本地计算）。
-     * timer/calendar_next = 秒数（锚点本地走秒），unread = 条数（不走秒）。
+     * number 键：秒数/计数/原始量（as=text；比例映射须显式 max）。
+     * timer/calendar_next = 秒数（锚点本地走秒），unread = 条数（不走秒）；
+     * gps_speed = km/h、gps_bearing = 度（0–359）、steps = 今日步数（2026-10-25 P1-2）。
      */
-    val BIND_NUMBER_KEYS = setOf("timer", "calendar_next", "unread")
+    val BIND_NUMBER_KEYS = setOf("timer", "calendar_next", "unread", "gps_speed", "gps_bearing", "steps")
     /** text 键：自由短文本（仅 as=text；值由 hud_display 工具写入，≤20 字符） */
     val BIND_TEXT_KEYS = setOf("tool_result")
-    private val KNOWN_BIND_AS = setOf("sweep", "count", "enum", "text")
+    private val KNOWN_BIND_AS = setOf("sweep", "count", "enum", "text", "bar", "progress")
+    /** bindOn 阈值比较符（三段式 "数值键:op:值"） */
+    private val BIND_ON_OPS = setOf("<", "<=", ">", ">=", "==", "!=")
+    /** 可做阈值比较的键 = percent + number（enum 键只支持两段式相等比较） */
+    private val BIND_NUMERIC_KEYS = BIND_PERCENT_KEYS + BIND_NUMBER_KEYS
 
     /**
      * 单个动画描述（组合动画 anims 列表的元素；spin 的 reverse、orbit 的 orbitR 逐动画存）。
@@ -138,10 +146,28 @@ internal object HudDsl {
         var bindAs: String? = null
         /** as=count 的 dot 行容量（x → 区域右缘按 step 均分，钳 1..16）；非 count = 0 */
         var maxDots = 0
-        // bindOn 条件显隐（bindOn = "enum键:值"；非空且当前值不匹配 → 隐藏）
+        /** as=bar 的 rect 比例填充墨色档（0–3，默认 3；仅 as=bar 的 rect 生效） */
+        var barFill = 3
+        /**
+         * 比例映射满量程（as=sweep/count/bar/progress 的 100% 基准，2026-10-25 P1-2）：
+         * percent 键恒 100；number 键量程各异（km/h、度、步数）须显式 bind.max；非比例映射 = 0。
+         */
+        var bindMax = 0f
+        // bindOn 条件显隐（解析期拆成 key/op/值三元，渲染端零解析；与 RokidLink 同源同步）：
+        //  - 两段 "enum键:值"：op=null 相等比较（link/ai_state）
+        //  - 三段 "数值键:op:值"：op ∈ </<=/>/>=/==/!=（percent/number 键）
         var bindOn: String? = null
+        var bindOnKey: String? = null
+        var bindOnOp: String? = null
+        var bindOnVal: String? = null
+        var bindOnCmp: Float = 0f
         /** image 元素：登记的资源 id（hud_image 工具下发） */
         var imageId: String? = null
+        // image 专属蒙版/混合（2026-10-25 P1-3；仅 image 支持，解析期白名单校验）
+        /** mask="circle"：圆形蒙版（直径=min(w,h)，随 scale 呼吸；占位框仍是矩形） */
+        var mask: String? = null
+        /** blend="screen"：位图与已绘墨线 Screen 叠印（黑区透出下层线稿，亮区加亮） */
+        var blend: String? = null
         /** use 组级变换（宏内元素继承；rot=绕 use 定位点旋转度，mirror=水平镜像） */
         var useRot = 0f
         var useMirror = false
@@ -190,14 +216,76 @@ internal object HudDsl {
             }
         }
 
-        /** enum 键的 on/off（null = 非 enum 键或缺数据）；on = link:connected / ai_state:busy */
+        /** enum 键的 on/off（null = 非 enum 键或缺数据）；on = link:connected / ai_state:busy / music:playing */
         fun isOn(key: String, value: String?): Boolean? {
             if (value.isNullOrEmpty() || key !in BIND_ENUM_KEYS) return null
             return when (key) {
                 "link" -> value == "connected"
                 "ai_state" -> value == "busy"
+                "music" -> value == "playing"
                 else -> null
             }
+        }
+
+        /**
+         * bindOn 条件求值（渲染端与单测共用；与 RokidLink bindOnMatch 同源）。
+         * op=null = enum 相等（value == valStr；无数据不匹配）；否则数值阈值比较
+         * （无数据/非数值 → false = 隐藏）。
+         */
+        fun matchOn(key: String, op: String?, cmp: Float, valStr: String?, value: String?): Boolean {
+            if (op == null) return value == valStr
+            val n = numeric(key, value) ?: return false
+            return when (op) {
+                "<" -> n < cmp
+                "<=" -> n <= cmp
+                ">" -> n > cmp
+                ">=" -> n >= cmp
+                "==" -> n == cmp.toDouble()
+                else -> n != cmp.toDouble()
+            }
+        }
+
+        /** 解析后的条件（bindOn / 主题联动规则共用；[match] 委托 [matchOn]） */
+        class Cond(val key: String, val op: String?, val cmp: Float, val valStr: String?) {
+            fun match(value: String?): Boolean = matchOn(key, op, cmp, valStr, value)
+        }
+
+        /**
+         * 条件解析（bindOn 与 HudThemeScheduler 情景规则的单一语义源；错误消息面向模型/用户自修正）：
+         *  - "enum键:值"：相等比较（link/ai_state）
+         *  - "数值键:比较符值"（如 battery_phone:<=20）：阈值比较（percent/number 键）
+         * 数值键误写相等（如 timer:300）→ 定向提示阈值写法。
+         */
+        fun parseCond(cond: String): Cond {
+            val bo = cond.trim()
+            val k = bo.substringBefore(':').trim()
+            // ⚠️ 必须显式传 missingDelimiterValue=""：无冒号时单参版返回整串，"link" 会被当成 link:link 放过
+            val rest = bo.substringAfter(':', "").trim()
+            // rest 以比较符开头 → 阈值比较（<= 优先于 <：取最长匹配）
+            val op = BIND_ON_OPS.filter { rest.startsWith(it) }.maxByOrNull { it.length }
+            if (op != null) {
+                if (k !in BIND_NUMERIC_KEYS) {
+                    throw IllegalArgumentException(
+                        "阈值比较 \"key:比较符值\" 仅支持数值键（percent：battery_glass/battery_phone；" +
+                            "number：timer/calendar_next/unread/gps_speed/gps_bearing/steps），" +
+                            "enum 键 link/ai_state/music 用 \"key:值\" 相等比较",
+                    )
+                }
+                val cv = rest.substring(op.length).trim().toFloatOrNull()
+                    ?: throw IllegalArgumentException("阈值必须是数字：$bo（如 timer:<300）")
+                return Cond(k, op, cv, null)
+            }
+            if (k in BIND_NUMERIC_KEYS) {
+                throw IllegalArgumentException(
+                    "数值键 $k 要做阈值比较请写 \"key:比较符值\"，如 $k:<300（相等比较仅 enum 键 link/ai_state/music）",
+                )
+            }
+            if (k !in BIND_ENUM_KEYS || rest.isEmpty()) {
+                throw IllegalArgumentException(
+                    "条件格式 \"key:值\"，key 仅 enum 键（link/ai_state/music），如 link:connected",
+                )
+            }
+            return Cond(k, null, 0f, rest)
         }
 
         /** as=text 的显示值；无数据/不可解析一律 "--"（timer/calendar_next 按接收锚点本地走秒） */
@@ -229,9 +317,26 @@ internal object HudDsl {
                     val n = value.toIntOrNull() ?: return "--"
                     n.coerceAtLeast(0).toString()
                 }
+                // gps_speed：km/h 取整（HUD 氛围显示，精确测速看 get_location 工具结果）
+                key == "gps_speed" -> {
+                    val v = value.toDoubleOrNull() ?: return "--"
+                    v.toInt().coerceAtLeast(0).toString()
+                }
+                // gps_bearing：八方位缩写（22.5° 一档，罗盘约定；ASCII 短词适配 ≤20 字符上限）
+                key == "gps_bearing" -> {
+                    val v = value.toDoubleOrNull() ?: return "--"
+                    val deg = (((v.toInt() % 360) + 360) % 360)
+                    val dirs = arrayOf("N", "NE", "E", "SE", "S", "SW", "W", "NW")
+                    dirs[(deg + 22.5).toInt() / 45 % 8]
+                }
+                key == "steps" -> {
+                    val n = value.toIntOrNull() ?: return "--"
+                    n.coerceAtLeast(0).toString()
+                }
                 key in BIND_TEXT_KEYS -> value
                 key == "link" -> if (value == "connected") "ON" else "OFF"
                 key == "ai_state" -> if (value == "busy") "BUSY" else "IDLE"
+                key == "music" -> if (value == "playing") "PLAY" else "PAUSE"
                 else -> "--"
             }
         }
@@ -284,7 +389,7 @@ internal object HudDsl {
         if (anims[0] > MAX_ANIMS) {
             throw IllegalArgumentException("动画实例过多（${anims[0]} > $MAX_ANIMS，每元素最多 2 个组合动画）")
         }
-        // 含表达式的元素 ≤16（逐帧 CPU 预算，docs/hud-dsl-framework.md §2）
+        // 含表达式的元素 ≤48（逐帧 CPU 预算，docs/hud-dsl-framework.md §2）
         val exprCount = out.count { it.exprs.isNotEmpty() }
         if (exprCount > HudExpr.MAX_EXPR_ELEMENTS) {
             throw IllegalArgumentException("含表达式的元素过多（$exprCount > ${HudExpr.MAX_EXPR_ELEMENTS}）")
@@ -486,12 +591,10 @@ internal object HudDsl {
             "ruler" -> if (el.w <= 0f && !exprs.containsKey("w")) throw IllegalArgumentException("ruler 需要 w（总宽 px）")
             "ping" -> if (el.r <= 0f && !exprs.containsKey("r")) throw IllegalArgumentException("ping 需要 r（最大扩散半径）")
             "text" -> {
-                val c = o.optString("content").trim()
+                // \r\n / \r 归一为 \n（模型可能写转义符或真换行）；trim 只去首尾
+                val c = o.optString("content").replace("\r\n", "\n").replace("\r", "\n").trim()
                 if (c.isEmpty() && !o.has("bind")) {
                     throw IllegalArgumentException("text 需要 content 或 bind（必有其一）")
-                }
-                if (c.length > MAX_TEXT_CHARS) {
-                    throw IllegalArgumentException("text.content 过长（${c.length} > $MAX_TEXT_CHARS，绿屏一行约 20 字）")
                 }
                 el.text = c.ifEmpty { null }
                 el.size = optF(o, "size", 24f).coerceIn(8f, 48f)
@@ -508,6 +611,27 @@ internal object HudDsl {
                     throw IllegalArgumentException("dir 只支持 right/down（down = 逐字符纵排）")
                 }
                 el.dirDown = dir == "down"
+                // P1-1 多行：content 支持 \n 显式换行（≤4 行，每行 ≤20 字符；中文可用——
+                // 绿屏美学从「ASCII 短词」扩为「短句」，渲染走系统 Paint，字形以眼镜端字体为准）。
+                // 只做显式换行：自动 wrap 依赖 measureText，跨设备有 1 字级差异，双端不一致。
+                if (c.isNotEmpty()) {
+                    val lines = c.split('\n')
+                    if (lines.size > MAX_TEXT_LINES) {
+                        throw IllegalArgumentException(
+                            "text.content 行数过多（${lines.size} > $MAX_TEXT_LINES；用 \\n 换行，最多 $MAX_TEXT_LINES 行）",
+                        )
+                    }
+                    if (el.dirDown && lines.size > 1) {
+                        throw IllegalArgumentException("dir:down 纵排不支持 \\n 多行（纵排本身逐字符下排）")
+                    }
+                    lines.forEachIndexed { i, ln ->
+                        if (ln.length > MAX_TEXT_CHARS) {
+                            throw IllegalArgumentException(
+                                "text.content 第 ${i + 1} 行过长（${ln.length} > $MAX_TEXT_CHARS，绿屏一行约 20 字）",
+                            )
+                        }
+                    }
+                }
             }
             "image" -> {
                 // hud_image 登记的图片资源：w/h = 显示目标框（必填，contain 等比适配居中）
@@ -523,6 +647,15 @@ internal object HudDsl {
                 }
                 el.w = el.w.coerceIn(8f, SCREEN_W.toFloat())
                 el.h = el.h.coerceIn(8f, SCREEN_H.toFloat())
+                // P1-3 蒙版/混合（仅 image；白名单外值解析期拒绝，与 RokidLink 同步）
+                o.optString("mask").trim().takeIf { it.isNotEmpty() }?.let { m ->
+                    if (m != "circle") throw IllegalArgumentException("mask 仅支持 circle（给了 $m）")
+                    el.mask = m
+                }
+                o.optString("blend").trim().takeIf { it.isNotEmpty() }?.let { b ->
+                    if (b != "screen") throw IllegalArgumentException("blend 仅支持 screen（给了 $b）")
+                    el.blend = b
+                }
             }
             "brackets" -> {
                 // 四角角标框：x,y = 框中心，w/h = 框大小（缺省 = 所在 zone 大小），
@@ -573,6 +706,9 @@ internal object HudDsl {
         if (type != "image" && o.has("id")) {
             throw IllegalArgumentException("id 仅 image 元素支持（hud_image 登记的资源引用；$type 没有）")
         }
+        if (type != "image" && (o.has("mask") || o.has("blend"))) {
+            throw IllegalArgumentException("mask/blend 仅 image 元素支持（蒙版与混合只对位图有意义；$type 没有）")
+        }
         if (type == "image" && (o.has("stroke") || o.has("fillInk") || o.has("width") || o.has("dash"))) {
             throw IllegalArgumentException("image 不支持 stroke/fillInk/width/dash（墨线体系仅矢量元素）")
         }
@@ -586,8 +722,8 @@ internal object HudDsl {
                 key in BIND_NUMBER_KEYS -> "number"
                 key in BIND_TEXT_KEYS -> "text"
                 else -> throw IllegalArgumentException(
-                    "bind.key 不在白名单：$key（可选：battery_glass/battery_phone/link/ai_state/timer/" +
-                        "calendar_next/unread/tool_result）",
+                    "bind.key 不在白名单：$key（可选：battery_glass/battery_phone/link/ai_state/music/timer/" +
+                        "calendar_next/unread/gps_speed/gps_bearing/steps/tool_result）",
                 )
             }
             val asName = bind.optString("as").trim().ifEmpty {
@@ -599,27 +735,32 @@ internal object HudDsl {
                 }
             }
             if (asName !in KNOWN_BIND_AS) {
-                throw IllegalArgumentException("bind.as 不支持：$asName（可选 sweep/count/enum/text）")
+                throw IllegalArgumentException("bind.as 不支持：$asName（可选 sweep/count/enum/text/bar/progress）")
             }
             val asTypeOk = when (asName) {
                 "sweep" -> type == "arc"
                 "count" -> type == "dot"
                 "text" -> type == "text"
+                "bar" -> type == "rect"
+                "progress" -> type == "line"
                 else -> true
             }
             if (!asTypeOk) {
                 throw IllegalArgumentException(
-                    "bind.as=$asName 不适用于 type=$type（sweep→arc / count→dot / text→text / enum→任意图形）",
+                    "bind.as=$asName 不适用于 type=$type（sweep→arc / count→dot / text→text / " +
+                        "bar→rect / progress→line / enum→任意图形）",
                 )
             }
             val asKeyOk = when (asName) {
-                "sweep", "count" -> keyType == "percent"
+                // percent 恒 100 满量程；number 键量程各异须显式 max（2026-10-25 P1-2）
+                "sweep", "count", "bar", "progress" -> keyType == "percent" || keyType == "number"
                 "enum" -> keyType == "enum"
                 else -> true // text：任意键
             }
             if (!asKeyOk) {
                 throw IllegalArgumentException(
-                    "bind.as=$asName 不能绑定 $keyType 类键 $key（sweep/count←percent、enum←enum、text←任意）",
+                    "bind.as=$asName 不能绑定 $keyType 类键 $key（sweep/count/bar/progress←percent 或 number+max、" +
+                        "enum←enum、text←任意）",
                 )
             }
             el.bindKey = key
@@ -628,22 +769,60 @@ internal object HudDsl {
             if (binds[0] > MAX_BIND_ELEMENTS) {
                 throw IllegalArgumentException("bind 元素过多（>$MAX_BIND_ELEMENTS）")
             }
+            // max 满量程（2026-10-25 P1-2：gps_speed/gps_bearing/steps 等 number 键量程各异）：
+            //  - percent 键恒 100：显式 max 拒绝（冗余，且误导模型以为可调）
+            //  - number 键比例映射：必须显式 max（钳 2..999999）
+            //  - as=text/enum 不按比例：拒绝 max
+            val proportional = asName == "sweep" || asName == "count" || asName == "bar" || asName == "progress"
+            if (bind.has("max")) {
+                if (!proportional) {
+                    throw IllegalArgumentException("bind.max 仅比例映射 as=sweep/count/bar/progress 支持（as=$asName 用原值）")
+                }
+                if (keyType == "percent") {
+                    throw IllegalArgumentException("percent 键 $key 满量程恒 100，不需要 bind.max")
+                }
+                // optString 而非 optDouble：org.json 两实现对数字的 optDouble 强转语义有差异，
+                // 统一走 toString+toFloatOrNull（数字/数字串都吃，对象/数组/非法串 → 定向报错）
+                val m = bind.optString("max").trim().toFloatOrNull()
+                    ?: throw IllegalArgumentException("bind.max 必须是数字（$key 的满量程，如 gps_speed 给 120）")
+                if (m < 2f || m > 999999f) {
+                    throw IllegalArgumentException("bind.max 须在 2..999999（$key 的满量程，给了 $m）")
+                }
+                el.bindMax = m
+            } else if (proportional) {
+                if (keyType == "percent") {
+                    el.bindMax = 100f
+                } else {
+                    throw IllegalArgumentException(
+                        "number 键 $key 做比例映射必须显式 bind.max（满量程，如 gps_speed 给 max:120；" +
+                            "只要原值显示请用 as=text）",
+                    )
+                }
+            }
             if (asName == "count") {
                 // dot 行容量：从 x 到区域右缘按 step 均分（钳 1..16）
                 val right = zone[0] + dx + zone[2]
                 el.maxDots = ((right - el.x) / el.step).toInt().coerceIn(1, 16)
             }
         }
-        // bindOn 条件显隐："enum键:值" 匹配才显示（与 bind as=enum 置暗互补，docs/hud-dsl.md）
-        o.optString("bindOn").trim().takeIf { it.isNotEmpty() }?.let { bo ->
-            val k = bo.substringBefore(':').trim()
-            val v = bo.substringAfter(':', "").trim()
-            if (k !in BIND_ENUM_KEYS || v.isEmpty()) {
-                throw IllegalArgumentException(
-                    "bindOn 格式 \"key:value\"，key 仅 enum 键（link/ai_state），如 link:connected",
-                )
+        // as=bar 填充墨色（rect 比例条的填充色；轨道用 fillInk，填充用 barFill，默认亮绿 3）
+        if (o.has("barFill")) {
+            if (type != "rect" || el.bindAs != "bar") {
+                throw IllegalArgumentException("barFill 仅 as=bar 的 rect 支持（比例填充条；$type/as=${el.bindAs} 没有）")
             }
+            el.barFill = o.optInt("barFill", 3).coerceIn(0, 3)
+        }
+        // bindOn 条件显隐（与 bind as=enum 置暗互补，docs/hud-dsl.md）：
+        //  - "enum键:值"：相等比较（link/ai_state/music）
+        //  - "数值键:比较符值"（如 timer:<300）：阈值比较（percent/number 键，2026-10-25 P0-1）
+        // 解析走 HudBind.parseCond（与主题联动规则同一语义源）；拆成 key/op/值，渲染端零解析。
+        o.optString("bindOn").trim().takeIf { it.isNotEmpty() }?.let { bo ->
+            val c = HudBind.parseCond(bo)
             el.bindOn = bo
+            el.bindOnKey = c.key
+            el.bindOnOp = c.op
+            el.bindOnCmp = c.cmp
+            el.bindOnVal = c.valStr
         }
         // 组合动画：单对象或数组（≤2，按实例计数进护栏）
         el.anims = parseAnims(o, type, el.dashOn, el.dashOff)
@@ -671,8 +850,10 @@ internal object HudDsl {
         for ((i, a) in items.withIndex()) {
             val at = a.optString("type")
             if (at !in KNOWN_ANIMS) {
+                // 可选清单必须与 KNOWN_ANIMS 逐字对齐（2026-10-25 修：旧文案漏了 fall，
+                // 模型拼错时会以为 fall 不合法而主动回避它——错误消息是模型的说明书）
                 throw IllegalArgumentException(
-                    "anim[$i] 未知动画 $at（可选：spin/orbit/pulse/fade/scale/glow/dashFlow）",
+                    "anim[$i] 未知动画 $at（可选：spin/orbit/pulse/fade/scale/glow/dashFlow/fall）",
                 )
             }
             if (out.any { it.type == at }) throw IllegalArgumentException("同元素动画类型重复：$at")
@@ -902,12 +1083,14 @@ internal object HudExpr {
 
     /** expr: 前缀（属性值字符串以此开头 = 运行时每帧求值） */
     const val PREFIX = "expr:"
+    // 2026-10-24 硬件摸底后调档（原 CHARS=48/PER_EL=3/ELEMENTS=16）：48 个 expr 元素
+    // 实测 36% CPU、p95 36ms、fps 不塌；单条 48 字符 / 每元素 3 条本就未触顶，维持原值。
     /** 单条表达式长度上限（字符） */
     const val MAX_EXPR_CHARS = 48
     /** 单元素 expr 属性上限 */
     const val MAX_EXPR_PER_EL = 3
-    /** 全场景含 expr 元素上限（逐帧 CPU 预算） */
-    const val MAX_EXPR_ELEMENTS = 16
+    /** 全场景含 expr 元素上限（逐帧 CPU 预算；16→48，实测依据见上） */
+    const val MAX_EXPR_ELEMENTS = 48
     /** 数字字面量位数上限 */
     const val MAX_LITERAL_DIGITS = 6
     /** 括号/调用嵌套深度上限 */
@@ -925,9 +1108,9 @@ internal object HudExpr {
     private const val V_SW = 4
     private const val V_SH = 5
     private val VARS = mapOf("t" to V_T, "i" to V_I, "w" to V_W, "h" to V_H, "sw" to V_SW, "sh" to V_SH)
-    // 函数：0=min 1=max 2=floor 3=abs 4=r01 5=sin
-    private val FUNCS = mapOf("min" to 0, "max" to 1, "floor" to 2, "abs" to 3, "r01" to 4, "sin" to 5)
-    private val FUNC_ARITY = intArrayOf(2, 2, 1, 1, 1, 1)
+    // 函数：0=min 1=max 2=floor 3=abs 4=r01 5=sin 6=cos 7=pow
+    private val FUNCS = mapOf("min" to 0, "max" to 1, "floor" to 2, "abs" to 3, "r01" to 4, "sin" to 5, "cos" to 6, "pow" to 7)
+    private val FUNC_ARITY = intArrayOf(2, 2, 1, 1, 1, 1, 1, 2)
 
     // AST 节点（轻量）：kind 决定字段语义；二元/函数用 a/b 两子节点
     internal class Node(val kind: Int, val num: Float = 0f, val id: Int = 0, val a: Node? = null, val b: Node? = null)
@@ -980,6 +1163,12 @@ internal object HudExpr {
                 2 -> Math.floor(l.toDouble()).toFloat()
                 3 -> Math.abs(l)
                 5 -> StrictMath.sin(l.toDouble()).toFloat()
+                6 -> StrictMath.cos(l.toDouble()).toFloat()
+                7 -> {
+                    val r = eval(n.b!!, env)
+                    val p = StrictMath.pow(l.toDouble(), r.toDouble())
+                    if (p.isNaN() || p.isInfinite()) 0f else p.toFloat()
+                }
                 else -> r01(l, env[V_T])
             }
         }
@@ -1055,7 +1244,7 @@ internal object HudExpr {
             VARS[name]?.let { return Node(K_VAR, id = it) }
             val fid = FUNCS[name]
                 ?: throw IllegalArgumentException(
-                    "表达式含未知标识符 '$name'（变量：t/i/w/h/sw/sh；函数：min/max/floor/abs/r01/sin）：$s",
+                    "表达式含未知标识符 '$name'（变量：t/i/w/h/sw/sh；函数：min/max/floor/abs/sin/cos/pow/r01）：$s",
                 )
             skipWs(s, p)
             if (p[0] >= s.length || s[p[0]] != '(') throw IllegalArgumentException("函数 $name 后缺 '('：$s")

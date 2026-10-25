@@ -175,7 +175,7 @@ internal object MotionToolProvider : ToolProvider {
             TOOL_GET_HEAD_POSE -> execHeadPose(context)
             TOOL_GET_MOTION_HISTORY -> execMotionHistory(context, args)
             TOOL_SET_MOTION_RULE -> execSetMotionRule(context, args)
-            TOOL_REMOVE_MOTION_RULE -> execRemoveMotionRule(args)
+            TOOL_REMOVE_MOTION_RULE -> execRemoveMotionRule(context, args)
             else -> throw IllegalArgumentException("未知工具: $name")
         }
     }
@@ -206,15 +206,18 @@ internal object MotionToolProvider : ToolProvider {
             return "没有名为「${rule.tool}」的工具，无法建立规则。请从工具列表里选一个真实存在的工具名，不要编造。"
         }
         MotionRuleEngine.upsert(rule)?.let { return "规则设置失败：$it" }
+        // 0→N 时补开眼镜端 IMU 流（幂等；会话就绪时按规则状态决定过，此处覆盖会话后新增规则）
+        syncImuStreamWithRules(context)
         return "已保存头动规则「${rule.name}」：${describeRule(rule)}\n当前规则（${MotionRuleEngine.rules().size} 条）：\n" +
             MotionRuleEngine.rules().joinToString("\n") { "・${it.name}（rule_id=${it.id}）${describeRule(it)}" }
     }
 
     /** 删除头动规则：无参=列出全部；rule_id=删指定；all=清空 */
-    private fun execRemoveMotionRule(args: JSONObject): String {
+    private fun execRemoveMotionRule(context: Context, args: JSONObject): String {
         val current = MotionRuleEngine.rules()
         if (args.optBoolean("all")) {
             MotionRuleEngine.removeAll()
+            syncImuStreamWithRules(context) // N→0 时停流（查询/审批有 stale 懒重启兜底）
             return "已清空全部头动规则"
         }
         val id = args.optString("rule_id").trim()
@@ -227,7 +230,23 @@ internal object MotionToolProvider : ToolProvider {
             ?: return "没有找到 rule_id 为「$id」的规则。当前规则：\n" +
                 current.joinToString("\n") { "・${it.name}（rule_id=${it.id}）${describeRule(it)}" }
         MotionRuleEngine.remove(target.id)
+        syncImuStreamWithRules(context)
         return "已删除头动规则「${target.name}」"
+    }
+
+    /**
+     * 规则集变化后对齐眼镜端 IMU 数据流（2026-10-24 省电优化，真机实测驱动）：
+     * 有规则=开流（眼镜端 start 幂等），无规则=停流 —— 查询/审批路径有 stale 懒重启兜底
+     * （[ensureStream] / GlassToolConfirmChannel），不依赖常开；主动式功能的移动检测有
+     * 手机加速度计兜底（MobileMotionTracker）。断链/无会话时静默跳过：会话就绪路径
+     * （CxrLHiRokidSession.onOpenAppResult）会按规则状态补开。
+     */
+    private fun syncImuStreamWithRules(context: Context) {
+        val app = context.applicationContext as? LabApplication ?: return
+        val session = runCatching { app.cxrL }.getOrNull() ?: return
+        val armed = MotionRuleEngine.rules().isNotEmpty()
+        runCatching { session.deviceControl.sendImuControl(armed) }
+            .onFailure { Log.w(TAG, "imu ctrl sync (armed=$armed) failed: ${it.message}") }
     }
 
     /** 规则的人类可读描述（工具返回文本用；规则名之外的参数细节） */

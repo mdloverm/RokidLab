@@ -244,13 +244,13 @@ internal fun SkillsManagePage(
                             }
                         },
                         onDelete = { deleteTarget = skill.name },
-                        onSync = if (skill.name == SkillRegistry.BUNDLED_SKILL) {
+                        onSync = if (skill.name in SkillRegistry.SYNCABLE_SKILLS) {
                             {
                                 if (!syncingOfficial) {
                                     syncingOfficial = true
                                     scope.launch {
                                         val result = withContext(Dispatchers.IO) {
-                                            SkillRegistry.syncBundledOfficial(ctx)
+                                            SkillRegistry.syncSkillFromUpstream(ctx, skill.name)
                                         }
                                         syncingOfficial = false
                                         refresh()

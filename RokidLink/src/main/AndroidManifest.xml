@@ -175,6 +175,19 @@
             android:name=".SelfRestartReceiver"
             android:exported="false" />
 
+        <!-- HUD DSL 压测直推入口（调试专用，见 HudDebugReceiver 注释）：
+             用法 adb shell am broadcast，组件指向本 receiver，action 为
+             com.rokidlab.rokidlink.DEBUG_HUD，extra 传 act(apply/try/hide) 与 dsl(场景 JSON)。
+             不经手机链路直接把场景 DSL 推上屏，测元素/动画/表达式的真实硬件天花板。
+             exported=true 理由同 KeyButtonService（shell uid 才能投递）。 -->
+        <receiver
+            android:name=".HudDebugReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="com.rokidlab.rokidlink.DEBUG_HUD" />
+            </intent-filter>
+        </receiver>
+
         <!-- 开机 / 覆盖安装自启接收器。
              为什么必须单独一个 receiver 而不是给 SelfRestartReceiver 加 intent-filter：
              系统广播要求 exported=true，而 SelfRestartReceiver 的内部 action（SELF_HEAL_RESTART

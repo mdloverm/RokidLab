@@ -3,6 +3,7 @@ package com.rokidlab.phone.glasses
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
@@ -14,6 +15,7 @@ import org.junit.Test
  *  3. as ↔ 元素类型 ↔ key 类型三方校验（sweep/count←percent、enum←enum、text←任意）；
  *  4. 单场景 bind 元素 ≤ 8；
  *  5. HudBind 解释纯函数：percent→"NN%"、timer 本地走秒、enum→ON/OFF、IDLE/BUSY，无数据"--"；
+ *  5b. bindOn v2：两段 enum 相等 + 三段 "数值键:op:值" 阈值比较（matchOn 纯函数；无数据/非数值→隐藏）；
  *  6. AiChannel hud_data 编解码 roundtrip + 坏载荷整体拒绝。
  */
 class HudBindDslTest {
@@ -514,5 +516,339 @@ class HudBindDslTest {
         ).elements.single()
         assertEquals(2, el.anims.size)
         assertEquals("link:connected", el.bindOn)
+    }
+
+    // ── image 蒙版与混合（2026-10-25 P1-3：mask=circle / blend=screen，仅 image）──
+
+    @Test
+    fun `image mask blend 白名单解析`() {
+        val el = parse(
+            """{"type":"image","id":"img1","x":0,"y":0,"w":60,"h":60,"mask":"circle","blend":"screen"}""",
+        ).elements.single()
+        assertEquals("circle", el.mask)
+        assertEquals("screen", el.blend)
+        // 缺省 = 不裁不混（null）
+        val plain = parse("""{"type":"image","id":"img1","x":0,"y":0,"w":60,"h":60}""").elements.single()
+        assertNull(plain.mask)
+        assertNull(plain.blend)
+    }
+
+    @Test
+    fun `image mask blend 白名单外值与非 image 拒绝`() {
+        // 值白名单（写错解析期拒绝，错误消息回给模型自修正）
+        val badMask = assertThrows(IllegalArgumentException::class.java) {
+            parse("""{"type":"image","id":"img1","x":0,"y":0,"w":60,"h":60,"mask":"square"}""")
+        }
+        assertTrue(badMask.message!!.contains("circle"))
+        assertThrows(IllegalArgumentException::class.java) {
+            parse("""{"type":"image","id":"img1","x":0,"y":0,"w":60,"h":60,"blend":"multiply"}""")
+        }
+        // 仅 image 支持：矢量元素写即拒
+        assertThrows(IllegalArgumentException::class.java) {
+            parse("""{"type":"circle","x":10,"y":10,"r":20,"mask":"circle"}""")
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            parse("""{"type":"rect","x":10,"y":10,"w":40,"h":30,"blend":"screen"}""")
+        }
+    }
+
+    // ── bindOn v2：数值阈值比较（2026-10-25 P0-1；三段 "数值键:op:值"）──
+
+    @Test
+    fun `bindOn 三段阈值解析出 key op 值`() {
+        val t = parse("""{"type":"circle","x":10,"y":10,"r":20,"bindOn":"timer:<300"}""").elements.single()
+        assertEquals("timer:<300", t.bindOn)
+        assertEquals("timer", t.bindOnKey)
+        assertEquals("<", t.bindOnOp)
+        assertEquals(300f, t.bindOnCmp, 1e-6f)
+        assertNull(t.bindOnVal)
+        // 比较符 <= 与阈值 20（battery_phone 是 percent 键）
+        val neg = parse("""{"type":"circle","x":10,"y":10,"r":20,"bindOn":"battery_phone:<=20"}""").elements.single()
+        assertEquals("<=", neg.bindOnOp)
+        assertEquals(20f, neg.bindOnCmp, 1e-6f)
+    }
+
+    @Test
+    fun `bindOn 两段 enum 相等保持旧语义`() {
+        val on = parse("""{"type":"circle","x":10,"y":10,"r":20,"bindOn":"link:connected"}""").elements.single()
+        assertEquals("link", on.bindOnKey)
+        assertNull(on.bindOnOp)
+        assertEquals("connected", on.bindOnVal)
+    }
+
+    @Test
+    fun `matchOn 六种比较符语义`() {
+        // op=null（enum 相等）
+        assertEquals(true, HudDsl.HudBind.matchOn("link", null, 0f, "connected", "connected"))
+        assertEquals(false, HudDsl.HudBind.matchOn("link", null, 0f, "connected", "disconnected"))
+        // 数值阈值：timer=100 vs 阈值 300
+        assertEquals(true, HudDsl.HudBind.matchOn("timer", "<", 300f, null, "100"))
+        assertEquals(false, HudDsl.HudBind.matchOn("timer", "<", 300f, null, "300"))
+        assertEquals(true, HudDsl.HudBind.matchOn("timer", "<=", 300f, null, "300"))
+        assertEquals(true, HudDsl.HudBind.matchOn("battery_phone", ">", 20f, null, "21"))
+        assertEquals(false, HudDsl.HudBind.matchOn("battery_phone", ">", 20f, null, "20"))
+        assertEquals(true, HudDsl.HudBind.matchOn("battery_phone", ">=", 20f, null, "20"))
+        assertEquals(true, HudDsl.HudBind.matchOn("unread", "==", 3f, null, "3"))
+        assertEquals(true, HudDsl.HudBind.matchOn("unread", "!=", 3f, null, "4"))
+    }
+
+    @Test
+    fun `matchOn 无数据或非数值一律隐藏`() {
+        // 阈值比较：无数据/空串/非数值 → false（隐藏；与"数据未到达也隐藏"的旧 enum 语义一致）
+        assertEquals(false, HudDsl.HudBind.matchOn("timer", "<", 300f, null, null))
+        assertEquals(false, HudDsl.HudBind.matchOn("timer", "<", 300f, null, ""))
+        assertEquals(false, HudDsl.HudBind.matchOn("timer", "<", 300f, null, "abc"))
+        // enum 相等：无数据 ≠ 指定值
+        assertEquals(false, HudDsl.HudBind.matchOn("link", null, 0f, "connected", null))
+    }
+
+    @Test
+    fun `bindOn 数值键写相等拒绝且提示阈值写法`() {
+        // timer:300（相等比较）→ 定向提示 "key:比较符值" 写法
+        val ex = assertThrows(IllegalArgumentException::class.java) {
+            parse("""{"type":"circle","x":10,"y":10,"r":20,"bindOn":"timer:300"}""")
+        }
+        assertTrue(ex.message!!.contains("比较符值"))
+        assertTrue(ex.message!!.contains("timer:<300"))
+        // 比较符后缺数字
+        assertThrows(IllegalArgumentException::class.java) {
+            parse("""{"type":"circle","x":10,"y":10,"r":20,"bindOn":"timer:<"}""")
+        }
+    }
+
+    @Test
+    fun `bindOn enum 键写阈值与坏阈值拒绝`() {
+        // enum 键不接受阈值比较
+        assertThrows(IllegalArgumentException::class.java) {
+            parse("""{"type":"circle","x":10,"y":10,"r":20,"bindOn":"link:<300"}""")
+        }
+        // 阈值非数字（含误写两个冒号 timer:<:300）
+        assertThrows(IllegalArgumentException::class.java) {
+            parse("""{"type":"circle","x":10,"y":10,"r":20,"bindOn":"timer:<:300"}""")
+        }
+        // 四段及以上格式错误
+        assertThrows(IllegalArgumentException::class.java) {
+            parse("""{"type":"circle","x":10,"y":10,"r":20,"bindOn":"timer:<300:300"}""")
+        }
+    }
+
+    // ── as=bar / as=progress 比例映射（2026-10-25 P0-2）──
+
+    @Test
+    fun `as=bar 仅 rect 且不接受 enum text 键`() {
+        val bar = parse(
+            """{"type":"rect","x":10,"y":10,"w":100,"h":8,"bind":{"key":"battery_phone","as":"bar"}}""",
+        ).elements.single()
+        assertEquals("bar", bar.bindAs)
+        // percent 键比例映射满量程恒 100（P1-2：渲染端除数是 bindMax 不是硬编码 100）
+        assertEquals(100f, bar.bindMax, 1e-6f)
+        // rect 缺省 as 仍是 enum（bar 必须显式写）
+        val rect = parse(
+            """{"type":"rect","x":10,"y":10,"w":100,"h":8,"bind":{"key":"link"}}""",
+        ).elements.single()
+        assertEquals("enum", rect.bindAs)
+        // bar 不接受其他元素类型
+        assertThrows(IllegalArgumentException::class.java) {
+            parse("""{"type":"circle","x":10,"y":10,"r":20,"bind":{"key":"battery_phone","as":"bar"}}""")
+        }
+        // bar 不接受 enum 键（number 键配 max 合法，见 P1-2 专测）
+        assertThrows(IllegalArgumentException::class.java) {
+            parse("""{"type":"rect","x":10,"y":10,"w":100,"h":8,"bind":{"key":"link","as":"bar"}}""")
+        }
+    }
+
+    @Test
+    fun `as=progress 仅 line 且不接受 enum text 键`() {
+        val p = parse(
+            """{"type":"line","x":0,"y":0,"x2":100,"y2":0,"bind":{"key":"battery_phone","as":"progress"}}""",
+        ).elements.single()
+        assertEquals("progress", p.bindAs)
+        assertThrows(IllegalArgumentException::class.java) {
+            parse("""{"type":"rect","x":10,"y":10,"w":100,"h":8,"bind":{"key":"battery_phone","as":"progress"}}""")
+        }
+        // enum / text 键不做比例
+        assertThrows(IllegalArgumentException::class.java) {
+            parse("""{"type":"line","x":0,"y":0,"x2":100,"y2":0,"bind":{"key":"link","as":"progress"}}""")
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            parse("""{"type":"line","x":0,"y":0,"x2":100,"y2":0,"bind":{"key":"tool_result","as":"progress"}}""")
+        }
+    }
+
+    @Test
+    fun `barFill 解析钳制且仅 as=bar rect`() {
+        val el = parse(
+            """{"type":"rect","x":10,"y":10,"w":100,"h":8,"barFill":1,"bind":{"key":"battery_phone","as":"bar"}}""",
+        ).elements.single()
+        assertEquals(1, el.barFill)
+        // 缺省 3（亮绿）
+        val d = parse(
+            """{"type":"rect","x":10,"y":10,"w":100,"h":8,"bind":{"key":"battery_phone","as":"bar"}}""",
+        ).elements.single()
+        assertEquals(3, d.barFill)
+        // 越界钳到 0..3
+        val hi = parse(
+            """{"type":"rect","x":10,"y":10,"w":100,"h":8,"barFill":9,"bind":{"key":"battery_phone","as":"bar"}}""",
+        ).elements.single()
+        assertEquals(3, hi.barFill)
+        // 非 as=bar 的 rect / 其他类型 → 拒绝
+        assertThrows(IllegalArgumentException::class.java) {
+            parse("""{"type":"rect","x":10,"y":10,"w":100,"h":8,"barFill":1,"bind":{"key":"link"}}""")
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            parse("""{"type":"circle","x":10,"y":10,"r":20,"barFill":1,"bind":{"key":"battery_phone","as":"bar"}}""")
+        }
+    }
+
+    // ── text 多行（2026-10-25 P1-1：\n 显式换行，≤4 行，每行 ≤20 字符，中文可用）──
+
+    @Test
+    fun `text content 支持换行与中文`() {
+        val el = parse("""{"type":"text","x":10,"y":10,"content":"心率 142\n配速 5:30"}""").elements.single()
+        assertEquals("心率 142\n配速 5:30", el.text)
+        // 中文单行短句（绿屏美学从 ASCII 短词扩为短句；字形以眼镜端系统字体为准）
+        val zh = parse("""{"type":"text","x":10,"y":10,"content":"夜间模式"}""").elements.single()
+        assertEquals("夜间模式", zh.text)
+        // 4 行合法
+        parse("""{"type":"text","x":10,"y":10,"content":"a\nb\nc\nd"}""")
+        // bind 文本仍走 displayText（单行值，不受多行影响）
+        val bound = parse("""{"type":"text","x":10,"y":10,"bind":{"key":"timer"}}""").elements.single()
+        assertNull(bound.text)
+    }
+
+    @Test
+    fun `text 多行护栏`() {
+        // 超 4 行拒绝
+        assertThrows(IllegalArgumentException::class.java) {
+            parse("""{"type":"text","x":10,"y":10,"content":"a\nb\nc\nd\ne"}""")
+        }
+        // 单行超 20 字符拒绝（旧契约保持）
+        assertThrows(IllegalArgumentException::class.java) {
+            parse("""{"type":"text","x":10,"y":10,"content":"123456789012345678901"}""")
+        }
+        // 多行中某行超 20 拒绝
+        assertThrows(IllegalArgumentException::class.java) {
+            parse("""{"type":"text","x":10,"y":10,"content":"a\n123456789012345678901"}""")
+        }
+        // dir:down 纵排 + \n 拒绝（纵排本身逐字符下排，语义冲突）
+        assertThrows(IllegalArgumentException::class.java) {
+            parse("""{"type":"text","x":10,"y":10,"content":"a\nb","dir":"down"}""")
+        }
+    }
+
+    // ── 采集键 gps_speed/gps_bearing/steps/music（2026-10-25 P1-2）──
+
+    @Test
+    fun `number 键比例映射必须显式 max`() {
+        // 缺 max 拒绝（量程各异，猜不得）
+        val ex = assertThrows(IllegalArgumentException::class.java) {
+            parse("""{"type":"rect","x":10,"y":10,"w":100,"h":8,"bind":{"key":"gps_speed","as":"bar"}}""")
+        }
+        assertTrue(ex.message!!.contains("bind.max"))
+        assertTrue(ex.message!!.contains("as=text"))
+        // 显式 max 放行并落字段（数字与数字串两种写法都吃）
+        val bar = parse(
+            """{"type":"rect","x":10,"y":10,"w":100,"h":8,"bind":{"key":"gps_speed","as":"bar","max":120}}""",
+        ).elements.single()
+        assertEquals(120f, bar.bindMax, 1e-6f)
+        val arc = parse(
+            """{"type":"arc","x":10,"y":10,"r":20,"bind":{"key":"steps","as":"sweep","max":"10000"}}""",
+        ).elements.single()
+        assertEquals(10000f, arc.bindMax, 1e-6f)
+    }
+
+    @Test
+    fun `bind max 护栏 越界与非比例映射拒绝`() {
+        // percent 键恒 100：显式 max 拒绝（冗余且误导）
+        assertThrows(IllegalArgumentException::class.java) {
+            parse("""{"type":"rect","x":10,"y":10,"w":100,"h":8,"bind":{"key":"battery_phone","as":"bar","max":100}}""")
+        }
+        // 量程 2..999999
+        assertThrows(IllegalArgumentException::class.java) {
+            parse("""{"type":"rect","x":10,"y":10,"w":100,"h":8,"bind":{"key":"steps","as":"bar","max":1}}""")
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            parse("""{"type":"rect","x":10,"y":10,"w":100,"h":8,"bind":{"key":"steps","as":"bar","max":1000000}}""")
+        }
+        // 非数字（含把 max 写成对象）
+        assertThrows(IllegalArgumentException::class.java) {
+            parse("""{"type":"rect","x":10,"y":10,"w":100,"h":8,"bind":{"key":"steps","as":"bar","max":"abc"}}""")
+        }
+        // as=text 不按比例：给 max 拒绝
+        assertThrows(IllegalArgumentException::class.java) {
+            parse("""{"type":"text","x":10,"y":10,"bind":{"key":"gps_speed","max":120}}""")
+        }
+    }
+
+    @Test
+    fun `采集键 as=text 原值显示且不带 max`() {
+        val speed = parse("""{"type":"text","x":10,"y":10,"bind":{"key":"gps_speed"}}""").elements.single()
+        assertEquals("text", speed.bindAs)
+        assertEquals(0f, speed.bindMax, 1e-6f) // 非比例映射 = 0
+        val music = parse("""{"type":"text","x":10,"y":10,"bind":{"key":"music"}}""").elements.single()
+        assertEquals("music", music.bindKey)
+        val ring = parse("""{"type":"circle","x":10,"y":10,"r":20,"bind":{"key":"music"}}""").elements.single()
+        assertEquals("enum", ring.bindAs)
+    }
+
+    @Test
+    fun `displayText 采集键`() {
+        // gps_speed：km/h 取整、负值钳 0
+        assertEquals("12", HudDsl.HudBind.displayText("gps_speed", "12.7", 0, 0))
+        assertEquals("0", HudDsl.HudBind.displayText("gps_speed", "-3", 0, 0))
+        // gps_bearing：八方位缩写（22.5° 一档）
+        assertEquals("N", HudDsl.HudBind.displayText("gps_bearing", "0", 0, 0))
+        assertEquals("N", HudDsl.HudBind.displayText("gps_bearing", "22", 0, 0))
+        assertEquals("NE", HudDsl.HudBind.displayText("gps_bearing", "23", 0, 0))
+        assertEquals("NE", HudDsl.HudBind.displayText("gps_bearing", "45", 0, 0))
+        assertEquals("E", HudDsl.HudBind.displayText("gps_bearing", "90", 0, 0))
+        assertEquals("S", HudDsl.HudBind.displayText("gps_bearing", "180", 0, 0))
+        assertEquals("W", HudDsl.HudBind.displayText("gps_bearing", "270", 0, 0))
+        assertEquals("NW", HudDsl.HudBind.displayText("gps_bearing", "337", 0, 0))
+        assertEquals("N", HudDsl.HudBind.displayText("gps_bearing", "338", 0, 0))
+        assertEquals("N", HudDsl.HudBind.displayText("gps_bearing", "359", 0, 0))
+        // steps：整数
+        assertEquals("5432", HudDsl.HudBind.displayText("steps", "5432", 0, 0))
+        // music：PLAY/PAUSE
+        assertEquals("PLAY", HudDsl.HudBind.displayText("music", "playing", 0, 0))
+        assertEquals("PAUSE", HudDsl.HudBind.displayText("music", "paused", 0, 0))
+        // 无数据/非数值 → "--"
+        assertEquals("--", HudDsl.HudBind.displayText("gps_speed", null, 0, 0))
+        assertEquals("--", HudDsl.HudBind.displayText("gps_bearing", "abc", 0, 0))
+        assertEquals("--", HudDsl.HudBind.displayText("steps", "", 0, 0))
+        assertEquals("--", HudDsl.HudBind.displayText("music", null, 0, 0))
+    }
+
+    @Test
+    fun `isOn 与 numeric 覆盖 music 与采集键`() {
+        assertEquals(true, HudDsl.HudBind.isOn("music", "playing"))
+        assertEquals(false, HudDsl.HudBind.isOn("music", "paused"))
+        assertNull(HudDsl.HudBind.isOn("gps_speed", "12"))
+        assertEquals(12.5, HudDsl.HudBind.numeric("gps_speed", "12.5")!!, 1e-9)
+        assertEquals(270.0, HudDsl.HudBind.numeric("gps_bearing", "270")!!, 1e-9)
+        assertEquals(5432.0, HudDsl.HudBind.numeric("steps", "5432")!!, 1e-9)
+        assertNull(HudDsl.HudBind.numeric("music", "playing"))
+    }
+
+    @Test
+    fun `bindOn 新数值键阈值与 music 枚举相等`() {
+        // gps_speed 三段阈值（超速才显示）
+        val t = parse("""{"type":"circle","x":10,"y":10,"r":20,"bindOn":"gps_speed:>60"}""").elements.single()
+        assertEquals("gps_speed", t.bindOnKey)
+        assertEquals(">", t.bindOnOp)
+        assertEquals(60f, t.bindOnCmp, 1e-6f)
+        // steps 阈值
+        val s = parse("""{"type":"circle","x":10,"y":10,"r":20,"bindOn":"steps:>=8000"}""").elements.single()
+        assertEquals(">=", s.bindOnOp)
+        assertEquals(8000f, s.bindOnCmp, 1e-6f)
+        // music 两段枚举相等
+        val m = parse("""{"type":"circle","x":10,"y":10,"r":20,"bindOn":"music:playing"}""").elements.single()
+        assertEquals("music", m.bindOnKey)
+        assertNull(m.bindOnOp)
+        assertEquals("playing", m.bindOnVal)
+        // matchOn：阈值 + enum 两条路径都通
+        assertEquals(true, HudDsl.HudBind.matchOn("gps_speed", ">", 60f, null, "72"))
+        assertEquals(false, HudDsl.HudBind.matchOn("gps_speed", ">", 60f, null, null))
+        assertEquals(true, HudDsl.HudBind.matchOn("music", null, 0f, "playing", "playing"))
     }
 }

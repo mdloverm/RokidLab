@@ -131,15 +131,22 @@ internal fun MainActivity.buildStoreActions(): StoreActions = StoreActions(
             // Recreate activity to apply language
             recreate()
         },
+        // 眼镜端 RokidLink 更新（redesign 2026-10-24）：主页横幅 / 设置页警示态共用。
+        // 与设置页「重装」的差别只在于入口语义（这里是"版本落后提醒"），安装链路同款。
+        onUpdateRokidLink = { reinstallRokidLinkOnGlasses() },
+        // 「眼镜 WiFi 配置」浮层（设置页卡 + 乐奇工具页按需入口共用）
+        onOpenGlassesWifiConfig = { showGlassesWifiConfig = true },
+        onCloseGlassesWifiConfig = { showGlassesWifiConfig = false },
         onSendWifiConfig = { ssid, password, onDone ->
             // 放 IO：sendWifiConfig 首段是 session.cleanup()（拆 ADB 会话 / 断 CXR 链路，阻塞 IO），
-            // 而本回调由引导页 WiFi 步骤的「连接」按钮在主线程同步调用 —— 眼镜离线时主线程
-            // 会卡在建链上超过 5s → 引导页整页无响应（用户反馈的「WiFi 卡住」）
+            // 而本回调由「眼镜 WiFi 配置」页的「连接」按钮在主线程同步调用 —— 眼镜离线时主线程
+            // 会卡在建链上超过 5s → 页面无响应（redesign 后该页从启动引导迁出为按需入口）
             lifecycleScope.launch(Dispatchers.IO) {
                 cxrL.sendWifiConfig(ssid, password) { success, errorMsg ->
                     runOnUiThread {
                         if (success) {
-                            markWifiConfigured()
+                            markGlassesWifiConfigured(ssid)
+                            // 与旧引导末步同规：配网成功后确保眼镜端 RokidLink 在跑（配置即时生效）
                             autoStartRokidLink()
                         }
                         onDone(success, errorMsg)
@@ -163,18 +170,14 @@ internal fun MainActivity.buildStoreActions(): StoreActions = StoreActions(
         onSkipGuideStep = {
             when (prerequisitesState.currentGuideStep) {
                 GuideStep.PERMISSIONS -> {
-                    // 与「安装 / WiFi」两步同规：允许先过，缺的权限可随时在设置里补
+                    // 与「安装」步同规：允许先过，缺的权限可随时在设置里补
                     prerequisitesState = prerequisitesState.copy(permissionsReady = true)
                 }
                 GuideStep.INSTALL_LINK -> {
                     markRokidLinkInstalled()
                 }
-                GuideStep.CONFIGURE_WIFI -> {
-                    markWifiConfigured()
-                    autoStartRokidLink()
-                }
                 else -> {
-                    // 其他步骤不支持跳过
+                    // 其他步骤不支持跳过（CONFIGURE_WIFI 已于 2026-10-24 redesign 退役出启动链路）
                 }
             }
         },

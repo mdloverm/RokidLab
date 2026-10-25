@@ -331,6 +331,16 @@ object ToolRegistry {
         val sideEffectTools: Set<String>,
         val glassesRequiredTools: Set<String>,
         val pageCallableToolNames: Set<String>,
+        /**
+         * 全量目录的 schema 形状问题（空 = 全部合规）。
+         *
+         * 为什么挂在派生表上而不是每次现算：派生表本身就以 [tableVersion] 为键缓存，
+         * 校验全量目录（~110 个工具的 JSON 遍历）跟着同一生命周期正好 —— 工具集没变
+         * 就复用上次结论，MCP 连上/刷新（版本 bump）时自动重验。
+         * 校验器是纯函数（[com.rokidlab.phone.ai.ToolSchemaValidator]），无 Android 依赖，
+         * 因此单测里也能全量跑（见 `ToolSchemaStrictnessTest` 的「全部工具 schema 通过严格校验」）。
+         */
+        val schemaProblems: List<String>,
     )
 
     @Volatile
@@ -348,6 +358,15 @@ object ToolRegistry {
                 glassesRequiredTools = list.filter { it.requiresGlasses }.mapTo(HashSet()) { it.name },
                 pageCallableToolNames = list.filterNot { it.hidden && !it.pageOnly }
                     .mapTo(HashSet()) { it.name },
+                // ★ 注册期 schema 断言（2026-10-23，对齐 DSH `register()` 里的
+                //   `assertSupportedJsonSchema`）：工具集每次（重）建时对**全量目录**做形状校验。
+                //   服务端对 parameters 是严格 JSON Schema 校验且失败是整请求级 ——
+                //   一个嵌套节点写错 ⇒ 整个请求 400、所有工具一起失效（2026-09-15 真机事故）。
+                //   原先只有 AiConversationService 首次装配时校验**当轮子集**，三层降载下
+                //   首轮多半是纯聊天 ⇒ 大多数工具的 schema 整个进程里都不会被自检到。
+                schemaProblems = com.rokidlab.phone.ai.ToolSchemaValidator.validateAll(
+                    list.map { it.name to it.schema },
+                ),
             ).also { derivedCache = it }
         }
 
@@ -393,6 +412,18 @@ object ToolRegistry {
 
     /** 供 [ToolRiskMap] 审计用：全部工具名（内部使用，不暴露给业务） */
     internal fun allToolNames(): List<String> = entries.map { it.name }
+
+    /**
+     * 全量目录（静态 provider + MCP 动态 provider）的 schema 形状问题（空 = 全部合规）。
+     *
+     * 存在理由（对齐 DSH 的注册期断言）：让「哪个工具的 schema 写错了」有一个
+     * **不依赖当轮装配**的权威答案。消费方两处：
+     *  - `AiConversationService.auditToolSchemas`：写进 App 内日志面板（用户可自查）；
+     *  - `ToolSchemaStrictnessTest`：构建期对静态全量目录 fail-loud（写错即红）；
+     *    本方法额外覆盖它够不着的**MCP 动态工具**（运行时才知道，只能运行期兜底）。
+     * ⚠️ 只读、无副作用；结果随工具集版本缓存（MCP 刷新自动重验）。
+     */
+    internal fun schemaProblems(): List<String> = derived().schemaProblems
 
     /** 供 [ToolRiskMap] 取风险档：结构上必然有值（除非名字不在表里） */
     internal fun riskOfOrNull(name: String): ToolRisk? = entryByName[name]?.risk
@@ -933,10 +964,12 @@ object ToolRegistry {
     }
 
     /**
-     * 轻量「工具菜单」（2026-09-29，菜单探测轮专用）。
+     * 轻量「工具菜单」（2026-09-29，菜单探测轮专用；2026-10-23 结构化改造）。
      *
-     * 每行「工具名：一句话用途」，不含参数定义 —— 全量工具的完整 Schema ≈ 2 万 input token，
-     * 这份菜单 ≈ 2k。主循环在**关键词路由没命中**的任务轮把它发给模型点名
+     * **按域分组 + 每条附 when_to_use 信号句**（moltq 生产实测：stub 带 when_to_use 是
+     * 解决"叫不出名字就搜不到"发现缺口的关键信号；Anthropic Tool Search Tool 同款思路），
+     * 不含参数定义 —— 全量工具的完整 Schema ≈ 2.8 万 input token，这份菜单 ≈ 2k。
+     * 主循环在**关键词路由没命中**的任务轮把它发给模型点名
      * （`ToolIntentRouter.TOOLS_PICK_MARKER` 约定），点中后再按名装配完整 Schema。
      * 由此全部内置工具（另加 MCP 动态工具、设置页隐藏的系统性工具）**全部**进入按需装配。
      *
@@ -947,6 +980,9 @@ object ToolRegistry {
      * 口径与 [schemasFor] 一致：设置页禁用的不进菜单；[excludeGlassesTools] 时摘掉
      * [GLASSES_REQUIRED_TOOLS]（本机模式）；[groupScope] 的分组收窄同样生效
      * （2026-10-19 二期，与 [schemasFor] 共用 [visibleInAssembly] 谓词）。
+     *
+     * ⚠️ 渲染确定性（前缀缓存纪律）：[renderMenu] 按**传入顺序**分组、组内保序 ⇒
+     *   同一份工具清单 ⇒ 逐字节相同的菜单文本。工具清单变化才重算，与 schema 缓存同源。
      */
     fun toolMenu(
         context: Context,
@@ -957,15 +993,97 @@ object ToolRegistry {
         val tools = toolList
         val snapshot = HashMap<String, Boolean>(tools.size)
         tools.forEach { snapshot[it.name] = prefs.getBoolean(KEY_PREFIX + it.name, true) }
-        return tools
-            // DOMAIN_ALL：菜单本来就是全域清单（不按会话域子集裁剪，那是指令路由层的职责）
-            .filter { visibleInAssembly(it, snapshot, DOMAIN_ALL, groupScope) }
-            .filter { !(excludeGlassesTools && it.name in GLASSES_REQUIRED_TOOLS) }
-            .joinToString("\n") { meta ->
-                // 描述截到 40 字：菜单只要"一句话用途"，MCP 动态描述可能很长
-                "- ${meta.name}：${meta.description(context).take(40)}"
-            }
+        return renderMenu(
+            tools
+                // DOMAIN_ALL：菜单本来就是全域清单（不按会话域子集裁剪，那是指令路由层的职责）
+                .filter { visibleInAssembly(it, snapshot, DOMAIN_ALL, groupScope) }
+                .filter { !(excludeGlassesTools && it.name in GLASSES_REQUIRED_TOOLS) }
+                .map { meta ->
+                    MenuEntry(meta.name, meta.group, whenToUseOf(meta.description(context)))
+                },
+        )
     }
+
+    /** 菜单条目（[renderMenu] 的输入；纯数据，便于 JVM 单测） */
+    internal data class MenuEntry(
+        val name: String,
+        /** 域（[ToolMeta.group]），决定分组归属 */
+        val group: String,
+        /** when_to_use 信号句（[whenToUseOf] 的输出；可为空 = 只列名字） */
+        val whenToUse: String,
+    )
+
+    /** 域 → 菜单分组标题（模型视角的中文名）。未知域兜底用原值 —— 防新增域时静默丢组。 */
+    private val MENU_GROUP_LABELS: Map<String, String> = mapOf(
+        DOMAIN_INFO to "基础信息",
+        DOMAIN_WEB to "联网检索",
+        DOMAIN_KNOWLEDGE to "知识库",
+        DOMAIN_FILES to "文件与代码",
+        DOMAIN_AIUI to "AIUI 应用",
+        DOMAIN_PHONE to "手机设备",
+        DOMAIN_GLASSES to "眼镜设备",
+        DOMAIN_MEDIA to "音乐",
+        DOMAIN_TIMER to "定时与任务",
+        DOMAIN_SHELL to "本机执行",
+        DOMAIN_RESEARCH to "子代理",
+        DOMAIN_SCREEN to "屏幕",
+        DOMAIN_BROWSER to "浏览器",
+        DOMAIN_DISPLAY to "展示",
+        DOMAIN_GOAL to "目标",
+        DOMAIN_VISION to "视觉",
+        DOMAIN_HEARING to "听觉",
+        DOMAIN_MCP to "外部工具（MCP）",
+    )
+
+    /**
+     * 从工具描述里抽 **when_to_use 信号句**（2026-10-23，菜单结构化）。
+     *
+     * 取首个句读前的片段；没有句读（或句读太靠后）才截到 [maxLen]。
+     * 为什么不是简单的 `take(40)`：固定长度截断会把"什么时候该用"拦腰砍断
+     * （「检索本地知识库文档。检索词给…」→ 40 字截出半句话），而首句信号密度最高。
+     *
+     * 句读判据（中英混排）：全角 `。；！？` 与半角 `;!?` 直接算边界；半角 `.`
+     * **仅当后随空格或位于串尾**才算 —— 否则 "v1.2"/"3.14"/"file.txt" 会被误切
+     * （MCP 动态工具的描述大量是英文，这是实测缺口：2026-10-23 首版漏了 `.`，
+     * 英文描述整段不截断，被 ToolMenuFormatTest 抓出来）。
+     */
+    internal fun whenToUseOf(description: String, maxLen: Int = 60): String {
+        val t = description.trim()
+        if (t.isEmpty()) return ""
+        var cut = -1
+        for (i in t.indices) {
+            val c = t[i]
+            val isBreak = c in "。；;!?！？" ||
+                (c == '.' && (i == t.lastIndex || t[i + 1] == ' '))
+            if (isBreak) {
+                cut = i
+                break
+            }
+        }
+        // cut == 0（首字符就是句读，畸形描述）不视为有效边界 —— 落定长截断全取，
+        // 不为畸形输入加分支（空串信号句比带前导句读的全取更糟）。
+        val s = if (cut in 1 until maxLen) t.substring(0, cut) else t.take(maxLen)
+        return s.trim()
+    }
+
+    /**
+     * 菜单分组渲染（**纯函数**，JVM 可测；[toolMenu] 的唯一输出路径）。
+     *
+     * 按域分组、组内与组序均保持传入顺序（LinkedHashMap 保插入序）⇒ 同一输入
+     * 逐字节同输出（缓存前缀纪律）。空 whenToUse 的条目只输出名字（不挂孤号）。
+     */
+    internal fun renderMenu(entries: List<MenuEntry>): String = buildString {
+        val byGroup = LinkedHashMap<String, MutableList<MenuEntry>>()
+        entries.forEach { e -> byGroup.getOrPut(e.group) { mutableListOf() }.add(e) }
+        byGroup.forEach { (group, items) ->
+            append("【").append(MENU_GROUP_LABELS[group] ?: group).append("】\n")
+            items.forEach { e ->
+                append("- ").append(e.name)
+                if (e.whenToUse.isNotEmpty()) append("：").append(e.whenToUse)
+                append("\n")
+            }
+        }
+    }.trimEnd()
 
     /**
      * 只读工具声明：全域 ∩ 已开启 ∩ 风险档 = [ToolRisk.READ_ONLY]。

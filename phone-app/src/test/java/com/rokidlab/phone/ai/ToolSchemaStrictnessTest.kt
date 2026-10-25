@@ -23,7 +23,7 @@ import org.junit.Test
  */
 class ToolSchemaStrictnessTest {
 
-    /** 全部会被真实下发给服务端的工具声明（provider 工具 + 4 个伪工具）。 */
+    /** 全部会被真实下发给服务端的工具声明（provider 工具 + 伪工具）。 */
     private fun allSchemas(): List<Pair<String, JSONObject>> {
         val out = mutableListOf<Pair<String, JSONObject>>()
         assertTrue(
@@ -33,10 +33,17 @@ class ToolSchemaStrictnessTest {
         ToolRegistry.toolList.forEach { meta ->
             out += meta.name to ToolRegistry.buildSchema(meta)
         }
-        // 伪工具：不在 toolList 中，但同样会进 tools 参数
+        // 伪工具：不在 toolList 中，但同样会进 tools 参数。
+        // ⚠️ 清单与 AiConversationService.auditToolSchemas 的 8 个保持一致 ——
+        //   构建期（本测试）与运行期（日志面板自检）必须查同一批，漏一个就是
+        //   "本地全绿、真机 400"的缺口。2026-10-23 补上前四个（原先只有后四个）。
         out += "update_plan" to AgentPlan.schema()
+        out += AskUser.TOOL_NAME to AskUser.schema()
         out += SkillRegistry.TOOL_NAME to SkillRegistry.schema()
         out += SkillRegistry.TOOL_NAME_SECTION to SkillRegistry.sectionSchema()
+        out += SkillRegistry.TOOL_INSTALL to SkillRegistry.installSchema()
+        out += SkillRegistry.TOOL_LIST to SkillRegistry.listSchema()
+        out += SkillRegistry.TOOL_DELETE to SkillRegistry.deleteSchema()
         out += "manage_memory" to LongTermMemoryManager.schema()
         return out
     }

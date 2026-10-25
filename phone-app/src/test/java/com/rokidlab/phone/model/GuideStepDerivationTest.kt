@@ -7,16 +7,26 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * 引导步骤推导 —— 锁住「权限」步（v3.9 新增）的三条不变式。
+ * 引导步骤推导 —— 锁住两条线的不变式：
  *
- * 这一步插在「安装眼镜端应用」之前，属于**会挡住老用户**的位置，因此推导规则必须钉死：
+ * **A. 「权限」步**（v3.9 新增，插在「安装眼镜端应用」之前，属于会挡住老用户的位置）：
  *  1. [PrerequisitesState.permissionsReady] 默认 true —— 没显式实测到缺项时这一步不出现；
  *  2. 权限步排在 [GuideStep.INSTALL_LINK] 之前（需求：装机前先把权限开齐）；
  *  3. 权限步排在 [GuideStep.AUTHORIZE] 之后（没授权时链路都没通，先谈权限没意义）。
+ *
+ * **B. 「安装眼镜端」步的三态语义**（2026-10-24 redesign，替代此前"每次启动恒 false 重走"）：
+ *  1. `false`（眼镜端确认未安装）→ 拦截在 INSTALL_LINK（首次装机场景）；
+ *  2. `true`（已安装）→ 放行；
+ *  3. `null`（探测未完成/查询失败/眼镜离线）→ **放行不打扰**（宁漏勿扰，误拦比漏拦更烦）。
+ *
+ * CONFIGURE_WIFI 已退役出启动链路（WiFi 改按需入口），步骤总数 7 → 5。
  */
 class GuideStepDerivationTest {
 
-    private fun authorized(permissionsReady: Boolean, rokidLinkInstalled: Boolean) = PrerequisitesState(
+    private fun authorized(
+        permissionsReady: Boolean,
+        rokidLinkInstalled: Boolean?,
+    ) = PrerequisitesState(
         hostApp = RokidHostApp.DEFAULT,
         mirrorSourceSelected = true,
         authorized = true,
@@ -54,9 +64,37 @@ class GuideStepDerivationTest {
     fun `权限步未过时商店不开放`() {
         val blocked = authorized(permissionsReady = false, rokidLinkInstalled = false)
         assertFalse(blocked.canInstallApps)
-        val ready = blocked.copy(permissionsReady = true, rokidLinkInstalled = true, wifiConfigured = true)
+        val ready = blocked.copy(permissionsReady = true, rokidLinkInstalled = true)
         assertEquals(GuideStep.READY, ready.currentGuideStep)
         assertTrue(ready.canInstallApps)
+    }
+
+    // ── B. 安装步三态（redesign 2026-10-24）──
+
+    @Test
+    fun `眼镜端确认未安装才拦截在安装步`() {
+        assertEquals(GuideStep.INSTALL_LINK, authorized(true, rokidLinkInstalled = false).currentGuideStep)
+        assertFalse(authorized(true, rokidLinkInstalled = false).canInstallApps)
+    }
+
+    @Test
+    fun `眼镜端已安装直接放行`() {
+        val state = authorized(permissionsReady = true, rokidLinkInstalled = true)
+        assertEquals(GuideStep.READY, state.currentGuideStep)
+        assertTrue(state.canInstallApps)
+    }
+
+    @Test
+    fun `安装状态未知时放行不打扰 —— 探测失败不误拦老用户`() {
+        val state = authorized(permissionsReady = true, rokidLinkInstalled = null)
+        assertEquals(GuideStep.READY, state.currentGuideStep)
+        assertTrue(state.canInstallApps)
+    }
+
+    @Test
+    fun `默认 rokidLinkInstalled 为 null —— 冷启动探测未完成不拦`() {
+        assertEquals(null, PrerequisitesState().rokidLinkInstalled)
+        assertEquals(GuideStep.READY, authorized(permissionsReady = true, rokidLinkInstalled = null).currentGuideStep)
     }
 
     @Test
@@ -64,11 +102,10 @@ class GuideStepDerivationTest {
         val steps = listOf(
             PrerequisitesState(),
             PrerequisitesState(hostApp = RokidHostApp.DEFAULT),
-            authorized(permissionsReady = true, rokidLinkInstalled = false).copy(authorized = false),
-            authorized(permissionsReady = false, rokidLinkInstalled = false),
+            authorized(permissionsReady = true, rokidLinkInstalled = null).copy(authorized = false),
+            authorized(permissionsReady = false, rokidLinkInstalled = null),
             authorized(permissionsReady = true, rokidLinkInstalled = false),
             authorized(permissionsReady = true, rokidLinkInstalled = true),
-            authorized(permissionsReady = true, rokidLinkInstalled = true).copy(wifiConfigured = true),
         ).map { it.currentGuideStep }
         assertEquals(
             listOf(
@@ -77,7 +114,6 @@ class GuideStepDerivationTest {
                 GuideStep.AUTHORIZE,
                 GuideStep.PERMISSIONS,
                 GuideStep.INSTALL_LINK,
-                GuideStep.CONFIGURE_WIFI,
                 GuideStep.READY,
             ),
             steps,

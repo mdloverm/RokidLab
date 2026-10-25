@@ -43,6 +43,44 @@ internal object ToolIntentRouter {
     val BOOTSTRAP_TOOLS: Set<String> = setOf("search_web", "fetch_webpage", "get_current_time")
 
     /**
+     * 菜单探测轮**常驻**的核心工具集（2026-10-23，Tier 0；全网调研对齐 Anthropic
+     * Tool Search Tool 的 defer_loading=false 常驻档 + moltq 分层混合曝光的 Tier 0）。
+     *
+     * ## 为什么菜单轮从 3 个引导工具扩到 7 个
+     *
+     * 旧菜单轮只挂 [BOOTSTRAP_TOOLS]（搜索/读网页/时间）—— 模型想查文件、想存代码，
+     * 都必须先回一行 `[TOOLS] 名字` 再等下一轮装配，**白付一次完整模型往返**
+     * （含整段历史重发，长会话里一次就是 5-15k prompt token）。业界实测（moltq 50 工具
+     * 生产 trace）：Tier 0 常驻 5-8 个核心工具是分层曝光的第一层，省掉的就是这次往返。
+     *
+     * ## 入选判据（缺一不可）
+     *
+     *  1. **高频**：信息查询/时间/计算/文件勘察/代码落盘 —— 任务轮的默认动作；
+     *  2. **零外部副作用或已有护栏**：查询类纯读；`save_code_file` 落「下载」目录、
+     *     每次自动备份，风险档 LOCAL_SIDE_EFFECT 照常走审批；
+     *  3. **不依赖眼镜**（`requiresGlasses` 的候选一概不收，本机模式下白白占 Schema）；
+     *  4. **不是伪工具**（update_plan/ask_user/manage_memory/load_skill 不进 ——
+     *     菜单轮保持最小伪工具面，点名/升级后再给）。
+     *
+     * ## 刻意不收的
+     *
+     * run_shell/apply_patch/edit_text_file（强能力，点名才给）、manage_timer/
+     * control_music/open_phone_app（设备副作用，点名 + 审批）、delete_file（不可恢复）、
+     * 眼镜域全部。漏收的代价只是多一次点名往返，误收的代价是**探测轮就能动手改用户的东西**。
+     *
+     * ⚠️ 集合必须与注册表名字逐字一致（改名要同步这里；`Tier0ToolsTest` 钉住 ⊆ allToolNames）。
+     */
+    val TIER0_CORE_TOOLS: Set<String> = setOf(
+        "search_web",
+        "fetch_webpage",
+        "get_current_time",
+        "calculate",
+        "list_files",
+        "read_text_file",
+        "save_code_file",
+    )
+
+    /**
      * 单条意图规则：关键词/正则命中 → 只下发 [tools] 里这些工具。
      * 工具名必须与各 `*ToolProvider.tools()` 里的注册名逐字一致（改工具名要同步这里）。
      */
@@ -327,7 +365,7 @@ internal object ToolIntentRouter {
      * ## 为什么需要（gps-live 事故）
      *
      * 关键词路由对续说词**天然无命中**（「继续」「重写」「显示拿不到位置」里没有任何领域词），
-     * 于是它们全部落到**菜单探测轮** —— 而探测轮只挂 3 个引导工具（搜索/读网页/时间）、
+     * 于是它们全部落到**菜单探测轮** —— 而探测轮原来只挂 3 个引导工具（搜索/读网页/时间）、
      * **没有写文件的能力**，模型必须先回一行 `[TOOLS] 名字` 才拿到真正要用的工具。
      *
      * 后果在真机上很具体（T5/T6/T7 三轮）：
@@ -337,6 +375,12 @@ internal object ToolIntentRouter {
      *    （那条规则本意是拦"写个天气 app ≠ 查天气"，对"改已有项目"是判据错位）。
      *
      * ⇒ 判据：**续说词 + 会话已进入动手场景**时，不该再走探测（直接把工具给全）。
+     *
+     * ⚠️ 2026-10-23 Tier0 常驻后本条机制**依然保留**，但定位变了：探测轮现在挂着
+     * [TIER0_CORE_TOOLS]（含 save_code_file）+ 会话累计点名集，"探测轮改不了文件"
+     * 这个最痛的后果已消解；continuationTurn 的价值收窄为"观测域桶比常驻面更全"。
+     * 别因为 Tier0 能兜底就删这条 —— 域桶给的是**上一轮真用过的那几个域**，
+     * 比 Tier0 的通用面更贴任务，且不依赖模型肯不肯点名。
      *
      * ## 为什么判据是"白名单 + 调用方补会话态"两段
      *

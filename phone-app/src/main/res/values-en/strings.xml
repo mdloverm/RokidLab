@@ -246,8 +246,21 @@
     <string name="guide_permissions_manual">Enable manually</string>
     <string name="guide_permissions_next">All set, next</string>
     <string name="guide_permissions_pending">%1$d still disabled</string>
-    <string name="guide_step4_title_local">Step 6: Configure Glasses WiFi</string>
-    <string name="guide_step4_desc">Configure WiFi network for glasses</string>
+    <!-- Glasses WiFi config page (retired from the onboarding guide in the 2026-10-24
+         redesign; shared by the settings card and the Leqi tools page) -->
+    <string name="glasses_wifi_config_title">Configure Glasses WiFi</string>
+    <string name="glasses_wifi_config_desc">Set up the same WiFi network as your phone</string>
+    <string name="settings_glasses_wifi_title">Glasses WiFi</string>
+    <string name="settings_glasses_wifi_connected">Connected to %1$s</string>
+    <string name="settings_glasses_wifi_not_configured">Not configured yet</string>
+    <string name="glasses_wifi_needed_hint">Screen mirroring and file manager require the glasses to be on WiFi</string>
+    <string name="glasses_wifi_needed_action">Configure</string>
+    <!-- Glasses-side RokidLink is behind the bundled version (home banner + settings warning,
+         replacing the old "install step appears on every launch") -->
+    <string name="link_update_banner_title">Glasses app needs update</string>
+    <string name="link_update_banner_desc">RokidLab was updated, but RokidLink on your glasses is outdated. Some features may not work.</string>
+    <string name="link_update_banner_action">Update now</string>
+    <string name="settings_rokidlink_outdated_hint">Outdated, update recommended</string>
     <string name="wifi_ssid_label">WiFi Name</string>
     <string name="wifi_password_label">WiFi Password</string>
     <string name="wifi_password_prefilled">Saved password for this network filled in automatically</string>
@@ -1307,6 +1320,26 @@
     <string name="hud_theme_import_bad">Import failed: not a valid .hudtheme pack</string>
     <string name="hud_theme_import_read_fail">Import failed: cannot read the selected file</string>
     <string name="hud_theme_dsl_bad">Theme data is invalid</string>
+    <string name="hud_theme_sched_btn">Schedule / auto-switch</string>
+    <string name="hud_theme_sched_title">Schedule / auto-switch</string>
+    <string name="hud_theme_sched_enable">Auto-switch themes by rules</string>
+    <string name="hud_theme_sched_add">Add rule</string>
+    <string name="hud_theme_sched_empty">No rules yet. Themes switch automatically once a rule matches.</string>
+    <string name="hud_theme_sched_rule_time">Daily %1$s – %2$s</string>
+    <string name="hud_theme_sched_rule_state">When %1$s</string>
+    <string name="hud_theme_sched_edit_title">Edit rule</string>
+    <string name="hud_theme_sched_kind_time">Time</string>
+    <string name="hud_theme_sched_kind_state">State</string>
+    <string name="hud_theme_sched_theme">Theme</string>
+    <string name="hud_theme_sched_theme_pick">Tap a saved theme below to fill in</string>
+    <string name="hud_theme_sched_start">Start (HH:mm)</string>
+    <string name="hud_theme_sched_end">End (HH:mm)</string>
+    <string name="hud_theme_sched_cond">Condition (e.g. ai_state:busy, battery_phone:&lt;=20)</string>
+    <string name="hud_theme_sched_cond_hint">Same syntax as bindOn: key:value for enum keys, key:op value for numeric keys</string>
+    <string name="hud_theme_sched_time_bad">Invalid time. Use HH:mm (e.g. 22:00)</string>
+    <string name="hud_theme_sched_save">Save rule</string>
+    <string name="hud_theme_sched_saved">Rule saved</string>
+    <string name="hud_theme_sched_delete_rule">Delete rule</string>
     <string name="aiui_manage_title">AIUI App Manager</string>
     <string name="aiui_manage_upload_btn">Upload local .aix to glasses</string>
     <string name="aiui_manage_empty">No AIUI apps yet.\nAsk Leqi to generate one, or tap the button above to upload a local .aix</string>
@@ -1894,11 +1927,11 @@
     <string name="voice_pick_auditioning">Previewing…</string>
     <!-- Custom image (entry in AI settings, above the voice manage button; switch + pick, shown when the glasses assistant page is open) -->
     <string name="glass_img_title">Custom Image</string>
-    <string name="glass_img_desc">Pick an image; it shows at the top of the glasses screen when the assistant page is open</string>
+    <string name="glass_img_desc">Pick an image; it shows at the top of the glasses screen on the home screen or while using the voice assistant</string>
     <string name="glass_img_pick">Choose Image</string>
     <string name="glass_img_saving">Saving…</string>
     <string name="glass_img_saved">Image saved (%1$d KB), tap to replace</string>
-    <string name="glass_img_saved_toast">Saved; it shows when you open the glasses assistant</string>
+    <string name="glass_img_saved_toast">Saved; it shows on the glasses home screen or while using the voice assistant</string>
     <string name="glass_img_saved_degraded">Animated image exceeds the 300KB limit; saved the first frame (static) instead</string>
     <string name="glass_img_bad_format">jpeg / webp / png only</string>
     <string name="glass_img_failed">Save failed (image unreadable or undecodable)</string>

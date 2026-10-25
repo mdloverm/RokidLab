@@ -20,7 +20,8 @@ import android.util.Log
  *  1. 前台服务：startForeground + 被拒后延迟重试（与 BtTunnelService 同策略）
  *  2. PARTIAL_WAKE_LOCK 长期持有 + 答题屏幕保亮锁（quiz 屏幕锁在 KeyRouteCoordinator）
  *  3. 30s 心跳：按键 receiver 丢失重注册、WakeLock 掉了重取、TTS 绑定掉了重绑
- *  4. SCREEN_ON 广播：发现 receiver 失活时重新注册
+ *  4. 屏幕状态广播（亮/灭）：亮起时发现 receiver 失活则重注册；亮/灭变化分发到
+ *     [ScreenStateHub]（2026-10-24 省电：灭屏停 UsageStats 轮询 / 停 HUD ticker / IMU 宽限停流）
  *  5. 蓝牙运行时权限缺失时一次性拉起 MainActivity 申请
  *  6. 崩溃/异常销毁自愈：短命销毁计数持久化 + 经 [ResidentWatchdog] 的 Alarm 链补拉服务
  *  7. 常驻服务周期心跳（5min，[startWatchdogHeartbeat]）：进程被 LMK 回收 / app idle 停服务后自我恢复
@@ -53,7 +54,7 @@ internal class KeepAliveManager(
     @Volatile
     private var btPermissionPrompted = false
 
-    /** SCREEN_ON 接收器注册态（SCREEN_ON receiver 的生命周期归本类） */
+    /** 屏幕状态接收器注册态（亮/灭均监听，生命周期归本类） */
     private var screenOnReceiverRegistered = false
 
     /** 本实例启动时刻，用于判定「启动后短命被销毁」（自愈重启循环防护） */
@@ -156,42 +157,60 @@ internal class KeepAliveManager(
     }
 
     // ──────────────────────────────────────────────
-    //  SCREEN_ON 接收器 + WakeLock + 心跳
+    //  屏幕状态接收器（亮/灭）+ WakeLock + 心跳
     // ──────────────────────────────────────────────
 
-    /** 屏幕亮起广播 — 发现 receiver 失活时重新注册 */
-    private val screenOnReceiver = object : BroadcastReceiver() {
+    /**
+     * 屏幕状态广播（亮/灭）。
+     * 亮起：原职责不变（发现 receiver 失活时重新注册）；
+     * 亮/灭：分发到 [ScreenStateHub]，供 watcher/HUD ticker/IMU 做灭屏降载。
+     */
+    private val screenStateReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
-            Log.i(TAG, "SCREEN_ON — verifying key receiver")
-            if (!keyRoutes.receiverRegistered) {
-                Log.w(TAG, "Key receiver lost, re-registering")
-                keyRoutes.registerKeyReceiver()
+            when (intent.action) {
+                Intent.ACTION_SCREEN_ON -> {
+                    Log.i(TAG, "SCREEN_ON — verifying key receiver")
+                    if (!keyRoutes.receiverRegistered) {
+                        Log.w(TAG, "Key receiver lost, re-registering")
+                        keyRoutes.registerKeyReceiver()
+                    }
+                    ScreenStateHub.dispatch(true)
+                }
+                Intent.ACTION_SCREEN_OFF -> ScreenStateHub.dispatch(false)
             }
         }
     }
 
-    fun registerScreenOnReceiver() {
+    fun registerScreenStateReceiver() {
         try {
+            // 初始态代入：服务可能在灭屏中被拉活（watchdog / 手机端 ensureGlassesLinkRunning），
+            // 彼时没有广播可依赖，用 isInteractive 设初始态，避免组件以「屏幕开着」的默认态启动
+            runCatching {
+                val pm = service.getSystemService(Context.POWER_SERVICE) as PowerManager
+                ScreenStateHub.initState(pm.isInteractive)
+                Log.i(TAG, "screen state init: interactive=${pm.isInteractive}")
+            }
             val filter = IntentFilter().apply {
                 addAction(Intent.ACTION_SCREEN_ON)
+                addAction(Intent.ACTION_SCREEN_OFF)
             }
             // Android 13+ 动态注册必须显式指定接收标志。此处只监听系统广播
-            // ACTION_SCREEN_ON，无需接收其他应用发来的 Intent，故声明 NOT_EXPORTED。
+            // ACTION_SCREEN_ON/OFF，无需接收其他应用发来的 Intent，故声明 NOT_EXPORTED。
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                service.registerReceiver(screenOnReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+                service.registerReceiver(screenStateReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
             } else {
-                service.registerReceiver(screenOnReceiver, filter)
+                service.registerReceiver(screenStateReceiver, filter)
             }
             screenOnReceiverRegistered = true
-            Log.i(TAG, "Screen-on receiver registered")
+            Log.i(TAG, "Screen-on/off receiver registered")
         } catch (e: Exception) {
-            Log.e(TAG, "registerScreenOnReceiver failed", e)
+            Log.e(TAG, "registerScreenStateReceiver failed", e)
         }
     }
 
-    fun unregisterScreenOnReceiver() {
+    fun unregisterScreenStateReceiver() {
         if (screenOnReceiverRegistered) {
-            runCatching { service.unregisterReceiver(screenOnReceiver) }
+            runCatching { service.unregisterReceiver(screenStateReceiver) }
             screenOnReceiverRegistered = false
         }
     }

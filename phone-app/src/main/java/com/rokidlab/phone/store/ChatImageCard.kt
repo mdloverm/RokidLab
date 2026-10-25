@@ -69,11 +69,12 @@ import java.util.Locale
  * - 点图片本体也能进全屏预览；加载中/失败沿用原占位态。
  */
 @Composable
-internal fun ChatImageCard(url: String) {
+internal fun ChatImageCard(url: String, onClose: (() -> Unit)? = null) {
     // HUD 实时预览卡（hud:// = URL 编码的场景 DSL）：不是图片，走专用渲染分支，
     // 不进 Bitmap 加载/保存链路（ChatImageCache 对 hud:// 无文件可读）。
+    // onClose：关闭预览卡（ChatBubble 只对 hud:// 消息传；普通图片无此按钮）。
     if (url.startsWith("hud://")) {
-        com.rokidlab.phone.glasses.HudPreviewRoute(url)
+        com.rokidlab.phone.glasses.HudPreviewRoute(url, onClose)
         return
     }
     val ctx = LocalContext.current

@@ -871,13 +871,22 @@ object LongTermMemoryManager {
         if (items.none { it.second.embedding != null && it.second.embeddingModel == snap.model }) {
             return emptyList()
         }
-        val qv = EmbeddingClient.embed(
-            snap.baseUrl,
-            EmbeddingSettings.apiKey(context),
-            snap.model,
-            listOf(query),
-            QUERY_EMBED_READ_TIMEOUT_MS,
-        ).vectors.firstOrNull() ?: return emptyList()
+        // ★ 2026-10-23：改走 QueryVectorCache —— 同一轮里知识库检索与另一路记忆检索
+        //   会以同一 (baseUrl, model, query) 再次嵌入，线程内缓存让三次调用收敛为
+        //   一次网络 RTT（查询向量是纯读取产物；失败不落缓存，词法降级路不变）。
+        //   ⚠️ 记忆路的查询嵌入超时（5s）短于知识库路（30s）：谁先跑谁的超时生效，
+        //   缓存只存成功结果，语义上等价于"用更紧的那次等待换一次全局复用"。
+        val qv = com.rokidlab.phone.ai.embedding.QueryVectorCache.getOrEmbed(
+            snap.baseUrl, snap.model, query,
+        ) {
+            EmbeddingClient.embed(
+                snap.baseUrl,
+                EmbeddingSettings.apiKey(context),
+                snap.model,
+                listOf(query),
+                QUERY_EMBED_READ_TIMEOUT_MS,
+            ).vectors.firstOrNull()
+        } ?: return emptyList()
         if (qv.isEmpty()) return emptyList()
 
         data class Cand(val pos: Int, val cos: Double)

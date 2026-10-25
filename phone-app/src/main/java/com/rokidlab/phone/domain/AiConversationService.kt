@@ -1,3 +1,9 @@
+// Rokid SDK 的 CXRLink.sendCustomCmd 自带「注意 Caps 体积」的废弃标记（DeprecationLevel.WARNING），
+// 但这是当前唯一的下行通道（CUSTOMAPP 会话 + IMediaStreamService Binder AIDL），
+// 替代 API CxrSession 属新 session 架构，迁移=重写连接层，短期内不可能替换，故整文件抑制该告警。
+// （与 CxrLHiRokidSession.kt 同决策；2026-10-24 补：Phase 3 拆域时本文件漏继承。）
+@file:Suppress("DEPRECATION")
+
 package com.rokidlab.phone.domain
 
 import android.util.Log
@@ -41,8 +47,57 @@ import org.json.JSONObject
  * Session 保留同名 public 门面（聊天界面 / photoQuiz / asrBridge 零改动）。
  */
 class AiConversationService(private val session: com.rokidlab.phone.glasses.CxrLHiRokidSession) {
+    /**
+     * 会话内累计的菜单**点名工具集**（2026-10-23，装配集合跨轮冻结，全网调研对齐
+     * Anthropic Tool Search Tool 的 "discovered tools stay in context" 行为）。
+     *
+     * ## 解决什么
+     *
+     * 改造前每个任务轮都从菜单探测重新开始：模型重新点名、装配集合逐轮漂移 ⇒
+     * ① 反复付「探测→点名→重装配」的完整往返；② tools 数组逐轮不同让 DeepSeek
+     * 前缀缓存反复 miss（schema 是大头，28.6k 全量轮的 miss 一次就是全价）。
+     * 累计集让「已展开过的工具」留在后续轮的常驻面里（[ToolIntentRouter.TIER0_CORE_TOOLS]
+     * ∪ 本集合 = 菜单轮常驻），点名一次、后续轮直接可用。
+     *
+     * ## 三条不变式
+     *
+     *  1. **只进 wantsFull 之外的路径**：模型点名（picks）才记；`[NEED_TOOLS]`/标记解析
+     *     失败触发的全量兜底**刻意不记** —— 那是退化路径的临时态，冻进历史就等于
+     *     把 120 个工具永久钉进每轮（正是 2026-09-29「子集不自动扩全量」教训的反面）；
+     *  2. **有界**（[MAX_PICKED_HISTORY]）：到顶停止增长，防缓慢膨胀回全量；
+     *  3. **按对话会话重置**（[pickedHistorySessionId]）：换会话 = 换任务上下文，
+     *     旧会话点过的名不该带偏新会话（也让重启/新建会话后集合确定性地从 Tier0 起）。
+     *
+     * 线程：只在主循环线程读写（sendAiTextViaLink 同一调用栈），无需同步。
+     * 确定性：LinkedHashSet 保插入序，picks 源自 parseToolPick 的保序 filter ⇒
+     * 同一串点名历史 ⇒ 同一个集合 ⇒ 同一条缓存前缀。
+     */
+    private val pickedToolHistory: LinkedHashSet<String> = LinkedHashSet()
+
+    /** [pickedToolHistory] 所属的对话会话 id；变化即清空（见字段文档不变式 3） */
+    private var pickedHistorySessionId: String? = null
+
     private companion object {
         const val TAG = "AiConversationService"
+
+        /**
+         * 上下文溢出恢复的最大次数（compaction 接缝 CONTEXT_OVERFLOW 入口的重试预算）。
+         *
+         * 取 2 而不是 1：第一次 compactNow 压到「摘要 + 2 轮」后仍溢出时，允许基于
+         * 新的（更短的）历史再判一次 —— 个别场景下首轮恢复后用户又追加了长消息，
+         * 历史会重新长回来。但有界：第二次压缩无进展（compactNow 返回 null）
+         * 或仍溢出就照旧上抛，绝不在 callModel 里打转（对齐 DSH maxOverflowRetries）。
+         */
+        private const val MAX_OVERFLOW_RECOVERIES = 2
+
+        /**
+         * [pickedToolHistory] 的容量上限（2026-10-23）。
+         *
+         * 取 24 而不是更大：Tier0（7）+ 24 = 31 个常驻 Schema ≈ 8k token，约为全量
+         * （120 个 ≈ 28.6k）的 28% —— 再大就失去"菜单轮是小面"的意义，且增长主要来自
+         * 模型反复点名不同工具，那是路由词表覆盖不足的信号，该修词表而不是放容量。
+         */
+        private const val MAX_PICKED_HISTORY = 24
 
         /**
          * RAG 命中块注入提示词时的字符上限（防御性，见使用处注释）。
@@ -224,39 +279,72 @@ class AiConversationService(private val session: com.rokidlab.phone.glasses.CxrL
         com.rokidlab.phone.ai.approval.ApprovalGate.isReadOnly(name)
 
     /**
+     * 把本轮菜单点名的工具并进会话累计集（2026-10-23，装配集合跨轮冻结）。
+     *
+     * 有界 + 确定性（见 [pickedToolHistory] 字段文档）：LinkedHashSet 保插入序，
+     * 到 [MAX_PICKED_HISTORY] 停止增长。调用点只有菜单点名分支一处 ——
+     * wantsFull 全量兜底**绝不**调本方法（那条路是退化临时态，见不变式 1）。
+     * 纯逻辑在 [PickedToolHistory]（单测可锁）。
+     */
+    private fun rememberPickedTools(names: Set<String>) {
+        val added = com.rokidlab.phone.ai.PickedToolHistory
+            .addWithinCap(pickedToolHistory, names, MAX_PICKED_HISTORY)
+        if (added > 0) {
+            Log.i(TAG, "picked history +$added -> ${pickedToolHistory.size}/$MAX_PICKED_HISTORY ($names)")
+        }
+    }
+
+    /**
+     * 按对话会话重置 [pickedToolHistory]（2026-10-23）。
+     *
+     * 在每轮 sendAiTextViaLink 早期调用：当前绑定会话与累计集所属会话不同 ⇒ 清空。
+     * 不依赖 bindSession 钩子的原因是——ChatStateHolder 的绑定时机与本服务的轮次
+     * 是两条路径，轮初比对是最不易漏的接缝（漏了最坏是旧会话的点名带偏新会话首轮，
+     * 有界且下一轮自愈；比"挂钩子漏调用导致永不清空"安全）。
+     * 纯判定在 [PickedToolHistory.shouldReset]（单测可锁）。
+     */
+    private fun syncPickedHistorySession(sessionId: String) {
+        if (!com.rokidlab.phone.ai.PickedToolHistory.shouldReset(pickedHistorySessionId, sessionId)) {
+            if (pickedHistorySessionId == null) pickedHistorySessionId = sessionId
+            return
+        }
+        Log.i(TAG, "picked history reset: session $pickedHistorySessionId -> $sessionId (${pickedToolHistory.size} names)")
+        pickedToolHistory.clear()
+        pickedHistorySessionId = sessionId
+    }
+
+    /**
      * 工具 Schema 本地严格校验（每进程一次，见 [schemaAudited]）。
      *
-     * 校验本次装配用的工具列表，**并额外强制校验全部伪工具声明**
-     * （update_plan / load_skill / load_skill_section / manage_memory）——它们可能因当前场景
-     * （本地轻量、无人值守只读）没进本次列表，但同样会造成整请求 400，必须一起校验。
-     * 按工具名去重，重复传入无害。结果写进 App 内日志面板（「乐奇聊天 → 工具 → 查看日志」）。
+     * ★ 2026-10-23：校验对象从「本次装配的子集」改为**全量目录**（[ToolRegistry.schemaProblems]，
+     *   对齐 DSH 在 `register()` 里做注册期断定的思路）。原实现只校验首次请求实际下发的
+     *   那批工具，而三层降载（纯聊天快路/意图路由/菜单探测）下首轮多半不带或只带很少工具 ——
+     *   大多数工具的 schema 整个进程生命周期里都不会被自检到，写错了照样在某一个后续轮里
+     *   炸掉整请求 400。全量目录是当轮子集的超集（装配侧只可能从中过滤），一次校验全覆盖。
+     *
+     * 伪工具（update_plan / ask_user / load_skill 系 / manage_memory）不在 provider 目录里
+     * （编译期常量 schema，且可能因场景没进本次列表），单独校验。
+     * 结果写进 App 内日志面板（「乐奇聊天 → 工具 → 查看日志」）。
      */
-    private fun auditToolSchemas(assembled: List<JSONObject>) {
+    private fun auditToolSchemas() {
         if (!schemaAudited.compareAndSet(false, true)) return
         runCatching {
-            val byName = LinkedHashMap<String, JSONObject>()
-            fun collect(list: List<JSONObject>) {
-                list.forEach { s ->
-                    val n = s.optJSONObject("function")?.optString("name").orEmpty()
-                    if (n.isNotEmpty() && !byName.containsKey(n)) byName[n] = s
-                }
-            }
-            collect(assembled)
-            collect(
-                listOf(
-                    com.rokidlab.phone.ai.AgentPlan.schema(),
-                    com.rokidlab.phone.ai.AskUser.schema(),
-                    com.rokidlab.phone.ai.SkillRegistry.schema(),
-                    com.rokidlab.phone.ai.SkillRegistry.sectionSchema(),
-                    com.rokidlab.phone.ai.SkillRegistry.installSchema(),
-                    com.rokidlab.phone.ai.SkillRegistry.listSchema(),
-                    com.rokidlab.phone.ai.SkillRegistry.deleteSchema(),
-                    com.rokidlab.phone.ai.LongTermMemoryManager.schema(),
-                ),
-            )
-            val problems = com.rokidlab.phone.ai.ToolSchemaValidator.validateAll(byName.map { it.key to it.value })
+            val problems = com.rokidlab.phone.ai.ToolRegistry.schemaProblems().toMutableList()
+            // 标签取 schema 自己的 function.name（不手写）—— 手写的名字与真实声明分叉时，
+            // 报错定位反而会指错地方。名字为空时 validate() 自己会报，标签空着无碍。
+            val pseudo = listOf(
+                com.rokidlab.phone.ai.AgentPlan.schema(),
+                com.rokidlab.phone.ai.AskUser.schema(),
+                com.rokidlab.phone.ai.SkillRegistry.schema(),
+                com.rokidlab.phone.ai.SkillRegistry.sectionSchema(),
+                com.rokidlab.phone.ai.SkillRegistry.installSchema(),
+                com.rokidlab.phone.ai.SkillRegistry.listSchema(),
+                com.rokidlab.phone.ai.SkillRegistry.deleteSchema(),
+                com.rokidlab.phone.ai.LongTermMemoryManager.schema(),
+            ).map { it.optJSONObject("function")?.optString("name").orEmpty() to it }
+            problems += com.rokidlab.phone.ai.ToolSchemaValidator.validateAll(pseudo)
             if (problems.isEmpty()) {
-                com.rokidlab.phone.util.LogCollector.i(TAG, "工具 schema 自检通过：${byName.size} 个声明全部合规")
+                com.rokidlab.phone.util.LogCollector.i(TAG, "工具 schema 自检通过：全量目录 + 伪工具全部合规")
             } else {
                 com.rokidlab.phone.util.LogCollector.w(
                     TAG,
@@ -305,6 +393,18 @@ class AiConversationService(private val session: com.rokidlab.phone.glasses.CxrL
      */
     @Volatile
     private var aiGenSeq = 0L
+
+    /**
+     * 在飞的 Agent 回合数（>0 = 忙）—— [com.rokidlab.phone.ai.AgentInbox] 顺延排队的忙闲判据。
+     *
+     * 为什么不复用 `ChatStateHolder.generating`：那个标志由 ChatScreen 的 `sending`
+     * 状态同步（主线程、UI 驱动），而排队决策发生在服务侧（无人值守任务在聊天页
+     * 没渲染时也要能排）。计数在 `sendAiTextMessage` 的派发点 +1、收尾经
+     * [com.rokidlab.phone.ai.TurnSettleGuard] -1（finally 归位 + 只认一次，
+     * 见该类不变式）：那个入口从这个点起所有分支都会派发一次，且每条出口都过
+     * onResult（见该方法注释）。
+     */
+    private val turnInFlight = java.util.concurrent.atomic.AtomicInteger(0)
 
     /**
      * 抢占新一代际号。写入可能来自 UI 主线程 / ASR 轮询线程 / 生成线程，
@@ -518,6 +618,17 @@ class AiConversationService(private val session: com.rokidlab.phone.glasses.CxrL
          * 表现为"我的消息既没回复也没报错"）。同样放在参数表末尾，理由同上。
          */
         onGeneration: ((Long) -> Unit)? = null,
+        /**
+         * **忙时顺延**（2026-10-23，后台到达专用）：true = 当前有回合在飞时，本请求进
+         * [com.rokidlab.phone.ai.AgentInbox] 排队，等当前回合落地后再跑，而不是
+         * bump 代际抢场（撞场会打断用户正在进行的对话，见 `TimerScheduler.runAgentTask`
+         * 的已知局限）。排队期间 onResult 收到 [com.rokidlab.phone.ai.AgentInbox.RESULT_DEFERRED]。
+         *
+         * ⚠️ 交互入口（聊天 / 眼镜语音 / 拍照）一律不传（默认 false = 改造前的
+         * "最后消息赢"）：那些场景要的就是立刻抢场。目前只有 TimerScheduler 的
+         * 自主任务传 true。同样放在参数表末尾，理由同上。
+         */
+        queueIfBusy: Boolean = false,
     ) {
         Log.i(TAG, "sendAiTextMessage(\"$text\") called. session.cxrlConnected=${session.cxrlConnected}, session.glassBtConnected=${session.glassBtConnected}, session.cxrLink=${session.cxrLink != null}, session.token=${session.token?.take(8) ?: "null"}, readOnlyTools=$readOnlyTools")
         // 登记本次对话输入（任意来源），供 dispatchGlassesAsrText 做跨入口同文回声判定
@@ -531,6 +642,33 @@ class AiConversationService(private val session: com.rokidlab.phone.glasses.CxrL
         //   新入口照常传 sessionPrompt 就自动带上分组人设，不会漏。
         val effectiveSessionPrompt =
             com.rokidlab.phone.store.ChatStateHolder.combineGroupPrompt(sessionPrompt)
+
+        // ★ 忙时顺延（2026-10-23）：后台到达（自主任务）不在用户聊得正好时抢场。
+        //   ⚠️ 必须放在 bumpAiGen **之前** —— bump 代际就是抢占本身，排了也白排。
+        if (queueIfBusy && turnInFlight.get() > 0) {
+            val sid = com.rokidlab.phone.store.ChatStateHolder.currentSessionId
+            var deferrals = 0
+            // 排水后重入仍可能又撞上在飞回合（用户在"排水→启动"的窗口里开了新话题）：
+            // 预算内重新排，预算尽照旧抢场（改造前行为），绝不无限乒乓。
+            fun tryQueue(): Boolean {
+                deferrals++
+                return com.rokidlab.phone.ai.AgentInbox.enqueueTurn(sid, deferrals) {
+                    if (turnInFlight.get() > 0 && tryQueue()) return@enqueueTurn
+                    sendAiTextMessage(
+                        text, onResult, onReply, contextText, interruptOfficialFirst,
+                        skipTtsAudioFinished, showAsrResult, localTakeover, instruction,
+                        recordHistory, onDelta, onTrace, readOnlyTools, imageBase64,
+                        sessionPrompt, onGeneration, queueIfBusy = false,
+                    )
+                }
+            }
+            if (tryQueue()) {
+                Log.i(TAG, "sendAiTextMessage: busy -> deferred to inbox (session=$sid)")
+                onResult?.invoke(true, com.rokidlab.phone.ai.AgentInbox.RESULT_DEFERRED)
+                return
+            }
+            Log.w(TAG, "sendAiTextMessage: deferral budget exhausted -> preempt as before")
+        }
 
         // 抢占新一代际：让正在执行/排队的旧 Agent 任务让路（用户打断）
         val myGen = bumpAiGen()
@@ -547,14 +685,47 @@ class AiConversationService(private val session: com.rokidlab.phone.glasses.CxrL
 
         // 结果回调统一包一层：请求一结束（不论成功失败）就把残留的「进行中」步骤置终态。
         // 放在这个入口包，比要求每条入口自己记得收尾更可靠；幂等，重复调用无副作用。
+        // ★ 2026-10-23 审计补：收尾改走 [com.rokidlab.phone.ai.TurnSettleGuard] ——
+        //   onResult 是**调用方代码**（UI 回调 / TimerScheduler latch），改造前它若抛一次
+        //   异常，下面的 decrementAndGet 就永不执行 ⇒ 忙闲计数泄漏 ⇒ inbox 相位永停
+        //   RUNNING ⇒ 之后所有后台到达排队后**永不排水**（inbox 被单次回调异常永久楔死，
+        //   且现场无日志）。guard 的不变式：收尾只认一次 / finally 归位 / body 先于排水，
+        //   逐条钉在 TurnSettleGuardTest。
+        val settleGuard = com.rokidlab.phone.ai.TurnSettleGuard(turnInFlight) {
+            // 最后一个在飞回合落地后才从 inbox 排水 —— 正在生成的回合不抢；
+            // 派发在 drainInbox 内已切 IO（settledResult 可能在主线程同步回调）。
+            com.rokidlab.phone.ai.AgentInbox.onTurnSettled()
+            drainInbox()
+        }
         val settledResult: (Boolean, String?) -> Unit = { success, err ->
-            traceFinishSink?.invoke(!success)
-            onResult?.invoke(success, err)
+            settleGuard.settle {
+                traceFinishSink?.invoke(!success)
+                onResult?.invoke(success, err)
+            }
+        }
+        // 派发兜底：increment 之后、onResult 之前的**同步**异常（快速路径内部抛错 /
+        // 连接 API 同步抛错）同样会让计数永不归零。补一次 settle 再原样上抛 ——
+        // onResult 语义不变（调用方照旧收到失败），计数不留泄漏。
+        fun dispatchOrSettle(what: String, block: () -> Unit) {
+            try {
+                block()
+            } catch (e: Throwable) {
+                Log.w(
+                    TAG,
+                    "sendAiTextMessage: $what threw, settling turn to keep inbox counter consistent: ${e.message}",
+                )
+                settledResult(false, "$what error: ${e.message}")
+                throw e
+            }
         }
 
         // ★ 本机模式（设置页「乐奇聊天 → 工具 → 本机模式」）：用户明确要求不依赖眼镜时，
         //   直接把 link 置空交给 sendAiTextViaLink —— 那里会跳过全部眼镜下行并摘掉眼镜类工具。
         //   放在最前面是刻意的：**不再尝试连接眼镜**，所以没连眼镜时不会白等 15s 连接超时。
+        // 忙闲计数 +1：从这个点起所有分支（本机 / 快速 / 慢速的三个出口）都会派发一次，
+        // 收尾经 TurnSettleGuard -1（finally 归位；同步派发异常也有 dispatchOrSettle 兜底）。
+        turnInFlight.incrementAndGet()
+        com.rokidlab.phone.ai.AgentInbox.onTurnStart()
         val phoneOnly = (session.appContext as? com.rokidlab.phone.app.LabApplication)
             ?.chatLocalOnlyEnabled == true
         if (phoneOnly) {
@@ -570,7 +741,9 @@ class AiConversationService(private val session: com.rokidlab.phone.glasses.CxrL
         val link = session.cxrLink
         if (session.cxrlConnected && session.glassBtConnected && link != null) {
             Log.i(TAG, "sendAiTextMessage: using existing CXRLink (fast path)")
-            sendAiTextViaLink(link, text, settledResult, onReply, contextText, interruptOfficialFirst, skipTtsAudioFinished, showAsrResult, localTakeover, instruction, recordHistory, onDelta, myGen, readOnlyTools, trace, imageBase64, effectiveSessionPrompt)
+            dispatchOrSettle("fast path") {
+                sendAiTextViaLink(link, text, settledResult, onReply, contextText, interruptOfficialFirst, skipTtsAudioFinished, showAsrResult, localTakeover, instruction, recordHistory, onDelta, myGen, readOnlyTools, trace, imageBase64, effectiveSessionPrompt)
+            }
             return
         }
 
@@ -590,38 +763,59 @@ class AiConversationService(private val session: com.rokidlab.phone.glasses.CxrL
         val authToken = session.token.orEmpty()
 
         session.onBusyChanged(true)
-        session.connection.connectAndRunCustomAppOperation(
-            authToken = authToken,
-            targetHostApp = targetHostApp,
-            operation = CxrAppOperation(
-                packageName = "com.rokidlab.rokidlink",
-                timeoutMillis = 15_000,
-                timeoutMessage = "AI text send timeout",
-                bindMessage = "Sending AI text: $text",
-                configureFailureMessage = "Configure CXR-L CUSTOMAPP session failed",
-                bindFailureMessage = "Bind host service failed",
-                showConnectionStatus = false,
-                onReady = { l ->
-                    // onReady 由连接回调（maybeRunPendingOperation）在主线程触发；
-                    // sendAiTextViaLink 内含多次 Thread.sleep + 生成 Job 的阻塞 join（最长可阻塞 30s），
-                    // 必须切后台线程执行，否则慢速路径阻塞主线程导致 ANR/闪退。
-                    // session.onStatus/session.onBusyChanged 已线程安全，onReply 由调用方切主线程，onResult 内部 runOnUiThread。
-                    session.appScope.launch(Dispatchers.IO) {
-                        sendAiTextViaLink(l, text, settledResult, onReply, contextText, interruptOfficialFirst, skipTtsAudioFinished, showAsrResult, localTakeover, instruction, recordHistory, onDelta, myGen, readOnlyTools, trace, imageBase64, effectiveSessionPrompt)
-                    }
-                },
-                onFailure = {
-                    // 连接失败不再直接报错 —— 退到本机模式照样把问题回答给用户。
-                    // 旧行为是 settledResult(false, "connection failed")，用户侧表现为
-                    // 「眼镜不在/连不上 → 聊天完全不能用」，而模型其实完全有能力离线回答。
-                    Log.w(TAG, "sendAiTextMessage: glasses connect failed -> fall back to local-only")
-                    session.cleanup()
-                    session.appScope.launch(Dispatchers.IO) {
-                        sendAiTextViaLink(null, text, settledResult, onReply, contextText, interruptOfficialFirst, skipTtsAudioFinished, showAsrResult, localTakeover, instruction, recordHistory, onDelta, myGen, readOnlyTools, trace, imageBase64, effectiveSessionPrompt)
-                    }
-                },
-            ),
-        )
+        dispatchOrSettle("connect") {
+            session.connection.connectAndRunCustomAppOperation(
+                authToken = authToken,
+                targetHostApp = targetHostApp,
+                operation = CxrAppOperation(
+                    packageName = "com.rokidlab.rokidlink",
+                    timeoutMillis = 15_000,
+                    timeoutMessage = "AI text send timeout",
+                    bindMessage = "Sending AI text: $text",
+                    configureFailureMessage = "Configure CXR-L CUSTOMAPP session failed",
+                    bindFailureMessage = "Bind host service failed",
+                    showConnectionStatus = false,
+                    onReady = { l ->
+                        // onReady 由连接回调（maybeRunPendingOperation）在主线程触发；
+                        // sendAiTextViaLink 内含多次 Thread.sleep + 生成 Job 的阻塞 join（最长可阻塞 30s），
+                        // 必须切后台线程执行，否则慢速路径阻塞主线程导致 ANR/闪退。
+                        // session.onStatus/session.onBusyChanged 已线程安全，onReply 由调用方切主线程，onResult 内部 runOnUiThread。
+                        session.appScope.launch(Dispatchers.IO) {
+                            sendAiTextViaLink(l, text, settledResult, onReply, contextText, interruptOfficialFirst, skipTtsAudioFinished, showAsrResult, localTakeover, instruction, recordHistory, onDelta, myGen, readOnlyTools, trace, imageBase64, effectiveSessionPrompt)
+                        }
+                    },
+                    onFailure = {
+                        // 连接失败不再直接报错 —— 退到本机模式照样把问题回答给用户。
+                        // 旧行为是 settledResult(false, "connection failed")，用户侧表现为
+                        // 「眼镜不在/连不上 → 聊天完全不能用」，而模型其实完全有能力离线回答。
+                        Log.w(TAG, "sendAiTextMessage: glasses connect failed -> fall back to local-only")
+                        session.cleanup()
+                        session.appScope.launch(Dispatchers.IO) {
+                            sendAiTextViaLink(null, text, settledResult, onReply, contextText, interruptOfficialFirst, skipTtsAudioFinished, showAsrResult, localTakeover, instruction, recordHistory, onDelta, myGen, readOnlyTools, trace, imageBase64, effectiveSessionPrompt)
+                        }
+                    },
+                ),
+            )
+        }
+    }
+
+    /**
+     * 从 [com.rokidlab.phone.ai.AgentInbox] 排水一个排队的后台到达（忙闲计数归零时调用）。
+     *
+     * 过期会话的条目由 inbox 构造性丢弃；丢弃数 >0 时**必须记日志** —— 排队项消失
+     * 不能无声（那是"到点的提醒莫名其妙没响"的形态）。排水经 appScope 异步派发：
+     * settledResult 可能在主线程同步回调（快速路径），直接重入 sendAiTextMessage
+     * 会把下一回合跑在主线程上（慢速路径的 onReady 注释里已有同一判据）。
+     */
+    private fun drainInbox() {
+        val sid = com.rokidlab.phone.store.ChatStateHolder.currentSessionId
+        val (run, droppedStale) = com.rokidlab.phone.ai.AgentInbox.drainTurn(sid)
+        if (droppedStale > 0) {
+            Log.w(TAG, "drainInbox: dropped $droppedStale stale queued item(s) (session switched away)")
+        }
+        if (run == null) return
+        Log.i(TAG, "drainInbox: dispatching deferred turn (session=$sid)")
+        session.appScope.launch(Dispatchers.IO) { run() }
     }
 
     /**
@@ -1458,6 +1652,8 @@ private fun executeToolInTurn(
                 // ModelCapabilities.contextWindow 就是它的输入）。规则是**只收紧不放宽**，
                 // 大窗口模型与窗口未知时行为与改造前逐字一致（见 CompactionPolicy.forWindow）。
                 agentSession.applyModelCapabilities(route.capabilities)
+                // 菜单点名累计集按对话会话归属（换会话即清空，见 syncPickedHistorySession）
+                syncPickedHistorySession(agentSession.currentSessionId())
                 // 同时校验 AgentSessionManager 开关，关闭时本次不注入历史也不记录本轮
                 val memoryEnabled = agentSession.isEnabled(session.appContext)
                 val effectiveRecord = recordHistory && memoryEnabled
@@ -1496,6 +1692,36 @@ private fun executeToolInTurn(
                 // 设备操作/联网等能力由用户切回在线 Agent 提供（对齐 RikkaHub 按会话装配思路）。
                 val localLight = localBase
                 localLightMode = localLight
+                // ★ 一句话动作/查询直办快路（2026-10-25，结构性省 token 第三刀，通用化）：
+                //   「放一首晴天」「打开手电筒」「现在几点」「5分钟后提醒我喝水」「378*56」这类
+                //   高置信、参数自含的整句本地直办，模型零往返 —— 完整循环要付两次全价模型调用
+                //   （工具轮 + 收尾轮，每轮重发整段 system + 历史 + Schema ≈13~14k input token），
+                //   方舟等无前缀缓存的端点每轮全价，对一句话动作是纯浪费。
+                //   判据与漏放边界见 [com.rokidlab.phone.ai.QuickActionRouter]（anchored
+                //   白名单，宁可漏放不可误放；音乐判据委托 MusicDirectAction）；
+                //   执行体经 ToolRegistry.execute 与工具链同一份（行为零漂移），
+                //   回复文案即工具结果原文（「没找到/失败」如实说）。
+                //   门禁与闲聊快路/意图路由同款（本机/只读/图片/答题轮不走）；工具开关与
+                //   分组收窄在路由器 execute 内核对（快路不是绕过装配的后门）；
+                //   抢占检查同副作用工具纪律（执行前 isSuperseded）。
+                //   ⚠️ execute 返回 null = 不直办（未命中或被门禁挡下）⇒ 必须落回完整循环。
+                if (!localLight && !readOnlyTools && imageBase64 == null && instruction == null &&
+                    !isSuperseded()
+                ) {
+                    val directReply = com.rokidlab.phone.ai.QuickActionRouter.execute(session.appContext, text)
+                    if (directReply != null) {
+                        Log.i(TAG, "quick action direct: ${directReply.take(60)}")
+                        // 回复走既有 replyRef ⇒ 下方 sanitize/onReply/TTS/onResult 全链路复用；
+                        // 事件流落 user + assistant（无模型调用 ⇒ modelCalls/usage 为 null，
+                        // 如实反映这一轮 0 token 成本，与闲聊快路的记录形状一致）。
+                        replyRef.set(directReply)
+                        agentTurn?.finish(
+                            com.rokidlab.phone.ai.session.TurnEndReason.COMPLETED,
+                            directReply,
+                        )
+                        return@launchAiGeneration
+                    }
+                }
                 // 用户自定义技能：注入技能清单（第 1 层渐进披露）+ 注册 load_skill 伪工具（仅在线 Agent）
                 //
                 // ⚠️ 这里拆成两个概念，不要合并：
@@ -1712,7 +1938,8 @@ private fun executeToolInTurn(
                 }
                 // ★ 菜单模式（第三层兜底，2026-09-29）：关键词路由没命中的任务轮，不再无脑
                 // 全量 83 个 Schema —— 发轻量「工具菜单」（名称+一句话用途，≈2k token）+
-                // 引导工具集（搜索/读网页/时间，见 BOOTSTRAP_TOOLS），模型先查证、再点名
+                // 引导工具集已扩为 Tier0 常驻面（查询/时间/计算/文件列读/代码落盘，
+                // 见 TIER0_CORE_TOOLS ∪ pickedToolHistory），模型先查证、再点名
                 // [TOOLS]，点中后按名装配完整 Schema。菜单模式贯穿本轮所有轮次（模型随时可
                 // 追加点名）；全量 83 只剩 [NEED_TOOLS]（模型坚持要清单外能力）与探测轮空响应
                 // 两种窄兜底。护栏与快路/路由同款；粘滞位已撤（同快路，2026-09-29 第六轮）——
@@ -1783,8 +2010,10 @@ private fun executeToolInTurn(
                         }
                     }
                     // 本地严格校验一遍（每进程一次）：服务端对 schema 是严格校验，
-                    // 一个节点形状写错会让整个请求 400、所有工具一起失效
-                    auditToolSchemas(built)
+                    // 一个节点形状写错会让整个请求 400、所有工具一起失效。
+                    // ⚠️ 校验的是**全量目录**（见方法 KDoc）—— 传进来的 built 只是当轮子集，
+                    //    三层降载下首轮多半不带工具，拿它校验等于大多工具永远检不到。
+                    auditToolSchemas()
                     built
                 }
                 // ★ 观测域桶（2026-10-15 Phase 1）：续做轮按"上一轮实际用过的域"装配，替代原先直接给全量。
@@ -1828,13 +2057,30 @@ private fun executeToolInTurn(
                             built
                         }
                     }
-                    // 菜单探测轮：只挂引导工具集（搜索/读网页/时间），全量清单以菜单文本
-                    // 进上下文尾（见 buildMessages）—— 模型可先查证再点名，不空手探测
+                    // 菜单探测轮：Tier0 常驻核心工具 + 会话累计点名集（2026-10-23），
+                    // 全量清单以菜单文本进上下文尾（见 buildMessages）—— 模型可先查证再点名，
+                    // 不空手探测；多数任务轮靠常驻面直接开做，省掉一次"点名→重装配"往返
                     menuProbeActive -> {
-                        val boot = com.rokidlab.phone.ai.ToolIntentRouter.BOOTSTRAP_TOOLS
-                        buildTools(ToolRegistry.SESSION_AGENT_DOMAINS)
-                            .filter { ToolRegistry.nameOf(it) in boot }
+                        val resident = com.rokidlab.phone.ai.ToolIntentRouter.TIER0_CORE_TOOLS +
+                            pickedToolHistory
+                        val built = buildTools(ToolRegistry.SESSION_AGENT_DOMAINS)
+                            .filter { ToolRegistry.nameOf(it) in resident }
                             .toMutableList()
+                        if (built.isEmpty()) {
+                            // 常驻面全被设置页禁用/分组排除：退回原 3 个引导工具；
+                            // 仍空 = 用户主动关光查询能力，不强行塞（模型自会喊 [NEED_TOOLS]）
+                            Log.w(TAG, "menu probe: tier0+picked produced 0 schemas -> fall back to bootstrap")
+                            buildTools(ToolRegistry.SESSION_AGENT_DOMAINS)
+                                .filter {
+                                    ToolRegistry.nameOf(it) in
+                                        com.rokidlab.phone.ai.ToolIntentRouter.BOOTSTRAP_TOOLS
+                                }
+                                .toMutableList()
+                        } else {
+                            Log.i(TAG, "menu probe: resident ${built.size} schemas " +
+                                "(tier0 + picked ${pickedToolHistory.size})")
+                            built
+                        }
                     }
                     // 意图路由子集：从全量装配里按名截取（设置页禁用状态照旧生效，auditToolSchemas
                     // 校验也照跑）；伪工具（长期记忆/任务计划/技能）本轮一律不挂 —— 求最小 Schema 面。
@@ -1903,7 +2149,7 @@ private fun executeToolInTurn(
                         // 缓存就从那里断掉 —— 命中价 ≈ miss 价的 2%，差距是真金白银。
                         put(
                         // 闲聊快路：精简人设（无工具准则，含 [NEED_TOOLS] 逃生舱约定）；
-                        // 菜单探测轮：中间档人设（2026-10-12 P2 —— 探测轮只挂 3 个引导工具，
+                        // 菜单探测轮：中间档人设（2026-10-12 P2 —— 探测轮只挂 Tier0 常驻面，
                         // 完整版人设 ~10.5k 字符的准则绝大多数用不上，却每轮付全价；
                         // 点中工具重建请求时 menuProbeActive 已复位，自动换回完整人设）；
                         // 正常轮：完整人设，可选能力条款按**本次真正下发的**工具做闸门
@@ -2147,10 +2393,13 @@ private fun executeToolInTurn(
                 // 下一轮是否强制工具调用（tool_choice=required）：计划续做轮置位，
                 // 模型真的出手调工具后复位 —— 防止续做轮又出一轮"总结性空谈"
                 var forceToolChoice = false
-                // 上下文溢出是否已恢复过一次（compaction 接缝的 CONTEXT_OVERFLOW 入口）。
-                // 整个请求**只允许一次**：第二次仍溢出就照旧上抛，绝不在这里打转 ——
-                // 宁可能力退化成改造前的"提示用户换个短点的问题"，也不要变成"卡住不动"。
-                var overflowRecovered = false
+                // 上下文溢出恢复次数（compaction 接缝的 CONTEXT_OVERFLOW 入口）。
+                // 有界（[MAX_OVERFLOW_RECOVERIES] 次）且**无进展不重试**（见 catch 内的判据）：
+                // 改造前是"只允许一次"的布尔位，但那次重试是无条件的 —— 历史已压到最小、
+                // 超限真因是固定开销时，照样原样再发一次必然被拒的请求（白烧 30~120s，
+                // 还把真实原因埋进第二次失败里）。对齐 DSH overflow 恢复的两条纪律：
+                // 重试预算 + durable-progress 才 retry。
+                var overflowAttempts = 0
                 // 工具循环：支持多步任务（先查时间再设定时等），同时防止模型反复请求工具导致死循环
                 for (round in 0 until MAX_TOTAL_ROUNDS) {
                     // 每轮清空增量缓冲：本轮推给 UI 的正文就是"这一轮说到哪"，
@@ -2205,11 +2454,11 @@ private fun executeToolInTurn(
                     var lastThinkEmitAt = 0L
                     // 工具参数流式进度的节流时间戳（见 TOOL_ARG_EMIT_INTERVAL_MS）
                     var lastToolArgEmitAt = 0L
-                    // 本轮模型请求。抽成局部函数是为了在里面接**一次**上下文溢出恢复：
+                    // 本轮模型请求。抽成局部函数是为了在里面接**有界**的上下文溢出恢复：
                     // 改造前溢出只会整轮失败，给用户一句「这次内容太长了，换个短一点的问题再试」——
                     // 而真正能修的动作（压掉历史再发一次）代码里根本没有。现在命中"输入超长"
-                    // 就强压历史 + 整体重建消息序列 + 原地重试同一轮（递归一层，受
-                    // overflowRecovered 约束；第二次仍溢出会原样抛出，行为退化成改造前）。
+                    // 就强压历史 + 整体重建消息序列 + 原地重试同一轮（最多
+                    // [MAX_OVERFLOW_RECOVERIES] 次，且压缩无进展时不重试，见 catch 内判据）。
                     fun callModel(): com.rokidlab.phone.ai.ChatTurn = try {
                         service.chatTurnStream(
                             messages,
@@ -2276,17 +2525,17 @@ private fun executeToolInTurn(
                     } catch (e: Exception) {
                         // 只认**输入侧**超长（ContextOverflow 特意与"输出被 max_tokens 截断"分开：
                         // 后者压缩历史毫无用处，重试只是白烧一次请求）
-                        if (overflowRecovered ||
+                        if (overflowAttempts >= MAX_OVERFLOW_RECOVERIES ||
                             !com.rokidlab.phone.ai.compaction.ContextOverflow.isOverflow(e)
                         ) {
                             throw e
                         }
-                        overflowRecovered = true
                         Log.w(
                             TAG,
                             "context overflow rejected by server " +
                                 "(marker=${com.rokidlab.phone.ai.compaction.ContextOverflow.matchedMarker(e)}, " +
-                                "round=$round): ${e.message} —— 压缩历史后重试同一轮",
+                                "round=$round, attempt=${overflowAttempts + 1}/$MAX_OVERFLOW_RECOVERIES): " +
+                                "${e.message} —— 压缩历史后重试同一轮",
                         )
                         // 事件流：这次失败尝试也要留痕 —— 改造前它只表现为"这轮特别慢"，
                         // 日志里连"被服务端以超长拒过"都查不到（不进模型历史，见 AssistantAttempt）
@@ -2300,23 +2549,41 @@ private fun executeToolInTurn(
                         } else {
                             agentSession.compactNow(com.rokidlab.phone.ai.compaction.CompactionTrigger.CONTEXT_OVERFLOW)
                         }
+                        // ★ 无进展不重试（2026-10-23，对齐 DSH overflow 恢复的 durable-progress 判据）：
+                        //   compactNow 返回 null = 历史已压到最小（置顶摘要 + keepRecentTurns 轮）仍超限 ——
+                        //   此时超限真因是**固定开销**（系统提示 + 工具 schema，实测约 33k token）而非历史，
+                        //   原样再发一次必然被同样拒绝。改造前这里无条件重试：用户白等一个请求的时间，
+                        //   第二次失败还把"压不动了"这个事实埋掉。现在直接抛原异常（用户侧的
+                        //   "内容太长"提示保持真实），并在过程里留一句"已压至最小"说明。
+                        if (compacted == null) {
+                            Log.w(
+                                TAG,
+                                "overflow recovery: nothing to compact (history already at minimum) —— " +
+                                    "固定开销超限，重试无意义，向上抛出让用户看到真实原因",
+                            )
+                            onTrace?.invoke(
+                                AgentStep.compressed(
+                                    "对话历史已压至最小仍超限：本轮请求的固定开销（系统提示 + 工具清单）" +
+                                        "超出模型窗口，已停止重试",
+                                ),
+                            )
+                            throw e
+                        }
+                        overflowAttempts++
                         messages = buildMessages()
                         // ★ 上报"压缩了历史"（2026-10-06 审计修）：原先只有下面那行 Log，
                         //   用户只觉得"这轮怎么这么慢"。而压缩**改变了后续回答的基础**，
                         //   用户必须知道自己之前提过的那些历史被压掉了 —— 否则追问时会基于
                         //   一个自己没意识到的残缺上下文继续对话。
+                        // （走到这里 compacted 必然非 null —— 无进展的路径在上方已抛掉。）
                         onTrace?.invoke(
                             AgentStep.compressed(
-                                if (compacted != null) {
-                                    "对话历史已过长，已自动压缩早期内容以继续回答（${messages.length()} 条消息在册）"
-                                } else {
-                                    "对话历史已过长，本次重试未能压缩（${messages.length()} 条消息在册）"
-                                },
+                                "对话历史已过长，已自动压缩早期内容以继续回答（${messages.length()} 条消息在册）",
                             ),
                         )
                         Log.i(
                             TAG,
-                            "overflow recovery: compact=${compacted ?: "nothing to compact"}, " +
+                            "overflow recovery: compact=$compacted, " +
                                 "messages rebuilt (${messages.length()} entries)",
                         )
                         callModel()
@@ -2400,6 +2667,9 @@ private fun executeToolInTurn(
                             turnUsedTools = true
                             // 点名 ∪ 引导集：搜索/时间常是后续轮的辅助，保留在场
                             val wanted = picks + com.rokidlab.phone.ai.ToolIntentRouter.BOOTSTRAP_TOOLS
+                            // 冻结：本回合展开的工具集进会话累计（有界、只增、按会话重置）——
+                            // 后续任务轮的菜单探测直接常驻它，模型不必反复重名（见 pickedToolHistory）
+                            rememberPickedTools(wanted)
                             routedToolNames = wanted
                             val routed = wanted
                             activeTools = buildTools(ToolRegistry.SESSION_AGENT_DOMAINS)
@@ -3177,7 +3447,9 @@ private fun executeToolInTurn(
                         } else {
                             ""
                         }
-                        // ★ 原地打转检测（2026-10-09，P0-6）：同指纹在滑动窗口内第 2 次出现就提醒。
+                        // ★ 原地打转检测（2026-10-09，P0-6）：同指纹在滑动窗口内第 2 次出现就提醒；
+                        //   提醒分三档（2 温和 / 4 强 / 6 停手，见 ToolRepetitionTracker.reminder）——
+                        //   第 2 次和第 9 次收到同一句话等于没有分级，病态循环必须被点破。
                         // 现有自省只认"工具抛异常"，而真机的失效模式是**工具全部成功却毫无进展**
                         // （gps-live：37 次调用 0 写、同一文件读 5 遍、同一个不存在的文件读 2 遍），
                         // 全程无异常 ⇒ 所有守卫看不见。这里用"调用指纹重复"作为"没进展"的可靠代理。
@@ -4077,8 +4349,17 @@ private fun executeToolInTurn(
         }
         Log.i(TAG, "AI reply ready: ${reply.take(40)}")
         glassSpoken = com.rokidlab.phone.ai.ReplySanitizer.sanitizeForGlass(reply).ifBlank { reply }
+        // ★ 手机气泡先出（2026-10-23 效率优化）：onReply 移到云萌音色备声**之前**。
+        //   备声（合成+下载+解码约 1~2s）只阻塞**眼镜**侧 TTS_Result/tts_play 的下发
+        //   （那条链路的"声文同步"依赖 PCM 就绪），与手机气泡没有任何依赖关系 ——
+        //   改造前手机端要陪等 1~2s 才显示答案，是纯损失（生成早已完成）。
+        //   ⚠️ 抢占检查仍留在备声之后：用户在备声期间发了新消息，眼镜侧照旧跳过下行
+        //   （过期回复不上眼镜屏），手机气泡已显示属正常聊天体验（答案确实已生成）。
+        //   各调用方的 onReply 都是幂等落终态（finalizeLastAi / finalizeTraceReply /
+        //   TimerScheduler 的 out.set），提前调用无行为风险。
+        onReply?.invoke(reply)
         // 云萌音色：先把语音备好（合成+下载+解码约 1-2s，期间文字不下发），
-        // ready 后 onReply/TTS_Result/起播三步紧挨着执行 —— 文字与声音同步出现。
+        // ready 后 TTS_Result/起播两步紧挨着执行 —— 文字与声音同步出现。
         // 备声失败置空，下方回退眼镜端离线 TTS。
         if (VoicePrefs.cloudEnabled && glassSpoken.isNotBlank()) {
             val prepared = VoiceBroadcast.prepare(glassSpoken, VoicePrefs.voiceId, VoicePrefs.rate).getOrNull()
@@ -4093,8 +4374,6 @@ private fun executeToolInTurn(
                 return
             }
         }
-        // 手机气泡拿 Markdown 原文（渲染代码块卡片等富文本）；眼镜版在步骤4 下发前现算
-        onReply?.invoke(reply)
         } catch (e: Exception) {
             // 下行指令段（sendCustomCmd/sleep/join）异常：统一复位状态，避免 sending/busy 永久卡死
             Log.e(TAG, "AI send downlink failed", e)
@@ -4233,7 +4512,14 @@ private fun executeToolInTurn(
                         // （默认音色链路 = 眼镜 TTS 播完 -> __LAB_CONTINUE_DIALOG__ -> 重开拾音）。
                         // 这里播放完成后由手机端代发，连续对话在自定义音色下同样生效。
                         // 失败回退走眼镜端离线 TTS，那条链路眼镜自己会发标记，不在此重复。
-                        requestGlassesContinueDialog()
+                        // ⚠️ 必须与「连续对话」开关同源（2026-10-24 修）：开关关了就什么都不发。
+                        // 此前这里无条件代发 TTS_AudioFinished ⇒ 用户关了连续对话，
+                        // 只要选了云萌音色，官方 AudioFinishedHandler→startNewTalk 照旧重开麦。
+                        if (session.isContinueDialogEnabled()) {
+                            requestGlassesContinueDialog()
+                        } else {
+                            Log.i(TAG, "cloud voice done: continue dialog off, skip TTS_AudioFinished")
+                        }
                     } else {
                         // 预合成/播放失败 → 回退眼镜端离线 TTS，保证「有声音」不缺位
                         Log.w(TAG, "cloud voice unavailable, fallback to glass TTS")

@@ -107,9 +107,10 @@ internal object HudRenderer {
         images: Map<String, Bitmap>,
     ) {
         val bindKey = el.bindKey
-        // bindOn 条件显隐：enum 键当前值 != 指定值（含无数据）→ 整元素不画
-        el.bindOn?.let { bo ->
-            if (data[bo.substringBefore(':')] != bo.substringAfter(':')) return
+        // bindOn 条件显隐：条件不满足（含无数据）→ 整元素不画
+        // （enum 相等 or 数值阈值比较，与眼镜端 HudOverlayController.drawEl 同步）
+        el.bindOnKey?.let { k ->
+            if (!HudDsl.HudBind.matchOn(k, el.bindOnOp, el.bindOnCmp, el.bindOnVal, data[k])) return
         }
         // bind as=enum：off → 整体置暗 + 关呼吸（docs/hud-dsl.md「数据绑定」）
         val enumOff = el.bindAs == "enum" && bindKey != null &&
@@ -158,8 +159,18 @@ internal object HudRenderer {
                     cy += el.size * 1.2f
                 }
             } else {
-                val tx = if (el.align == "center") el.x - paint.measureText(display) / 2f else el.x
-                canvas.drawText(display, tx, el.y, paint)
+                // P1-1 多行：display 含 \n 时逐行绘制（行距 size*1.2，与纵排步进一致；align 逐行生效）
+                val lines = display.split('\n')
+                if (lines.size <= 1) {
+                    val tx = if (el.align == "center") el.x - paint.measureText(display) / 2f else el.x
+                    canvas.drawText(display, tx, el.y, paint)
+                } else {
+                    lines.forEachIndexed { li, ln ->
+                        val ty = el.y + li * el.size * 1.2f
+                        val tx = if (el.align == "center") el.x - paint.measureText(ln) / 2f else el.x
+                        canvas.drawText(ln, tx, ty, paint)
+                    }
+                }
             }
             if (fallDy != 0f) canvas.restore()
             return
@@ -249,11 +260,31 @@ internal object HudRenderer {
             paint.isFilterBitmap = true
             paint.alpha = (255 * el.opacity * alphaMul * glowMul * dim)
                 .toInt().coerceIn(0, 255)
+            // P1-3 mask=circle：圆形蒙版（直径=min(w,h)，含 geoScale ⇒ 随呼吸缩放；
+            // 与眼镜端同步）。占位框（bmp==null）仍是矩形虚线框，不做圆形裁剪。
+            val clipCircle = el.mask == "circle"
+            if (clipCircle) {
+                canvas.save()
+                canvas.clipPath(
+                    android.graphics.Path().apply {
+                        addCircle(cx, cy, minOf(bw, bh) / 2f, android.graphics.Path.Direction.CW)
+                    },
+                )
+            }
+            // P1-3 blend=screen：位图与已绘内容 Screen 叠印（黑区透出下层墨线、亮区加亮；
+            // xfermode 画完必须复位——paint 跨元素复用，泄漏会污染后续所有元素）
+            if (el.blend == "screen") {
+                paint.xfermode = android.graphics.PorterDuffXfermode(
+                    android.graphics.PorterDuff.Mode.SCREEN,
+                )
+            }
             canvas.drawBitmap(
                 bmp, null,
                 android.graphics.RectF(cx - bw / 2f, cy - bh / 2f, cx + bw / 2f, cy + bh / 2f),
                 paint,
             )
+            paint.xfermode = null
+            if (clipCircle) canvas.restore()
             canvas.restore()
             return
         }
@@ -270,10 +301,10 @@ internal object HudRenderer {
             null
         }
         paint.style = Paint.Style.STROKE
-        // bind as=count：dot → 光点行（值/100×容量；暗点画轨道，无数据全空）
+        // bind as=count：dot → 光点行（值/bindMax×容量；暗点画轨道，无数据全空）
         if (el.type == "dot" && el.bindAs == "count" && bindKey != null) {
             val v = HudDsl.HudBind.numeric(bindKey, data[bindKey])
-            val count = if (v == null) 0 else ((v / 100.0) * el.maxDots).toInt().coerceIn(0, el.maxDots)
+            val count = if (v == null) 0 else ((v / el.bindMax.toDouble()) * el.maxDots).toInt().coerceIn(0, el.maxDots)
             val pr = if (el.r > 0f) el.r else 2f
             paint.style = Paint.Style.FILL
             paint.pathEffect = null
@@ -284,9 +315,18 @@ internal object HudRenderer {
             canvas.restore()
             return
         }
-        // bind as=sweep：arc 扫角由数据驱动（值/100×360，无数据 0）
+        // bind as=progress：line 按比例描绘（值/bindMax；从 (x,y) 画到值的比例处，无数据 0）
+        // 轨道用一条静态 line 自己画（同 count 点阵模式）；与眼镜端同步
+        if (el.type == "line" && el.bindAs == "progress" && bindKey != null) {
+            val v = HudDsl.HudBind.numeric(bindKey, data[bindKey])
+            val pct = ((v ?: 0.0) / el.bindMax.toDouble()).toFloat().coerceIn(0f, 1f)
+            canvas.drawLine(el.x, el.y, el.x + (el.x2 - el.x) * pct, el.y + (el.y2 - el.y) * pct, paint)
+            canvas.restore()
+            return
+        }
+        // bind as=sweep：arc 扫角由数据驱动（值/bindMax×360，无数据 0）
         val sweepOverride = if (el.bindAs == "sweep" && bindKey != null) {
-            (HudDsl.HudBind.numeric(bindKey, data[bindKey]) ?: 0.0).toFloat() / 100f * 360f
+            (HudDsl.HudBind.numeric(bindKey, data[bindKey]) ?: 0.0).toFloat() / el.bindMax * 360f
         } else {
             null
         }
@@ -300,6 +340,32 @@ internal object HudRenderer {
             drawShape(canvas, fillPaint, el, sweepOverride, geoScale)
         }
         drawShape(canvas, paint, el, sweepOverride, geoScale)
+        // bind as=bar：rect 比例填充条（值/bindMax；clip 到值比例，barFill 墨色；与眼镜端同步）
+        if (el.type == "rect" && el.bindAs == "bar" && bindKey != null) {
+            val v = HudDsl.HudBind.numeric(bindKey, data[bindKey])
+            val pct = ((v ?: 0.0) / el.bindMax.toDouble()).toFloat().coerceIn(0f, 1f)
+            val bw = el.w * geoScale
+            val bh = el.h * geoScale
+            val fillW = bw * pct
+            if (fillW > 0.5f) {
+                val left = el.x - bw / 2f
+                val top = el.y - bh / 2f
+                canvas.save()
+                canvas.clipRect(left, top, left + fillW, top + bh)
+                val barPaint = Paint(paint).apply {
+                    style = Paint.Style.FILL
+                    color = INK[el.barFill]
+                    alpha = (255 * el.opacity * alphaMul).toInt().coerceIn(0, 255)
+                    pathEffect = null
+                }
+                if (el.radius > 0f) {
+                    canvas.drawRoundRect(left, top, left + bw, top + bh, el.radius, el.radius, barPaint)
+                } else {
+                    canvas.drawRect(left, top, left + bw, top + bh, barPaint)
+                }
+                canvas.restore()
+            }
+        }
         canvas.restore()
     }
 
@@ -446,7 +512,10 @@ internal object HudRenderer {
         c.step = el.step; c.major = el.major; c.interval = el.interval
         c.anims = el.anims; c.text = el.text; c.size = el.size; c.align = el.align
         c.bindKey = el.bindKey; c.bindAs = el.bindAs; c.maxDots = el.maxDots; c.bindOn = el.bindOn
+        c.bindOnKey = el.bindOnKey; c.bindOnOp = el.bindOnOp; c.bindOnVal = el.bindOnVal; c.bindOnCmp = el.bindOnCmp
+        c.barFill = el.barFill; c.bindMax = el.bindMax
         c.imageId = el.imageId; c.useRot = el.useRot; c.useMirror = el.useMirror
+        c.mask = el.mask; c.blend = el.blend
         c.pivX = el.pivX; c.pivY = el.pivY; c.zoneW = el.zoneW; c.zoneH = el.zoneH; c.dirDown = el.dirDown
         c.zoneCx = el.zoneCx; c.zoneCy = el.zoneCy
         val env = floatArrayOf(

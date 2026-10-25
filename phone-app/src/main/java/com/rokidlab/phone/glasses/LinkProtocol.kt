@@ -168,8 +168,14 @@ object LinkProtocol {
     }
 
     /**
-     * 握手通告（眼镜端 → 手机端）。caps = [version, capsBitmask, linkVersion]。
+     * 握手通告（眼镜端 → 手机端）。caps = [version, capsBitmask, linkVersion, processStartAt]。
      * 眼镜端服务就绪时主动上报一次，并对 [TOPIC_HELLO_REQ] 再应答。
+     *
+     * 第 4 字段 processStartAt（elapsedRealtime 字符串，2026-10-24 新增，旧版眼镜端不带上）：
+     * 眼镜端进程启动标记，进程内稳定、重启/重装即变。手机端据此识别「眼镜端服务
+     * 换过一个进程世代」→ 重推行为类开关（连续对话/按键答题真值在手机端，
+     * 眼镜端 prefs 可能已随重装被清）。解析不到（null/旧版）时按「未知世代」处理，
+     * 只影响这一次补推，不阻断其他逻辑。
      */
     const val TOPIC_HELLO = "rokidlab_hello"
 

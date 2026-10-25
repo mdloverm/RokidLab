@@ -547,9 +547,10 @@ class TimerScheduler(private val appContext: Context) {
      *  - **失败绝不静默**：拿不到回复时发一条本地通知说明，而不是到点什么都不发生
      *    （"以为设了提醒其实根本没响"最伤信任）。
      *
-     * 已知局限（接受）：本方法经 sendAiTextMessage 发起，会顺带 bump AI 代际号 ——
-     * 若恰好与用户正在进行的对话撞车，用户那条请求会被打断。定时任务通常落在整点/早晚
-     * 固定时刻，撞车概率低；彻底解耦需要独立的后台生成通道，属另一档工程。
+     * 已知局限（2026-10-23 收窄）：撞上用户正在进行的对话时**不再抢场** —— 改为顺延
+     * 排队（queueIfBusy），当前回合落地后任务照常跑。仍保留的局限：顺延后若用户切走
+     * 会话，排队项会被 inbox 构造性丢弃（该提醒就不会响）；以及顺延有次数预算
+     * （AgentInbox.MAX_DEFERRALS），预算尽才退回归付抢场。
      */
     private suspend fun runAgentTask(
         prompt: String,
@@ -559,7 +560,14 @@ class TimerScheduler(private val appContext: Context) {
         onSkip: (() -> Unit)? = null,
     ) {
         if (prompt.isBlank()) return
-        val reply = withContext(Dispatchers.IO) { requestAgentReply(prompt, recordHistory) }
+        val deferred = java.util.concurrent.atomic.AtomicBoolean(false)
+        val reply = withContext(Dispatchers.IO) { requestAgentReply(prompt, recordHistory, deferred) }
+        if (deferred.get()) {
+            // 顺延：任务已排队，没失败也不该消耗主动派发的每日上限（onSkip 语义）
+            Log.i(TAG, "runAgentTask: deferred behind active conversation (queued, will run after)")
+            onSkip?.invoke()
+            return
+        }
         if (reply.isNullOrBlank()) {
             Log.w(TAG, "runAgentTask: no reply from agent, notify failure")
             if (failureNotice) {
@@ -632,8 +640,17 @@ class TimerScheduler(private val appContext: Context) {
      * 显示口径与用户在聊天框发消息一致（默认下行链路：眼镜打开助手页并显示问答），
      * 但 `skipTtsAudioFinished=true` 保留回复留在屏上；`showAsrResult=true` 让眼镜端
      * 能看到「问了什么」—— 主动播报若只出声不显示，用户会莫名听到一段话无从对照。
+     *
+     * 2026-10-23：`queueIfBusy=true` —— 撞上用户正在进行的对话时**顺延排队**
+     * （AiConversationService.AgentInbox），不再 bump 代际抢场。顺延期间本方法
+     * 立即返回（[deferred] 置位），调用方据此走 onSkip 不计失败；任务本身还在队列里，
+     * 当前回合落地后会照常跑、照常播报。
      */
-    private fun requestAgentReply(prompt: String, recordHistory: Boolean = false): String? {
+    private fun requestAgentReply(
+        prompt: String,
+        recordHistory: Boolean = false,
+        deferred: java.util.concurrent.atomic.AtomicBoolean? = null,
+    ): String? {
         val app = appContext as? LabApplication ?: return null
         if (!app.hasCxrL()) {
             Log.w(TAG, "requestAgentReply: cxrL not ready")
@@ -644,7 +661,14 @@ class TimerScheduler(private val appContext: Context) {
         try {
             app.cxrL.sendAiTextMessage(
                 text = prompt,
-                onResult = { _, _ -> latch.countDown() },
+                onResult = { _, err ->
+                    // 顺延 ≠ 失败：任务没跑但也没错，跑完会播报。没有这个区分，
+                    // 顺延会被当成"无回复"发一条失败通知（用户在忙自己的事，莫名收到报错）。
+                    if (err == com.rokidlab.phone.ai.AgentInbox.RESULT_DEFERRED) {
+                        deferred?.set(true)
+                    }
+                    latch.countDown()
+                },
                 onReply = { r -> out.set(r) },
                 // 先让出官方 AI 会话：无人值守轮次若走完整 ASR 回注，官方 AI 会把 prompt
                 // 当用户提问自己答一遍（眼镜播官方回复 + Lab 解说 = 回复两次）
@@ -655,6 +679,8 @@ class TimerScheduler(private val appContext: Context) {
                 localTakeover = false,
                 recordHistory = recordHistory,
                 readOnlyTools = true,
+                // 忙时顺延：不在用户聊得正好时抢场（2026-10-23，见 requestAgentReply 注释）
+                queueIfBusy = true,
             )
         } catch (e: Exception) {
             Log.w(TAG, "requestAgentReply: send failed: ${e.message}")

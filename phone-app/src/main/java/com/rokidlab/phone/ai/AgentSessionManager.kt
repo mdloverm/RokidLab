@@ -102,7 +102,28 @@ private val boundSessionId: String get() = binding.id
         // ⚠️ 一次替换 id + store（见 Binding 的 KDoc）：分两行写会留下"id 已新、store 仍旧"的中间态
         binding = Binding(sessionId, newStore(ctx, sessionId))
         pruneSessionCap(ctx, sessionId)
+        warmUpStore()
         Log.i(TAG, "bind session=$sessionId")
+    }
+
+    /**
+     * 后台预热会话历史（2026-10-23，底层框架审计修复）。
+     *
+     * 冷会话的首次历史读取（`ensureLoadedLocked`）是**全量 jsonl 读入 + 逐行 parse**——
+     * 长会话几 MB、几千行，同步跑要 100ms~1s。消费方 `ChatScreen.contextUsage()` 在
+     * **Compose 组合期间（UI 线程）**调它：不预热的话，切到长会话后的第一条消息收发
+     * 就在那里掉帧。
+     *
+     * 这里在绑定时起一条短命线程把冷加载提前搬走：真读发生时内存里已加载完，
+     * UI 线程只剩锁竞争 + 缓存命中（微秒级）。预热失败静默——历史还在盘上，
+     * 真正的消费方会再触发加载，本方法不是正确性路径只是延迟优化。
+     */
+    private fun warmUpStore() {
+        val s = binding.store ?: return
+        Thread({
+            runCatching { s.history() }
+                .onFailure { Log.w(TAG, "session warm-up failed: ${it.message}") }
+        }, "session-warmup").start()
     }
 
     /**

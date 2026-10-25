@@ -68,8 +68,19 @@ object GlassesProcessBridge {
     /** detail 手机侧截断长度：窄卡一行 ≈7 个汉字，眼镜端还会按状态再截（见 ProcessTimelineController） */
     private const val MAX_DETAIL = 40
 
-    /** 待发帧（key → 帧；同 key 在窗口内覆盖）。forward 多线程调用，全部访问走 [pendingLock] */
-    private val pending = HashMap<String, AiChannel.ProcessStepFrame>()
+    /**
+     * 待发帧（key → 帧；同 key 在窗口内覆盖）。forward 多线程调用，全部访问走 [pendingLock]。
+     *
+     * ⚠️ **必须是有序 map（LinkedHashMap）**，这不是随手选的容器：
+     * [flushNow] 按 `values` 的迭代序**逐条发送**，而同一 120ms 窗口里常有多帧
+     * （思考完毕 + 工具启动 / 多个并行工具）。[HashMap] 的迭代序由哈希定、与到达序
+     * 无关（工具 key 还是 UUID ⇒ 每轮顺序都不同）⇒ 窗口内帧被**乱序下发**，眼镜端
+     * 单槽卡片后到先显：用户视角是过程卡「跳回」上一步，且可能**停在旧步骤**直到
+     * 下一个窗口才被纠正（快轮次里就是永久显示错的那一步）。
+     * 有序 map 保证「先进先发 = 到达序即发送序」；同 key 覆盖时 put 保留原插入位，
+     * 语义不变（窗口内只发最后一态）。
+     */
+    private val pending = LinkedHashMap<String, AiChannel.ProcessStepFrame>()
     private val pendingLock = Any()
 
     private val flushScheduled = AtomicBoolean(false)
@@ -222,17 +233,28 @@ object GlassesProcessBridge {
         }
     }
 
-    /** 取出当前窗口内全部帧（同 key 已覆盖）并逐条发送。 */
+    /**
+     * 取出当前窗口内全部帧（同 key 已覆盖）并逐条发送。
+     *
+     * 收集序 = 发送序 = 到达序（[pending] 是有序 map；不变式由
+     * `GlassesProcessBridgeOrderTest` 钉住 —— 换回无序 map 该测试必红）。
+     */
     private fun flushNow() {
-        val frames = synchronized(pendingLock) {
-            if (pending.isEmpty()) return
-            ArrayList(pending.values).also { pending.clear() }
-        }
-        for (f in frames) {
+        for (f in collectPending()) {
             Log.i(TAG, "step↓ key=${f.key} state=${f.state} label=${f.label} detail=${f.detail}")
             send(AiChannel.TOPIC_PROCESS_STEP, AiChannel.encodeProcessStep(f.key, f.label, f.detail, f.state, f.kind))
         }
     }
+
+    /**
+     * 取出并清空窗口内全部帧。单测经此 seam 断言「到达序即发送序」——
+     * 这是 [pending] 必须用有序 map 的唯一可观测出口。
+     */
+    internal fun collectPending(): List<AiChannel.ProcessStepFrame> =
+        synchronized(pendingLock) {
+            if (pending.isEmpty()) emptyList()
+            else ArrayList(pending.values).also { pending.clear() }
+        }
 
     /**
      * 单帧下行。与 AI 主链路（TTS_Result / tts_play / 单行进度帧）共用

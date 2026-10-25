@@ -281,6 +281,10 @@ internal fun StoreModule(
     onAppListExpandedChange: (Boolean) -> Unit,
     onSelectApp: (BrewApp) -> Unit,
     onUpdateOpen: () -> Unit,
+    // 眼镜端版本落后横幅（2026-10-24 redesign）：false = 不显示（已追平 / 用户已关 / 未知）
+    linkUpdateAvailable: Boolean = false,
+    onUpdateRokidLink: (() -> Unit)? = null,
+    onDismissLinkUpdate: (() -> Unit)? = null,
 ) {
     val ctx = LocalContext.current
     val isRefreshing = state.refreshing
@@ -301,6 +305,16 @@ internal fun StoreModule(
                 .statusBarsPadding(),
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 16.dp),
         ) {
+            // 眼镜端版本落后横幅（redesign 2026-10-24）：替代旧「安装步每次启动恒出现」。
+            // 作为列表首项 —— 不遮挡任何内容，随内容自然滚走；可关（会话内）。
+            if (linkUpdateAvailable) {
+                item(key = "link-update-banner") {
+                    LinkUpdateBanner(
+                        onUpdate = { onUpdateRokidLink?.invoke() },
+                        onDismiss = { onDismissLinkUpdate?.invoke() },
+                    )
+                }
+            }
             if (showingFeaturedList) {
             item(key = "search-header") {
                     Row(
@@ -578,6 +592,70 @@ internal fun StoreModule(
             refreshing = isRefreshing,
             state = pullRefreshState,
             modifier = Modifier.align(Alignment.TopCenter),
+        )
+    }
+}
+
+/**
+ * 眼镜端版本落后横幅（2026-10-24 启动引导 redesign）。
+ *
+ * 替代旧引导步「安装眼镜端应用」每次启动恒出现的打扰方式：只在**确定落后**时
+ * （LinkVersionGate.needsUpdate == true，两端版本都拿到且内置更新）才显示，
+ * 用户可一键关闭（会话内不再出现，下次启动重新判断）。
+ */
+@Composable
+private fun LinkUpdateBanner(
+    onUpdate: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val ctx = LocalContext.current
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(bottom = 16.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .background(BrewWarning.copy(alpha = 0.12f))
+            .border(width = 1.dp, color = BrewWarning, shape = RoundedCornerShape(12.dp))
+            .padding(horizontal = 14.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = ctx.getString(R.string.link_update_banner_title),
+                color = BrewWarning,
+                fontSize = 14.sp,
+                fontWeight = FontWeight.Bold,
+            )
+            Spacer(modifier = Modifier.height(2.dp))
+            Text(
+                text = ctx.getString(R.string.link_update_banner_desc),
+                color = BrewText.copy(alpha = 0.8f),
+                fontSize = 12.sp,
+            )
+            Spacer(modifier = Modifier.height(10.dp))
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(BrewWarning)
+                    .clickable { onUpdate() }
+                    .padding(horizontal = 16.dp, vertical = 8.dp),
+            ) {
+                Text(
+                    text = ctx.getString(R.string.link_update_banner_action),
+                    color = BrewBg,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Bold,
+                )
+            }
+        }
+        Spacer(modifier = Modifier.width(8.dp))
+        Text(
+            text = "✕",
+            color = BrewMuted,
+            fontSize = 16.sp,
+            modifier = Modifier
+                .clickable { onDismiss() }
+                .padding(8.dp),
         )
     }
 }

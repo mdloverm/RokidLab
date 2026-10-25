@@ -323,6 +323,28 @@ object SkillFetcher {
         return result
     }
 
+    // ═══════════════════════════════════════════════════════════
+    // hud-design 技能上游同步（独立 gitee 仓库，代码与规范各改各的）
+    // 与 aiui-dev 的区别：单文件技能（SKILL.md 即全部），无参考手册树；
+    // 上游就是规范源，同步时全量采用上游内容（含 description），不做本地合并。
+    // ═══════════════════════════════════════════════════════════
+
+    /** hud-design 上游仓库（gitee，与 RokidLab origin 同账号） */
+    private const val HUD_SKILL_OWNER = "dlover1314"
+    private const val HUD_SKILL_REPO = "rokidlab-hud-skill"
+    private const val HUD_SKILL_BRANCH = "master"
+
+    /**
+     * 拉取 hud-design 上游 SKILL.md 全文（IO 线程调用）。
+     * gitee raw 直链单源（gitee 无 jsdelivr CDN 通道）；失败返回 null，由调用方提示。
+     */
+    fun fetchHudDesignSkillFile(): String? {
+        val src = "https://gitee.com/$HUD_SKILL_OWNER/$HUD_SKILL_REPO/raw/$HUD_SKILL_BRANCH/SKILL.md"
+        return runCatching { String(downloadBytes(src, 8000, 12000), Charsets.UTF_8) }
+            .onFailure { Log.w(TAG, "fetch hud-design skill failed: ${it.message}") }
+            .getOrNull()
+    }
+
     sealed class DownloadResult {
         data class Zip(val bytes: ByteArray) : DownloadResult()
         data class Markdown(val text: String) : DownloadResult()

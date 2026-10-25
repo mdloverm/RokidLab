@@ -62,6 +62,19 @@ object SkillRegistry {
     const val BUNDLED_SKILL = "aiui-dev"
 
     /**
+     * 内置 HUD 创作规范技能名（2026-10-25 skill 化改造）。
+     * 用户定调「DSL 做框架，设计规范做成可升级 skill，代码与规范各改各的」：
+     * 创作契约/正交示例/动画编排/参考工作流从 GlassHudToolProvider.DSL_CHEATSHEET
+     * 搬进本技能，经 load_skill 按需加载；上游 = gitee 独立仓库
+     * （dlover1314/rokidlab-hud-skill，见 [SkillFetcher.fetchHudDesignSkillFile]）。
+     * 语法骨架仍留工具描述（与解析器同版本，版本强耦合不进独立仓库）。
+     */
+    const val BUNDLED_HUD_SKILL = "hud-design"
+
+    /** 支持「同步上游」的内置技能集合（SkillsManagePage 据此显示同步按钮） */
+    val SYNCABLE_SKILLS = setOf(BUNDLED_SKILL, BUNDLED_HUD_SKILL)
+
+    /**
      * aiui-dev 的本地 description（中文命中词）。assets 内置版与官方在线同步写盘版统一
      * 使用本值：官方仓库更新正文时，description 不会被官方英文描述冲掉，保证命中稳定。
      * 与 assets/skills/aiui-dev/SKILL.md 的 frontmatter 保持一致。
@@ -116,6 +129,7 @@ object SkillRegistry {
 
     fun setEnabled(context: Context, enabled: Boolean) {
         prefs(context).edit().putBoolean(KEY_ENABLED, enabled).apply()
+        skillsVersion++ // 清单注入缓存失效（见 skillsVersion 注释的穷尽清单）
         Log.i(TAG, "set total enabled=$enabled")
     }
 
@@ -125,6 +139,7 @@ object SkillRegistry {
 
     fun setSkillEnabled(context: Context, name: String, enabled: Boolean) {
         prefs(context).edit().putBoolean(KEY_PREFIX + name, enabled).apply()
+        skillsVersion++ // 清单注入缓存失效（skillsContext 按 enabled 过滤）
         Log.i(TAG, "set skill [$name] enabled=$enabled")
     }
 
@@ -149,6 +164,37 @@ object SkillRegistry {
 
     private fun prefs(context: Context) =
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+
+    // ═══════════════════════════════════════════════
+    // skillsContext 渲染缓存（2026-10-23 效率优化）
+    // ═══════════════════════════════════════════════
+
+    /**
+     * 技能清单的**内容版本号**：任何可能改变 [listSkills] 输出的写入都 +1。
+     *
+     * 为什么需要它：[skillsContext] 每轮对话都会调一次（prompt 组装路径），而它的实现是
+     * 扫技能目录 + 逐技能读盘解析 SKILL.md + 逐个读开关 —— 对"这轮根本没动过技能"的
+     * 绝大多数对话是纯重复劳动。缓存按 (版本号, 分组排除表) 命中，把每轮的文件 IO
+     * 收敛为一次 Map 查找。
+     *
+     * ⚠️ 写入点必须**穷尽**：漏一处 bump 的症状是"装了/删了/关了技能，但模型看到的清单
+     * 不变"（静默陈旧，比慢更糟）。当前 bump 点 = 全部五个文件写入方
+     * （[seedBundledSkills] / [syncBundledOfficial] / [installFromMarkdown] /
+     * [installFromZip] / [delete]）+ 两个开关（[setEnabled] / [setSkillEnabled]）。
+     * 新增写入方时同步加（单测 `SkillRegistryContextCacheTest` 锁"写后可见"）。
+     */
+    @Volatile
+    private var skillsVersion: Int = 0
+
+    /**
+     * [skillsContext] 的渲染结果缓存（版本号 + 分组排除表双判据，语义见
+     * [VersionedCache]）：key = 分组排除表，value = 渲染文本（null = 零技能，也是有效语义）。
+     *
+     * 无线程同步：最坏情况只是"两个线程同时各算一遍"（结果逐字相同，后写覆盖先写）。
+     * 版本号 @Volatile 保证写入对读取及时可见 —— 缓存的前提是"版本号在内容变更
+     * **之后**才增"，所有 bump 点都遵守。
+     */
+    private val skillsContextCache = VersionedCache<String?>()
 
     // ═══════════════════════════════════════════════
     // 存储
@@ -203,6 +249,9 @@ object SkillRegistry {
                 }
             }
         }
+        // 无条件 bump：seed 大多落在"内容相同跳过"上，但清单内容是否变化由缓存消费者
+        // 判断不了 —— 多算一次渲染的代价可忽略，"漏 bump 导致静默陈旧"不可接受。
+        skillsVersion++
     }
 
     // ═══════════════════════════════════════════════
@@ -338,18 +387,25 @@ object SkillRegistry {
      *   与 [unavailableReason] 的分组判定、提示文案的可用列表三处同口径。
      */
     fun skillsContext(context: Context, groupDisabledSkills: Set<String> = emptySet()): String? {
-        val enabled = listSkills(context).filter { it.enabled && it.name !in groupDisabledSkills }
-        if (enabled.isEmpty()) return null
-        return buildString {
-            append("以下是用户安装的自定义技能清单。当用户请求命中某技能的 description 场景时，")
-            append("先调用 load_skill 工具加载该技能：小技能会直接返回完整步骤，")
-            append("大技能会返回「章节目录」，此时再按需调用 load_skill_section 读取相关章节的正文，")
-            append("然后严格按步骤调用工具执行；一次请求可组合使用多个技能。")
-            append("技能不能替代下述工具，只是使用步骤说明：\n")
-            enabled.forEach { s ->
-                append("- ").append(s.name).append(": ").append(s.description.take(120)).append('\n')
+        // ★ 2026-10-23：按 (版本号, 分组排除表) 命中渲染缓存。技能目录内容不变时
+        //   跳过"扫目录 + N 次 SKILL.md 解析 + N 次开关读盘"（每轮 prompt 组装都走这里）。
+        return skillsContextCache.getOrCompute(skillsVersion, groupDisabledSkills) {
+            val enabled = listSkills(context).filter { it.enabled && it.name !in groupDisabledSkills }
+            if (enabled.isEmpty()) {
+                null
+            } else {
+                buildString {
+                    append("以下是用户安装的自定义技能清单。当用户请求命中某技能的 description 场景时，")
+                    append("先调用 load_skill 工具加载该技能：小技能会直接返回完整步骤，")
+                    append("大技能会返回「章节目录」，此时再按需调用 load_skill_section 读取相关章节的正文，")
+                    append("然后严格按步骤调用工具执行；一次请求可组合使用多个技能。")
+                    append("技能不能替代下述工具，只是使用步骤说明：\n")
+                    enabled.forEach { s ->
+                        append("- ").append(s.name).append(": ").append(s.description.take(120)).append('\n')
+                    }
+                }.trimEnd()
             }
-        }.trimEnd()
+        }
     }
 
     // ═══════════════════════════════════════════════
@@ -673,6 +729,7 @@ object SkillRegistry {
         // 有文件落地才置位抑制标记（避免「全失败还冻结 seed」）
         if (ok > 0) {
             setSeedSuppressed(context, BUNDLED_SKILL, true)
+            skillsVersion++ // 官方 aiui-dev 的 SKILL.md 可能被改写：清单描述跟着变
         }
         val msg = if (failed.isEmpty()) {
             "官方 aiui-dev 已更新（$ok 个文件）。本地 lab-runtime.md 与配套 skill 保持不变"
@@ -680,6 +737,46 @@ object SkillRegistry {
             "官方 aiui-dev 更新 $ok 个文件，失败：${failed.joinToString("、")}。本地配套保持不变"
         }
         return SyncResult(failed.isEmpty(), msg)
+    }
+
+    /**
+     * 按技能名路由的上游同步（SkillsManagePage 同步按钮统一入口）。
+     * 新增可同步内置技能时在此加分支 + 同步 [SYNCABLE_SKILLS]。
+     */
+    fun syncSkillFromUpstream(context: Context, name: String): SyncResult = when (name) {
+        BUNDLED_SKILL -> syncBundledOfficial(context)
+        BUNDLED_HUD_SKILL -> syncBundledHudDesign(context)
+        else -> SyncResult(false, "技能「$name」没有配置上游源")
+    }
+
+    /**
+     * 从 gitee 独立仓库（dlover1314/rokidlab-hud-skill）同步 hud-design 最新版。
+     * 单文件技能全量采用上游内容（上游即规范源，含 description，不做本地合并）；
+     * 写盘前校验 frontmatter name 必须是 hud-design（防上游改名/装错技能）。
+     * 成功后置位 seed 抑制：App 升级时 assets 内置旧版不会回滚用户已同步的新版。
+     */
+    private fun syncBundledHudDesign(context: Context): SyncResult {
+        val text = SkillFetcher.fetchHudDesignSkillFile()
+            ?: return SyncResult(false, "同步失败：无法连接上游仓库（gitee dlover1314/rokidlab-hud-skill），请检查网络后重试")
+        val doc = SkillMarkdown.parse(text)
+            ?: return SyncResult(false, "同步失败：上游 SKILL.md 格式不正确（缺少 frontmatter 或 name/description）")
+        if (doc.name != BUNDLED_HUD_SKILL) {
+            return SyncResult(false, "同步失败：上游技能名是「${doc.name}」，期望「$BUNDLED_HUD_SKILL」")
+        }
+        if (doc.body.isBlank()) {
+            return SyncResult(false, "同步失败：上游 SKILL.md 正文为空")
+        }
+        return try {
+            val dir = File(skillsDir(context), BUNDLED_HUD_SKILL).apply { mkdirs() }
+            dir.resolve("SKILL.md")
+                .writeText(SkillMarkdown.build(doc.name, doc.description, doc.body), Charsets.UTF_8)
+            setSeedSuppressed(context, BUNDLED_HUD_SKILL, true)
+            skillsVersion++
+            SyncResult(true, "hud-design 已更新为上游最新版（后续 App 升级不会被内置旧版回滚）")
+        } catch (e: Exception) {
+            Log.e(TAG, "sync hud-design write failed", e)
+            SyncResult(false, "写入失败：${e.message}")
+        }
     }
 
     // ═══════════════════════════════════════════════
@@ -733,6 +830,7 @@ object SkillRegistry {
             Log.w(TAG, "skill ${doc.name} 正文引用了未注册动作: $unsafe")
         }
         Log.i(TAG, "installed skill ${doc.name} (${file.length()} bytes)")
+        skillsVersion++ // 新技能进清单（安装/覆盖更新都走这里）
         return InstallResult(doc.name, true, "已安装技能「${doc.name}」")
     }
 
@@ -843,6 +941,9 @@ object SkillRegistry {
                 results[results.lastIndex] = res.copy(message = note)
             }
         }
+        // 附件落盘不改变清单内容（listSkills 只认 SKILL.md），但 installFromMarkdown
+        // 已为每个根技能 bump 过；这里再 bump 一次覆盖"零成功安装"的边界，代价可忽略。
+        skillsVersion++
         return results
     }
 
@@ -1066,6 +1167,7 @@ object SkillRegistry {
         val ok = dir.deleteRecursively()
         // 删除后清掉开关残留
         prefs(context).edit().remove(KEY_PREFIX + name).apply()
+        if (ok) skillsVersion++ // 技能离榜（删除失败不 bump：清单确实没变）
         Log.i(TAG, "delete skill $name -> $ok")
         return ok
     }

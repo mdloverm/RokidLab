@@ -63,7 +63,7 @@ object WebTools {
 
     private data class SearchItem(val title: String, val url: String, val snippet: String)
 
-    private data class FetchResult(val title: String, val text: String)
+    private data class FetchResult(val title: String, val text: String, val images: List<String> = emptyList())
 
     /**
      * 抓取时刻的本地时间戳（来源标注用）。
@@ -226,13 +226,18 @@ object WebTools {
                 u,
                 headers = mapOf("User-Agent" to UA, "Accept-Language" to "zh-CN,zh;q=0.9"),
             )
-            val page = extractPage(body)
+            val page = extractPage(body, u)
             val text = page.text.ifBlank { "（未能从该网页提取到正文，可能页面需要登录或使用了脚本渲染）" }
             val truncated = if (text.length > MAX_FETCH_TEXT) {
                 text.take(MAX_FETCH_TEXT) + "\n…（正文过长已截断）"
             } else {
                 text
             }
+            // 候选参考图（2026-10-25）：页面里的图片 URL 一并列出，「搜设计参考 → 读页面 →
+            // 拿图」这条链的最后一环。没有就整块不出现。
+            val imgBlock = if (page.images.isEmpty()) "" else
+                "\n\n页面图片（候选参考图 URL，最多 8 张；需要看图/取图时用这些地址）：\n" +
+                    page.images.mapIndexed { i, iu -> "${i + 1}. $iu" }.joinToString("\n")
             buildString {
                 // 来源标注（方案 §4.3.3b）：只给正文而不给 URL，模型就**无法**在回答里注明出处，
                 // 用户也就无从核对 —— "看起来像真的"和"可被核对"的差别全在这一行。
@@ -240,6 +245,7 @@ object WebTools {
                 append("抓取时间：").append(stamp()).append('\n')
                 append("网页标题：").append(page.title.ifBlank { "（无标题）" }).append("\n\n")
                 append(truncated)
+                append(imgBlock)
             }
         } catch (e: Exception) {
             Log.e(TAG, "fetch failed: $u -> ${e.message}")
@@ -248,7 +254,7 @@ object WebTools {
     }
 
     /** 提取正文：去脚本/样式/导航等噪音块 → 剥离标签 → 解码实体 → 压缩空白 */
-    private fun extractPage(html: String): FetchResult {
+    private fun extractPage(html: String, baseUrl: String?): FetchResult {
         val title = stripHtml(
             Regex("<title[^>]*>([\\s\\S]*?)</title>", RegexOption.IGNORE_CASE)
                 .find(html)?.groupValues?.get(1) ?: "",
@@ -258,7 +264,55 @@ object WebTools {
             .replace(text, " ")
         text = text.replace(Regex("(?is)<!--.*?-->"), " ")
         text = stripHtml(text)
-        return FetchResult(title, text)
+        return FetchResult(title, text, extractImageUrls(html, baseUrl))
+    }
+
+    /**
+     * 从 HTML 提取候选图片 URL（2026-10-25，「搜设计参考」链路的最后一环）。
+     *
+     * 为什么需要：fetch_webpage 原先剥掉所有标签，模型永远拿不到页面里的图 ——
+     * 「search_web 找参考 → fetch_webpage 读页面 → 拿图」这条链在最后一环断开
+     * （用户实测「需要查看图片设计时不主动」的能力根因之一）。
+     *
+     * 规则：http/https 直链优先；懒加载属性优先于 src（data-src/data-original 里才是真图，
+     * src 常是占位灰条/1px）；都没有再退 srcset 首个候选；相对地址基于 [baseUrl] 解析
+     * （//host 补协议、/path 补 host，其余不猜）；data: 内联图与宽高 ≤2px 的跟踪像素
+     * 跳过；去重，最多 [limit] 张。
+     */
+    internal fun extractImageUrls(html: String, baseUrl: String? = null, limit: Int = 8): List<String> {
+        val out = LinkedHashSet<String>()
+        Regex("(?is)<img\\b[^>]*>").findAll(html).forEach { m ->
+            if (out.size >= limit) return@forEach
+            val tag = m.value
+            // 1px 跟踪像素 / spacer：宽或高 ≤2 即跳过
+            val w = Regex("(?i)\\bwidth\\s*=\\s*[\"']?(\\d+)").find(tag)?.groupValues?.get(1)?.toIntOrNull()
+            val h = Regex("(?i)\\bheight\\s*=\\s*[\"']?(\\d+)").find(tag)?.groupValues?.get(1)?.toIntOrNull()
+            if ((w != null && w <= 2) || (h != null && h <= 2)) return@forEach
+            // ⚠️ 属性名用负向回顾挡连字符：`\bsrc` 会命中 `data-src=` 的尾巴。
+            // ⚠️ 懒加载属性优先：src 在懒加载站点上只是占位，data-src/data-original 才是真图。
+            val raw = listOf("data-src", "data-original", "src").firstNotNullOfOrNull { attr ->
+                Regex("(?i)(?<![-\\w])$attr\\s*=\\s*[\"']([^\"']+)[\"']").find(tag)?.groupValues?.get(1)
+            } ?: Regex("(?i)(?<![-\\w])srcset\\s*=\\s*[\"']([^\"']+)[\"']").find(tag)?.groupValues?.get(1)
+                ?.split(',')?.firstOrNull()?.trim()?.substringBefore(' ')
+                ?: return@forEach
+            val url = resolveImgUrl(raw.trim(), baseUrl) ?: return@forEach
+            if (url.startsWith("https://") || url.startsWith("http://")) out.add(url)
+        }
+        return out.toList()
+    }
+
+    /** 相对图片地址解析：只解 //host 与 /path 两种确定形态，其余（../ 等）不猜 */
+    private fun resolveImgUrl(raw: String, baseUrl: String?): String? {
+        if (raw.isEmpty()) return null
+        if (raw.startsWith("http://") || raw.startsWith("https://")) return raw
+        if (raw.startsWith("//")) return "https:$raw"
+        if (raw.startsWith("/") && baseUrl != null) {
+            val scheme = if (baseUrl.startsWith("https://", ignoreCase = true)) "https://" else "http://"
+            val host = baseUrl.substringAfter("://").substringBefore('/')
+            if (host.isEmpty()) return null
+            return scheme + host + raw
+        }
+        return null
     }
 
     // ═══════════════════════════════════════════════════
