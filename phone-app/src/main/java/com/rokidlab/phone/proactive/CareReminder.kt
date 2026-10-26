@@ -59,6 +59,13 @@ class CareReminder private constructor(private val appContext: Context) {
         prefs.edit().putBoolean(K_ENABLED, on).apply()
         if (!on) prefs.edit().remove(K_STATE).remove(K_STATE_SINCE).apply()
         Log.i(TAG, "care reminder ${if (on) "enabled" else "disabled"}")
+        // 审计修 2026-10-26：关怀提醒挂靠 IdleGreeter 的 30 分钟自检闹钟，
+        // 开关变化后必须重调度，否则「只开关怀」时闹钟已被撤销、onTick 永不触发
+        IdleGreeter.get(appContext).start()
+        // 审计修 2026-10-26：关怀与走走拍拍都关闭时，停掉手机加速度计兜底采样（防永不停止耗电）
+        if (!on && !AmbientVisionController.get(appContext).isEnabled()) {
+            MobileMotionTracker.stop(appContext)
+        }
     }
 
     /** 俯仰角（度）：四元数 → 欧拉角。低头时为负（符号约定若与固件不符，真机校准取反即可） */

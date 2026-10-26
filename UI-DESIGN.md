@@ -6,12 +6,12 @@
 
 双主题配色系统，可在设置页面随时切换：
 
-**丝绒炭黑（Velvet Dark）** — 画廊暗室 × 油画颜料（默认主题）
+**丝绒炭黑（Velvet Dark）** — 画廊暗室 × 油画颜料
 - 底画布：温暖的丝绒暗色（`#0B0B0E`），绝非纯黑
 - 配色理念：每个颜色都从油画色板取色，带温度和深度
 - 克制而有质感的对比，不使用纯三原色
 
-**冰蓝冰川（Cool Blue）** — 北极冰川 × 浅蓝天光
+**冰蓝冰川（Cool Blue）** — 北极冰川 × 浅蓝天光（默认主题）
 - 底画布：天光白蓝（`#F0F5FF`），清新明亮
 - 配色理念：浅蓝基底 + 高饱和度撞色点缀
 
@@ -1149,7 +1149,7 @@ SectionLabel("ADB 工具", BrewTeal)
 - 英文翻译放在 `values-en/strings.xml`
 - 新增语种：在 `res/` 下新建 `values-{lang}/strings.xml`，Crowdin 自动同步
 
-**当前规模（2026-09-12，v3.5）**：`values/strings.xml` 共 1100 条，`values-en/strings.xml` 共 1100 条，**双语 key 完全对齐**（此前缺 5 条已于 2026-09-12 补齐）。构建期由 `checkI18nKeysSynced` 任务（挂 `preBuild`）强制两模块 key 集合相等，不一致直接构建失败。
+**当前规模（2026-10-26 复核，v5.1）**：`values/strings.xml` 共 1985 条，`values-en/strings.xml` 共 1985 条，**双语 key 完全对齐**（RokidLink 模块 25 条同样对齐）。构建期由 `checkI18nKeysSynced` 任务（挂 `preBuild`）强制两模块 key 集合相等，不一致直接构建失败。
 
 ### 6.4 底部导航标签映射
 
@@ -1188,13 +1188,32 @@ object AppConfig {
     const val DEFAULT_MIRROR_PORT = 7654
 
     /** 投屏基准分辨率（短边） */
-    const val MIRROR_BASE_SIZE = 480
+    const val MIRROR_BASE_SIZE = 640
+
+    // ── 投屏/镜像双套参数（WiFi vs 蓝牙）──
+    const val MIRROR_WIFI_WIDTH = 480          // WiFi 投屏分辨率（宽x高，竖屏）
+    const val MIRROR_WIFI_HEIGHT = 640
+    const val MIRROR_WIFI_FPS = 30             // WiFi 投屏目标帧率
+    const val MIRROR_WIFI_BUFFER_SIZE = 16384  // WiFi 投屏 Socket 接收缓冲区
+    const val MIRROR_BT_WIDTH = 160            // 蓝牙投屏（牺牲画质换稳定）
+    const val MIRROR_BT_HEIGHT = 213
+    const val MIRROR_BT_FPS = 6
+    const val MIRROR_BT_BUFFER_SIZE = 4096
+    const val SCRCPY_WIFI_BITRATE = 4000000    // WiFi 镜像 scrcpy 码率
+    const val SCRCPY_WIFI_MAX_SIZE = 640
+    const val SCRCPY_WIFI_TIMEOUT_MS = 80
+    const val SCRCPY_BT_BITRATE = 800000       // 蓝牙镜像（降码率减带宽）
+    const val SCRCPY_BT_MAX_SIZE = 360
+    const val SCRCPY_BT_TIMEOUT_MS = 120
 
     /** ADB 连接超时时间（毫秒） */
     const val ADB_CONNECT_TIMEOUT_MS = 10000
 
     /** ADB Socket 超时时间（毫秒） */
     const val ADB_SOCKET_TIMEOUT_MS = 3000
+
+    /** ADB 握手期读超时（毫秒）：覆盖蓝牙隧道整条链路建连耗时 */
+    const val ADB_HANDSHAKE_TIMEOUT_MS = 15_000
 
     /** 投屏 Socket 连接超时时间（毫秒） */
     const val MIRROR_CONNECT_TIMEOUT_MS = 3000
@@ -1216,6 +1235,17 @@ object AppConfig {
 
     /** ADB 流缓冲区最大大小（字节） */
     const val ADB_MAX_STREAM_BUFFER_SIZE = 10 * 1024 * 1024
+
+    /** ADB 心跳间隔/超时（毫秒）：防国产手机后台 Socket 断开 */
+    const val ADB_HEARTBEAT_INTERVAL_MS = 8_000L
+    const val ADB_HEARTBEAT_TIMEOUT_MS = 10_000L
+
+    /** VIVO/QTI 蓝牙 HID 报告间最小延迟与通道预热（毫秒） */
+    const val HID_REPORT_INTERVAL_MS = 8L
+    const val HID_CHANNEL_WARMUP_MS = 500L
+
+    // 另有 KUWO_API_TOKEN（酷我音乐公共接口令牌，官方允许明文，
+    // 已进 checkNoHardcodedSecrets 的 allowedPlaintextTokens 白名单）
 }
 ```
 

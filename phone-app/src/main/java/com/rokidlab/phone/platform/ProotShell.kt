@@ -823,9 +823,12 @@ object ProotShell {
         onOutput: (String) -> Unit,
         onExit: (ExecResult) -> Unit,
     ): InteractiveHandle? {
+        // 审计修 2026-10-26：out 被 stdout/stderr/看护三条线程并发 append，所有读写必须 synchronized(out)
         val out = StringBuilder()
         val lastActivity = AtomicLong(System.currentTimeMillis())
         val exited = AtomicBoolean(false)
+        // 审计修 2026-10-26：调用线程 ready.await(5s) 超时后置位——后台线程启动成功后据此销毁进程，防孤儿
+        val cancelled = AtomicBoolean(false)
         var handleOut: InteractiveHandle? = null
         val ready = CountDownLatch(1)
 
@@ -889,6 +892,13 @@ object ProotShell {
                 pb.environment()["PROOT_LOADER"] = loaderFile(ctx).absolutePath
                 val started = pb.start()
                 proc = started
+                // 审计修 2026-10-26：调用方已因 ready.await(5s) 超时放弃（cancelled 置位）→
+                // 立即销毁刚拉起的进程，不再注册/读管道，finally 照常释放锁与槽位，防孤儿进程
+                if (cancelled.get()) {
+                    Log.w(TAG, "[interactive] caller already timed out, destroying just-started process")
+                    runCatching { started.destroyForcibly() }
+                    return@Thread
+                }
                 handleOut = InteractiveHandle(started, lastActivity)
                 // 注册必须在读线程启动**之前**：注册型调用方（InteractiveRunManager）靠这个
                 // 建立"输出 → 自己"的通道，晚一步就丢开头的输出（编译错误恰恰在开头）
@@ -900,7 +910,8 @@ object ProotShell {
                 val errThread = Thread {
                     runCatching {
                         started.errorStream.bufferedReader(Charsets.UTF_8).forEachLine { err ->
-                            out.appendLine(err)
+                            // 审计修 2026-10-26：StringBuilder 非线程安全，并发 append 需同步
+                            synchronized(out) { out.appendLine(err) }
                             onOutput(err)
                             lastActivity.set(System.currentTimeMillis())
                         }
@@ -909,7 +920,8 @@ object ProotShell {
                 val readThread = Thread {
                     runCatching {
                         started.inputStream.bufferedReader(Charsets.UTF_8).forEachLine { line ->
-                            out.appendLine(line)
+                            // 审计修 2026-10-26：同上，stdout 线程与 stderr/看护线程并发写 out
+                            synchronized(out) { out.appendLine(line) }
                             onOutput(line)
                             lastActivity.set(System.currentTimeMillis())
                         }
@@ -917,6 +929,13 @@ object ProotShell {
                 }.apply { isDaemon = true; start() }
 
                 ready.countDown()
+                // 审计修 2026-10-26：二次确认——调用方超时可能恰好落在上面的检查与 countDown 之间，
+                // 此时 await 已注定失败，这里再查一次并销毁，彻底关掉孤儿窗口
+                if (cancelled.get()) {
+                    Log.w(TAG, "[interactive] caller timed out right after start, destroying process")
+                    runCatching { started.destroyForcibly() }
+                    return@Thread
+                }
 
                 // 看狗：每 5 秒醒一次，静默超 idleTimeoutSec 即杀。
                 // ⚠️ idleTimeoutSec <= 0 = **不启用空闲看狗**（后台长任务通道）：
@@ -927,7 +946,8 @@ object ProotShell {
                     if (idleTimeoutSec <= 0) continue
                     val idleSec = (System.currentTimeMillis() - lastActivity.get()) / 1000
                     if (idleSec >= idleTimeoutSec) {
-                        out.appendLine("（空闲超过 ${idleTimeoutSec}s，已自动结束）")
+                        // 审计修 2026-10-26：看护线程同样并发写 out，需同步
+                        synchronized(out) { out.appendLine("（空闲超过 ${idleTimeoutSec}s，已自动结束）") }
                         onOutput("（空闲超过 ${idleTimeoutSec}s，已自动结束）")
                         started.destroy()
                         if (!started.waitFor(3, TimeUnit.SECONDS)) {
@@ -941,12 +961,13 @@ object ProotShell {
                 errThread.join(1_000L)
                 val code = if (force) -1 else runCatching { started.exitValue() }.getOrDefault(-1)
                 if (exited.compareAndSet(false, true)) {
-                    onExit(ExecResult(code, out.toString().trim(), ""))
+                    // 审计修 2026-10-26：join 超时后读线程可能仍在 append，toString 前同步
+                    onExit(ExecResult(code, synchronized(out) { out.toString() }.trim(), ""))
                 }
             } catch (e: Exception) {
                 Log.w(TAG, "[interactive] failed: ${e.javaClass.simpleName}: ${e.message}")
                 if (exited.compareAndSet(false, true)) {
-                    onExit(ExecResult(-1, out.toString().trim(), "", "启动失败：${e.javaClass.simpleName}: ${e.message}"))
+                    onExit(ExecResult(-1, synchronized(out) { out.toString() }.trim(), "", "启动失败：${e.javaClass.simpleName}: ${e.message}"))
                 }
             } finally {
                 runCatching { scriptFile?.delete() }
@@ -963,6 +984,8 @@ object ProotShell {
 
         // 调用线程最多等 5 秒拿 handle（起进程 + 落脚本足够了；拿不到说明没起来）
         if (!ready.await(5, TimeUnit.SECONDS)) {
+            // 审计修 2026-10-26：超时≠后台线程不会成功——置取消标志，后台线程启动后据此销毁进程，防孤儿
+            cancelled.set(true)
             return null
         }
         return handleOut
@@ -1301,6 +1324,8 @@ object ProotShell {
             val readLock = rootfsLock.readLock()
             if (!runCatching { readLock.tryLock(EXEC_WAIT_SEC, TimeUnit.SECONDS) }.getOrDefault(false)) {
                 Log.w(TAG, "startResident: rootfs 正在安装/更新，放弃启动")
+                // 审计修 2026-10-26：放弃启动时删除已写好的脚本文件（catch 路径会删，这条早退路径此前漏删）
+                runCatching { file.delete() }
                 return null
             }
             try {

@@ -89,7 +89,7 @@
 位图不内嵌 DSL（16 000 字符护栏装不下图片），走**先资源后场景**两步：
 
 1. 模型调 `hud_image` 工具传图片地址（http/https URL、**本地文件路径** `file://` 或绝对路径、或 base64）→ 手机端等比缩到长边 ≤240px、
-   JPEG q80 编码，登记进 2 槽 LRU 表（id 自增 `img1`/`img2`…，新登记顶掉最旧 = 旧 id 过期），
+   JPEG q80 编码，登记进 4 槽 LRU 表（id 自增 `img1`/`img2`…，新登记顶掉最旧 = 旧 id 过期），
    并经 `TOPIC_HUD_IMAGE` 先行下发眼镜端缓存；
 2. 在 `glass_hud` 的 scene 里引用 `{"type":"image","id":"img1","x":0,"y":0,"w","h"}`
    （x,y = 框中心相对画面中心的偏移，居中就写 0,0）。实时下发点（preview/try/apply）解析时校验 id 已登记，未登记直接拒绝（报错回给模型）；
@@ -163,6 +163,8 @@ text 显示 `--`，sweep=0、count=0、enum 置暗（0.3 倍亮度、无呼吸�
 | `gps_speed` | number | km/h（空=无定位） | 取整条数 | 5s/5m GPS 订阅；权限缺失/室内无 fix 显示 `--` |
 | `gps_bearing` | number | 度 0–359（空=无定位） | 八方位 `N/NE/E/SE/S/SW/W/NW` | 同上 |
 | `steps` | number | 今日步数（按本地日切基线） | 条数 | 需身体活动权限；不支持计步传感器显示 `--` |
+| `head_yaw` | number | 转头角（右转=正，±90°） | 取整度数 | **眼镜端 IMU 本地注入**（不走手机回环）；手机预览无此键=零位移 |
+| `head_pitch` | number | 俯仰角（抬头=正，±90°） | 取整度数 | 同上 |
 | `tool_result` | text | 自由短文本（≤20 字符） | 原文 | `hud_display` 工具写入（AI 显式控制，非自动推送） |
 
 **as 映射**（`as` 可省略，按元素类型推断：arc→sweep、dot→count、text→text、其他→enum）：
@@ -175,11 +177,30 @@ text 显示 `--`，sweep=0、count=0、enum 置暗（0.3 倍亮度、无呼吸�
 | `progress` | line | 按比例描绘：从 (x,y) 画到 (x2,y2) 的值比例处（静态轨道另画一条 line） | percent 或 number+max |
 | `enum` | 任意图形 | on（connected/busy/playing）= 正常亮度+呼吸；off = 0.3 倍亮度、无呼吸 | enum |
 | `text` | text | 文本替换为显示值（见上表） | 全部 |
+| `offset` | 任意图形 | **数据位移**（2026-10-26）：位移 = 值/满量程×`amp` px，钳 ±\|amp\|；key 绑主轴（`axis` 默认 x），`key2` 绑另一轴（数值键，须≠key） | percent 或 number+max |
 
-`bar`/`progress` 必须显式写 `as`（推断表不含它们）；`bar` 可配 `"barFill":0-3` 指定填充墨色
+`bar`/`progress`/`offset` 必须显式写 `as`（推断表不含它们）；`bar` 可配 `"barFill":0-3` 指定填充墨色
 （仅 as=bar 的 rect 有效，越界钳制）。
 
-**满量程 max（2026-10-25 P1-2）**：比例映射（sweep/count/bar/progress）的 100% 基准。percent 键
+**as=offset 数据位移（2026-10-26，IMU 眼动/视差的头号用例）**：
+
+- 语义：把数值按比例换成**像素位移**叠加到元素坐标上（expr 求值之后），`amp` = 满量程最大位移
+  （|amp| 1–160，**负值=反向**——眼动主题可自选「跟随/反相视差」）；缺数据的轴零位移 = 元素停在原位
+- 双轴眼芯：`{"key":"head_yaw","as":"offset","axis":"x","max":90,"amp":18,"key2":"head_pitch"}` ——
+  转头→眼芯横滚、抬头/低头→纵滚，`max:90` = ±90° 打满 ±18px
+- 数据源分工：head 键由**眼镜端** SensorManager（GAME_ROTATION_VECTOR）本地注入 dataMap——
+  眼动跟随要的是转头即动，手机回环的延迟/抖动不可接受；场景绑 head 键时自动挂传感器
+  （`needsHead`），HUD 收起即停。**手机预览无 head 数据 = 静态居中**，真机才动——这是预期行为
+- 平滑：眼镜端 EMA 低通（α=0.35）+ 0.4° 死区 + 写入节流 ≤30Hz，静止时零重绘
+- 其他用法：速度指针位移（`gps_speed` + `axis:"x"` + `max:120` + `amp:40`）等任何「数值驱动位移」
+
+**显示模板 format（2026-10-26）**：`as=text` 的 bind 可加 `"format":"{v} km/h"`——`{v}` =
+displayText 结果占位符（含 `--` 空态也替换，标签保持可见）。仅 as=text 支持；≤20 字符；必须含
+`{v}`，除 `{v}` 外不允许出现花括号（解析期拒绝）；替换后超 20 字符再截断（运行时长度解析期
+不可知）。应用逻辑 `HudBind.applyFormat`（手机）↔ 渲染端 `applyFormat`（眼镜）同源双副本。
+典型用法：`{"key":"gps_speed","as":"text","format":"{v} km/h"}`、`{"key":"steps","as":"text","format":"{v} 步"}`。
+
+**满量程 max（2026-10-25 P1-2）**：比例映射（sweep/count/bar/progress/offset）的 100% 基准。percent 键
 恒 100（显式写 `max` 拒绝）；number 键量程各异（km/h、度、步数）**必须显式** `"max": 2..999999`
 （如 `{"key":"gps_speed","as":"bar","max":120}` = 120km/h 满量程）；as=text/enum 不按比例，给 max 拒绝。
 缺 max 的 number 键比例映射解析期拒绝并提示「只要原值显示请用 as=text」。
@@ -207,7 +228,9 @@ unread/gps_speed/gps_bearing/steps）。
 `"anim": { "type": "...", ... }` 或 `"anim": [{...}, {...}]`。
 
 公共动画字段：`period`（秒，1–300，默认 10）、`phase`（0–360，周期内相位偏移——错开多元素的
-呼吸/旋转节奏，点阵波浪/涟漪的关键）、`reverse`（反向）。
+呼吸/旋转节奏，点阵波浪/涟漪的关键）、`reverse`（反向）、`delay`（秒，0–300，默认 0——起始延迟，
+延迟期内元素停在首帧态，入场序列用不同 delay 依次进场）、`once`（布尔，默认 false——true 只播
+一个周期后冻结在终态，「开机序列：先展开再稳态」的最小实现；稳态循环动画不写）。
 
 | type | 专属字段 | 说明 | 适用元素 |
 |---|---|---|---|
@@ -241,8 +264,12 @@ unread/gps_speed/gps_bearing/steps）。
 | dslJson 字符数 | 16 000 |
 | bind 元素数 | 8 |
 | text 内容长度 | 20 字符 |
-| image 元素数 | 2 |
+| image 元素数 | 4 |
 | 坐标/半径 | 钳制到 [-50, 530]×[-50, 690] |
+
+> 2026-10-26：`image 元素数` 上限 2→4（2 槽太紧：主视觉+底图即满；240×240×4 ≈ 230KB/张，
+> 双端 4 槽 ~1.8MB 付得起。四处同步：手机 `HudDsl.MAX_IMAGES` / 眼镜 `MAX_IMAGES` +
+> `IMAGE_CACHE_SIZE` / `GlassesImageCacheMirror.SLOTS`）。
 
 ## 协议
 
@@ -270,7 +297,7 @@ unread/gps_speed/gps_bearing/steps）。
 授权后下次窗口自动续上）。
 
 图片资源下行：`AiChannel.TOPIC_HUD_IMAGE = "rokidlab_hud_image"`，载荷 `[cmd, version, id, base64Jpeg]`
-（`hud_image` 工具下发，**必须先于引用它的 hud_ctrl 场景到达**；眼镜端 2 槽 LRU 缓存，
+（`hud_image` 工具下发，**必须先于引用它的 hud_ctrl 场景到达**；眼镜端 4 槽 LRU 缓存（2026-10-26 由 2 槽扩容），
 miss 时画虚线占位框、不拒绝场景）。
 
 ## v2：参数化与表达式（2026-10-21）
@@ -291,20 +318,20 @@ miss 时画虚线占位框、不拒绝场景）。
  ]}
 ```
 
-- 可参数化字段：数值字段 + `dash` + `anim`（对象/数组整体）；其余字段出现 `p.*` 解析期拒绝
+- 可参数化字段：数值字段 + `delay` + `dash` + `anim`（对象/数组整体）；其余字段出现 `p.*` 解析期拒绝
 - expr 体内可引用宏参数 `p.名字`（解析期替换为数字字面量，如 `(t*p.v0)%h`）
 - 护栏：单宏 `p.*` 引用 ≤12 处；单 use 的 p 键 ≤6；p 值必须数字；参数名 `[a-z][a-zA-Z0-9]{0,11}`；嵌套 use 作用域合并（外层继承、内层覆盖）
 
 ### 属性表达式 expr:（时间维）
 
-几何字段值可写 `"expr:算式"`，每帧求值覆盖静态几何（copy-on-draw，不改解析本体）：适用 `x/y/x2/y2/r/rx/ry/w/h/opacity/size/start/sweep`，其余字段拒绝。`x/y/x2/y2` 的求值结果 = **相对区域中心的偏移**（与静态值同语义，运行时加回 zone 基准；2026-10-21 中心原点翻转后同步改）。
+几何字段值可写 `"expr:算式"`，每帧求值覆盖静态几何（copy-on-draw，不改解析本体）：适用 `x/y/x2/y2/r/rx/ry/w/h/opacity/size/start/sweep/stroke`，其余字段拒绝。`x/y/x2/y2` 的求值结果 = **相对区域中心的偏移**（与静态值同语义，运行时加回 zone 基准；2026-10-21 中心原点翻转后同步改）。`stroke`（2026-10-26）= 墨色档随帧求值（闪烁/信号渐变/故障抖亮），求值结果钳 [0,3] 四舍五入取整。
 
 - 变量（env = [t, i, w, h, sw, sh]）：`t`(秒) `i`(元素序号) `w`/`h`(元素 zone 宽高) `sw`/`sh`(480/640)
 - 函数：`min(a,b)` `max(a,b)` `floor(x)` `abs(x)` `sin(x)` `cos(x)`（平滑波形：漂浮/波浪/心跳类运动；均走 `StrictMath` fdlibm 固定算法，跨设备逐位一致）`pow(a,b)`（幂：加速落体/抛物线/缓动；NaN/Inf 归 0）`r01(n)`（确定性伪随机 0–1，100ms 时间粒度，双端一致；驱动明暗/位置的逐元素错落）。`sin`/`cos`/`pow` 禁用 `Math` intrinsic 快路径（libm 差异破坏铁律）；`cos(x)` 与 `sin(x+1.5708)` 等价（测试锚点）
 - 运算：`+ - * / %`、一元负号、括号；优先级 `* / %` 高于 `+ -`
 - 永不抛：除零/模零/求值错误一律归 0；语法错误解析期拒绝
 - 护栏：每条 ≤48 字符、每元素 ≤3 个 expr 属性、全场景 ≤48 个、数字字面量 ≤6 位、嵌套深度 ≤4
-- 求值结果钳制：x/x2 ∈ [-50,530]、y/y2 ∈ [-50,690]、r/rx/ry/w/h ∈ [0,690]、opacity ∈ [0,1]、size ∈ [8,48]、start ∈ [-360,720]、sweep ∈ [0,360]
+- 求值结果钳制：x/x2 ∈ [-50,530]、y/y2 ∈ [-50,690]、r/rx/ry/w/h ∈ [0,690]、opacity ∈ [0,1]、size ∈ [8,48]、start ∈ [-360,720]、sweep ∈ [0,360]、stroke ∈ [0,3]（四舍五入取整）
 - 带 expr 的元素计入 hasAnim（眼镜端 ticker 常跑）；同一表达式同帧同输出，静态缩略图（t=0）与逐帧预览共用解析结果
 
 ### fall 位移动画（快捷维）

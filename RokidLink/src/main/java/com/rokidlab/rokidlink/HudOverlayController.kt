@@ -10,6 +10,10 @@ import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.PixelFormat
 import android.graphics.RectF
+import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
+import android.hardware.SensorManager
 import android.os.SystemClock
 import android.provider.Settings
 import android.util.Base64
@@ -49,7 +53,9 @@ internal class HudOverlayController(
 ) {
     // ── 元素模型（扁平，坐标已换算为屏幕绝对值）──
 
-    /** 单个动画描述（与 phone-app HudDsl.Anim 同源同步；phase 0-360 周期内偏移） */
+    /** 单个动画描述（与 phone-app HudDsl.Anim 同源同步；phase 0-360 周期内偏移）。
+     *  2026-10-26 时间编排：delay 起始延迟秒（延迟期内元素停在首帧态）；
+     *  once=true 只播一个周期后冻结在终态（渲染端把有效时间钳到 period） */
     private class Anim(
         val type: String,
         val period: Float,
@@ -58,6 +64,8 @@ internal class HudOverlayController(
         val orbitR: Float = 100f,
         val amp: Float = 0.3f,
         val speed: Float = 30f,
+        val delay: Float = 0f,
+        val once: Boolean = false,
     )
 
     private class El {
@@ -107,6 +115,18 @@ internal class HudOverlayController(
          * percent 键恒 100；number 键量程各异（km/h、度、步数）须显式 bind.max；非比例映射 = 0。
          */
         var bindMax = 0f
+        /**
+         * as=text 的显示模板（2026-10-26）："{v}" = 显示值占位符，如 "{v} km/h"。
+         * 仅 as=text 支持；≤MAX_TEXT_CHARS；必须含 {v} 且不得含其他花括号（与手机端同步）。
+         * 渲染端替换后超 20 字符再截一刀。
+         */
+        var bindFormat: String? = null
+        // as=offset 数据位移（2026-10-26 IMU 眼动/视差；与其余映射共用同一个 bind 对象；与手机端同步）：
+        //  key → 主轴（按 axis，默认 x）、key2 → 另一轴（可选，须与 key 不同的数值键）；
+        //  amp = 满量程最大位移 px（|amp| 1..160，负值=反向）；max = 数值满量程（与比例映射同规则）。
+        var bindAxis = "x"
+        var bindKey2: String? = null
+        var bindAmp = 0f
         // bindOn 条件显隐（解析期拆成 key/op/值三元，渲染端零解析；与手机端 HudDsl.El 同步）：
         //  - 两段 "enum键:值"：op=null 相等比较（link/ai_state）
         //  - 三段 "数值键:op:值"：op ∈ </<=/>/>=/==/!=（percent/number 键）
@@ -154,6 +174,10 @@ internal class HudOverlayController(
         /** 存在走秒绑定（无逐帧动画也需 ticker 按秒重绘：timer/calendar_next 本地走秒） */
         val hasTickingBind: Boolean
             get() = elements.any { it.bindKey == "timer" || it.bindKey == "calendar_next" }
+
+        /** 绑定 head IMU 键（as=offset 眼动/视差；决定要不要挂 SensorManager，见 HeadTracker） */
+        val needsHead: Boolean
+            get() = elements.any { it.bindKey in HudSceneParser.BIND_HEAD_KEYS || it.bindKey2 in HudSceneParser.BIND_HEAD_KEYS }
     }
 
     // ── 解析（与 phone-app HudDsl 同源；解析期护栏全在这里）──
@@ -188,7 +212,7 @@ internal class HudOverlayController(
         private val P_SUBST_KEYS = setOf(
             "x", "y", "x2", "y2", "r", "rx", "ry", "w", "h", "opacity", "size", "start", "sweep",
             "stroke", "sides", "width", "radius", "step", "major", "interval", "dx", "dy", "rot",
-            "orbitR", "amp", "speed", "period", "phase", "dash", "anim",
+            "orbitR", "amp", "speed", "period", "phase", "delay", "dash", "anim",
         )
         // bind 白名单（docs/hud-dsl.md「数据绑定」同表；与手机端 HudDsl 同步。
         // 非 private：companion 渲染端的 bind 取值解释要读）
@@ -198,9 +222,12 @@ internal class HudOverlayController(
         // number 键：timer/calendar_next = 秒数（锚点本地走秒），unread = 条数（不走秒）；
         // gps_speed = km/h、gps_bearing = 度（0–359）、steps = 今日步数（2026-10-25 P1-2）
         val BIND_NUMBER_KEYS = setOf("timer", "calendar_next", "unread", "gps_speed", "gps_bearing", "steps")
+        // head 键：眼镜端 IMU（2026-10-26 as=offset 用例；数据由本端 SensorManager 注入 dataMap，
+        // 不走手机回环；head_yaw 右转=正 ±90°、head_pitch 抬头=正 ±90°；与手机端同步）
+        val BIND_HEAD_KEYS = setOf("head_yaw", "head_pitch")
         // text 键：自由短文本（仅 as=text；值由手机端 hud_display 工具写入，≤20 字符）
         val BIND_TEXT_KEYS = setOf("tool_result")
-        private val KNOWN_BIND_AS = setOf("sweep", "count", "enum", "text", "bar", "progress")
+        private val KNOWN_BIND_AS = setOf("sweep", "count", "enum", "text", "bar", "progress", "offset")
         /** bindOn 阈值比较符（三段式 "数值键:op:值"；与手机端 HudDsl 同步） */
         private val BIND_ON_OPS = setOf("<", "<=", ">", ">=", "==", "!=")
         /** 可做阈值比较的键 = percent + number（enum 键只支持两段式相等比较） */
@@ -541,10 +568,11 @@ internal class HudOverlayController(
                     key in BIND_PERCENT_KEYS -> "percent"
                     key in BIND_ENUM_KEYS -> "enum"
                     key in BIND_NUMBER_KEYS -> "number"
+                    key in BIND_HEAD_KEYS -> "number"
                     key in BIND_TEXT_KEYS -> "text"
                     else -> throw IllegalArgumentException(
                         "bind.key 不在白名单：$key（可选：battery_glass/battery_phone/link/ai_state/music/timer/" +
-                            "calendar_next/unread/gps_speed/gps_bearing/steps/tool_result）",
+                            "calendar_next/unread/gps_speed/gps_bearing/steps/head_yaw/head_pitch/tool_result）",
                     )
                 }
                 val asName = bind.optString("as").trim().ifEmpty {
@@ -562,19 +590,20 @@ internal class HudOverlayController(
                     "text" -> type == "text"
                     "bar" -> type == "rect"
                     "progress" -> type == "line"
+                    // offset：任意元素可位移（dot 眼芯/image 主视觉/text 标签都合法；与手机端同步）
                     else -> true
                 }
                 if (!asTypeOk) throw IllegalArgumentException("bind.as=$asName 不适用于 type=$type")
                 val asKeyOk = when (asName) {
-                    // percent 恒 100 满量程；number 键量程各异须显式 max（2026-10-25 P1-2，与手机端同步）
-                    "sweep", "count", "bar", "progress" -> keyType == "percent" || keyType == "number"
+                    // percent 恒 100 满量程；number/head 键量程各异须显式 max（2026-10-25 P1-2，与手机端同步）
+                    "sweep", "count", "bar", "progress", "offset" -> keyType == "percent" || keyType == "number"
                     "enum" -> keyType == "enum"
                     else -> true
                 }
                 if (!asKeyOk) {
                     throw IllegalArgumentException(
                         "bind.as=$asName 不能绑定 $keyType 类键 $key" +
-                            "（sweep/count/bar/progress←percent 或 number+max、enum←enum、text←任意）",
+                            "（sweep/count/bar/progress/offset←percent 或 number+max、enum←enum、text←任意）",
                     )
                 }
                 el.bindKey = key
@@ -583,9 +612,10 @@ internal class HudOverlayController(
                 if (binds[0] > MAX_BIND_ELEMENTS) throw IllegalArgumentException("bind 元素过多")
                 // max 满量程（2026-10-25 P1-2，与手机端 HudDsl 同步）：
                 //  - percent 键恒 100：显式 max 拒绝（冗余）
-                //  - number 键比例映射：必须显式 max（钳 2..999999）
+                //  - number/head 键比例映射（含 as=offset）：必须显式 max（钳 2..999999）
                 //  - as=text/enum 不按比例：拒绝 max
-                val proportional = asName == "sweep" || asName == "count" || asName == "bar" || asName == "progress"
+                val proportional =
+                    asName == "sweep" || asName == "count" || asName == "bar" || asName == "progress" || asName == "offset"
                 if (bind.has("max")) {
                     if (!proportional) {
                         throw IllegalArgumentException("bind.max 仅比例映射 as=sweep/count/bar/progress 支持（as=$asName 用原值）")
@@ -608,6 +638,55 @@ internal class HudOverlayController(
                             "number 键 $key 做比例映射必须显式 bind.max（满量程，如 gps_speed 给 max:120；" +
                                 "只要原值显示请用 as=text）",
                         )
+                    }
+                }
+                // format 显示模板（2026-10-26，与手机端 HudDsl.parseEl 同步）：仅 as=text；
+                // 必须含 {v} 占位符；其余花括号拒绝。渲染端替换后超 20 字符再截。
+                if (bind.has("format")) {
+                    if (asName != "text") {
+                        throw IllegalArgumentException("bind.format 仅 as=text 支持（as=$asName 的显示值不是文本替换）")
+                    }
+                    val fmt = bind.optString("format")
+                    if (fmt.length > MAX_TEXT_CHARS) {
+                        throw IllegalArgumentException("bind.format 过长（${fmt.length} > $MAX_TEXT_CHARS）")
+                    }
+                    if (!fmt.contains("{v}")) {
+                        throw IllegalArgumentException("bind.format 必须含 {v} 占位符（如 \"{v} km/h\"），否则就是静态文本")
+                    }
+                    if (fmt.replace("{v}", "").any { it == '{' || it == '}' }) {
+                        throw IllegalArgumentException("bind.format 除 {v} 外不允许出现花括号（$fmt）")
+                    }
+                    el.bindFormat = fmt
+                }
+                // offset 位移参数（2026-10-26；仅 as=offset；与手机端 HudDsl.parseEl 同步）：
+                //  axis：主轴（key 绑定的轴），默认 x；key2：另一轴的数值键（可选，须≠key）；
+                //  amp：满量程最大位移 px，|amp| 1..160，负值=反向。
+                if (asName != "offset" && (bind.has("axis") || bind.has("amp") || bind.has("key2"))) {
+                    throw IllegalArgumentException("bind.axis/amp/key2 仅 as=offset 支持（as=$asName 是值映射不是位移）")
+                }
+                if (asName == "offset") {
+                    val axis = bind.optString("axis", "x").trim()
+                    if (axis != "x" && axis != "y") {
+                        throw IllegalArgumentException("bind.axis 只支持 x 或 y（主轴=key 绑定的轴；给了 $axis）")
+                    }
+                    el.bindAxis = axis
+                    val amp = bind.optString("amp").trim().toFloatOrNull()
+                        ?: throw IllegalArgumentException("offset 必须显式 bind.amp（满量程最大位移 px，如 amp:18）")
+                    if (kotlin.math.abs(amp) < 1f || kotlin.math.abs(amp) > 160f) {
+                        throw IllegalArgumentException("bind.amp 绝对值须在 1..160（最大位移 px；负值=反向；给了 $amp）")
+                    }
+                    el.bindAmp = amp
+                    val k2 = bind.optString("key2").trim()
+                    if (k2.isNotEmpty()) {
+                        if (k2 == key) {
+                            throw IllegalArgumentException(
+                                "bind.key2 与 key 相同（两轴须绑不同键，如 key:head_yaw + key2:head_pitch）",
+                            )
+                        }
+                        if (k2 !in BIND_PERCENT_KEYS && k2 !in BIND_NUMBER_KEYS && k2 !in BIND_HEAD_KEYS) {
+                            throw IllegalArgumentException("bind.key2 须是数值键（percent/number/head；给了 $k2）")
+                        }
+                        el.bindKey2 = k2
                     }
                 }
                 if (asName == "count") {
@@ -706,6 +785,10 @@ internal class HudOverlayController(
                         // fall：y 向匀速循环位移（(t*speed)%zoneH，出底回顶），speed 钳 [10,300]
                         speed = if (at == "fall") optF(a, "speed", 60f).coerceIn(10f, 300f)
                         else optF(a, "speed", 30f).coerceIn(1f, 300f),
+                        // 时间编排（2026-10-26，与手机端 HudDsl.parseAnims 同步）：
+                        // delay 起始延迟秒；once=true 只播一个周期后冻结在终态
+                        delay = optF(a, "delay", 0f).coerceIn(0f, 300f),
+                        once = a.optBoolean("once", false),
                     ),
                 )
             }
@@ -805,7 +888,10 @@ internal class HudOverlayController(
 
         /** Double → 紧凑数字字面量（整数不带小数点；避免科学计数法进表达式） */
         private fun fmtParamNum(d: Double): String =
-            if (d == Math.floor(d) && Math.abs(d) < 1e15) d.toLong().toString() else d.toString()
+            if (d == Math.floor(d) && Math.abs(d) < 1e15) d.toLong().toString()
+            // 审计修 2026-10-26：非整数 Double.toString 可产出 "1.0E-4"（expr 解析器无 'E' 会拒绝），
+            // 改 BigDecimal 平铺字符串；整数仍走上面快路径（规避 BigDecimal 对 0 去尾零的历史坑）
+            else java.math.BigDecimal.valueOf(d).stripTrailingZeros().toPlainString()
 
         /** 宏定义静态扫描：校验 p.* 参数名格式 + 每宏引用处数 ≤ 上限（含 anim/dash 内层；与手机端同步） */
         private fun scanMacroParams(arr: JSONArray, macroName: String) {
@@ -870,7 +956,34 @@ internal class HudOverlayController(
                 if (ch.uppercaseChar() in ALLOWED_PATH_CMDS && !ch.isLowerCase()) continue
                 throw IllegalArgumentException("path.d 含不支持指令 '$ch'")
             }
+            // 审计修 2026-10-26：字符集校验外，按指令模拟 token 化校验参数个数（与 buildPath 消费规则一致）。
+            // 参数不全的 d（如 "M 0 0 L 50"）渲染期会数组越界，解析期直接拒绝（与手机端 HudDsl 规则一致）
+            val toks = PATH_ARG_TOKENS.findAll(d).map { it.value }.toList()
+            var ti = 0
+            var cmd = 'M'
+            while (ti < toks.size) {
+                val t = toks[ti]
+                if (t.length == 1 && t[0].isLetter()) {
+                    cmd = t[0]
+                    ti++
+                    if (cmd == 'Z') continue
+                }
+                val need = when (cmd) {
+                    'M', 'L' -> 2
+                    'H', 'V' -> 1
+                    'C' -> 6
+                    'Q' -> 4
+                    else -> throw IllegalArgumentException("path.d 指令 Z 后不应直接跟数值")
+                }
+                if (ti + need > toks.size) {
+                    throw IllegalArgumentException("path.d 指令 $cmd 参数不足（需 $need 个）")
+                }
+                ti += need
+            }
         }
+
+        /** validatePath 参数个数校验的 token 化正则（与渲染期 TOKEN_REGEX 一致；小写指令已被字符集校验拒绝） */
+        private val PATH_ARG_TOKENS = Regex("[MLHVQCZ]|-?\\d+(?:\\.\\d+)?")
 
         private fun optF(o: JSONObject, key: String, def: Float): Float =
             o.optDouble(key, def.toDouble()).toFloat()
@@ -935,6 +1048,70 @@ internal class HudOverlayController(
                 }
             }
         }
+    }
+
+    // ── Head IMU 采集（2026-10-26 as=offset 的数据源；场景绑 head_yaw/head_pitch 才挂传感器）──
+    // ⚠️ 数据在眼镜端本地注入 dataMap（眼动跟随要的是转头即动，走手机回环延迟/抖动不可接受）；
+    // 手机端永不发送 head 键 ⇒ 无覆盖冲突；手机预览无此键 = 零位移（预览静态、真机动，语义见 cheatsheet）。
+
+    /** 方向约定（真机实测校准点）：右转 → head_yaw 正、抬头 → head_pitch 正。若实测方向反了，只翻这里 */
+    private val HEAD_YAW_SIGN = -1f   // getOrientation 方位角逆时针为正 → 右转取负
+    private val HEAD_PITCH_SIGN = 1f
+
+    private val sensorManager: SensorManager? by lazy {
+        service.getSystemService(Context.SENSOR_SERVICE) as? SensorManager
+    }
+
+    /** 低通滤波后的当前头姿（度）；写 dataMap 节流 + 死区，静止时零重绘 */
+    private val headListener = object : SensorEventListener {
+        private val rotMatrix = FloatArray(16)
+        private val orient = FloatArray(3)
+        private var filtYaw = 0f
+        private var filtPitch = 0f
+        private var lastWriteMs = 0L
+
+        override fun onSensorChanged(event: SensorEvent) {
+            if (event.sensor.type != Sensor.TYPE_GAME_ROTATION_VECTOR) return
+            // GAME_ROTATION_VECTOR：无磁力计依赖、无地磁漂移干扰（ yaw 缓慢漂移对视差主题可忽略）
+            SensorManager.getRotationMatrixFromVector(rotMatrix, event.values)
+            SensorManager.getOrientation(rotMatrix, orient)
+            val yaw = HEAD_YAW_SIGN * Math.toDegrees(orient[0].toDouble()).toFloat()
+            val pitch = HEAD_PITCH_SIGN * Math.toDegrees(orient[1].toDouble()).toFloat()
+            // 低通（EMA 0.35）滤高频抖动；回调在主线程（registerListener 未传 Handler）
+            filtYaw += (yaw - filtYaw) * 0.35f
+            filtPitch += (pitch - filtPitch) * 0.35f
+            val now = SystemClock.elapsedRealtime()
+            if (now - lastWriteMs < 33) return // 写入节流 ≤30Hz（与 HUD 重绘率同量级）
+            // 死区 0.4°：头静止时不写不 invalidate（省电；首次必然写入——dataMap 缺键当 999）
+            val curYaw = dataMap["head_yaw"]?.toFloatOrNull() ?: 999f
+            val curPitch = dataMap["head_pitch"]?.toFloatOrNull() ?: 999f
+            if (kotlin.math.abs(filtYaw - curYaw) < 0.4f && kotlin.math.abs(filtPitch - curPitch) < 0.4f) return
+            lastWriteMs = now
+            dataMap["head_yaw"] = String.format(java.util.Locale.US, "%.1f", filtYaw)
+            dataMap["head_pitch"] = String.format(java.util.Locale.US, "%.1f", filtPitch)
+            hudView?.invalidate()
+        }
+
+        override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
+    }
+
+    private fun startHeadTracker() {
+        val sm = sensorManager ?: return
+        val s = sm.getDefaultSensor(Sensor.TYPE_GAME_ROTATION_VECTOR)
+        if (s == null) {
+            Log.w(TAG, "head tracker: GAME_ROTATION_VECTOR unavailable")
+            return
+        }
+        runCatching { sm.unregisterListener(headListener) }
+        runCatching { sm.registerListener(headListener, s, SensorManager.SENSOR_DELAY_GAME) }
+        Log.i(TAG, "head tracker started")
+    }
+
+    private fun stopHeadTracker() {
+        sensorManager?.let { sm -> runCatching { sm.unregisterListener(headListener) } }
+        // 清残留：下个不绑 head 的场景不能吃到上个场景的旧头姿
+        dataMap.remove("head_yaw")
+        dataMap.remove("head_pitch")
     }
 
     /**
@@ -1064,6 +1241,8 @@ internal class HudOverlayController(
         if (added.isFailure) return
         hudView = view
         activePersist = persist
+        // head IMU（2026-10-26 as=offset）：场景绑 head 键才挂传感器（按需启停，同 P1-2 采集器模式）
+        if (scene.needsHead) startHeadTracker() else stopHeadTracker()
         // ⚠️ 2026-10-20 修：startTicker 此前从未被调用 ⇒ tMs 恒 0、画面静止（用户实测反馈）。
         //   有动画场景必须启动 ticker 驱动 [HudView.tMs]；无动画场景保持单帧零开销。
         //   灭屏中 apply 的场景不启 ticker（没人看），置 screenPausedTicker 等亮屏重启。
@@ -1089,6 +1268,7 @@ internal class HudOverlayController(
     private fun hideInternal() {
         ticker?.cancel()
         ticker = null
+        stopHeadTracker() // HUD 收起即停 IMU（head 数据一并清，防串场）
         screenPausedTicker = false // 场景没了，亮屏恢复逻辑失去目标
         hudView?.let { v ->
             runCatching { wm?.removeView(v) }
@@ -1142,7 +1322,9 @@ internal class HudOverlayController(
             val anchors = owner.anchorMap
             for ((idx, el) in scene.elements.withIndex()) {
                 // v2 expr：每帧求值覆盖静态几何（无表达式的元素零开销直接画；与手机端同步）
-                val e = if (el.exprs.isEmpty()) el else applyExpr(el, tMs, idx)
+                val base = if (el.exprs.isEmpty()) el else applyExpr(el, tMs, idx)
+                // as=offset 数据位移（2026-10-26；expr 之后叠加；head 键由本端 IMU 实时写入 dataMap）
+                val e = applyOffset(base, el, data)
                 drawEl(canvas, paint, tmpPaint, e, tMs, data, anchors, nowMs)
             }
         }
@@ -1223,17 +1405,20 @@ internal class HudOverlayController(
         private const val MAX_TEXT_CHARS = 20
         /** text 多行上限（2026-10-25 P1-1：content 支持 \n 显式换行；每行仍 ≤MAX_TEXT_CHARS） */
         private const val MAX_TEXT_LINES = 4
-        private const val MAX_IMAGES = 2
+        // image 上限（2026-10-26：2→4，与手机端 HudDsl.MAX_IMAGES 同步 —— 2 槽太紧，
+        // 主视觉+底图即满；240×240×4 ≈ 230KB/张，4 槽双端 ~1.8MB 付得起）
+        private const val MAX_IMAGES = 4
         private const val SCREEN_W = 480
         private const val SCREEN_H = 640
 
         private val TOKEN_REGEX = Regex("[MLHVQCZmlhvcz]|-?\\d+(?:\\.\\d+)?")
 
-        // ── HUD 图片资源缓存（hud_image 工具下发的登记图；2 槽 LRU 轮转）──
+        // ── HUD 图片资源缓存（hud_image 工具下发的登记图；4 槽 LRU 轮转，2026-10-26 2→4）──
         // 存 companion：companion 的 drawEl 渲染 image 元素时读取；资源先于场景 DSL 到达。
+        // ⚠️ 容量与手机端 GlassesImageCacheMirror.SLOTS 对齐，改这头必须同步改那头。
 
         private val imageCache = LinkedHashMap<String, Bitmap>()
-        private const val IMAGE_CACHE_SIZE = 2
+        private const val IMAGE_CACHE_SIZE = 4
 
         private fun cacheImage(id: String, bmp: Bitmap) {
             synchronized(imageCache) {
@@ -1253,13 +1438,26 @@ internal class HudOverlayController(
             return (0.5 + 0.5 * Math.sin(phase)).toFloat()
         }
 
+        /**
+         * 动画有效时间（2026-10-26 时间编排；⚠️ 与手机端 HudRenderer.animT 同步）：
+         *  - delay：起始延迟秒——延迟期内 te=0，元素停在首帧态（phase 相位不变，错峰语义保留）；
+         *  - once：true 只播一个周期，te 钳到 period×1000 —— 冻结在终态。「开机序列」最小实现。
+         */
+        private fun animT(tMs: Float, a: Anim): Float {
+            var te = tMs - a.delay * 1000f
+            if (te < 0f) te = 0f
+            if (a.once && te > a.period * 1000f) te = a.period * 1000f
+            return te
+        }
+
         // ── v2 expr 求值挂钩（⚠️ 与手机端 HudRenderer 同步）──
 
         /**
          * expr 属性逐帧求值，产出元素副本（不改解析结果本体：onDraw 每帧重算，单线程安全）。
          * env：t 播放秒 / i 元素序号 / w,h 元素 zone 宽高 / sw,sh 屏宽高。
          */
-        private fun applyExpr(el: El, tMs: Float, idx: Int): El {
+        /** 元素全字段拷贝（applyExpr / applyOffset 共用的副本基底；与手机端 HudRenderer.copyEl 同步） */
+        private fun copyEl(el: El): El {
             val c = El()
             c.type = el.type
             c.x = el.x; c.y = el.y; c.x2 = el.x2; c.y2 = el.y2
@@ -1272,11 +1470,17 @@ internal class HudOverlayController(
             c.anims = el.anims; c.text = el.text; c.size = el.size; c.align = el.align
             c.bindKey = el.bindKey; c.bindAs = el.bindAs; c.maxDots = el.maxDots; c.bindOn = el.bindOn
             c.bindOnKey = el.bindOnKey; c.bindOnOp = el.bindOnOp; c.bindOnVal = el.bindOnVal; c.bindOnCmp = el.bindOnCmp
-            c.barFill = el.barFill; c.bindMax = el.bindMax
+            c.barFill = el.barFill; c.bindMax = el.bindMax; c.bindFormat = el.bindFormat
+            c.bindAxis = el.bindAxis; c.bindKey2 = el.bindKey2; c.bindAmp = el.bindAmp
             c.imageId = el.imageId; c.useRot = el.useRot; c.useMirror = el.useMirror
             c.mask = el.mask; c.blend = el.blend
             c.pivX = el.pivX; c.pivY = el.pivY; c.zoneW = el.zoneW; c.zoneH = el.zoneH; c.dirDown = el.dirDown
             c.zoneCx = el.zoneCx; c.zoneCy = el.zoneCy
+            return c
+        }
+
+        private fun applyExpr(el: El, tMs: Float, idx: Int): El {
+            val c = copyEl(el)
             val env = floatArrayOf(
                 tMs / 1000f, idx.toFloat(), el.zoneW, el.zoneH,
                 SCREEN_W.toFloat(), SCREEN_H.toFloat(),
@@ -1299,6 +1503,8 @@ internal class HudOverlayController(
                     "size" -> c.size = v
                     "start" -> c.start = v
                     "sweep" -> c.sweep = v
+                    // stroke（2026-10-26，与手机端同步）：墨色档随帧求值——四舍五入钳 0..3 写回 Int
+                    "stroke" -> c.stroke = Math.round(v).coerceIn(0, 3)
                 }
             }
             return c
@@ -1306,26 +1512,69 @@ internal class HudOverlayController(
 
         /** 求值结果钳制：x/y 为「相对区域中心的偏移」[-320,320]/[-400,400]（加回 base 后即画布坐标）、
          * 尺寸 [0,690]、opacity [0,1]、size [8,48]（2026-10-21 随中心原点翻转调整 x/y 量纲，与手机端同步） */
-        private fun clampExprAttr(k: String, v: Float): Float = when (k) {
-            "x", "x2" -> v.coerceIn(-320f, 320f)
-            "y", "y2" -> v.coerceIn(-400f, 400f)
-            "r", "rx", "ry", "w", "h" -> v.coerceIn(0f, 690f)
-            "opacity" -> v.coerceIn(0f, 1f)
-            "size" -> v.coerceIn(8f, 48f)
-            "start" -> v.coerceIn(-360f, 720f)
-            else -> v.coerceIn(0f, 360f) // sweep
+        private fun clampExprAttr(k: String, v: Float): Float {
+            // 审计修 2026-10-26：coerceIn 对 NaN 放行（任何比较为 false 原样返回），出口补 isFinite 判
+            if (!v.isFinite()) return 0f
+            return when (k) {
+                "x", "x2" -> v.coerceIn(-320f, 320f)
+                "y", "y2" -> v.coerceIn(-400f, 400f)
+                "r", "rx", "ry", "w", "h" -> v.coerceIn(0f, 690f)
+                "opacity" -> v.coerceIn(0f, 1f)
+                "size" -> v.coerceIn(8f, 48f)
+                "start" -> v.coerceIn(-360f, 720f)
+                // stroke：先钳 0..3，应用侧再四舍五入取整（与手机端同步）
+                "stroke" -> v.coerceIn(0f, 3f)
+                else -> v.coerceIn(0f, 360f) // sweep
+            }
         }
 
         // ── bind 取值解释（与手机端 HudDsl.HudBind 同源；改必须两端同步）──
 
-        /** percent/number 键数值化；enum 键、缺数据、非数值 → null */
+        /** percent/number/head 键数值化；enum 键、缺数据、非数值 → null（与手机端 HudBind.numeric 同步） */
         private fun bindNumeric(key: String, value: String?): Double? {
             if (value.isNullOrEmpty()) return null
             return when {
-                key in HudSceneParser.BIND_PERCENT_KEYS || key in HudSceneParser.BIND_NUMBER_KEYS ->
-                    value.toDoubleOrNull()
+                key in HudSceneParser.BIND_PERCENT_KEYS || key in HudSceneParser.BIND_NUMBER_KEYS ||
+                    key in HudSceneParser.BIND_HEAD_KEYS -> value.toDoubleOrNull()
                 else -> null
             }
+        }
+
+        /**
+         * as=offset：数值 → 位移 px（v/bindMax 比例 × amp，钳 ±|amp|；amp 负值=反向）。
+         * bindMax≤0 / 非有限值 / amp=0 → 0（缺数据 = 零位移；与手机端 HudBind.offsetPx 同步）。
+         */
+        private fun bindOffsetPx(v: Float, bindMax: Float, amp: Float): Float {
+            if (!v.isFinite() || bindMax <= 0f || amp == 0f) return 0f
+            val lim = kotlin.math.abs(amp)
+            return ((v / bindMax) * amp).coerceIn(-lim, lim)
+        }
+
+        /**
+         * as=offset 数据位移（2026-10-26 IMU 眼动/视差；与手机端 HudRenderer.applyOffset 同步）：
+         * key → 主轴（按 bindAxis，默认 x）、key2 → 另一轴；缺数据的轴零位移；
+         * 两轴全零或非 offset 直接返回原对象（零分配，不破坏无 expr 元素的直画路径）。
+         */
+        private fun applyOffset(base: El, src: El, data: Map<String, String>): El {
+            if (src.bindAs != "offset" || src.bindAmp == 0f) return base
+            fun disp(key: String?): Float {
+                if (key == null) return 0f
+                val v = bindNumeric(key, data[key])?.toFloat() ?: return 0f
+                return bindOffsetPx(v, src.bindMax, src.bindAmp)
+            }
+            val dMain = disp(src.bindKey)
+            val d2 = disp(src.bindKey2)
+            if (dMain == 0f && d2 == 0f) return base
+            val c = copyEl(base)
+            val mainX = src.bindAxis != "y"
+            if (mainX) {
+                c.x += dMain; c.x2 += dMain; c.pathDx += dMain
+                c.y += d2; c.y2 += d2; c.pathDy += d2
+            } else {
+                c.y += dMain; c.y2 += dMain; c.pathDy += dMain
+                c.x += d2; c.x2 += d2; c.pathDx += d2
+            }
+            return c
         }
 
         /** enum 键的 on/off（null = 非 enum 键或缺数据）；on = link:connected / ai_state:busy / music:playing */
@@ -1348,9 +1597,21 @@ internal class HudOverlayController(
                 "<=" -> n <= cmp
                 ">" -> n > cmp
                 ">=" -> n >= cmp
-                "==" -> n == cmp.toDouble()
-                else -> n != cmp.toDouble()
+                // 审计修 2026-10-26：n 为 Double、cmp 为 Float，直接 n == cmp.toDouble() 时
+                // 0.1f 放大为 0.10000000149… 致 ==/!= 误判；两侧统一 Float 精度（与手机端 HudBind.matchOn 同步）
+                "==" -> n.toFloat() == cmp
+                else -> n.toFloat() != cmp
             }
+        }
+
+        /**
+         * bind.format 显示模板应用（2026-10-26；⚠️ 与手机端 HudBind.applyFormat 同源同步）：
+         * "{v}" = 显示值占位符（"--" 空态也替换）；替换后超 MAX_TEXT_CHARS 截断。
+         */
+        private fun applyFormat(format: String?, raw: String): String {
+            if (format.isNullOrEmpty()) return raw
+            val out = format.replace("{v}", raw)
+            return if (out.length > MAX_TEXT_CHARS) out.substring(0, MAX_TEXT_CHARS) else out
         }
 
         /** as=text 的显示值；无数据/不可解析一律 "--"（timer/calendar_next 按接收锚点本地走秒） */
@@ -1427,29 +1688,33 @@ internal class HudOverlayController(
                 (bindIsOn(bindKey, data[bindKey]) ?: false).not()
             val dim = if (enumOff) 0.3f else 1f
             // 效果预扫：glow/scale/dashFlow 不依赖 canvas 变换（与手机端 HudRenderer 同步）
+            // 2026-10-26 时间编排：所有 anim 一律用有效时间 animT(tMs,a)（delay/once，双端同步）
             var glowMul = 1f
             var geoScale = 1f
             var flowOff = -1f // <0 = 无蚂蚁线
             for (a in el.anims) {
                 when (a.type) {
-                    "glow" -> if (!enumOff) glowMul = 1f - a.amp + 2f * a.amp * wave(tMs, a.period, a.phase)
-                    "scale" -> geoScale = 1f + a.amp * (2f * wave(tMs, a.period, a.phase) - 1f)
+                    "glow" -> if (!enumOff) glowMul = 1f - a.amp + 2f * a.amp * wave(animT(tMs, a), a.period, a.phase)
+                    "scale" -> geoScale = 1f + a.amp * (2f * wave(animT(tMs, a), a.period, a.phase) - 1f)
                     "dashFlow" -> {
                         val dir = if (a.reverse) -1f else 1f
                         val cyc = el.dashOn + el.dashOff
-                        flowOff = ((tMs / 1000f * a.speed * dir) % cyc + cyc) % cyc
+                        flowOff = ((animT(tMs, a) / 1000f * a.speed * dir) % cyc + cyc) % cyc
                     }
                 }
             }
             // fall 位移动画：y 向匀速循环位移（(t*speed)%zoneH，出底回顶）——text/ping/常规三分支各自应用
-            val fallDy = el.anims.firstOrNull { it.type == "fall" }?.let { (tMs / 1000f * it.speed) % el.zoneH } ?: 0f
+            val fallDy = el.anims.firstOrNull { it.type == "fall" }?.let { (animT(tMs, it) / 1000f * it.speed) % el.zoneH } ?: 0f
             // bind as=text：整条走文本分支（bind 优先于 content；无数据 "--"）
             if (el.type == "text") {
-                val display = if (bindKey != null && el.bindAs == "text") {
+                val raw = if (bindKey != null && el.bindAs == "text") {
                     bindDisplayText(bindKey, data[bindKey], anchors[bindKey] ?: nowMs, nowMs)
                 } else {
                     el.text ?: "--"
                 }
+                // bind.format 模板（2026-10-26，与手机端 HudBind.applyFormat 同源）：
+                // {v} = 显示值（含 "--" 空态也替换）；替换后超 20 字符再截一刀
+                val display = applyFormat(el.bindFormat, raw)
                 paint.style = Paint.Style.FILL
                 paint.color = INK[el.stroke]
                 paint.pathEffect = null
@@ -1517,11 +1782,11 @@ internal class HudOverlayController(
                 when (a.type) {
                     "spin" -> {
                         val dir = if (a.reverse) -1f else 1f
-                        canvas.rotate(tMs / 1000f / a.period * 360f * dir + a.phase, el.x, el.y)
+                        canvas.rotate(animT(tMs, a) / 1000f / a.period * 360f * dir + a.phase, el.x, el.y)
                     }
                     "orbit" -> {
                         val dir = if (a.reverse) -1f else 1f
-                        val theta = (tMs / 1000f / a.period + a.phase / 360f) * 2.0 * Math.PI * dir
+                        val theta = (animT(tMs, a) / 1000f / a.period + a.phase / 360f) * 2.0 * Math.PI * dir
                         val ox = el.x + a.orbitR * Math.cos(theta).toFloat()
                         val oy = el.y + a.orbitR * Math.sin(theta).toFloat()
                         paint.color = INK[el.stroke]
@@ -1538,8 +1803,8 @@ internal class HudOverlayController(
                         canvas.restore()
                         return
                     }
-                    "pulse" -> if (!enumOff) alphaMul = 0.35f + 0.65f * wave(tMs, a.period, a.phase)
-                    "fade" -> if (!enumOff) alphaMul = 0.2f + 0.8f * wave(tMs, a.period, a.phase)
+                    "pulse" -> if (!enumOff) alphaMul = 0.35f + 0.65f * wave(animT(tMs, a), a.period, a.phase)
+                    "fade" -> if (!enumOff) alphaMul = 0.2f + 0.8f * wave(animT(tMs, a), a.period, a.phase)
                 }
             }
             // image：hud_image 登记的主视觉图（contain 适配 w×h 框居中；spin/scale/glow/
@@ -1760,7 +2025,10 @@ internal class HudOverlayController(
             var cmd = 'M'
             var lastX = 0f
             var lastY = 0f
-            fun nextF(): Float = tokens[i++].toFloat()
+            // 审计修 2026-10-26：参数不全的 d（如 "M 0 0 L 50"）原先在 onDraw 抛 AIOOBE 崩眼镜端进程；
+            // nextF 越界改为置坏标志，放弃该条不完整指令并中止后续，返回已构建部分（与手机端同步）
+            var bad = false
+            fun nextF(): Float = if (i < tokens.size) tokens[i++].toFloat() else { bad = true; 0f }
             while (i < tokens.size) {
                 val t = tokens[i]
                 if (t.length == 1 && t[0].isLetter()) {
@@ -1772,22 +2040,24 @@ internal class HudOverlayController(
                     }
                 }
                 when (cmd) {
-                    'M' -> { lastX = nextF() + dx; lastY = nextF() + dy; path.moveTo(lastX, lastY) }
-                    'L' -> { lastX = nextF() + dx; lastY = nextF() + dy; path.lineTo(lastX, lastY) }
-                    'H' -> { lastX = nextF() + dx; path.lineTo(lastX, lastY) }
-                    'V' -> { lastY = nextF() + dy; path.lineTo(lastX, lastY) }
+                    'M' -> { val x = nextF(); val y = nextF(); if (!bad) { lastX = x + dx; lastY = y + dy; path.moveTo(lastX, lastY) } }
+                    'L' -> { val x = nextF(); val y = nextF(); if (!bad) { lastX = x + dx; lastY = y + dy; path.lineTo(lastX, lastY) } }
+                    'H' -> { val x = nextF(); if (!bad) { lastX = x + dx; path.lineTo(lastX, lastY) } }
+                    'V' -> { val y = nextF(); if (!bad) { lastY = y + dy; path.lineTo(lastX, lastY) } }
                     'C' -> {
-                        val x1 = nextF() + dx; val y1 = nextF() + dy
-                        val x2 = nextF() + dx; val y2 = nextF() + dy
-                        lastX = nextF() + dx; lastY = nextF() + dy
-                        path.cubicTo(x1, y1, x2, y2, lastX, lastY)
+                        val x1 = nextF(); val y1 = nextF()
+                        val x2 = nextF(); val y2 = nextF()
+                        val x = nextF(); val y = nextF()
+                        if (!bad) { lastX = x + dx; lastY = y + dy; path.cubicTo(x1 + dx, y1 + dy, x2 + dx, y2 + dy, lastX, lastY) }
                     }
                     'Q' -> {
-                        val x1 = nextF() + dx; val y1 = nextF() + dy
-                        lastX = nextF() + dx; lastY = nextF() + dy
-                        path.quadTo(x1, y1, lastX, lastY)
+                        val x1 = nextF(); val y1 = nextF()
+                        val x = nextF(); val y = nextF()
+                        if (!bad) { lastX = x + dx; lastY = y + dy; path.quadTo(x1 + dx, y1 + dy, lastX, lastY) }
                     }
+                    else -> return path // 审计修：Z 后跟裸数值（解析期已拒绝，此为渲染期兜底），中止避免原地空转
                 }
+                if (bad) return path
             }
             return path
         }
@@ -1822,9 +2092,9 @@ internal object HudExpr {
     const val MAX_LITERAL_DIGITS = 6
     /** 括号/调用嵌套深度上限 */
     const val MAX_DEPTH = 4
-    /** 适用属性白名单（几何 + 透明度 + 弧角；结构字段解析期拒绝） */
+    /** 适用属性白名单（几何 + 透明度 + 弧角 + 墨色档 stroke；结构字段解析期拒绝） */
     val EXPR_ATTRS = setOf(
-        "x", "y", "x2", "y2", "r", "rx", "ry", "w", "h", "opacity", "size", "start", "sweep",
+        "x", "y", "x2", "y2", "r", "rx", "ry", "w", "h", "opacity", "size", "start", "sweep", "stroke",
     )
 
     // 变量与函数索引（AST 内用下标引用；env 数组顺序与此对齐）
@@ -1867,38 +2137,42 @@ internal object HudExpr {
      * 求值（每帧调用，纯函数，永不抛）：失败/除零/模零 → 0。
      * env = [t 播放秒, i 元素序号, w zone宽, h zone高, sw 屏宽, sh 屏高]。
      */
-    fun eval(n: Node, env: FloatArray): Float = when (n.kind) {
-        K_NUM -> n.num
-        K_VAR -> env[n.id]
-        K_NEG -> -eval(n.a!!, env)
-        K_BIN -> {
-            val l = eval(n.a!!, env)
-            val r = eval(n.b!!, env)
-            when (n.id) {
-                0 -> l + r
-                1 -> l - r
-                2 -> l * r
-                3 -> if (r == 0f) 0f else l / r
-                else -> if (r == 0f) 0f else l % r
-            }
-        }
-        else -> { // K_FN
-            val l = eval(n.a!!, env)
-            when (n.id) {
-                0 -> { val r = eval(n.b!!, env); if (l < r) l else r }
-                1 -> { val r = eval(n.b!!, env); if (l > r) l else r }
-                2 -> Math.floor(l.toDouble()).toFloat()
-                3 -> Math.abs(l)
-                5 -> StrictMath.sin(l.toDouble()).toFloat()
-                6 -> StrictMath.cos(l.toDouble()).toFloat()
-                7 -> {
-                    val r = eval(n.b!!, env)
-                    val p = StrictMath.pow(l.toDouble(), r.toDouble())
-                    if (p.isNaN() || p.isInfinite()) 0f else p.toFloat()
+    fun eval(n: Node, env: FloatArray): Float {
+        val v = when (n.kind) {
+            K_NUM -> n.num
+            K_VAR -> env[n.id]
+            K_NEG -> -eval(n.a!!, env)
+            K_BIN -> {
+                val l = eval(n.a!!, env)
+                val r = eval(n.b!!, env)
+                when (n.id) {
+                    0 -> l + r
+                    1 -> l - r
+                    2 -> l * r
+                    3 -> if (r == 0f) 0f else l / r
+                    else -> if (r == 0f) 0f else l % r
                 }
-                else -> r01(l, env[V_T])
+            }
+            else -> { // K_FN
+                val l = eval(n.a!!, env)
+                when (n.id) {
+                    0 -> { val r = eval(n.b!!, env); if (l < r) l else r }
+                    1 -> { val r = eval(n.b!!, env); if (l > r) l else r }
+                    2 -> Math.floor(l.toDouble()).toFloat()
+                    3 -> Math.abs(l)
+                    5 -> StrictMath.sin(l.toDouble()).toFloat()
+                    6 -> StrictMath.cos(l.toDouble()).toFloat()
+                    7 -> {
+                        val r = eval(n.b!!, env)
+                        val p = StrictMath.pow(l.toDouble(), r.toDouble())
+                        if (p.isNaN() || p.isInfinite()) 0f else p.toFloat()
+                    }
+                    else -> r01(l, env[V_T])
+                }
             }
         }
+        // 审计修 2026-10-26：出口钳非有限值（floor/pow 溢出可产 NaN/Inf，NaN 会穿透 coerceIn 污染绘制坐标）
+        return if (v.isFinite()) v else 0f
     }
 
     /**

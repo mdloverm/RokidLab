@@ -117,6 +117,12 @@ class AdbShellClient(
 
     private class HeartbeatCommand(private val client: AdbShellClient) : Runnable {
         override fun run() {
+            // 审计修 2026-10-26（说明）：命令失败置 adbSessionAlive=false 后本循环退出且不再重启，
+            // 这是有意的——会话已判死，心跳继续发只会空转。重建由上层 AdbTransport.get() 覆盖：
+            // isConnected() 含 adbSessionAlive 判据，下一次取用共享会话时发现为 false 即 disconnect
+            // 并新建 client，新 client 的 connect() 成功路径会重新 startHeartbeat()。
+            // 本类自身不做受控重连：并发建两条 RFCOMM 会把彼此挤断（见 AdbTransport 类注释），
+            // 重连权必须留在唯一所有者 AdbTransport 手里。
             while (client.heartbeatRunning && client.adbSessionAlive) {
                 try {
                     Thread.sleep(AppConfig.ADB_HEARTBEAT_INTERVAL_MS)

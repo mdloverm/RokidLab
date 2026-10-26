@@ -8,7 +8,7 @@ import org.junit.Test
 /**
  * [GlassesImageCacheMirror] 语义钉子 —— 它是「主题刷新慢」修复的正确性根基：
  * 镜像说「眼镜端有」就必须真有，否则场景引用的图画占位框。全部用例按
- * RokidLink `HudOverlayController.cacheImage` 的真实语义（2 槽 LRU）推演。
+ * RokidLink `HudOverlayController.cacheImage` 的真实语义（4 槽 LRU，2026-10-26 2→4）推演。
  */
 class GlassesImageCacheMirrorTest {
 
@@ -22,14 +22,18 @@ class GlassesImageCacheMirrorTest {
     }
 
     @Test
-    fun `two slot lru evicts oldest`() {
+    fun `slots lru evicts oldest`() {
         val m = GlassesImageCacheMirror()
         m.record("img1", 1)
         m.record("img2", 2)
-        m.record("img3", 3) // 超 2 槽：淘汰最旧 img1
+        m.record("img3", 3)
+        m.record("img4", 4) // 未超 4 槽：全保留
+        assertTrue(m.has("img1", 1))
+        assertTrue(m.has("img4", 4))
+        m.record("img5", 5) // 超 4 槽：淘汰最旧 img1
         assertFalse(m.has("img1", 1))
         assertTrue(m.has("img2", 2))
-        assertTrue(m.has("img3", 3))
+        assertTrue(m.has("img5", 5))
     }
 
     /** 与眼镜端 cacheImage 同款：同 id 重推刷新到最新槽，不被当作「最旧」淘汰 */
@@ -38,19 +42,23 @@ class GlassesImageCacheMirrorTest {
         val m = GlassesImageCacheMirror()
         m.record("img1", 1)
         m.record("img2", 2)
+        m.record("img3", 3)
+        m.record("img4", 4)
         m.record("img1", 1) // 刷新 img1 到最新 → img2 成为最旧
-        m.record("img3", 3) // 淘汰 img2
+        m.record("img5", 5) // 淘汰 img2
         assertTrue(m.has("img1", 1))
         assertFalse(m.has("img2", 2))
         assertTrue(m.has("img3", 3))
+        assertTrue(m.has("img5", 5))
     }
 
-    /** 主题来回切：A(图1,2) → B(图3,4) → 回 A ⇒ 图1、2 已被淘汰，必须重推 */
+    /** 主题来回切：A(图1,2) → B(图3,4,5,6) → 回 A ⇒ 图1、2 已被淘汰，必须重推 */
     @Test
     fun `theme ping-pong re-pushes evicted images`() {
         val m = GlassesImageCacheMirror()
         m.record("img1", 1); m.record("img2", 2)   // 主题 A
-        m.record("img3", 3); m.record("img4", 4)   // 主题 B：挤掉 img1、img2
+        m.record("img3", 3); m.record("img4", 4)   // 主题 B：占满 4 槽
+        m.record("img5", 5); m.record("img6", 6)   // 挤掉 img1、img2
         assertFalse(m.has("img1", 1))
         assertFalse(m.has("img2", 2))
         // 回到主题 A：has 全 miss → 调用方重推（正确行为，不是浪费）
@@ -82,6 +90,6 @@ class GlassesImageCacheMirrorTest {
         assertFalse(m.has("unknown", 0)) // 从未记录 = miss = 允许重推
         m.record("img1", 1)
         assertTrue(m.has("img1", 1))
-        assertEquals(2, GlassesImageCacheMirror.SLOTS) // 与 RokidLink IMAGE_CACHE_SIZE 对齐的哨兵
+        assertEquals(4, GlassesImageCacheMirror.SLOTS) // 与 RokidLink IMAGE_CACHE_SIZE 对齐的哨兵
     }
 }

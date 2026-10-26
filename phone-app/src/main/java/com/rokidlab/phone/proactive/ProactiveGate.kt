@@ -95,10 +95,10 @@ object ProactiveGatePolicy {
      * 系统主动消息的完整准入链：冷却期 → 免打扰 → 每日上限 → 最小间隔。
      * 优先级即排列顺序：冷却期是用户明说，压过一切；免打扰只顺延不丢弃。
      */
+    // 审计修 2026-10-26：删除未使用的 todayKey 死参数（函数体只用 sentCountToday/lastSentAt 等）
     fun admitSystemProactive(
         nowMs: Long,
         cooldownUntil: Long,
-        todayKey: String,
         sentCountToday: Int,
         lastSentAt: Long,
         zone: ZoneId,
@@ -433,15 +433,14 @@ class ProactiveGate private constructor(context: Context) {
 
         fun isFollowupEnabled(): Boolean = followupEnabledCache
 
-        /** 「话题枯竭」提示的静态镜像（OpenAiService 无 Context 读取）；消费型，取走即清零 */
-        @Volatile
-        private var dryStreakHintCache: Boolean = false
+        /**
+         * 「话题枯竭」提示的静态镜像（OpenAiService 无 Context 读取）；消费型，取走即清零。
+         * 审计修 2026-10-26：原 @Volatile + 「读-判-清」跨线程非原子（生成线程 take 与
+         * 对话线程 recordDryness 并发时会重复消费/丢写），改用 AtomicBoolean 原子取走。
+         */
+        private val dryStreakHintCache = java.util.concurrent.atomic.AtomicBoolean(false)
 
-        fun takeDryStreakHint(): Boolean {
-            if (!dryStreakHintCache) return false
-            dryStreakHintCache = false
-            return true
-        }
+        fun takeDryStreakHint(): Boolean = dryStreakHintCache.getAndSet(false)
 
         /** 亲密度快照静态镜像（OpenAiService 无 Context 可读；null = 尚无任何真实交互记录） */
         @Volatile
@@ -653,6 +652,9 @@ class ProactiveGate private constructor(context: Context) {
      *
      * @param kind 主动消息类别（如 "idle_greeting"），同类最小间隔按 kind 隔离
      */
+    // 审计修 2026-10-26：准入检查与 recordSent/armResponsePending 的读-改-写必须整体原子
+    // （自检链/对话链/追击闹钟来自不同线程），加锁收敛 check-then-act
+    @Synchronized
     fun admitProactive(kind: String, nowMs: Long = System.currentTimeMillis()): GateDecision {
         if (isMuted()) {
             Log.i(TAG, "admitProactive kind=$kind -> Suppress (scene mute)")
@@ -672,7 +674,6 @@ class ProactiveGate private constructor(context: Context) {
         val decision = ProactiveGatePolicy.admitSystemProactive(
             nowMs = nowMs,
             cooldownUntil = prefs.getLong(K_COOLDOWN, 0L),
-            todayKey = today,
             sentCountToday = allCount,
             lastSentAt = prefs.getLong(K_LAST_SENT + kind, 0L),
             zone = zone,
@@ -771,7 +772,8 @@ class ProactiveGate private constructor(context: Context) {
     /** 本轮会话已追击次数（用户重新开口即清零） */
     fun nudgeCount(): Int = prefs.getInt(K_NUDGE_COUNT, 0)
 
-    /** 占用一个追击名额 */
+    /** 占用一个追击名额（审计修 2026-10-26：nudgeCount()+1 读-改-写需与 onUserText 清零互斥） */
+    @Synchronized
     fun consumeNudgeSlot(nowMs: Long) {
         prefs.edit().putInt(K_NUDGE_COUNT, nudgeCount() + 1).putLong(K_LAST_INTERACT, nowMs).apply()
     }
@@ -785,13 +787,13 @@ class ProactiveGate private constructor(context: Context) {
         val dry = CompanionNudge.dryReply(text)
         if (dry != true) {
             if (prefs.getInt(K_DRY_STREAK, 0) > 0) prefs.edit().putInt(K_DRY_STREAK, 0).apply()
-            dryStreakHintCache = false
+            dryStreakHintCache.set(false)
             return
         }
         val streak = prefs.getInt(K_DRY_STREAK, 0) + 1
         prefs.edit().putInt(K_DRY_STREAK, streak).apply()
         if (streak >= CompanionNudge.DRY_STREAK_THRESHOLD) {
-            dryStreakHintCache = true
+            dryStreakHintCache.set(true)
             Log.i(TAG, "topic dry (streak=$streak), hint armed")
         }
     }
@@ -846,6 +848,8 @@ class ProactiveGate private constructor(context: Context) {
      * 结算 pending 并滚动写入响应记录（最近 N 条 0/1）。
      * 结算为「无回应」时，若最近 3 条全没回应 → 写入 2h 惩罚冷却（独立于「别烦我」）。
      */
+    // 审计修 2026-10-26：pending 判清 + recent 窗口读-改-写跨线程（onUserText 与自检链并发），加锁收敛
+    @Synchronized
     private fun settleResponse(responded: Boolean, nowMs: Long) {
         if (prefs.getLong(K_RESP_PENDING, 0L) <= 0L) return
         prefs.edit().putLong(K_RESP_PENDING, 0L).apply()

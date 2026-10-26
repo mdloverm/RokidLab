@@ -6,6 +6,7 @@
 
 package com.rokidlab.phone.domain
 
+import android.os.Looper
 import android.util.Log
 import com.rokid.cxr.Caps
 import com.rokid.cxr.link.CXRLink
@@ -458,7 +459,8 @@ class AiConversationService(private val session: com.rokidlab.phone.glasses.CxrL
      * [runToolWorker] 自己的 `finally` 里，与本方法无关，语义不变。
      *
      * 📌 不入 [aiScope]：代际取消不波及工具执行（工具必须跑完当前这一次调用），
-     * 与改造前 `aiScope.launch` 的语义一致。线程是**非守护**的短命线程，
+     * 与改造前 `aiScope.launch` 的语义一致。线程是**守护**的短命线程
+     * （审计修 2026-10-26：非守护时若工具内部无超时卡死，线程会永久泄漏），
      * `countDown` 兜底保证不会永久挂死。
      */
     private fun launchDedicatedLane(name: String, block: () -> Unit) {
@@ -469,7 +471,9 @@ class AiConversationService(private val session: com.rokidlab.phone.glasses.CxrL
                 Log.e(TAG, "tool lane $name crashed", e)
             }
         }, name)
-        t.isDaemon = false
+        // 审计修 2026-10-26：改守护线程。工具内部若无超时卡死，非守护线程会永久泄漏
+        // 且阻止进程退出；countDown 兜底逻辑（runToolWorker 的 finally）不变。
+        t.isDaemon = true
         t.start()
     }
 
@@ -530,21 +534,24 @@ class AiConversationService(private val session: com.rokidlab.phone.glasses.CxrL
     @Volatile
     private var traceFinishSink: ((Boolean) -> Unit)? = null
 
+    /**
+     * 回声判定的「文本 + 时间戳」不可变对（审计修 2026-10-26）：
+     * 原先文本与时间戳是分离的 @Volatile 字段，跨线程可读到「新文本 + 旧时间戳」
+     * 的错配组合导致回声窗判定失真；合并为单字段后，更新处整体原子替换。
+     */
+    private data class EchoMark(val text: String, val at: Long)
+
     /** 最近一次对话输入登记（任意来源：手机输入/眼镜推送/定时任务等）。
      *  供 [dispatchGlassesAsrText] 做跨入口同文回声判定（见该函数注释）。 */
     @Volatile
-    private var lastChatInputText: String? = null
-    @Volatile
-    private var lastChatInputAtMs = 0L
+    private var lastChatInput: EchoMark? = null
 
     /** 跨入口同文回声抑制窗：实测眼镜推送经 RFCOMM 拥塞可迟到 3.5s+，取 8s 覆盖 */
     private val CHAT_INPUT_ECHO_MS = 8_000L
 
     /** 最近一次 AI 回复全文（环境音链路 TTS 回声判定用，见 [dispatchGlassesAsrText]） */
     @Volatile
-    private var lastAiReplyText: String? = null
-    @Volatile
-    private var lastAiReplyAtMs = 0L
+    private var lastAiReply: EchoMark? = null
 
     /** TTS 回声判定窗：回复播报可能持续数十秒，播报期间被远场麦拾到的都算回声 */
     private val AMBIENT_REPLY_ECHO_MS = 45_000L
@@ -630,10 +637,29 @@ class AiConversationService(private val session: com.rokidlab.phone.glasses.CxrL
          */
         queueIfBusy: Boolean = false,
     ) {
+        // 审计修 2026-10-26：入口主线程防护。本函数返回 Unit、结果全走回调派发，但快速路径会
+        // 同步调 sendAiTextViaLink（内含 Thread.sleep 与生成 Job 阻塞 join），主线程调用必 ANR。
+        // 现网调用方均在 IO 线程，此判据兜住未来误在主线程的调用：整体转投 IO 重入（回调语义不变）。
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            Log.w(TAG, "sendAiTextMessage: called on main thread, redispatching on IO")
+            session.appScope.launch(Dispatchers.IO) {
+                sendAiTextMessage(
+                    text = text, onResult = onResult, onReply = onReply,
+                    contextText = contextText, interruptOfficialFirst = interruptOfficialFirst,
+                    skipTtsAudioFinished = skipTtsAudioFinished, showAsrResult = showAsrResult,
+                    localTakeover = localTakeover, instruction = instruction,
+                    recordHistory = recordHistory, onDelta = onDelta, onTrace = onTrace,
+                    readOnlyTools = readOnlyTools, imageBase64 = imageBase64,
+                    sessionPrompt = sessionPrompt, onGeneration = onGeneration,
+                    queueIfBusy = queueIfBusy,
+                )
+            }
+            return
+        }
         Log.i(TAG, "sendAiTextMessage(\"$text\") called. session.cxrlConnected=${session.cxrlConnected}, session.glassBtConnected=${session.glassBtConnected}, session.cxrLink=${session.cxrLink != null}, session.token=${session.token?.take(8) ?: "null"}, readOnlyTools=$readOnlyTools")
         // 登记本次对话输入（任意来源），供 dispatchGlassesAsrText 做跨入口同文回声判定
-        lastChatInputText = text
-        lastChatInputAtMs = System.currentTimeMillis()
+        // 审计修 2026-10-26：文本+时间戳合并为不可变对，整体原子替换
+        lastChatInput = EchoMark(text, System.currentTimeMillis())
 
         // ★ 分组人设（2026-10-19）：当前会话所属分组的提示词 + 会话自己的附加提示词，
         //   在入口**统一合并**（分组在前、会话在后，两段都走轮变尾消息的追加通道）。
@@ -835,9 +861,9 @@ class AiConversationService(private val session: com.rokidlab.phone.glasses.CxrL
         // 看不到不经它入队的输入（2026-09-21 实测两连案例），判定必须在会话层做：
         // 「这句与最近一次对话输入相同，且间隔很短」⇒ 视为同一次语音的迟到回声，丢弃。
         val now = System.currentTimeMillis()
-        val recent = lastChatInputText
-        if (recent != null && text == recent && now - lastChatInputAtMs < CHAT_INPUT_ECHO_MS) {
-            Log.i(TAG, "dispatchGlassesAsrText: same text as chat input ${now - lastChatInputAtMs}ms ago, skip as echo")
+        val recent = lastChatInput
+        if (recent != null && text == recent.text && now - recent.at < CHAT_INPUT_ECHO_MS) {
+            Log.i(TAG, "dispatchGlassesAsrText: same text as chat input ${now - recent.at}ms ago, skip as echo")
             return
         }
         // 环境音链路 TTS 回声防护（防自激）：AI 回复经眼镜扬声器播报时会被远场麦重新拾到，
@@ -845,8 +871,8 @@ class AiConversationService(private val session: com.rokidlab.phone.glasses.CxrL
         // 且内容与最近回复重合（ASR 可能只听到回复中一段，故做互相包含判定）。
         // 内容不重合（对方复述/引用回复之外的独立发言）不受影响，正常进对话。
         if (fromAmbient) {
-            val lastReply = lastAiReplyText
-            if (lastReply != null && now - lastAiReplyAtMs < AMBIENT_REPLY_ECHO_MS && isReplyEcho(text, lastReply)) {
+            val lastReply = lastAiReply
+            if (lastReply != null && now - lastReply.at < AMBIENT_REPLY_ECHO_MS && isReplyEcho(text, lastReply.text)) {
                 Log.i(TAG, "dispatchGlassesAsrText: ambient text matches recent AI reply, skip as TTS echo")
                 return
             }
@@ -4071,7 +4097,7 @@ private fun executeToolInTurn(
                 // ★ 2026-10-17 审计修：sanitize 必须排在空串兜底**之前**。整段恰是
                 //   空包裹（`<answer></answer>`）时 sanitize 返回 "" —— 改造前兜底
                 //   文案在它前面，这种输入会绕过兜底直接 onReply("")（空气泡 +
-                //   眼镜播空 + lastAiReplyText 置空），判据"reply 一定有非空兜底"
+                //   眼镜播空 + lastAiReply 置空），判据"reply 一定有非空兜底"
                 //   在这条路上不成立。
                 reply = com.rokidlab.phone.ai.ReplySanitizer.sanitize(reply)
                 // 走到这里仍无正文 = 模型既没给结论、也没落盘过文件（codeGenUsed=false 时
@@ -4321,8 +4347,8 @@ private fun executeToolInTurn(
         // 幂等，成本可忽略。
         reply = com.rokidlab.phone.ai.ReplySanitizer.sanitize(replyRef.get())
         // 登记回复全文：环境音链路据此做 TTS 回声判定（播报被远场麦拾到会形成自激，见 dispatchGlassesAsrText）
-        lastAiReplyText = reply
-        lastAiReplyAtMs = System.currentTimeMillis()
+        // 审计修 2026-10-26：文本+时间戳合并为不可变对，整体原子替换
+        lastAiReply = EchoMark(reply, System.currentTimeMillis())
         // 生成期间用户已发起新请求（新语音/新消息）或本次请求的 link 已被替换/断开：
         // 本回复已过期（可能为空串，由 isSuperseded 触发的提前退出所致），
         // 放弃显示/播报/回调，复位状态并把链路让给新请求（join 期间生成协程已提前完成，等待有界）

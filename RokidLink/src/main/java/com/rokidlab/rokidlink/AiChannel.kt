@@ -350,7 +350,8 @@ object AiChannel {
         if (fields.size < 3 || fields[0] != CMD_HUD_DATA) return null
         if (fields[1]?.toIntOrNull() != SCHEMA_VERSION) return null
         val n = fields[2]?.toIntOrNull() ?: return null
-        if (n < 0 || fields.size < 3 + n * 2) return null
+        // 审计修 2026-10-26：3 + n * 2 可 Int 溢出绕过护栏，改除法上限校验（等价 n <= (size-3)/2）
+        if (n < 0 || n > (fields.size - 3) / 2) return null
         val out = LinkedHashMap<String, String>()
         var i = 3
         repeat(n) {
@@ -499,7 +500,9 @@ object AiChannel {
         if (fields.size < 3 || fields[0] != CMD_IMU_DATA) return null
         if (fields[1]?.toIntOrNull() != SCHEMA_VERSION) return null
         val count = fields[2]?.toIntOrNull() ?: return null
-        if (count < 0 || fields.size < 3 + count * 11) return null
+        // 审计修 2026-10-26：3 + count * 11 可 Int 溢出绕过护栏，改除法上限校验；
+        // 校验后 count ≤ (fields.size-3)/11，预分配容量已被实际载荷大小钳住
+        if (count < 0 || count > (fields.size - 3) / 11) return null
         val samples = ArrayList<ImuSample>(count)
         var i = 3
         fun fl(idx: Int) = fields[idx]?.toFloatOrNull()

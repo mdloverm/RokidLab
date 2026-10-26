@@ -66,10 +66,13 @@ class IdleGreeter private constructor(private val appContext: Context) {
     fun start() {
         try {
             val am = appContext.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+            // 审计修 2026-10-26：撤销条件补上 CareReminder——关怀提醒同样挂靠本闹钟，
+            // 此前只开关怀时闹钟会被误撤销，自检链死角
             if (!isEnabled() &&
                 !CalendarBriefing.get(appContext).isEnabled() &&
                 !RitualGreeting.get(appContext).isEnabled() &&
-                !NotificationDigest.get(appContext).isEnabled()
+                !NotificationDigest.get(appContext).isEnabled() &&
+                !CareReminder.get(appContext).isEnabled()
             ) {
                 am.cancel(checkPendingIntent())
                 Log.i(TAG, "all proactive switches off, idle check alarm cancelled")

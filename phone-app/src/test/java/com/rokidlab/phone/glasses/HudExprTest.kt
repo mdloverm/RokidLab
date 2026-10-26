@@ -370,4 +370,51 @@ class HudExprTest {
         val static = parse("""{"type":"dot","x":10,"y":10}""")
         assertTrue(!static.hasAnim)
     }
+
+    // ── 8. 时间编排 delay/once + stroke 表达式 + image 槽位（2026-10-26）──
+
+    @Test
+    fun `anim delay once 解析与钳制`() {
+        val s = parse("""{"type":"dot","x":10,"y":10,"anim":{"type":"spin","period":4,"delay":1.5,"once":true}}""")
+        val anim = s.elements.single().anims.single()
+        assertEquals(1.5f, anim.delay, 1e-4f)
+        assertTrue(anim.once)
+        // 越界钳制：负 delay → 0；600 → 300
+        assertEquals(300f, parse("""{"type":"dot","x":10,"y":10,"anim":{"type":"pulse","period":3,"delay":600}}""").elements.single().anims.single().delay, 1e-4f)
+        assertEquals(0f, parse("""{"type":"dot","x":10,"y":10,"anim":{"type":"pulse","delay":-5}}""").elements.single().anims.single().delay, 1e-4f)
+        // 缺省 = 无时间编排（与旧行为兼容：不带 delay/once 的场景渲染结果不变）
+        val def = parse("""{"type":"dot","x":10,"y":10,"anim":{"type":"spin","period":5}}""").elements.single().anims.single()
+        assertEquals(0f, def.delay, 1e-4f)
+        assertTrue(!def.once)
+    }
+
+    @Test
+    fun `delay 可被宏参数化`() {
+        // p.* 数值参数化覆盖 delay（P_SUBST_KEYS 含 delay）；once 是布尔不参数化
+        val s = HudDsl.parse(
+            """{"v":1,"macros":{"c":[{"type":"dot","x":"p.x","y":10,"anim":{"type":"spin","period":5,"delay":"p.d|0"}}]},
+                "scene":[{"type":"use","use":"c","p":{"x":30,"d":2}}]}""",
+        )
+        assertEquals(2f, s.elements.single().anims.single().delay, 1e-4f)
+    }
+
+    @Test
+    fun `stroke 表达式可解析且计入 hasAnim`() {
+        // 白名单扩展：stroke 可写 expr（闪烁/信号渐变/故障抖亮）
+        val s = parse("""{"type":"circle","x":10,"y":10,"r":20,"stroke":"expr:floor(r01(i)*4)"}""")
+        val el = s.elements.single()
+        assertTrue(el.exprs.containsKey("stroke"))
+        assertTrue(s.hasAnim)
+        // 求值锚点：floor(r01*4) ∈ 0..3（渲染端再钳 0..3 四舍五入，与眼镜端同步）
+        val v = HudExpr.eval(el.exprs["stroke"]!!, env(t = 1.3f, i = 7f))
+        assertTrue("stroke 求值须落在 0..3：$v", v in 0f..3f)
+    }
+
+    @Test
+    fun `image 槽位 4 张通过 5 张拒绝`() {
+        val imgs4 = (1..4).joinToString(",") { """{"type":"image","id":"img$it","x":0,"y":0,"w":100,"h":100}""" }
+        assertEquals(4, parse(imgs4).elements.size)
+        val imgs5 = (1..5).joinToString(",") { """{"type":"image","id":"img$it","x":0,"y":0,"w":100,"h":100}""" }
+        assertThrows(IllegalArgumentException::class.java) { parse(imgs5) }
+    }
 }

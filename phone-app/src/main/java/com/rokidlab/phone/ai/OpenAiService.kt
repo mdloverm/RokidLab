@@ -964,6 +964,12 @@ class OpenAiService(
                 return turn
             } catch (e: Exception) {
                 lastError = e
+                // 审计修 2026-10-26：4xx（除 408/429 这类「稍后再试」语义）是服务端明确拒绝，
+                // 重试必然同样失败，只会翻倍等待并掩盖真实原因 → 立即抛出短路重试。
+                // 判据与流式路径（chatTurnStream 的 hopeless）保持一致。
+                val hopeless = e is com.rokidlab.phone.util.HttpStatusException &&
+                    e.code in 400..499 && e.code != 408 && e.code != 429
+                if (hopeless) throw e
                 if (attempt == 0 && attempts > 1) {
                     Log.w(TAG, "chatTurn attempt 1 failed: ${e.message}, retrying")
                 }
@@ -1526,8 +1532,12 @@ class OpenAiService(
             val errMsg = err?.optString("message") ?: "no choices in response"
             throw Exception("AI API error: $errMsg")
         }
-        val choice = choices.getJSONObject(0)
-        val message = choice.getJSONObject("message")
+        // 审计修 2026-10-26：改 optJSONObject + 判空。畸形响应（choices[0] 非对象 / 缺 message）
+        // 原先抛 JSONException，被上层当瞬时故障盲目重试且原因不明；现抛出带明确信息的异常。
+        val choice = choices.optJSONObject(0)
+            ?: throw Exception("AI API malformed response: choices[0] is not an object")
+        val message = choice.optJSONObject("message")
+            ?: throw Exception("AI API malformed response: response missing choices/message")
         val content = if (message.isNull("content")) null else message.optString("content")
         // 非流式响应：思考过程位于顶层 message.reasoning_content（思考开启时有值，供多轮回传）
         val reasoning = if (message.isNull("reasoning_content")) null else message.optString("reasoning_content")
@@ -1727,6 +1737,14 @@ internal class SseStreamAccumulator(
     private val toolNameParts = mutableMapOf<Int, StringBuilder>()
     private val toolArgParts = mutableMapOf<Int, StringBuilder>()
     private val toolIds = mutableMapOf<Int, String>()
+    /**
+     * 审计修 2026-10-26：部分 provider 的 tool_calls 增量帧**省略 index 字段**，
+     * 原先 `optInt("index", 0)` 会把多个并行调用全并进 idx=0 拼成损坏调用。
+     * 无 index 时按「出现新 id」自增分段号：[implicitIdx] 为当前分段号，
+     * [lastImplicitId] 为当前分段 id（null=还没开始分段）。
+     */
+    private var implicitIdx = 0
+    private var lastImplicitId: String? = null
     private var finished = false
     /** 推理过程全文（thinking 开启时服务端下发 reasoning_content，逐帧累积，供多轮回传） */
     private val reasoning = StringBuilder()
@@ -1799,8 +1817,19 @@ internal class SseStreamAccumulator(
         val tcArray = delta.optJSONArray("tool_calls") ?: return true
         for (i in 0 until tcArray.length()) {
             val tc = tcArray.optJSONObject(i) ?: continue
-            val idx = tc.optInt("index", 0)
-            val idStr = tc.optString("id")
+            // ⚠️ isNull 同时覆盖「缺键」与「显式 null」（org.json 对 null 的 optString 返回 "null" 字面量）
+            val idStr = if (tc.isNull("id")) "" else tc.optString("id")
+            // 审计修 2026-10-26：带 index 时照旧按 index 分段；省略 index 时按「新 id」自增分段，
+            // 避免多个并行调用全并入 idx=0 拼成损坏调用（见 implicitIdx 字段注释）。
+            val idx = if (tc.has("index")) {
+                tc.optInt("index", 0)
+            } else {
+                if (idStr.isNotEmpty() && idStr != lastImplicitId) {
+                    if (lastImplicitId != null) implicitIdx++
+                    lastImplicitId = idStr
+                }
+                implicitIdx
+            }
             if (idStr.isNotEmpty()) toolIds[idx] = idStr
             val fn = tc.optJSONObject("function") ?: continue
             val namePart = fn.optString("name")

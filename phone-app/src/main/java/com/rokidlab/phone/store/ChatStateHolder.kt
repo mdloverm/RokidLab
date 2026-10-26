@@ -560,9 +560,12 @@ internal object ChatStateHolder {
             //   删会话后该会话的图片/文本附件就成了永久的孤儿（每张 200-500KB）。
             //   判据 = 其余全部会话的 JSONL 里仍被引用的路径；目录内未引用的才删
             //   （见 ChatAttachments.pruneUnreferenced 的双重保险）。
+            // ★ 审计修 2026-10-26：sessions 是 SnapshotStateList，后台线程直接遍历
+            //   与主线程并发可 CME/脏读误删在用附件 —— 提交任务前先在主线程取快照。
+            val sessionSnapshot = sessions.toList()
             submit("prune attachments") {
                 val referenced = HashSet<String>()
-                sessions.forEach { s ->
+                sessionSnapshot.forEach { s ->
                     runCatching {
                         ChatHistoryStore.readHistory(sessionFile(ctx, s.id))
                     }.getOrNull().orEmpty().forEach { m ->
@@ -799,19 +802,27 @@ internal object ChatStateHolder {
         persistIndex()
     }
 
-    /** 清空当前会话的全部消息（内存 + 落盘，否则重启后历史复活） */
-    fun clear() {
+    /**
+     * 清空当前会话的全部消息（内存 + 落盘，否则重启后历史复活）。
+     *
+     * 返回 true = 已清空；false = 被门禁拦下（调用方须据此给用户可见提示，
+     * 且不得连带调用 clearAgentHistory）。
+     */
+    fun clear(): Boolean {
         // ★ H1（2026-10-17 审计修）：生成期间禁止清空 —— 屏幕清了，几秒后在途轮的
         //   过程卡与回复会原样长回来（用户视角"清了没生效"）；且 clearAgentHistory
         //   与在途轮竞态会把该轮 turn 从 1 重算，UI 与事件流永久对不上。
-        if (blockedByGenerating()) return
-        val ctx = appContext ?: return
+        // ★ 审计修 2026-10-26：原来静默 return，调用方（确认弹窗）无从区分"清了"与
+        //   "被拦"，仍会照调 clearAgentHistory 绕过门禁 —— 改为返回 Boolean。
+        if (blockedByGenerating()) return false
+        val ctx = appContext ?: return false
         val id = currentSessionId
         forgetTraceAnchor()
         messages.clear()
         msgIdCounter.set(0L)
         submit("clear session") { ChatHistoryStore.rewrite(sessionFile(ctx, id), emptyList()) }
         touchSession()
+        return true
     }
 
     /** 后台加载指定会话的消息（带代际校验，快速连点切会话时旧结果作废） */

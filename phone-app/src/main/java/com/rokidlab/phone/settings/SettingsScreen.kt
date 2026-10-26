@@ -422,7 +422,8 @@ private fun SponsorDialog(onDismiss: () -> Unit) {
             val errorMsgText = errorMsg
             if (loading) {
                 Text(
-                    text = "加载中...",
+                    // 审计修 2026-10-26：硬编码中文改走语言包
+                    text = ctx.getString(R.string.loading),
                     color = BrewDim,
                     fontSize = 13.sp,
                     modifier = Modifier.fillMaxWidth(),

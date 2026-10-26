@@ -4,13 +4,14 @@ package com.rokidlab.phone.ai.tools
  * 眼镜端 HUD 图片缓存的**手机侧镜像**（2026-10-25「主题刷新慢」修复）。
  *
  * ## 为什么需要它
- * RokidLink `HudOverlayController.imageCache` 是 **2 槽 LRU**，而手机端
+ * RokidLink `HudOverlayController.imageCache` 是 **4 槽 LRU**（2026-10-26 由 2 槽扩容，
+ * 与 HudDsl.MAX_IMAGES 同步），而手机端
  * `restoreThemeImages` 原来每次应用主题都把主题图**全量重推**（完整 Base64 走
  * CXR 串行链，先资源后场景）——多数重推纯属浪费：眼镜端缓存里明明还有同一张图。
  * 每张图 13–27KB Base64 串行传输把场景下发阻塞在后面，用户视角就是「主题刷新慢」。
  *
  * 镜像以**纯数据**模拟眼镜端的淘汰语义（与 `cacheImage` 完全同款：同 id 重推也
- * 刷新到最新槽、超 2 槽淘汰最旧），使「镜像里说有」⇔「眼镜端缓存里真有」。
+ * 刷新到最新槽、超 4 槽淘汰最旧），使「镜像里说有」⇔「眼镜端缓存里真有」。
  * 前提：眼镜端 HUD 图的唯一写入者是手机端下发链（hud_image / 主题回灌）——成立。
  *
  * ## 世代失效（正确性兜底）
@@ -62,7 +63,7 @@ internal class GlassesImageCacheMirror {
     }
 
     companion object {
-        /** 与 RokidLink HudOverlayController.IMAGE_CACHE_SIZE 对齐；改那头必须同步改这头 */
-        const val SLOTS = 2
+        /** 与 RokidLink HudOverlayController.IMAGE_CACHE_SIZE 对齐（2026-10-26 2→4）；改那头必须同步改这头 */
+        const val SLOTS = 4
     }
 }

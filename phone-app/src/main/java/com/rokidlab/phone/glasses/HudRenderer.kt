@@ -55,7 +55,9 @@ internal object HudRenderer {
         val paint = Paint(Paint.ANTI_ALIAS_FLAG)
         for ((idx, el) in scene.elements.withIndex()) {
             // v2 expr：每帧求值覆盖静态几何（无表达式的元素零开销直接画；与眼镜端同步）
-            val e = if (el.exprs.isEmpty()) el else applyExpr(el, tMs, idx)
+            val base = if (el.exprs.isEmpty()) el else applyExpr(el, tMs, idx)
+            // as=offset 数据位移（2026-10-26；expr 之后叠加，两条路径都生效；与眼镜端同步）
+            val e = applyOffset(base, el, data)
             drawEl(canvas, paint, e, tMs, data, anchors, nowMs, images)
         }
     }
@@ -117,29 +119,32 @@ internal object HudRenderer {
             (HudDsl.HudBind.isOn(bindKey, data[bindKey]) ?: false).not()
         val dim = if (enumOff) 0.3f else 1f
         // 效果预扫：glow/scale/dashFlow 不依赖 canvas 变换，先算好参数（text/ping 分支也用 glowMul）
+        // 2026-10-26 时间编排：所有 anim 一律用有效时间 animT(tMs,a)（delay/once，双端同步）
         var glowMul = 1f
         var geoScale = 1f
         var flowOff = -1f // <0 = 无蚂蚁线
         for (a in el.anims) {
             when (a.type) {
-                "glow" -> if (!enumOff) glowMul = 1f - a.amp + 2f * a.amp * wave(tMs, a.period, a.phase)
-                "scale" -> geoScale = 1f + a.amp * (2f * wave(tMs, a.period, a.phase) - 1f)
+                "glow" -> if (!enumOff) glowMul = 1f - a.amp + 2f * a.amp * wave(animT(tMs, a), a.period, a.phase)
+                "scale" -> geoScale = 1f + a.amp * (2f * wave(animT(tMs, a), a.period, a.phase) - 1f)
                 "dashFlow" -> {
                     val dir = if (a.reverse) -1f else 1f
                     val cyc = el.dashOn + el.dashOff
-                    flowOff = ((tMs / 1000f * a.speed * dir) % cyc + cyc) % cyc
+                    flowOff = ((animT(tMs, a) / 1000f * a.speed * dir) % cyc + cyc) % cyc
                 }
             }
         }
         // fall 位移动画：y 向匀速循环位移（(t*speed)%zoneH，出底回顶）——text/ping/常规三分支各自应用
-        val fallDy = el.anims.firstOrNull { it.type == "fall" }?.let { (tMs / 1000f * it.speed) % el.zoneH } ?: 0f
+        val fallDy = el.anims.firstOrNull { it.type == "fall" }?.let { (animT(tMs, it) / 1000f * it.speed) % el.zoneH } ?: 0f
         // bind as=text：整条走文本分支（bind 优先于 content；无数据 "--"）
         if (el.type == "text") {
-            val display = if (bindKey != null && el.bindAs == "text") {
+            val raw = if (bindKey != null && el.bindAs == "text") {
                 HudDsl.HudBind.displayText(bindKey, data[bindKey], anchors[bindKey] ?: nowMs, nowMs)
             } else {
                 el.text ?: "--"
             }
+            // bind.format 模板（2026-10-26）：{v} = 显示值；替换/截断统一走 HudBind.applyFormat 纯函数
+            val display = HudDsl.HudBind.applyFormat(el.bindFormat, raw)
             paint.style = Paint.Style.FILL
             paint.color = INK[el.stroke]
             paint.pathEffect = null
@@ -209,11 +214,11 @@ internal object HudRenderer {
             when (a.type) {
                 "spin" -> {
                     val dir = if (a.reverse) -1f else 1f
-                    canvas.rotate(tMs / 1000f / a.period * 360f * dir + a.phase, el.x, el.y)
+                    canvas.rotate(animT(tMs, a) / 1000f / a.period * 360f * dir + a.phase, el.x, el.y)
                 }
                 "orbit" -> {
                     val dir = if (a.reverse) -1f else 1f
-                    val theta = (tMs / 1000f / a.period + a.phase / 360f) * 2.0 * Math.PI * dir
+                    val theta = (animT(tMs, a) / 1000f / a.period + a.phase / 360f) * 2.0 * Math.PI * dir
                     val ox = el.x + a.orbitR * Math.cos(theta).toFloat()
                     val oy = el.y + a.orbitR * Math.sin(theta).toFloat()
                     paint.color = INK[el.stroke]
@@ -230,8 +235,8 @@ internal object HudRenderer {
                     canvas.restore()
                     return
                 }
-                "pulse" -> if (!enumOff) alphaMul = 0.35f + 0.65f * wave(tMs, a.period, a.phase)
-                "fade" -> if (!enumOff) alphaMul = 0.2f + 0.8f * wave(tMs, a.period, a.phase)
+                    "pulse" -> if (!enumOff) alphaMul = 0.35f + 0.65f * wave(animT(tMs, a), a.period, a.phase)
+                    "fade" -> if (!enumOff) alphaMul = 0.2f + 0.8f * wave(animT(tMs, a), a.period, a.phase)
             }
         }
         // image：hud_image 登记的主视觉图（contain 适配 w×h 框居中；spin/scale/glow/
@@ -454,7 +459,10 @@ internal object HudRenderer {
         var cmd = 'M'
         var lastX = 0f
         var lastY = 0f
-        fun nextF(): Float = tokens[i++].toFloat()
+        // 审计修 2026-10-26：参数不全的 d（如 "M 0 0 L 50"）原先在 onDraw 抛 AIOOBE；
+        // nextF 越界改为置坏标志，放弃该条不完整指令并中止后续，返回已构建部分（与眼镜端同步）
+        var bad = false
+        fun nextF(): Float = if (i < tokens.size) tokens[i++].toFloat() else { bad = true; 0f }
         while (i < tokens.size) {
             val t = tokens[i]
             if (t.length == 1 && t[0].isLetter()) {
@@ -466,22 +474,24 @@ internal object HudRenderer {
                 }
             }
             when (cmd) {
-                'M' -> { lastX = nextF() + dx; lastY = nextF() + dy; path.moveTo(lastX, lastY) }
-                'L' -> { lastX = nextF() + dx; lastY = nextF() + dy; path.lineTo(lastX, lastY) }
-                'H' -> { lastX = nextF() + dx; path.lineTo(lastX, lastY) }
-                'V' -> { lastY = nextF() + dy; path.lineTo(lastX, lastY) }
+                'M' -> { val x = nextF(); val y = nextF(); if (!bad) { lastX = x + dx; lastY = y + dy; path.moveTo(lastX, lastY) } }
+                'L' -> { val x = nextF(); val y = nextF(); if (!bad) { lastX = x + dx; lastY = y + dy; path.lineTo(lastX, lastY) } }
+                'H' -> { val x = nextF(); if (!bad) { lastX = x + dx; path.lineTo(lastX, lastY) } }
+                'V' -> { val y = nextF(); if (!bad) { lastY = y + dy; path.lineTo(lastX, lastY) } }
                 'C' -> {
-                    val x1 = nextF() + dx; val y1 = nextF() + dy
-                    val x2 = nextF() + dx; val y2 = nextF() + dy
-                    lastX = nextF() + dx; lastY = nextF() + dy
-                    path.cubicTo(x1, y1, x2, y2, lastX, lastY)
+                    val x1 = nextF(); val y1 = nextF()
+                    val x2 = nextF(); val y2 = nextF()
+                    val x = nextF(); val y = nextF()
+                    if (!bad) { lastX = x + dx; lastY = y + dy; path.cubicTo(x1 + dx, y1 + dy, x2 + dx, y2 + dy, lastX, lastY) }
                 }
                 'Q' -> {
-                    val x1 = nextF() + dx; val y1 = nextF() + dy
-                    lastX = nextF() + dx; lastY = nextF() + dy
-                    path.quadTo(x1, y1, lastX, lastY)
+                    val x1 = nextF(); val y1 = nextF()
+                    val x = nextF(); val y = nextF()
+                    if (!bad) { lastX = x + dx; lastY = y + dy; path.quadTo(x1 + dx, y1 + dy, lastX, lastY) }
                 }
+                else -> return path // 审计修：Z 后跟裸数值（解析期已拒绝，此为渲染期兜底），中止避免原地空转
             }
+            if (bad) return path
         }
         return path
     }
@@ -494,13 +504,23 @@ internal object HudRenderer {
         return (0.5 + 0.5 * Math.sin(phase)).toFloat()
     }
 
+    /**
+     * 动画有效时间（2026-10-26 时间编排；⚠️ 与眼镜端 HudOverlayController 同步）：
+     *  - delay：起始延迟秒——延迟期内 te=0，元素停在首帧态（phase 相位不变，错峰语义保留）；
+     *  - once：true 只播一个周期，te 钳到 period×1000 —— 冻结在终态（spin 停在末角、
+     *    pulse 停在末相）。「开机序列：先展开再稳态」的最小实现。
+     */
+    private fun animT(tMs: Float, a: HudDsl.Anim): Float {
+        var te = tMs - a.delay * 1000f
+        if (te < 0f) te = 0f
+        if (a.once && te > a.period * 1000f) te = a.period * 1000f
+        return te
+    }
+
     // ── v2 expr 求值挂钩（⚠️ 与 RokidLink HudOverlayController 同步）──
 
-    /**
-     * expr 属性逐帧求值，产出元素副本（不改解析结果本体：静态缩略图/逐帧预览共用同一 Scene）。
-     * env：t 播放秒 / i 元素序号 / w,h 元素 zone 宽高 / sw,sh 屏宽高。
-     */
-    private fun applyExpr(el: HudDsl.El, tMs: Float, idx: Int): HudDsl.El {
+    /** 元素全字段拷贝（applyExpr / applyOffset 共用的副本基底；与眼镜端 copyEl 同步） */
+    private fun copyEl(el: HudDsl.El): HudDsl.El {
         val c = HudDsl.El()
         c.type = el.type
         c.x = el.x; c.y = el.y; c.x2 = el.x2; c.y2 = el.y2
@@ -513,11 +533,49 @@ internal object HudRenderer {
         c.anims = el.anims; c.text = el.text; c.size = el.size; c.align = el.align
         c.bindKey = el.bindKey; c.bindAs = el.bindAs; c.maxDots = el.maxDots; c.bindOn = el.bindOn
         c.bindOnKey = el.bindOnKey; c.bindOnOp = el.bindOnOp; c.bindOnVal = el.bindOnVal; c.bindOnCmp = el.bindOnCmp
-        c.barFill = el.barFill; c.bindMax = el.bindMax
+        c.barFill = el.barFill; c.bindMax = el.bindMax; c.bindFormat = el.bindFormat
+        c.bindAxis = el.bindAxis; c.bindKey2 = el.bindKey2; c.bindAmp = el.bindAmp
         c.imageId = el.imageId; c.useRot = el.useRot; c.useMirror = el.useMirror
         c.mask = el.mask; c.blend = el.blend
         c.pivX = el.pivX; c.pivY = el.pivY; c.zoneW = el.zoneW; c.zoneH = el.zoneH; c.dirDown = el.dirDown
         c.zoneCx = el.zoneCx; c.zoneCy = el.zoneCy
+        return c
+    }
+
+    /**
+     * as=offset 数据位移（2026-10-26 IMU 眼动/视差；与眼镜端 applyOffset 同步）：
+     * key → 主轴（按 bindAxis，默认 x）、key2 → 另一轴；数值经 offsetPx 钳 ±|amp|。
+     * 缺数据的轴零位移（手机预览无 head 键 = 元素停在原位，语义与空态一致）；
+     * 两轴全零或非 offset 直接返回原对象（零分配，不破坏无 expr 元素的直画路径）。
+     */
+    private fun applyOffset(base: HudDsl.El, src: HudDsl.El, data: Map<String, String>): HudDsl.El {
+        if (src.bindAs != "offset" || src.bindAmp == 0f) return base
+        fun disp(key: String?): Float {
+            if (key == null) return 0f
+            val v = HudDsl.HudBind.numeric(key, data[key])?.toFloat() ?: return 0f
+            return HudDsl.HudBind.offsetPx(v, src.bindMax, src.bindAmp)
+        }
+        val dMain = disp(src.bindKey)
+        val d2 = disp(src.bindKey2)
+        if (dMain == 0f && d2 == 0f) return base
+        val c = copyEl(base)
+        val mainX = src.bindAxis != "y"
+        if (mainX) {
+            c.x += dMain; c.x2 += dMain; c.pathDx += dMain
+            c.y += d2; c.y2 += d2; c.pathDy += d2
+        } else {
+            c.y += dMain; c.y2 += dMain; c.pathDy += dMain
+            c.x += d2; c.x2 += d2; c.pathDx += d2
+        }
+        return c
+    }
+
+    /**
+     * expr 属性逐帧求值，产出元素副本（不改解析结果本体：静态缩略图/逐帧预览共用同一 Scene）。
+     * env：t 播放秒 / i 元素序号 / w,h 元素 zone 宽高 / sw,sh 屏宽高。
+     */
+    private fun applyExpr(el: HudDsl.El, tMs: Float, idx: Int): HudDsl.El {
+        val c = copyEl(el)
         val env = floatArrayOf(
             tMs / 1000f, idx.toFloat(), el.zoneW, el.zoneH,
             HudDsl.SCREEN_W.toFloat(), HudDsl.SCREEN_H.toFloat(),
@@ -540,6 +598,9 @@ internal object HudRenderer {
                 "size" -> c.size = v
                 "start" -> c.start = v
                 "sweep" -> c.sweep = v
+                // stroke（2026-10-26）：墨色档随帧求值（闪烁/信号渐变/故障抖亮）——
+                // 求值结果四舍五入钳 0..3 写回 Int（INK 下标；双端同步）
+                "stroke" -> c.stroke = Math.round(v).coerceIn(0, 3)
             }
         }
         return c
@@ -547,13 +608,19 @@ internal object HudRenderer {
 
     /** 求值结果钳制：x/y 轴为「相对区域中心的偏移」[-320,320]/[-400,400]（加回 base 后即画布坐标）、
      * 尺寸 [0,690]、opacity [0,1]、size [8,48]（docs §2；2026-10-21 随中心原点翻转调整 x/y 量纲） */
-    private fun clampExprAttr(k: String, v: Float): Float = when (k) {
-        "x", "x2" -> v.coerceIn(-320f, 320f)
-        "y", "y2" -> v.coerceIn(-400f, 400f)
-        "r", "rx", "ry", "w", "h" -> v.coerceIn(0f, 690f)
-        "opacity" -> v.coerceIn(0f, 1f)
-        "size" -> v.coerceIn(8f, 48f)
-        "start" -> v.coerceIn(-360f, 720f)
-        else -> v.coerceIn(0f, 360f) // sweep
+    private fun clampExprAttr(k: String, v: Float): Float {
+        // 审计修 2026-10-26：coerceIn 对 NaN 放行（任何比较为 false 原样返回），出口补 isFinite 判
+        if (!v.isFinite()) return 0f
+        return when (k) {
+            "x", "x2" -> v.coerceIn(-320f, 320f)
+            "y", "y2" -> v.coerceIn(-400f, 400f)
+            "r", "rx", "ry", "w", "h" -> v.coerceIn(0f, 690f)
+            "opacity" -> v.coerceIn(0f, 1f)
+            "size" -> v.coerceIn(8f, 48f)
+            "start" -> v.coerceIn(-360f, 720f)
+            // stroke：先钳 0..3，应用侧再四舍五入取整（双端同步）
+            "stroke" -> v.coerceIn(0f, 3f)
+            else -> v.coerceIn(0f, 360f) // sweep
+        }
     }
 }

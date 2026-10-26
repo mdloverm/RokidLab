@@ -482,13 +482,14 @@ class HudBindDslTest {
     }
 
     @Test
-    fun `image 超上限 2 拒绝`() {
+    fun `image 超上限 4 拒绝`() {
+        // 2026-10-26：上限 2→4（主视觉+底图+素材层；三处容量同步见 HudDsl.MAX_IMAGES 注释）
         val json = """{"v":1,"scene":[""" +
-            (1..3).joinToString(",") {
+            (1..5).joinToString(",") {
                 """{"type":"image","id":"img$it","x":0,"y":0,"w":10,"h":10}"""
             } + """]}"""
         assertThrows(IllegalArgumentException::class.java) {
-            HudDsl.parse(json, registeredImages = setOf("img1", "img2", "img3"))
+            HudDsl.parse(json, registeredImages = setOf("img1", "img2", "img3", "img4", "img5"))
         }
     }
 
@@ -850,5 +851,158 @@ class HudBindDslTest {
         assertEquals(true, HudDsl.HudBind.matchOn("gps_speed", ">", 60f, null, "72"))
         assertEquals(false, HudDsl.HudBind.matchOn("gps_speed", ">", 60f, null, null))
         assertEquals(true, HudDsl.HudBind.matchOn("music", null, 0f, "playing", "playing"))
+    }
+
+    // ── bind.format 显示模板（2026-10-26）──
+
+    @Test
+    fun `format 合法解析`() {
+        val el = parse(
+            """{"type":"text","x":10,"y":10,"bind":{"key":"gps_speed","as":"text","format":"{v} km/h"}}""",
+        ).elements.single()
+        assertEquals("{v} km/h", el.bindFormat)
+    }
+
+    @Test
+    fun `format 缺占位符拒绝`() {
+        assertThrows(IllegalArgumentException::class.java) {
+            parse("""{"type":"text","x":10,"y":10,"bind":{"key":"gps_speed","as":"text","format":"km/h"}}""")
+        }
+    }
+
+    @Test
+    fun `format 多余花括号拒绝`() {
+        assertThrows(IllegalArgumentException::class.java) {
+            parse("""{"type":"text","x":10,"y":10,"bind":{"key":"gps_speed","as":"text","format":"{v} {x}"}}""")
+        }
+    }
+
+    @Test
+    fun `format 仅 as=text 支持`() {
+        assertThrows(IllegalArgumentException::class.java) {
+            parse(
+                """{"type":"arc","x":10,"y":10,"r":20,"sweep":90,"bind":{"key":"gps_speed","as":"sweep","max":120,"format":"{v}"}}""",
+            )
+        }
+    }
+
+    @Test
+    fun `format 超长拒绝`() {
+        val f = "x".repeat(21) + "{v}"
+        assertThrows(IllegalArgumentException::class.java) {
+            parse("""{"type":"text","x":10,"y":10,"bind":{"key":"gps_speed","as":"text","format":"$f"}}""")
+        }
+    }
+
+    /** applyFormat 纯函数：替换、空态替换、超长截断、无模板原样返回 */
+    @Test
+    fun `applyFormat 替换与截断`() {
+        val f = HudDsl.HudBind::applyFormat
+        assertEquals("72 km/h", f("{v} km/h", "72"))
+        assertEquals("速度:--", f("速度:{v}", "--")) // 空态也替换（标签保持可见）
+        assertEquals("72", f(null, "72")) // 无模板原样返回
+        // 替换后超 20 字符截断（v 12 字符 + 模板尾巴 ≥ 20 → 掐到 20）
+        val long = f("{v} m/s m/s", "123456789012")
+        assertEquals(20, long.length)
+        assertTrue(long.startsWith("123456789012"))
+    }
+
+    // ── as=offset 数据位移 + head IMU 键（2026-10-26 眼动/视差）──
+
+    @Test
+    fun `offset 解析与字段落位`() {
+        val el = parse(
+            """{"type":"dot","x":0,"y":0,"r":6,"bind":{""" +
+                """"key":"head_yaw","as":"offset","axis":"x","max":90,"amp":18,"key2":"head_pitch"}}""",
+        ).elements.single()
+        assertEquals("head_yaw", el.bindKey)
+        assertEquals("offset", el.bindAs)
+        assertEquals("x", el.bindAxis)
+        assertEquals(90f, el.bindMax, 1e-6f)
+        assertEquals(18f, el.bindAmp, 1e-6f)
+        assertEquals("head_pitch", el.bindKey2)
+        // axis 缺省 = x
+        val def = parse(
+            """{"type":"dot","x":0,"y":0,"r":6,"bind":{"key":"head_yaw","as":"offset","max":90,"amp":18}}""",
+        ).elements.single()
+        assertEquals("x", def.bindAxis)
+        assertEquals(null, def.bindKey2)
+    }
+
+    @Test
+    fun `offset amp 护栏`() {
+        // 缺 amp 拒绝
+        val ex = assertThrows(IllegalArgumentException::class.java) {
+            parse("""{"type":"dot","x":0,"y":0,"r":6,"bind":{"key":"head_yaw","as":"offset","max":90}}""")
+        }
+        assertTrue(ex.message!!.contains("bind.amp"))
+        // |amp| 越界（0.5 / 200）拒绝
+        assertThrows(IllegalArgumentException::class.java) {
+            parse("""{"type":"dot","x":0,"y":0,"r":6,"bind":{"key":"head_yaw","as":"offset","max":90,"amp":0.5}}""")
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            parse("""{"type":"dot","x":0,"y":0,"r":6,"bind":{"key":"head_yaw","as":"offset","max":90,"amp":200}}""")
+        }
+        // 负 amp = 反向，合法且落原值
+        val neg = parse(
+            """{"type":"dot","x":0,"y":0,"r":6,"bind":{"key":"head_yaw","as":"offset","max":90,"amp":-18}}""",
+        ).elements.single()
+        assertEquals(-18f, neg.bindAmp, 1e-6f)
+    }
+
+    @Test
+    fun `offset axis key2 护栏`() {
+        // axis 非 x/y 拒绝
+        assertThrows(IllegalArgumentException::class.java) {
+            parse("""{"type":"dot","x":0,"y":0,"r":6,"bind":{"key":"head_yaw","as":"offset","max":90,"amp":18,"axis":"z"}}""")
+        }
+        // key2 == key 拒绝（两轴须绑不同键）
+        assertThrows(IllegalArgumentException::class.java) {
+            parse(
+                """{"type":"dot","x":0,"y":0,"r":6,"bind":{""" +
+                    """"key":"head_yaw","as":"offset","max":90,"amp":18,"key2":"head_yaw"}}""",
+            )
+        }
+        // key2 非数值键拒绝
+        assertThrows(IllegalArgumentException::class.java) {
+            parse(
+                """{"type":"dot","x":0,"y":0,"r":6,"bind":{""" +
+                    """"key":"head_yaw","as":"offset","max":90,"amp":18,"key2":"link"}}""",
+            )
+        }
+        // axis/amp/key2 出现在非 offset 映射上拒绝
+        assertThrows(IllegalArgumentException::class.java) {
+            parse("""{"type":"rect","x":0,"y":0,"w":10,"h":8,"bind":{"key":"gps_speed","as":"bar","max":120,"amp":18}}""")
+        }
+        // number 键 offset 缺 max 拒绝（与比例映射同规则）
+        assertThrows(IllegalArgumentException::class.java) {
+            parse("""{"type":"dot","x":0,"y":0,"r":6,"bind":{"key":"head_yaw","as":"offset","amp":18}}""")
+        }
+    }
+
+    /** offsetPx 纯函数：比例、钳制、负 amp 反向、退化输入零位移 */
+    @Test
+    fun `offsetPx 比例钳制与反向`() {
+        val f = HudDsl.HudBind::offsetPx
+        assertEquals(9f, f(45f, 90f, 18f), 1e-4f)        // 45°/90° × 18px
+        assertEquals(-9f, f(-45f, 90f, 18f), 1e-4f)      // 左转 → 负位移
+        assertEquals(18f, f(120f, 90f, 18f), 1e-4f)      // 超满量程钳 +amp
+        assertEquals(-18f, f(-120f, 90f, 18f), 1e-4f)    // 钳 -amp
+        assertEquals(-9f, f(45f, 90f, -18f), 1e-4f)      // 负 amp = 反向
+        assertEquals(0f, f(45f, 0f, 18f))                // bindMax 缺失 → 零位移
+        assertEquals(0f, f(Float.NaN, 90f, 18f))         // NaN → 零位移
+        assertEquals(0f, f(45f, 90f, 0f))                // amp=0 → 零位移
+    }
+
+    /** head 键归 number 类：numeric 认、percent 语义（恒 100 满量程）不适用 */
+    @Test
+    fun `head 键数值化`() {
+        assertEquals(45.5, HudDsl.HudBind.numeric("head_yaw", "45.5"))
+        assertEquals(-12.0, HudDsl.HudBind.numeric("head_pitch", "-12"))
+        assertEquals(null, HudDsl.HudBind.numeric("head_yaw", null))
+        // percent 键显式 max 对 head 键不适用（head 是 number 类，须显式 max 且 2..999999）
+        assertThrows(IllegalArgumentException::class.java) {
+            parse("""{"type":"dot","x":0,"y":0,"r":6,"bind":{"key":"head_yaw","as":"offset","max":1,"amp":18}}""")
+        }
     }
 }

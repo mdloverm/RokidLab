@@ -64,6 +64,9 @@ class ScreenCaptureService : Service() {
         private val lock = Any()
         private var pendingLatch: CountDownLatch? = null
         private var pendingResult: Shot? = null
+        // 审计修 2026-10-26：会话标识。capture 超时返回后服务线程仍可能晚出帧，
+        // 不校验会话就会把旧帧交付给下一次截屏会话（跨会话串数据）
+        private var currentSessionId = 0L
 
         /** 抓到的一帧画面 */
         data class Shot(val jpeg: ByteArray, val width: Int, val height: Int)
@@ -75,14 +78,16 @@ class ScreenCaptureService : Service() {
          */
         fun capture(context: Context, resultCode: Int, data: Intent, timeoutMs: Long): Shot? {
             val latch = CountDownLatch(1)
+            val session: Long
             synchronized(lock) {
                 // 已有一次在跑：不叠加（工具并发执行，同一时刻只允许一次系统截屏会话）
                 if (pendingLatch != null) return null
+                session = ++currentSessionId
                 pendingLatch = latch
                 pendingResult = null
             }
             try {
-                val started = runCatching { start(context, resultCode, data) }.isSuccess
+                val started = runCatching { start(context, resultCode, data, session) }.isSuccess
                 if (!started) {
                     // Android 12+ 后台起前台服务受限制（手机息屏只走眼镜时可能命中）
                     Log.w(TAG, "cannot start capture service (background FGS start blocked?)")
@@ -93,16 +98,21 @@ class ScreenCaptureService : Service() {
                 synchronized(lock) { return if (ok) pendingResult else null }
             } finally {
                 synchronized(lock) {
-                    pendingLatch = null
-                    pendingResult = null
+                    // 审计修 2026-10-26：仅当仍是本会话时才清理；
+                    // 否则说明新会话已开始，不能把它的 latch/result 抹掉
+                    if (currentSessionId == session) {
+                        pendingLatch = null
+                        pendingResult = null
+                    }
                 }
             }
         }
 
-        private fun start(context: Context, resultCode: Int, data: Intent) {
+        private fun start(context: Context, resultCode: Int, data: Intent, session: Long) {
             val intent = Intent(context, ScreenCaptureService::class.java).apply {
                 putExtra("resultCode", resultCode)
                 putExtra("data", data)
+                putExtra("sessionId", session)
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 context.startForegroundService(intent)
@@ -111,8 +121,13 @@ class ScreenCaptureService : Service() {
             }
         }
 
-        private fun deliver(shot: Shot?) {
+        private fun deliver(shot: Shot?, session: Long) {
             synchronized(lock) {
+                // 审计修 2026-10-26：会话已结束/被新会话取代 → 丢弃迟帧，不跨会话交付
+                if (session != currentSessionId) {
+                    Log.i(TAG, "drop stale capture result (session=$session current=$currentSessionId)")
+                    return
+                }
                 pendingResult = shot
                 pendingLatch?.countDown()
             }
@@ -133,6 +148,7 @@ class ScreenCaptureService : Service() {
         val resultCode = intent?.getIntExtra("resultCode", Activity.RESULT_CANCELED)
             ?: Activity.RESULT_CANCELED
         val data = intent?.let { readProjectionData(it) }
+        val session = intent?.getLongExtra("sessionId", -1L) ?: -1L
 
         // 时序要求：先成为 mediaProjection 类型的前台服务，才能 getMediaProjection()
         runCatching { startForeground(NOTIFICATION_ID, createNotification()) }
@@ -143,8 +159,10 @@ class ScreenCaptureService : Service() {
             val shot = runCatching { grab(resultCode, data) }
                 .onFailure { Log.e(TAG, "grab failed: ${it.message}", it) }
                 .getOrNull()
-            deliver(shot)
-            stopSelf()
+            deliver(shot, session)
+            // 审计修 2026-10-26：stopSelf(startId) 只结束本次启动；
+            // 若期间已收到新的启动请求，旧线程不得杀掉新会话
+            stopSelf(startId)
         }.apply {
             name = "screen-capture"
             isDaemon = true

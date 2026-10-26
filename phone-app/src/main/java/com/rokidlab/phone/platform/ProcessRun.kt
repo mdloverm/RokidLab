@@ -123,14 +123,16 @@ object ProcessRun {
                 stopProcess(proc)
                 outThread.join(500L)
                 errThread.join(500L)
+                // 审计修 2026-10-26：join 超时后读线程可能仍在 append，toString 前同步（out/err 非线程安全）
                 return ExecResult(
-                    -1, out.toString().trim(), err.toString().trim(),
+                    -1, synchronized(out) { out.toString() }.trim(), synchronized(err) { err.toString() }.trim(),
                     "超时 ${timeoutSec}s（已强杀）", timedOut = true,
                 )
             }
             outThread.join(1_000L)
             errThread.join(1_000L)
-            ExecResult(proc.exitValue(), out.toString().trim(), err.toString().trim())
+            // 审计修 2026-10-26：同上，join 超时不等于线程已停，读取前同步
+            ExecResult(proc.exitValue(), synchronized(out) { out.toString() }.trim(), synchronized(err) { err.toString() }.trim())
         } catch (e: Exception) {
             // IOException 的 message 自带 errno（error=13 / error=2 …），这正是判据所在
             ExecResult(-1, "", "", "启动失败：${e.javaClass.simpleName}: ${e.message}")

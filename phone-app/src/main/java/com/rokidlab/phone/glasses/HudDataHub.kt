@@ -118,8 +118,12 @@ object HudDataHub {
     /** 最近一次 HUD 活动时刻（elapsedRealtime；活动窗口判据） */
     @Volatile
     private var lastHudActivityAt = 0L
+    // 审计修 2026-10-26：采集器在 executor/系统回调线程与主线程间读写，补 @Volatile 保证可见性
+    @Volatile
     private var locationListener: LocationListener? = null
+    @Volatile
     private var stepListener: SensorEventListener? = null
+    @Volatile
     private var musicFuture: ScheduledFuture<*>? = null
 
     private val batteryReceiver = object : BroadcastReceiver() {

@@ -261,8 +261,10 @@ class AdbFileManagerClient(
                                 Log.d(TAG, "listFiles: CMD_WRTE, length=${chunk.length}")
                                 sendPacket(CMD_OKAY, sid, msg.arg0, null)
                             } else {
-                                Log.d(TAG, "listFiles: ignoring other stream WRTE (arg1=${msg.arg1})")
-                                sendPacket(CMD_OKAY, msg.arg1, msg.arg0, null)
+                                // 审计修 2026-10-26：陌生流的 WRTE 回 OKAY 等于"确认接收但丢弃数据"，
+                                // 对端会一直往这条没人要的流里灌——改回 CLSE 直接关流（与本函数 CLSE 分支一致）
+                                Log.d(TAG, "listFiles: other stream WRTE (arg1=${msg.arg1}), sending CLSE")
+                                sendPacket(CMD_CLSE, msg.arg1, msg.arg0, null)
                             }
                         }
                         CMD_CLSE -> {
@@ -358,17 +360,17 @@ class AdbFileManagerClient(
      */
     fun downloadFile(remotePath: String, localPath: String, expectedSize: Long = -1L): Boolean {
         lock.lock()
+        // 审计修 2026-10-26：sid/remoteId 提到 try 外——外层 catch 需要它们尽力补发 CLSE
+        val sid = localId.getAndIncrement()
+        var remoteId = 0
         return try {
             drainStalePackets()
             Log.d(TAG, "Download file: $remotePath -> $localPath")
             Log.d(TAG, "Connection state: socket=${socket != null}, isConnected=${socket?.isConnected}, isClosed=${socket?.isClosed}")
 
-            val sid = localId.getAndIncrement()
             val cmd = "sync:\u0000"
             Log.d(TAG, "Sending sync open command, sid=$sid")
             sendPacket(CMD_OPEN, sid, 0, cmd.toByteArray(Charsets.UTF_8))
-
-            var remoteId = 0
 
             // 等待 sync 服务打开
             var retryCount = 0
@@ -416,7 +418,8 @@ class AdbFileManagerClient(
             while (waitForOkay) {
                 val msg = readPacket()
                 when (msg.command) {
-                    CMD_OKAY -> waitForOkay = false
+                    // 审计修 2026-10-26：只消费针对当前流（arg1==sid）的 OKAY，其它流的 OKAY 不误吞
+                    CMD_OKAY -> if (msg.arg1 == sid) waitForOkay = false
                     CMD_CLSE -> {
                         if (msg.arg1 == sid) {
                             Log.e(TAG, "RECV command failed")
@@ -488,6 +491,11 @@ class AdbFileManagerClient(
                 ) {
                     downloadSuccess = false
                 }
+                // 审计修 2026-10-26：对端提前 CLSE（break 退出、不抛异常）时半成品文件此前会留在盘上
+                // 被后续预览/分享当完整文件用——downloadSuccess=false 一律删除
+                if (!downloadSuccess) {
+                    runCatching { File(localPath).delete() }
+                }
                 downloadSuccess
             } catch (e: Exception) {
                 Log.e(TAG, "Download failed: ${e.message}", e)
@@ -498,6 +506,11 @@ class AdbFileManagerClient(
                 try { sendPacket(CMD_CLSE, sid, remoteId, ByteArray(0)) } catch (_: Exception) {} // catch-ok: 善后清理，失败无补救
                 false
             }
+        } catch (e: Exception) {
+            // 审计修 2026-10-26：sync 打开 / RECV OKAY 等待阶段的异常此前直接抛给 UI，
+            // 且 sid 那条流没发 CLSE（流泄漏）——这里尽力补发 CLSE 关流后照旧向上抛
+            try { sendPacket(CMD_CLSE, sid, remoteId, ByteArray(0)) } catch (_: Exception) {} // catch-ok: 尽力收尾关流
+            throw e
         } finally {
             lock.unlock()
         }
@@ -527,7 +540,9 @@ class AdbFileManagerClient(
             Log.d(TAG, "Downloading via shell: $remotePath -> $localPath")
 
             // 使用 base64 编码下载文件
-            val cmd = "shell:cat \"$remotePath\" | base64\u0000"
+            // 审计修 2026-10-26：remotePath 必须走 shellEscape（与 delete/copy 同款）——旧实现直接拼双引号，
+            // `"; rm -rf / #` 这类路径可注入任意 shell 命令
+            val cmd = "shell:cat ${shellEscape(remotePath)} | base64\u0000"
             val base64Output = executeShellCommandInternal(cmd)
 
             if (base64Output.isEmpty()) {
@@ -535,15 +550,35 @@ class AdbFileManagerClient(
                 return false
             }
 
-            // 解码 base64 并写入文件
-            val decoded = android.util.Base64.decode(base64Output.trim(), android.util.Base64.DEFAULT)
-            File(localPath).writeBytes(decoded)
+            // 审计修 2026-10-26：分块解码边解边写——旧实现整份 Base64.decode 出完整字节数组再 writeBytes，
+            // 大文件时 base64 字符串 + 解码数组同时在内存里翻倍 → OOM
+            val decodedSize = File(localPath).outputStream().use { fos ->
+                var total = 0L
+                var carry = ""
+                for (rawLine in base64Output.split('\n')) {
+                    val line = (carry + rawLine).filterNot { it == '\r' || it == ' ' }
+                    val usable = line.length - line.length % 4
+                    if (usable > 0) {
+                        val bytes = android.util.Base64.decode(line.substring(0, usable), android.util.Base64.DEFAULT)
+                        fos.write(bytes)
+                        total += bytes.size
+                    }
+                    carry = if (usable < line.length) line.substring(usable) else ""
+                }
+                // 输出被截断时尾部可能剩 1~3 个字符凑不成 4 字节组，按原整份解码语义尽力解掉
+                if (carry.isNotEmpty()) {
+                    val bytes = android.util.Base64.decode(carry, android.util.Base64.DEFAULT)
+                    fos.write(bytes)
+                    total += bytes.size
+                }
+                total
+            }
 
-            if (!reconcileDownloadedSize(localPath, decoded.size.toLong(), expectedSize, remotePath)) {
+            if (!reconcileDownloadedSize(localPath, decodedSize, expectedSize, remotePath)) {
                 return false
             }
 
-            Log.d(TAG, "Shell download success: $localPath, size: ${decoded.size}")
+            Log.d(TAG, "Shell download success: $localPath, size: $decodedSize")
             true
         } catch (e: Exception) {
             Log.e(TAG, "Shell download failed: ${e.message}", e)
@@ -781,7 +816,8 @@ class AdbFileManagerClient(
     fun getStorageInfo(path: String): StorageInfo? {
         lock.lock()
         return try {
-            getStorageInfoByDeviceInternal("/storage/emulated")
+            // 审计修 2026-10-26：此前忽略 path 参数恒查 /storage/emulated——现按传入路径执行 df
+            getStorageInfoByDeviceInternal(path.ifBlank { "/storage/emulated" })
         } catch (e: Exception) {
             Log.e(TAG, "Get storage info failed: ${e.message}", e)
             null
@@ -842,9 +878,11 @@ class AdbFileManagerClient(
             // 解析 df 输出
             val lines = output.toString().trim().split("\n")
             Log.d(TAG, "df output lines: ${lines.size}")
-            for (line in lines) {
+            for ((idx, line) in lines.withIndex()) {
                 Log.d(TAG, "df line: $line")
-                if (line.contains(device) || line.contains("/sdcard")) {
+                // 审计修 2026-10-26：df <path> 通常只有一条数据行；当 path 比挂载点更深
+                // （如 /storage/emulated/0/Download）时行内不含 path，旧匹配恒失败 → 末行兜底
+                if (line.contains(device) || line.contains("/sdcard") || idx == lines.size - 1) {
                     val parts = line.trim().split(Regex("\\s+"))
                     Log.d(TAG, "df line parse: parts.size=${parts.size}, parts=${parts.joinToString(",")}")
                     if (parts.size >= 5) {
@@ -892,18 +930,15 @@ class AdbFileManagerClient(
             drainStalePackets()
             if (!isConnected()) {
                 Log.i(TAG, "Connection not alive before upload, reconnecting...")
-                // 先释放锁再重连，避免 connect() 阻塞锁
-                lock.unlock()
-                try {
-                    disconnect()
-                    Thread.sleep(300)
-                    if (!connect { }) {
-                        Log.e(TAG, "Reconnect failed")
-                        LogCollector.w(TAG, "上传前重连失败，本次上传放弃")
-                        return false
-                    }
-                } finally {
-                    lock.lock()
+                // 审计修 2026-10-26：重连全程持锁——旧实现「先放锁再重连」的窗口内，其它线程可能
+                // 拿到锁并在即将被 disconnect 的旧链路上开始传输，被拦腰截断。connect 最长阻塞几十秒，
+                // 但此刻链路本就已断，其它文件操作只会同样失败；与下方 catch 路径既有的持锁重连风格一致
+                disconnect()
+                Thread.sleep(300)
+                if (!connect { }) {
+                    Log.e(TAG, "Reconnect failed")
+                    LogCollector.w(TAG, "上传前重连失败，本次上传放弃")
+                    return false
                 }
             }
 
@@ -952,7 +987,8 @@ class AdbFileManagerClient(
             while (waitForOkay) {
                 val msg = readPacket()
                 when (msg.command) {
-                    CMD_OKAY -> waitForOkay = false
+                    // 审计修 2026-10-26：只消费针对当前流（arg1==sid）的 OKAY，其它流的 OKAY 不误吞
+                    CMD_OKAY -> if (msg.arg1 == sid) waitForOkay = false
                     CMD_CLSE -> {
                         if (msg.arg1 == sid) {
                             Log.e(TAG, "SEND command failed")
@@ -1262,19 +1298,27 @@ class AdbFileManagerClient(
             while (true) {
                 val msg = readPacket()
                 when (msg.command) {
+                    // 审计修 2026-10-26：OKAY/WRTE/CLSE 一律按 sid 过滤，陌生流回 CLSE 关闭
                     CMD_OKAY -> {
-                        remoteId = msg.arg0
+                        if (msg.arg1 == sid) remoteId = msg.arg0
                     }
                     CMD_WRTE -> {
-                        val response = String(msg.payload ?: ByteArray(0), Charsets.UTF_8)
-                        if (response.contains("package:$packageName")) {
-                            installed = true
+                        if (msg.arg1 == sid) {
+                            val response = String(msg.payload ?: ByteArray(0), Charsets.UTF_8)
+                            if (response.contains("package:$packageName")) {
+                                installed = true
+                            }
+                            sendPacket(CMD_OKAY, sid, msg.arg0, null)
+                        } else {
+                            sendPacket(CMD_CLSE, msg.arg1, msg.arg0, null)
                         }
-                        sendPacket(CMD_OKAY, sid, msg.arg0, null)
                     }
                     CMD_CLSE -> {
-                        sendPacket(CMD_OKAY, sid, remoteId, null)
-                        break
+                        if (msg.arg1 == sid) {
+                            sendPacket(CMD_OKAY, sid, remoteId, null)
+                            break
+                        }
+                        sendPacket(CMD_CLSE, msg.arg1, msg.arg0, null)
                     }
                 }
             }
@@ -1299,22 +1343,38 @@ class AdbFileManagerClient(
             sendPacket(CMD_OPEN, sid, 0, cmd.toByteArray(Charsets.UTF_8))
 
             var remoteId = 0
+            val output = StringBuilder()
             while (true) {
                 val msg = readPacket()
                 when (msg.command) {
+                    // 审计修 2026-10-26：OKAY/WRTE/CLSE 一律按 sid 过滤，陌生流回 CLSE 关闭
                     CMD_OKAY -> {
-                        remoteId = msg.arg0
+                        if (msg.arg1 == sid) remoteId = msg.arg0
                     }
                     CMD_WRTE -> {
-                        sendPacket(CMD_OKAY, sid, msg.arg0, null)
+                        if (msg.arg1 == sid) {
+                            output.append(String(msg.payload, Charsets.UTF_8))
+                            sendPacket(CMD_OKAY, sid, msg.arg0, null)
+                        } else {
+                            sendPacket(CMD_CLSE, msg.arg1, msg.arg0, null)
+                        }
                     }
                     CMD_CLSE -> {
-                        sendPacket(CMD_OKAY, sid, remoteId, null)
-                        break
+                        if (msg.arg1 == sid) {
+                            sendPacket(CMD_OKAY, sid, remoteId, null)
+                            break
+                        }
+                        sendPacket(CMD_CLSE, msg.arg1, msg.arg0, null)
                     }
                 }
             }
-            true
+            // 审计修 2026-10-26：此前恒返回 true——现在解析 am start 输出，含 "Error" 视为启动失败
+            val result = output.toString()
+            val started = !result.contains("Error")
+            if (!started) {
+                Log.w(TAG, "launchApp am start reported failure: ${result.trim().take(200)}")
+            }
+            started
         } catch (e: Exception) {
             Log.e(TAG, "Launch app failed: ${e.message}", e)
             false
@@ -1519,6 +1579,12 @@ class AdbFileManagerClient(
                     }
                 }
                 CMD_CLSE -> {
+                    // 审计修 2026-10-26：CLSE 先到且没有 DONE、又不是 maxSize 截断——流被提前掐断，
+                    // 内容必然不完整；旧实现静默返回截断内容，预览会当完整文件用。抛出使外层返回 null（失败）
+                    if (!sawDone && totalRead < maxSize) {
+                        try { sendPacket(CMD_CLSE, sid, remoteId, null) } catch (_: Exception) {} // catch-ok: 尽力关流
+                        throw Exception("Read file incomplete: stream closed before DONE")
+                    }
                     finished = true
                 }
             }

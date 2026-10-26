@@ -886,26 +886,33 @@ object KnowledgeBase {
             if (c.moveToFirst()) c.getInt(0) else 0
         }
         var done = 0
+        // 审计修 2026-10-26：坏批改为"记录后跳过、继续下一批"（贴合 KDoc"只丢当前批下次继续"）——
+        // 旧实现单批向量数不符直接 throw 终止整个回填。跳过后同一批仍会 NULL 命中，必须用 id 游标推进，否则会死循环重取
+        var afterId = 0L
         while (true) {
             // 取一批待嵌入块（id 升序，天然可续）
             data class Pending(val id: Long, val text: String)
             val pending = ArrayList<Pending>(EmbeddingClient.BATCH_SIZE)
             database.rawQuery(
-                "SELECT id, text FROM chunks WHERE embedding IS NULL " +
+                "SELECT id, text FROM chunks WHERE embedding IS NULL AND id > $afterId " +
                     "ORDER BY id LIMIT ${EmbeddingClient.BATCH_SIZE}",
                 null,
             ).use { c ->
                 while (c.moveToNext()) pending.add(Pending(c.getLong(0), c.getString(1)))
             }
             if (pending.isEmpty()) break
+            afterId = pending.last().id
 
             val batch = EmbeddingClient.embed(
                 baseUrl, apiKey, model, pending.map { it.text },
             )
             if (batch.vectors.size != pending.size) {
-                throw IllegalStateException(
-                    "embedding count mismatch: requested ${pending.size}, got ${batch.vectors.size}",
+                Log.w(
+                    TAG,
+                    "backfillEmbeddings: embedding count mismatch (requested ${pending.size}, " +
+                        "got ${batch.vectors.size}), skip batch up to id=$afterId",
                 )
+                continue
             }
             val resolvedModel = batch.model.ifBlank { model }
             database.beginTransaction()

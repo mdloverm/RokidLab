@@ -416,11 +416,17 @@ class BluetoothHidManager(private val appContext: Context) {
     val connectionEvents: Flow<Int> = _connectionEvents.receiveAsFlow()
 
     private var bluetoothAdapter: BluetoothAdapter? = null
+    // 审计修 2026-10-26：以下字段由 binder 线程（hidCallback/profileListener）、
+    // 主线程与 reportExecutor 并发读写，统一加 @Volatile 保证跨线程可见性
+    @Volatile
     private var hidDevice: BluetoothHidDevice? = null
+    @Volatile
     private var isRegistered = false
+    @Volatile
     private var pendingConnectDevice: BluetoothDevice? = null
-    
+
     // ── 通道激活（部分手机首次连接中断通道未就绪，需发空报告唤醒）──
+    @Volatile
     private var channelReadyTime = 0L
     private val CHANNEL_WARMUP_DELAY_MS: Long
         get() = if (isQtiDevice) AppConfig.HID_CHANNEL_WARMUP_MS else 300L
@@ -429,18 +435,27 @@ class BluetoothHidManager(private val appContext: Context) {
     private var diagonalToggle = false
     
     // ── 快速断连检测 + 智能重试 ──
+    @Volatile
     private var lastConnectTime = 0L
+    @Volatile
     private var lastDisconnectTime = 0L
+    @Volatile
     private var quickDisconnectCount = 0
     private val mainHandler = Handler(Looper.getMainLooper())
     private var retryRunnable: Runnable? = null
     /** 连接序列号，每次 connect() 调用递增，用于防止过期的 retryRunnable 执行旧连接 */
+    @Volatile
     private var connectSequence = 0L
     /** registerApp 重试次数（Xiaomi 等机型首次注册可能失败） */
     private var registerAppRetryCount = 0
     /** QTI 栈上带 Mouse 的描述符注册失败后置位，后续改用无 Mouse 的精简描述符 */
     @Volatile
     private var qtiMouseDowngraded = false
+    /** 审计修 2026-10-26：描述符切换（键盘↔手柄）进行中标志。
+     *  切换内部 unregisterApp 会异步触发 registered=false，
+     *  回调见此标志须跳过 QTI 降级重试，避免与切换流程互踩 */
+    @Volatile
+    private var descriptorSwitching = false
     private var registerAppRetryRunnable: Runnable? = null
 
     // ===== 蓝牙扫描 (Discovery) =====
@@ -493,6 +508,17 @@ class BluetoothHidManager(private val appContext: Context) {
 
     @SuppressLint("MissingPermission")
     fun startScan(callback: ScanCallback) {
+        // 审计修 2026-10-26：权限检查前置——未授权时直接返回，
+        // 不置 isScanning、不注册 receiver，避免扫描状态卡死
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            if (appContext.checkSelfPermission(android.Manifest.permission.BLUETOOTH_SCAN)
+                != android.content.pm.PackageManager.PERMISSION_GRANTED
+            ) {
+                Log.w(TAG, "Missing BLUETOOTH_SCAN permission, skipping scan")
+                callback.onScanFinished()
+                return
+            }
+        }
         scanCallback = callback
         val adapter = bluetoothAdapter ?: return
         if (isScanning) return
@@ -508,15 +534,6 @@ class BluetoothHidManager(private val appContext: Context) {
             })
         receiverRegistered = true
         try { if (adapter.isDiscovering) adapter.cancelDiscovery() } catch (_: Exception) {}
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            if (appContext.checkSelfPermission(android.Manifest.permission.BLUETOOTH_SCAN)
-                != android.content.pm.PackageManager.PERMISSION_GRANTED
-            ) {
-                Log.w(TAG, "Missing BLUETOOTH_SCAN permission, skipping scan")
-                scanCallback?.onScanFinished()
-                return
-            }
-        }
         adapter.startDiscovery()
         scanCallback?.onScanStarted()
     }
@@ -529,37 +546,6 @@ class BluetoothHidManager(private val appContext: Context) {
             try { appContext.unregisterReceiver(discoveryReceiver) } catch (_: Exception) {}
             receiverRegistered = false
         }
-    }
-
-    /** 配对状态监听：部分 ROM 要求先完成配对才能建立 HID 连接 */
-    private val bondReceiver = object : BroadcastReceiver() {
-        override fun onReceive(context: Context, intent: Intent) {
-            if (intent.action != BluetoothDevice.ACTION_BOND_STATE_CHANGED) return
-            val device = if (Build.VERSION.SDK_INT >= 33)
-                intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE, BluetoothDevice::class.java)
-            else
-                @Suppress("DEPRECATION") intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE)
-                    as? BluetoothDevice
-            if (device == null) return
-            val state = intent.getIntExtra(BluetoothDevice.EXTRA_BOND_STATE, BluetoothDevice.BOND_NONE)
-            val pending = pendingConnectDevice
-            if (state == BluetoothDevice.BOND_BONDED && pending != null && pending.address == device.address) {
-                pendingConnectDevice = null
-                Log.i(TAG, "Bond 建立(${device.address})，继续连接")
-                performConnect(device)
-            }
-        }
-    }
-
-    @Volatile
-    private var bondReceiverRegistered = false
-
-    private fun ensureBondReceiver() {
-        if (bondReceiverRegistered) return
-        runCatching {
-            appContext.registerReceiver(bondReceiver, IntentFilter(BluetoothDevice.ACTION_BOND_STATE_CHANGED))
-            bondReceiverRegistered = true
-        }.onFailure { Log.w(TAG, "注册配对监听失败: ${it.message}") }
     }
 
     private val profileListener = object : BluetoothProfile.ServiceListener {
@@ -597,6 +583,12 @@ class BluetoothHidManager(private val appContext: Context) {
                     }
                 }
             } else {
+                // 审计修 2026-10-26：描述符切换期间的 registered=false 是切换流程自己
+                // 主动 unregisterApp 触发的，不是注册失败——跳过降级/重试，避免互踩
+                if (descriptorSwitching) {
+                    Log.i(TAG, "onAppStatusChanged(false) during descriptor switch, skip downgrade")
+                    return
+                }
                 // QTI + Mouse 描述符可能超出该栈可接受长度 → 退回无 Mouse 精简描述符重试一次
                 if (btStack == BtHidCompat.Stack.QTI && !qtiMouseDowngraded
                     && activeDescriptor == BtHidCompat.DescriptorKind.QTI_FULL
@@ -839,7 +831,12 @@ class BluetoothHidManager(private val appContext: Context) {
         performConnect(device)
     }
 
-    /** 内部重试连接（不重置快速断连计数） */
+    /**
+     * 内部重试连接（不重置快速断连计数）。
+     * 审计修 2026-10-26 注释修正：多数 ROM 的 HID Device 实现要求对端已完成配对才接受连接；
+     * 本实现不会自动发起配对（原 ensureBonded/bondReceiver 从未被调用，属死代码已删除），
+     * 实际行为是直接 hid.connect()，因此用户必须先在系统蓝牙设置中完成眼镜配对。
+     */
     @SuppressLint("MissingPermission")
     private fun performConnect(device: BluetoothDevice) {
         if (hidDevice == null) {
@@ -862,27 +859,6 @@ class BluetoothHidManager(private val appContext: Context) {
         Log.i(TAG, "connect result: $ok (bond=${device.bondState})")
     }
 
-    /**
-     * 发起配对。
-     * 多数 ROM 的 HID Device 实现要求对端已完成配对才接受连接，
-     * 旧代码越过这一步直接 connect()，在某些品牌上必然失败且没有任何提示。
-     * @return true 表示已转入配对流程，本次不再直接连接
-     */
-    @SuppressLint("MissingPermission")
-    private fun ensureBonded(device: BluetoothDevice): Boolean {
-        if (device.bondState == BluetoothDevice.BOND_BONDED) return false
-        Log.w(TAG, "ensureBonded: 设备未配对(state=${device.bondState})，先发起配对")
-        pendingConnectDevice = device
-        ensureBondReceiver()
-        val started = runCatching { device.createBond() }.getOrDefault(false)
-        if (started) {
-            lastBlockReason = "等待与 ${device.address} 完成蓝牙配对"
-            return true
-        }
-        Log.w(TAG, "ensureBonded: createBond 未成功发起，仍尝试直接连接")
-        return false
-    }
-
     @SuppressLint("MissingPermission")
     fun disconnect(device: BluetoothDevice) {
         hidDevice?.let { if (isRegistered) runCatching { it.disconnect(device) } }
@@ -899,6 +875,15 @@ class BluetoothHidManager(private val appContext: Context) {
         // 先断开已连接的设备，再注销 HID App，确保眼镜 HID Host 正确清理状态
         connectedDeviceInternal?.let { disconnect(it) }
         unregister()
+        // 审计修 2026-10-26：清理所有挂起 Runnable 与待连接设备，
+        // 防止销毁后旧重试/预热任务在 mainHandler 上继续跑
+        retryRunnable?.let { mainHandler.removeCallbacks(it); retryRunnable = null }
+        registerAppRetryRunnable?.let { mainHandler.removeCallbacks(it); registerAppRetryRunnable = null }
+        pendingConnectDevice = null
+        // 审计修 2026-10-26：关停报告线程池并置 null（initialize() 判 null 会重建，闭环）；
+        // 通道预热的匿名 postDelayed 任务由 connectSequence/isRegistered 守卫自然失效
+        reportExecutor?.shutdown()
+        reportExecutor = null
         bluetoothAdapter?.closeProfileProxy(BluetoothProfile.HID_DEVICE, hidDevice)
         hidDevice = null; isRegistered = false
         updateConnectionState(STATE_DISCONNECTED, null)
@@ -1207,6 +1192,8 @@ class BluetoothHidManager(private val appContext: Context) {
     fun switchToGamepadMode() {
         val hid = hidDevice ?: return
         val executor = reportExecutor ?: return
+        // 审计修 2026-10-26：切换前置标志，onAppStatusChanged(false) 期间跳过 QTI 降级重试
+        descriptorSwitching = true
         // 整段「注销 → 等待 → 重新注册 → 重连」含 sleep，放到后台串行线程，
         // 避免在 UI 线程上卡住一秒多。
         executor.execute {
@@ -1229,6 +1216,10 @@ class BluetoothHidManager(private val appContext: Context) {
                 gpDescriptor,
             )
             val ok = hid.registerApp(sdp, null, null, Runnable::run, hidCallback)
+            // 审计修 2026-10-26：注册已发起即清标志——此后若收到注册失败的
+            // registered=false 回调，应允许正常降级/重试路径；
+            // 切换期 unregisterApp 的回调已被前面的注销+等待窗口覆盖
+            descriptorSwitching = false
             Log.i(TAG, "switchToGamepadMode result: $ok (descriptor=${activeDescriptor.label}, size=${gpDescriptor.size}B, stack=${btStack.label})")
             if (ok) {
                 gamepadMode = true
@@ -1242,6 +1233,9 @@ class BluetoothHidManager(private val appContext: Context) {
             }
             } catch (e: Exception) {
                 Log.e(TAG, "switchToGamepadMode error", e)
+            } finally {
+                // 审计修 2026-10-26：切换结束清标志，恢复注册失败的降级重试路径
+                descriptorSwitching = false
             }
         }
     }
@@ -1253,6 +1247,8 @@ class BluetoothHidManager(private val appContext: Context) {
     fun switchToKeyboardMode() {
         val hid = hidDevice ?: return
         val executor = reportExecutor ?: return
+        // 审计修 2026-10-26：切换前置标志，onAppStatusChanged(false) 期间跳过 QTI 降级重试
+        descriptorSwitching = true
         executor.execute {
             try {
             val savedDev = connectedDeviceInternal
@@ -1280,6 +1276,9 @@ class BluetoothHidManager(private val appContext: Context) {
                 descriptor,
             )
             val ok = hid.registerApp(sdp, null, null, Runnable::run, hidCallback)
+            // 审计修 2026-10-26：注册已发起即清标志（同 switchToGamepadMode），
+            // 此后真正的注册失败回调仍可走降级重试
+            descriptorSwitching = false
             Log.i(TAG, "switchToKeyboardMode result: $ok (descriptor=${activeDescriptor.label}, size=${descriptor.size}B, stack=${btStack.label})")
             if (ok) {
                 sleepQuiet(500)
@@ -1292,6 +1291,10 @@ class BluetoothHidManager(private val appContext: Context) {
             }
             } catch (e: Exception) {
                 Log.e(TAG, "switchToKeyboardMode error", e)
+            } finally {
+                // 审计修 2026-10-26：兜底清标志（正常路径已在注册发起后清除），
+                // 防止异常导致标志长期为 true 屏蔽所有降级重试
+                descriptorSwitching = false
             }
         }
     }

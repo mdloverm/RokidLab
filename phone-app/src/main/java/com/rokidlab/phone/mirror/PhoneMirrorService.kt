@@ -250,6 +250,9 @@ class PhoneMirrorService : Service() {
     private var snapshotLatch: CountDownLatch? = null
     @Volatile
     private var snapshotJpeg: ByteArray? = null
+    /** 审计修 2026-10-26：快照请求序号。超时后旧帧线程完成时校验序号，防止把陈旧帧交付给新请求 */
+    @Volatile
+    private var snapshotSeq = 0L
 
     private var orientationListener: OrientationEventListener? = null
     private var imageHandler: Handler? = null
@@ -354,6 +357,15 @@ class PhoneMirrorService : Service() {
         } catch (e: Exception) {
             Log.e(TAG, "startForeground failed: ${e.message}", e)
             stopSelf()
+            return START_NOT_STICKY
+        }
+
+        // 审计修 2026-10-26：投屏已在运行时直接忽略新授权 token。
+        // 旧实现先 getMediaProjection 覆盖 mediaProjection 字段（旧实例从未 stop → 泄漏），
+        // 而 startMirror 又因 isMirrorRunning 直接 return，新 projection 同样闲置。
+        // 最小安全方案：不创建新 projection，旧会话继续运行，无泄漏。
+        if (isMirrorRunning) {
+            Log.i(TAG, "Mirror already running, ignoring new projection token")
             return START_NOT_STICKY
         }
 
@@ -696,7 +708,9 @@ class PhoneMirrorService : Service() {
         // 必须放在 `buffer.slice()` 之后 —— copyPixelsFromBuffer 会把 plane.buffer 的
         // position 推到末尾，灰度链路若还在用同一个 buffer 视图就会拿到空数据。
         if (snapshotRequested) {
-            runCatching { captureColorSnapshot(image, w, h) }
+            // 审计修 2026-10-26：处理开始时记录请求序号，完成时校验，防止跨请求交付陈旧帧
+            val seqAtRequest = snapshotSeq
+            runCatching { captureColorSnapshot(image, w, h, seqAtRequest) }
                 .onFailure { Log.w(TAG, "snapshot failed: ${it.message}") }
         }
 
@@ -737,6 +751,7 @@ class PhoneMirrorService : Service() {
         synchronized(snapshotLock) {
             // 已有一次在等：不叠加，直接放弃（工具是并发执行的，防止互相覆盖结果）
             if (snapshotLatch != null) return null
+            snapshotSeq++  // 审计修 2026-10-26：新请求递增序号，帧线程完成时据此校验
             snapshotLatch = latch
             snapshotJpeg = null
             snapshotRequested = true
@@ -757,7 +772,7 @@ class PhoneMirrorService : Service() {
      * 不复用灰度产物：灰度是投屏协议为了省带宽做的降采样，做不了"看清屏幕上的字"。
      * 像素搬运交给 [rgbaImageToBitmap]（与独立截屏服务同一份实现，行填充规则不能有两套）。
      */
-    private fun captureColorSnapshot(image: Image, w: Int, h: Int) {
+    private fun captureColorSnapshot(image: Image, w: Int, h: Int, requestSeq: Long) {
         val frame = rgbaImageToBitmap(image) ?: run {
             Log.w(TAG, "snapshot skipped: unexpected pixel format")
             return
@@ -772,6 +787,11 @@ class PhoneMirrorService : Service() {
         }
         Log.i(TAG, "snapshot captured: ${w}x$h, ${jpeg.size}B")
         synchronized(snapshotLock) {
+            // 审计修 2026-10-26：序号不匹配说明该请求已超时/已换新，丢弃陈旧帧
+            if (requestSeq != snapshotSeq) {
+                Log.i(TAG, "snapshot request #$requestSeq stale (current #$snapshotSeq), discarded")
+                return
+            }
             snapshotJpeg = jpeg
             snapshotLatch?.countDown()
         }
@@ -830,6 +850,8 @@ class PhoneMirrorService : Service() {
      * 重连眼镜 Socket（异步执行，不阻塞图像处理线程）
      * 使用 isReconnecting 标记防止帧循环触发大量重连任务
      */
+    // 审计修 2026-10-26：reconnectExecutor 线程与 capture 线程并发读写，加 @Volatile
+    @Volatile
     private var reconnectAttempts = 0
     private fun reconnectSocket() {
         if (!isMirrorRunning || isReconnecting) return

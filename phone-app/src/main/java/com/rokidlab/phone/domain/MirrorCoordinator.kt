@@ -23,6 +23,9 @@ import com.rokidlab.phone.connection.ConnectionRoute
  */
 class MirrorCoordinator(private val app: LabApplication) {
 
+    // 审计修 2026-10-26：acquire/release 可能来自不同线程（mirror-connector / UI / Service），
+    // check-then-act 需收敛；@Volatile 保证 hasLease 读到最新值
+    @Volatile
     private var channelLease: ChannelLease? = null
 
     /** 当前是否已持有蓝牙通道租约 */
@@ -62,6 +65,7 @@ class MirrorCoordinator(private val app: LabApplication) {
      * 占用蓝牙长连接租约（幂等）：让共享 ADB 会话腾出 RFCOMM 通道 + LONG_LIVED 占用。
      * 仅蓝牙线路需要调用；WiFi 线路各走各的 TCP，无 SCN 争抢。
      */
+    @Synchronized
     fun acquireBluetoothLease(tag: String) {
         if (channelLease != null) return
         channelLease = app.routeManager.channelArbiter.acquire(tag, ChannelPriority.LONG_LIVED)
@@ -72,6 +76,7 @@ class MirrorCoordinator(private val app: LabApplication) {
     }
 
     /** 释放蓝牙通道租约（幂等）：让共享 ADB 会话 / BACKGROUND 兜底轮询恢复使用通道 */
+    @Synchronized
     fun releaseLease() {
         channelLease?.close()
         channelLease = null

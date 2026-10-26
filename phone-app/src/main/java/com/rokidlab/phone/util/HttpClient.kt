@@ -142,7 +142,9 @@ object HttpClient {
             val body = response.body ?: throw java.io.IOException("empty response body: $url")
             val text = body.string()
             if (response.code !in 200..299) {
-                throw java.io.IOException("HTTP ${response.code}: $text")
+                // 审计修 2026-10-26：改抛 HttpStatusException（原裸 IOException 使上层
+                // isOverflow 判定恒 false，非流式路径的上下文溢出压缩恢复永不触发）
+                throw HttpStatusException(response.code, text, response.headers.toHeaderMap())
             }
             return text
         }

@@ -49,7 +49,7 @@ class AdbScreenMirrorClient(
     @Volatile private var continuousStreamId = 0
     @Volatile private var continuousStreamRemoteId = 0
     private var streamBuffer = ByteArrayOutputStream()
-    /** 复用Bitmap避免每帧GC */
+    /** 最新解码帧引用（审计修 2026-10-26：不再主动 recycle，UI 可能仍在绘制旧帧，交给 GC） */
     private var reusableBitmap: Bitmap? = null
     /** scrcpy 视频流 ID */
     @Volatile
@@ -625,6 +625,11 @@ class AdbScreenMirrorClient(
                 streamBuffer = ByteArrayOutputStream()
                 var frameCount = 0
                 var totalMs = 0L
+                // 审计修 2026-10-26：PNG 切帧增量搜索状态——旧实现每来一个 WRTE 都从头重扫整个缓冲区，
+                // 未收齐帧越长代价越高（O(n²)）。以下偏移均相对当前 streamBuffer 内容，随缓冲 rebase 同步调整
+                var sigSearchFrom = 0      // 下一次 PNG 签名搜索起点
+                var iendSearchFrom = 0     // 下一次 IEND 搜索起点
+                var pendingSigOff = -1     // >=0：已找到签名但 IEND 未到齐，该帧等待补全
 
                 while (isRunning) {
                     try {
@@ -671,13 +676,27 @@ class AdbScreenMirrorClient(
                                     var consumed = 0
                                     var frameFound = false
                                     while (consumed + pngSig.size <= buf.size) {
-                                        val sigOff = findSeq(buf, pngSig, consumed)
-                                        if (sigOff < 0) break
-                                        val endOff = findSeq(buf, pngIend, sigOff + pngSig.size)
-                                        if (endOff < 0) break // 有签名但 PNG 尚未接收完整，等待后续数据
+                                        // 审计修 2026-10-26：签名/IEND 搜索起点全部增量维护，不再每次 WRTE 从 0 重扫
+                                        val sigOff = if (pendingSigOff >= 0) pendingSigOff else findSeq(buf, pngSig, sigSearchFrom)
+                                        if (sigOff < 0) {
+                                            // 没找到签名：本轮已扫到尾，下一轮只需重扫末尾可能构成残缺签名的几字节
+                                            sigSearchFrom = maxOf(sigSearchFrom, buf.size - pngSig.size + 1)
+                                            break
+                                        }
+                                        // 等待补全的帧从上次扫到之处增量续扫；新找到的签名必须从签名后全量扫
+                                        val iendFrom = if (pendingSigOff >= 0) maxOf(iendSearchFrom, sigOff + pngSig.size) else sigOff + pngSig.size
+                                        val endOff = findSeq(buf, pngIend, iendFrom)
+                                        if (endOff < 0) {
+                                            // 有签名但 PNG 尚未接收完整：记录状态，下一轮只需重扫末尾可能构成残缺 IEND 的 11 字节 + 新到数据
+                                            pendingSigOff = sigOff
+                                            iendSearchFrom = maxOf(iendFrom, buf.size - pngIend.size + 1)
+                                            break
+                                        }
                                         val pngBytes = buf.copyOfRange(sigOff, endOff)
-                                        // 解码复用：回收上一帧，避免每帧新建 Bitmap 造成泄漏/抖动
-                                        reusableBitmap?.recycle()
+                                        // 审计修 2026-10-26：去掉主动 recycle 上一帧——UI 线程（StateHolder 的
+                                        // fallbackFrame）可能仍在绘制旧 bitmap，recycle 会触发 "trying to use a
+                                        // recycled bitmap" 崩溃。旧帧交给 GC：单帧 480x640 ARGB 约 1.2MB，帧率下
+                                        // 分配速率可接受，无内存暴涨风险
                                         val bmp = BitmapFactory.decodeByteArray(pngBytes, 0, pngBytes.size)
                                         if (bmp != null) {
                                             reusableBitmap = bmp
@@ -693,17 +712,28 @@ class AdbScreenMirrorClient(
                                             frameFound = true
                                         }
                                         consumed = endOff
+                                        pendingSigOff = -1
+                                        sigSearchFrom = endOff
+                                        iendSearchFrom = endOff
                                     }
 
                                     // 丢弃已处理部分，仅保留未完成的尾部
                                     if (consumed > 0) {
                                         streamBuffer.reset()
                                         streamBuffer.write(buf, consumed, buf.size - consumed)
+                                        // 审计修 2026-10-26：缓冲 rebase 后同步平移增量偏移
+                                        sigSearchFrom = maxOf(0, sigSearchFrom - consumed)
+                                        iendSearchFrom = maxOf(0, iendSearchFrom - consumed)
+                                        if (pendingSigOff >= 0) pendingSigOff = maxOf(0, pendingSigOff - consumed)
                                     } else if (buf.size > 8 * 1024 * 1024) {
                                         // 无完整帧且缓冲区过大，丢弃前半部分，避免内存膨胀
                                         val keep = 2 * 1024 * 1024
                                         streamBuffer.reset()
                                         streamBuffer.write(buf, buf.size - keep, keep)
+                                        // 审计修 2026-10-26：缓冲被截断 rebase，增量偏移失效，退回全量重扫
+                                        sigSearchFrom = 0
+                                        iendSearchFrom = 0
+                                        pendingSigOff = -1
                                     }
                                 }
                                 CMD_CLSE -> {
@@ -740,10 +770,17 @@ class AdbScreenMirrorClient(
                                 Log.i(TAG, "continuous stream socket reconnected")
                                 // reopen the screencap stream
                                 continuousStreamId = localId.getAndIncrement()
+                                // 审计修 2026-10-26：重连后旧流的 remoteId 已失效，必须重置——
+                                // 否则新流 OKAY 未到前若收到 CLSE，会拿旧 remoteId 关错对端流
+                                continuousStreamRemoteId = -1
                                 val dest = "shell:while true; do screencap -p; done\u0000"
                                 sendPacket(CMD_OPEN, continuousStreamId, 0, dest.toByteArray(Charsets.UTF_8))
                                 streamOpened = false
                                 streamBuffer.reset()
+                                // 审计修 2026-10-26：重开流后缓冲区清空，PNG 切帧增量状态一并复位
+                                sigSearchFrom = 0
+                                iendSearchFrom = 0
+                                pendingSigOff = -1
                             } catch (re: Exception) {
                                 Log.w(TAG, "Reconnect failed: ${re.message}")
                                 Thread.sleep(2000)
@@ -909,7 +946,7 @@ class AdbScreenMirrorClient(
         socket = null
         inputStream = null
         outputStream = null
-        reusableBitmap?.recycle()
+        // 审计修 2026-10-26：不主动 recycle——UI 侧可能仍持有并绘制最后一帧，只清引用交给 GC
         reusableBitmap = null
     }
 

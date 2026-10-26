@@ -731,6 +731,10 @@ internal fun ChatModule(app: LabApplication) {
     // 必须放后台线程：sendCustomCmd 是跨进程调用，主线程里做会卡帧。
     DisposableEffect(Unit) {
         onDispose {
+            // ★ 审计修 2026-10-26：页面销毁时上方 LaunchedEffect(sending) 只是被取消，
+            //   generating 标志残留 true ⇒ 全 App 会话结构操作被静默禁用。
+            //   这里直接主线程补置 false（onDispose 本就在主线程组合线程执行）。
+            ChatStateHolder.setGenerating(false)
             runCatching {
                 val sess = app.cxrL
                 scope.launch(Dispatchers.IO) { sess.abortCurrentAi() }
@@ -1064,11 +1068,12 @@ internal fun ChatModule(app: LabApplication) {
             return true
         }
         scope.launch(Dispatchers.IO) {
-            var rid: String? = null
+            // ★ 审计修 2026-10-26：原来回调读闭包 rid（start 返回后才赋值），回调先触发时
+            //   读到 null ⇒ 成功启动也被误报"启动失败"，且 finishRunCard 被跳过、
+            //   过程面板的转圈点永停 RUNNING。改用回调自带的 finishedRun 定位卡片。
             val rs = com.rokidlab.phone.platform.InteractiveRunManager.start(ctx, script, label) { r, finishedRun ->
                 scope.launch(Dispatchers.Main) {
-                    val id = rid
-                    if (id == null) {
+                    if (finishedRun == null) {
                         // 没起来（环境忙等）：onFinished 无论成败都会回调，把原因弹出来
                         Toast.makeText(
                             ctx,
@@ -1076,13 +1081,12 @@ internal fun ChatModule(app: LabApplication) {
                             Toast.LENGTH_LONG,
                         ).show()
                     } else {
-                        val body = finishedRun?.output?.value ?: ""
+                        val body = finishedRun.output.value
                         val tail = r.failure ?: ctx.getString(R.string.chat_code_exit, r.code)
-                        ChatStateHolder.finishRunCard(id, body, tail)
+                        ChatStateHolder.finishRunCard(finishedRun.id, body, tail)
                     }
                 }
             }
-            rid = rs?.id
             withContext(Dispatchers.Main) {
                 if (rs != null) {
                     ChatStateHolder.addRunCard(rs.id, label)
@@ -2351,13 +2355,15 @@ internal fun ChatModule(app: LabApplication) {
                     showAttachSheet = false
                     pendingFile = lastFile
                     pendingImage = lastImage
-                    if (lastImage != null) {
+                    // ★ 审计修 2026-10-26：lastImage 是可变状态，异步协程里 !! 可能踩空
+                    //   （判空后、IO 读图前被别的路径置 null ⇒ NPE）。改 let 捕获快照。
+                    lastImage?.let { img ->
                         scope.launch {
                             pendingImageThumb = withContext(Dispatchers.IO) {
                                 runCatching {
                                     // 同 cameraLauncher/picker：缩略图采样解码（M12），防大图 OOM
                                     decodeSampledBitmap(
-                                        java.io.File(lastImage!!.fileUrl.removePrefix("file://")),
+                                        java.io.File(img.fileUrl.removePrefix("file://")),
                                         CHAT_THUMB_MAX_PX,
                                     )
                                 }.getOrNull()
@@ -2387,10 +2393,15 @@ internal fun ChatModule(app: LabApplication) {
     if (showClearConfirm) {
         ConfirmClearChatDialog(
             onConfirm = {
-                ChatStateHolder.clear()
-                try {
-                    app.cxrL.clearAgentHistory()
-                } catch (_: Exception) {
+                // ★ 审计修 2026-10-26：clear() 现返回是否真清空；被生成门禁拦下时
+                //   不得连带 clearAgentHistory（否则绕过 H1 竞态保护），并给用户可见提示
+                if (ChatStateHolder.clear()) {
+                    try {
+                        app.cxrL.clearAgentHistory()
+                    } catch (_: Exception) {
+                    }
+                } else {
+                    Toast.makeText(ctx, ctx.getString(R.string.chat_clear_blocked_generating), Toast.LENGTH_SHORT).show()
                 }
                 showClearConfirm = false
             },

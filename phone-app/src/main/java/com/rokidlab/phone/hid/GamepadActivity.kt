@@ -49,7 +49,6 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.window.Dialog
 import kotlinx.coroutines.*
 import kotlin.math.*
 import kotlin.math.roundToInt
@@ -126,7 +125,7 @@ private enum class ControlMode { DPAD, JOYSTICK }
 @Composable
 private fun GamepadMain(hidManager: BluetoothHidManager, prefs: SharedPreferences, onExit: () -> Unit) {
     val ctx = LocalContext.current
-    var pressedKeys by remember { mutableStateOf(setOf<Int>()) }
+    // 审计修 2026-10-26：删除外层死变量 pressedKeys（Box 内容 lambda 内已有同名状态，外层从未被读写）
     var editMode by remember { mutableStateOf(false) }
     val connectedDevice = hidManager.connectedDevice
     var activeTab by remember { mutableIntStateOf(TAB_GAMEPAD) }
@@ -413,18 +412,17 @@ private fun KeyboardInputDialog(
     var sending by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
 
-    Dialog(onDismissRequest = onDismiss) {
+    // 审计修 2026-10-26：原始 Dialog → BrewDialog（统一卡片样式，标题条承载原标题文本）
+    BrewDialog(
+        onDismiss = onDismiss,
+        title = ctx.getString(R.string.keyboard_dialog_title),
+        icon = "⌨",
+        color = BrewCoral,
+    ) {
         Column(
-            Modifier
-                .clip(BrewShapeXLarge)
-                .background(BrewBg)
-                .border(1.dp, BrewBorder, BrewShapeXLarge)
-                .padding(20.dp)
+            Modifier.padding(20.dp)
         ) {
-            Text(ctx.getString(R.string.keyboard_dialog_title), color = BrewText, fontSize = 16.sp, fontWeight = FontWeight.Bold)
-            Spacer(Modifier.height(12.dp))
-
-            Spacer(Modifier.height(8.dp))
+            Spacer(Modifier.height(4.dp))
 
             // 文字输入
             Box(
@@ -708,9 +706,14 @@ private fun JoystickArea(
         var isTouching by remember { mutableStateOf(false) }
         // 始终使用最新的 actionKeys，不让 LaunchedEffect 重启
         val currentActionKeys by rememberUpdatedState(actionKeys)
+        // 审计修 2026-10-26：angle/magnitude 同样用 rememberUpdatedState 读取，
+        // 否则每次指针移动都会重启协程并立即发送，30fps 节流失效
+        val currentAngle by rememberUpdatedState(angle)
+        val currentMagnitude by rememberUpdatedState(magnitude)
 
         // 摇杆协程——约 30fps 持续发送（方向键 + 功能键合并发送）
-        LaunchedEffect(isTouching, angle, magnitude) {
+        // key 只保留 isTouching：false→true 启动循环，true→false 重启并发送 release
+        LaunchedEffect(isTouching) {
             if (!isTouching) {
                 hidManager.sendRelease(null)
                 onJoystickKeys(emptySet())
@@ -718,8 +721,8 @@ private fun JoystickArea(
             }
             while (isActive) {
                 // 计算当前方向键
-                val dirKeys = if (magnitude < 0.15f) emptySet()
-                else hidManager.joystickAngleToKeys(angle)
+                val dirKeys = if (currentMagnitude < 0.15f) emptySet()
+                else hidManager.joystickAngleToKeys(currentAngle)
                 onJoystickKeys(dirKeys)
                 // 合并方向键 + 当前按下的功能键一起发送
                 hidManager.sendButtons(null, dirKeys + currentActionKeys)

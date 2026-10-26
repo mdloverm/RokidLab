@@ -92,7 +92,8 @@ internal class FileManagerStateHolder(private val activity: FileManagerActivity)
                     is ConnectionRoute.None -> {
                         activity.runOnUiThread {
                             activity.isConnecting = false
-                            activity.connectionError = "No route to glasses (WiFi and BT both unavailable)"
+                            // 审计修 2026-10-26：硬编码英文 → strings.xml
+                            activity.connectionError = activity.getString(R.string.fm_no_route_glasses)
                         }
                         return@namedThread
                     }
@@ -276,7 +277,9 @@ internal class FileManagerStateHolder(private val activity: FileManagerActivity)
         activity.previewLoading = true
         Log.i(TAG, "Previewing file: ${file.path}")
         
-        namedThread("fm-storage-io", start = true) {
+        // 审计修 2026-10-26：自建线程会与 ioExecutor 上的任务并发共用同一 ADB 连接，
+        // 改提交到 ioExecutor 串行执行
+        ioExecutor.execute {
             try {
                 // 通过文件扩展名判断文件类型
                 val textExtensions = setOf("txt", "log", "md", "json", "xml", "html", "js", "css", "java", "kt", "py", "cpp", "h", "c", "sh", "bat")
@@ -307,7 +310,8 @@ internal class FileManagerStateHolder(private val activity: FileManagerActivity)
                     val client = adbClient
                     val content = if (client != null) {
                         try {
-                            client.executeShellCommand("cat \"${file.path}\"")
+                            // 审计修 2026-10-26：路径单引号安全转义，防引号/元字符破坏命令
+                            client.executeShellCommand("cat ${shellSingleQuote(file.path)}")
                         } catch (e: Exception) {
                             Log.e(TAG, "shell cat failed: ${e.message}")
                             null
@@ -342,34 +346,53 @@ internal class FileManagerStateHolder(private val activity: FileManagerActivity)
         activity.statusMessage = activity.getString(R.string.download_status)
         
         ioExecutor.execute {
-            val client = adbClient
-            if (client?.isConnected() != true) {
-                activity.runOnUiThread { activity.isLoading = false; activity.isConnected = false }
-                return@execute
-            }
-            val localPath = activity.cacheDir.absolutePath + "/" + file.name
-            val success = client.downloadFile(file.path, localPath, file.size)
-            
-            if (!success) {
-                LogCollector.e(TAG, "Download failed: ${file.path}")
-            }
-            
-            if (success) {
-                try {
-                    activity.contentResolver.openOutputStream(uri)?.use { outputStream ->
-                        File(localPath).inputStream().use { inputStream ->
-                            inputStream.copyTo(outputStream)
-                        }
-                    }
-                } catch (e: Exception) {
-                    Log.e(TAG, "Copy file failed: ${e.message}")
+            // 审计修 2026-10-26：任务体加 try/catch——异常会被单线程池吞掉，isLoading 永不复位导致 UI 卡死
+            try {
+                val client = adbClient
+                if (client?.isConnected() != true) {
+                    activity.runOnUiThread { activity.isLoading = false; activity.isConnected = false }
+                    return@execute
                 }
-                File(localPath).delete()
-            }
-            
-            activity.runOnUiThread {
-                activity.isLoading = false
-                activity.statusMessage = if (success) activity.getString(R.string.download_success) else activity.getString(R.string.download_failed)
+                val localPath = activity.cacheDir.absolutePath + "/" + file.name
+                val success = client.downloadFile(file.path, localPath, file.size)
+
+                if (!success) {
+                    LogCollector.e(TAG, "Download failed: ${file.path}")
+                }
+
+                // 审计修 2026-10-26：openOutputStream 返回 null 时旧实现仍报成功；
+                // 现在显式视为失败
+                var copyOk = false
+                if (success) {
+                    try {
+                        val out = activity.contentResolver.openOutputStream(uri)
+                        if (out == null) {
+                            Log.e(TAG, "openOutputStream returned null for $uri")
+                        } else {
+                            out.use { outputStream ->
+                                File(localPath).inputStream().use { inputStream ->
+                                    inputStream.copyTo(outputStream)
+                                }
+                            }
+                            copyOk = true
+                        }
+                    } catch (e: Exception) {
+                        Log.e(TAG, "Copy file failed: ${e.message}")
+                    }
+                    File(localPath).delete()
+                }
+                val finalSuccess = success && copyOk
+
+                activity.runOnUiThread {
+                    activity.isLoading = false
+                    activity.statusMessage = if (finalSuccess) activity.getString(R.string.download_success) else activity.getString(R.string.download_failed)
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "downloadFileToUri error: ${e.message}", e)
+                activity.runOnUiThread {
+                    activity.isLoading = false
+                    activity.statusMessage = activity.getString(R.string.file_op_failed_format, e.message ?: "unknown")
+                }
             }
         }
     }
@@ -379,44 +402,53 @@ internal class FileManagerStateHolder(private val activity: FileManagerActivity)
         activity.statusMessage = activity.getString(R.string.upload_status)
         
         ioExecutor.execute {
-            val fileName = uri.getFileName() ?: "unknown"
-            val targetPath = buildPath(activity.currentPath, fileName)
-            
-            val client = adbClient
-            if (client?.isConnected() != true) {
+            // 审计修 2026-10-26：任务体加 try/catch，异常时复位 isLoading 并给出错误信息
+            try {
+                val fileName = uri.getFileName() ?: "unknown"
+                val targetPath = buildPath(activity.currentPath, fileName)
+
+                val client = adbClient
+                if (client?.isConnected() != true) {
+                    activity.runOnUiThread {
+                        activity.isLoading = false
+                        activity.statusMessage = activity.getString(R.string.connection_lost_reconnect)
+                        activity.isConnected = false
+                    }
+                    return@execute
+                }
+
+                val localPath = activity.cacheDir.absolutePath + "/" + fileName
+                try {
+                    activity.contentResolver.openInputStream(uri)?.use { inputStream ->
+                        File(localPath).outputStream().use { outputStream ->
+                            inputStream.copyTo(outputStream)
+                        }
+                    }
+                } catch (e: Exception) {
+                    Log.e(TAG, "Copy file failed: ${e.message}", e)
+                }
+
+                val success = client.uploadFile(localPath, targetPath)
+                File(localPath).delete()
+
+                if (!success) {
+                    LogCollector.e(TAG, "Upload failed: $fileName -> $targetPath")
+                }
+
                 activity.runOnUiThread {
                     activity.isLoading = false
-                    activity.statusMessage = activity.getString(R.string.connection_lost_reconnect)
-                    activity.isConnected = false
-                }
-                return@execute
-            }
-            
-            val localPath = activity.cacheDir.absolutePath + "/" + fileName
-            try {
-                activity.contentResolver.openInputStream(uri)?.use { inputStream ->
-                    File(localPath).outputStream().use { outputStream ->
-                        inputStream.copyTo(outputStream)
+                    if (success) {
+                        activity.statusMessage = activity.getString(R.string.file_upload_success)
+                        loadFiles()
+                    } else {
+                        activity.statusMessage = activity.getString(R.string.file_upload_failed)
                     }
                 }
             } catch (e: Exception) {
-                Log.e(TAG, "Copy file failed: ${e.message}", e)
-            }
-            
-            val success = client.uploadFile(localPath, targetPath)
-            File(localPath).delete()
-            
-            if (!success) {
-                LogCollector.e(TAG, "Upload failed: $fileName -> $targetPath")
-            }
-            
-            activity.runOnUiThread {
-                activity.isLoading = false
-                if (success) {
-                    activity.statusMessage = activity.getString(R.string.file_upload_success)
-                    loadFiles()
-                } else {
-                    activity.statusMessage = activity.getString(R.string.file_upload_failed)
+                Log.e(TAG, "uploadFile error: ${e.message}", e)
+                activity.runOnUiThread {
+                    activity.isLoading = false
+                    activity.statusMessage = activity.getString(R.string.file_op_failed_format, e.message ?: "unknown")
                 }
             }
         }
@@ -427,22 +459,31 @@ internal class FileManagerStateHolder(private val activity: FileManagerActivity)
         activity.isLoading = true
         
         ioExecutor.execute {
-            val client = adbClient
-            if (client?.isConnected() != true) {
-                activity.runOnUiThread { activity.isLoading = false; activity.isConnected = false }
-                return@execute
-            }
-            val newPath = buildPath(activity.currentPath, name)
-            val success = client.createFolder(newPath)
-            
-            if (!success) {
-                LogCollector.e(TAG, "Create folder failed: $newPath")
-            }
-            
-            activity.runOnUiThread {
-                activity.isLoading = false
-                activity.statusMessage = if (success) activity.getString(R.string.folder_create_success) else activity.getString(R.string.folder_create_failed)
-                if (success) loadFiles()
+            // 审计修 2026-10-26：任务体加 try/catch，异常时复位 isLoading 并给出错误信息
+            try {
+                val client = adbClient
+                if (client?.isConnected() != true) {
+                    activity.runOnUiThread { activity.isLoading = false; activity.isConnected = false }
+                    return@execute
+                }
+                val newPath = buildPath(activity.currentPath, name)
+                val success = client.createFolder(newPath)
+
+                if (!success) {
+                    LogCollector.e(TAG, "Create folder failed: $newPath")
+                }
+
+                activity.runOnUiThread {
+                    activity.isLoading = false
+                    activity.statusMessage = if (success) activity.getString(R.string.folder_create_success) else activity.getString(R.string.folder_create_failed)
+                    if (success) loadFiles()
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "createNewFolder error: ${e.message}", e)
+                activity.runOnUiThread {
+                    activity.isLoading = false
+                    activity.statusMessage = activity.getString(R.string.file_op_failed_format, e.message ?: "unknown")
+                }
             }
         }
     }
@@ -466,30 +507,39 @@ internal class FileManagerStateHolder(private val activity: FileManagerActivity)
         activity.isLoading = true
         
         ioExecutor.execute {
-            val client = adbClient
-            if (client?.isConnected() != true) {
-                activity.runOnUiThread { activity.isLoading = false; activity.isConnected = false }
-                return@execute
-            }
-            val target = activity.targetFile
-            if (target == null) {
-                LogCollector.e(TAG, "Rename aborted: target file is null")
-                activity.runOnUiThread { activity.isLoading = false; activity.statusMessage = activity.getString(R.string.rename_failed) }
-                return@execute
-            }
-            val newPath = buildPath(activity.currentPath, newName)
-            val success = client.renameFile(target.path, newPath)
-            
-            if (!success) {
-                LogCollector.e(TAG, "Rename failed: ${target.path} -> $newPath")
-            }
-            
-            activity.runOnUiThread {
-                activity.isLoading = false
-                activity.statusMessage = if (success) activity.getString(R.string.rename_success) else activity.getString(R.string.rename_failed)
-                activity.targetFile = null
-                activity.renameText = ""
-                if (success) loadFiles()
+            // 审计修 2026-10-26：任务体加 try/catch，异常时复位 isLoading 并给出错误信息
+            try {
+                val client = adbClient
+                if (client?.isConnected() != true) {
+                    activity.runOnUiThread { activity.isLoading = false; activity.isConnected = false }
+                    return@execute
+                }
+                val target = activity.targetFile
+                if (target == null) {
+                    LogCollector.e(TAG, "Rename aborted: target file is null")
+                    activity.runOnUiThread { activity.isLoading = false; activity.statusMessage = activity.getString(R.string.rename_failed) }
+                    return@execute
+                }
+                val newPath = buildPath(activity.currentPath, newName)
+                val success = client.renameFile(target.path, newPath)
+
+                if (!success) {
+                    LogCollector.e(TAG, "Rename failed: ${target.path} -> $newPath")
+                }
+
+                activity.runOnUiThread {
+                    activity.isLoading = false
+                    activity.statusMessage = if (success) activity.getString(R.string.rename_success) else activity.getString(R.string.rename_failed)
+                    activity.targetFile = null
+                    activity.renameText = ""
+                    if (success) loadFiles()
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "renameFile error: ${e.message}", e)
+                activity.runOnUiThread {
+                    activity.isLoading = false
+                    activity.statusMessage = activity.getString(R.string.file_op_failed_format, e.message ?: "unknown")
+                }
             }
         }
     }
@@ -514,50 +564,59 @@ internal class FileManagerStateHolder(private val activity: FileManagerActivity)
             activity.statusMessage = activity.getString(R.string.pasting_status)
             
             ioExecutor.execute {
-                val client = adbClient
-                if (client?.isConnected() != true) {
-                    activity.runOnUiThread { activity.isLoading = false; activity.isConnected = false }
-                    return@execute
-                }
-                var successCount = 0
-                val failedPaths = mutableListOf<String>()
-                paths.forEach { path ->
-                    val fileName = path.substringAfterLast('/')
-                    val newPath = buildPath(activity.currentPath, fileName)
-                    if (action == ClipboardAction.COPY) {
-                        if (client.copyFile(path, newPath)) successCount++
-                        else failedPaths.add(path)
-                    } else {
-                        // Move = copy + delete（仅 copy 确认成功后才删源，防数据丢失）
-                        if (client.copyFile(path, newPath)) {
-                            if (client.deleteFile(path)) {
-                                successCount++
-                            } else {
-                                // copy 成功但删源失败：目标已就位，只提示源未清理
-                                successCount++
-                                LogCollector.w(TAG, "Move: copied but failed to remove source: $path")
-                            }
+                // 审计修 2026-10-26：任务体加 try/catch，异常时复位 isLoading 并给出错误信息
+                try {
+                    val client = adbClient
+                    if (client?.isConnected() != true) {
+                        activity.runOnUiThread { activity.isLoading = false; activity.isConnected = false }
+                        return@execute
+                    }
+                    var successCount = 0
+                    val failedPaths = mutableListOf<String>()
+                    paths.forEach { path ->
+                        val fileName = path.substringAfterLast('/')
+                        val newPath = buildPath(activity.currentPath, fileName)
+                        if (action == ClipboardAction.COPY) {
+                            if (client.copyFile(path, newPath)) successCount++
+                            else failedPaths.add(path)
                         } else {
-                            failedPaths.add(path)
+                            // Move = copy + delete（仅 copy 确认成功后才删源，防数据丢失）
+                            if (client.copyFile(path, newPath)) {
+                                if (client.deleteFile(path)) {
+                                    successCount++
+                                } else {
+                                    // copy 成功但删源失败：目标已就位，只提示源未清理
+                                    successCount++
+                                    LogCollector.w(TAG, "Move: copied but failed to remove source: $path")
+                                }
+                            } else {
+                                failedPaths.add(path)
+                            }
                         }
                     }
-                }
-                
-                if (failedPaths.isNotEmpty()) {
-                    LogCollector.e(TAG, "Paste failed for ${failedPaths.size}/${paths.size} items: ${failedPaths.take(3)}")
-                }
-                
-                activity.runOnUiThread {
-                    activity.isLoading = false
-                    activity.statusMessage = if (successCount == paths.size) {
-                        activity.getString(R.string.pasted_items, successCount)
-                    } else {
-                        activity.getString(R.string.pasted_items, successCount) + "/${paths.size}"
+
+                    if (failedPaths.isNotEmpty()) {
+                        LogCollector.e(TAG, "Paste failed for ${failedPaths.size}/${paths.size} items: ${failedPaths.take(3)}")
                     }
-                    if (action == ClipboardAction.CUT) {
-                        activity.clipboard = null
+
+                    activity.runOnUiThread {
+                        activity.isLoading = false
+                        activity.statusMessage = if (successCount == paths.size) {
+                            activity.getString(R.string.pasted_items, successCount)
+                        } else {
+                            activity.getString(R.string.pasted_items, successCount) + "/${paths.size}"
+                        }
+                        if (action == ClipboardAction.CUT) {
+                            activity.clipboard = null
+                        }
+                        loadFiles()
                     }
-                    loadFiles()
+                } catch (e: Exception) {
+                    Log.e(TAG, "pasteFiles error: ${e.message}", e)
+                    activity.runOnUiThread {
+                        activity.isLoading = false
+                        activity.statusMessage = activity.getString(R.string.file_op_failed_format, e.message ?: "unknown")
+                    }
                 }
             }
         }
@@ -574,31 +633,40 @@ internal class FileManagerStateHolder(private val activity: FileManagerActivity)
         activity.statusMessage = activity.getString(R.string.deleting_status)
         
         ioExecutor.execute {
-            val client = adbClient
-            if (client?.isConnected() != true) {
-                activity.runOnUiThread { activity.isLoading = false; activity.isConnected = false }
-                return@execute
-            }
-            var successCount = 0
-            val failedPaths = mutableListOf<String>()
-            activity.selectedFiles.forEach { path ->
-                if (client.deleteFile(path)) successCount++
-                else failedPaths.add(path)
-            }
-            
-            if (failedPaths.isNotEmpty()) {
-                LogCollector.e(TAG, "Delete failed for ${failedPaths.size}/${activity.selectedFiles.size} items: ${failedPaths.take(3)}")
-            }
-            
-            activity.runOnUiThread {
-                activity.isLoading = false
-                activity.statusMessage = if (successCount == activity.selectedFiles.size) {
-                        activity.getString(R.string.deleted_items, successCount)
-                    } else {
-                        activity.getString(R.string.deleted_items, successCount) + "/${activity.selectedFiles.size}"
-                    }
-                activity.selectedFiles = emptySet()
-                loadFiles()
+            // 审计修 2026-10-26：任务体加 try/catch，异常时复位 isLoading 并给出错误信息
+            try {
+                val client = adbClient
+                if (client?.isConnected() != true) {
+                    activity.runOnUiThread { activity.isLoading = false; activity.isConnected = false }
+                    return@execute
+                }
+                var successCount = 0
+                val failedPaths = mutableListOf<String>()
+                activity.selectedFiles.forEach { path ->
+                    if (client.deleteFile(path)) successCount++
+                    else failedPaths.add(path)
+                }
+
+                if (failedPaths.isNotEmpty()) {
+                    LogCollector.e(TAG, "Delete failed for ${failedPaths.size}/${activity.selectedFiles.size} items: ${failedPaths.take(3)}")
+                }
+
+                activity.runOnUiThread {
+                    activity.isLoading = false
+                    activity.statusMessage = if (successCount == activity.selectedFiles.size) {
+                            activity.getString(R.string.deleted_items, successCount)
+                        } else {
+                            activity.getString(R.string.deleted_items, successCount) + "/${activity.selectedFiles.size}"
+                        }
+                    activity.selectedFiles = emptySet()
+                    loadFiles()
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "deleteSelectedFiles error: ${e.message}", e)
+                activity.runOnUiThread {
+                    activity.isLoading = false
+                    activity.statusMessage = activity.getString(R.string.file_op_failed_format, e.message ?: "unknown")
+                }
             }
         }
     }
@@ -619,7 +687,8 @@ internal class FileManagerStateHolder(private val activity: FileManagerActivity)
                 activity.apkInstallProgress = 50
                 
                 // 直接在眼镜端通过 ADB shell 执行 pm install，无需下载到手机再上传
-                val result = adbClient?.executeShellCommand("pm install -r \"${file.path}\"") ?: ""
+                // 审计修 2026-10-26：路径单引号安全转义，防引号/元字符破坏命令
+                val result = adbClient?.executeShellCommand("pm install -r ${shellSingleQuote(file.path)}") ?: ""
                 val isSuccess = !result.contains("Failure", ignoreCase = true) &&
                     (result.contains("Success", ignoreCase = true) || result.isBlank())
                 
@@ -666,6 +735,13 @@ internal class FileManagerStateHolder(private val activity: FileManagerActivity)
     internal fun buildPath(parent: String, name: String): String {
         return if (parent == "/") "/$name" else "$parent/$name"
     }
+
+    /**
+     * 审计修 2026-10-26：shell 单引号安全转义（' → '\''）。
+     * 文件名/路径含引号、空格或 $ 等元字符时，禁止直接拼进双引号命令——
+     * 双引号内 $()、反引号仍会执行，存在命令注入/执行失败风险。
+     */
+    private fun shellSingleQuote(s: String): String = "'" + s.replace("'", "'\\''") + "'"
 
     internal fun Uri.getFileName(): String? {
         return activity.contentResolver.query(this, null, null, null, null)?.use { cursor ->

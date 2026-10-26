@@ -41,6 +41,8 @@ internal class RokidLinkController(private val activity: MainActivity) {
     // ── 会话级运行状态（迁自 MainActivity，仅本控制器读写）──
     /** 用户按键启动后整个会话期间都视为已启动（停止键是唯一清除途径） */
     private var rokidLinkUserStarted = false
+    /** 用户在本会话中明确点过「停止」：此后本会话不再自动拉起（尊重用户意图），手动点启动/重装/引导安装才清除 */
+    private var rokidLinkUserStopped = false
     /** 前台自动拉起成功后置位，避免重复 launchApp */
     private var rokidLinkAutoRunning = false
     /** 新启动会话只做一次 ADB 探活 */
@@ -299,6 +301,8 @@ internal class RokidLinkController(private val activity: MainActivity) {
 
     /** 引导流程：卸载完成后上传安装 RokidLink，成功后自动启动 */
     internal fun installRokidLinkForGuideCore(onResult: (Boolean) -> Unit) {
+        // 引导安装是明确的「要它跑起来」意图：清除停止标记（装完即自动启动）
+        rokidLinkUserStopped = false
         activity.log(activity.getString(R.string.log_installing_rokidlink))
         runCatching {
             android.util.Log.i("RokidLinkInstall", "正在从 activity.assets 读取 RokidLink.apk")
@@ -358,6 +362,8 @@ internal class RokidLinkController(private val activity: MainActivity) {
         isOpeningRokidLink = true
         // 标记用户已在本会话中启动，之后保持运行状态
         rokidLinkUserStarted = true
+        // 手动启动清除「用户已停止」标记：恢复前台自动保活资格
+        rokidLinkUserStopped = false
         activity.screenMirrorState = activity.screenMirrorState.copy(rokidLinkRunning = true)
         activity.phoneMirrorState = activity.phoneMirrorState.copy(rokidLinkRunning = true)
         activity.fileManagerState = activity.fileManagerState.copy(rokidLinkRunning = true)
@@ -389,6 +395,8 @@ internal class RokidLinkController(private val activity: MainActivity) {
      */
     internal fun stopRokidLinkOnGlasses() {
         rokidLinkUserStarted = false
+        // 用户明确叫停：本会话内不再被 ensureRokidLinkRunning 自动拉起
+        rokidLinkUserStopped = true
         activity.runWithPrerequisites {
             activity.log(activity.getString(R.string.log_closing_rokidlink))
             // 放 IO：stopApp 首段是 session.cleanup()，主线程同步调用会 ANR（见 runCxrOperation）
@@ -416,6 +424,8 @@ internal class RokidLinkController(private val activity: MainActivity) {
         activity.settingsReinstallError = null
         rokidLinkUserStarted = false
         rokidLinkAutoRunning = false
+        // 重装是明确的「要它跑起来」意图：清除停止标记，装完后前台自动保活可正常接手
+        rokidLinkUserStopped = false
         activity.runWithPrerequisites {
             runCxrOperation {
                 // 先查询是否已安装：未安装则直接纯安装，避免多余的卸载清掉眼镜端本地数据
@@ -494,16 +504,35 @@ internal class RokidLinkController(private val activity: MainActivity) {
      * 每次进前台确保眼镜端 RokidLink 在运行（用户无需手动点开）。
      * 仅在引导已完成（GuideStep.READY）且尚未运行/未手动启动时尝试 launchApp，
      * 成功回调后置 rokidLinkAutoRunning，避免重复拉起。
+     *
+     * 接线说明（2026-10-26）：本方法自 v3.5 重构拆出后一直是死代码（全仓库无调用点），
+     * 导致「Lab 冷启动只探测不拉起眼镜端 Link」（QA 文档 CONN-03 已知约束的根因）。
+     * 现由 MainActivity.onResume 在 ADB 探活之后调用。
+     *
+     * 新增两道护栏：
+     * - rokidLinkUserStopped：用户点过「停止」后本会话不再自动拉起（否则下次 onResume
+     *   会把用户刚停掉的服务顶回去）；手动点启动/重装/引导安装时清除。
+     * - hasAuthorization()：launchApp 在 token 为空时会经
+     *   hasGlassesOperationPrerequisites(requestAuthorizationIfMissing=true) 拉起授权页
+     *   （见 CxrLHiRokidSession.launchGlassesLinkViaCxr 的同款规避），冷启动前台突然弹
+     *   授权页是用户没预期的行为；未授权场景交给引导流程处理。
      */
     internal fun ensureRokidLinkRunning() {
         if (activity.prerequisitesState.currentGuideStep != GuideStep.READY) return
-        if (rokidLinkAutoRunning || rokidLinkUserStarted) return
+        if (rokidLinkAutoRunning || rokidLinkUserStarted || rokidLinkUserStopped) return
+        if (!activity.cxrL.hasAuthorization()) return
         // 放 IO：见 runCxrOperation（主页/商店一进来就走这里，眼镜离线时会阻塞主线程 → ANR）
         runCxrOperation {
             activity.cxrL.launchApp("com.rokidlab.rokidlink", onLaunchResult = { launched ->
                 rokidLinkAutoRunning = launched
                 if (launched) {
-                    activity.log(activity.getString(R.string.log_rokidlink_autostarted))
+                    activity.runOnUiThread {
+                        activity.log(activity.getString(R.string.log_rokidlink_autostarted))
+                        // 与 openRokidLinkOnGlasses 同规：拉起成功即同步三个镜像状态位
+                        activity.screenMirrorState = activity.screenMirrorState.copy(rokidLinkRunning = true)
+                        activity.phoneMirrorState = activity.phoneMirrorState.copy(rokidLinkRunning = true)
+                        activity.fileManagerState = activity.fileManagerState.copy(rokidLinkRunning = true)
+                    }
                 } else {
                     android.util.Log.w("RokidLab", "ensureRokidLinkRunning: launch failed")
                 }

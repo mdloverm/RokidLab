@@ -31,34 +31,42 @@ object MobileMotionTracker {
 
     /** 幂等启动：注册加速度计监听（传感器不存在时静默失败，调用方按「无数据」处理） */
     fun ensureStarted(context: Context) {
-        if (registered) return
-        val sm = context.getSystemService(Context.SENSOR_SERVICE) as? SensorManager ?: return
-        val sensor = sm.getDefaultSensor(Sensor.TYPE_ACCELEROMETER) ?: return
-        val listener = object : SensorEventListener {
-            override fun onSensorChanged(event: SensorEvent) {
-                if (event.sensor.type != Sensor.TYPE_ACCELEROMETER) return
-                val v = event.values
-                val mag = sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2])
-                val now = System.currentTimeMillis()
-                synchronized(lock) {
-                    buf.addLast(now to mag)
-                    while (buf.isNotEmpty() && now - buf.first().first > BUF_WINDOW_MS) buf.removeFirst()
+        // 审计修 2026-10-26：registered/listenerRef 的 check-then-act 非原子，
+        // CareReminder/AmbientVision 等多入口并发调用可能重复注册，整体加锁收敛
+        synchronized(lock) {
+            if (registered) return
+            val sm = context.getSystemService(Context.SENSOR_SERVICE) as? SensorManager ?: return
+            val sensor = sm.getDefaultSensor(Sensor.TYPE_ACCELEROMETER) ?: return
+            val listener = object : SensorEventListener {
+                override fun onSensorChanged(event: SensorEvent) {
+                    if (event.sensor.type != Sensor.TYPE_ACCELEROMETER) return
+                    val v = event.values
+                    val mag = sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2])
+                    val now = System.currentTimeMillis()
+                    synchronized(lock) {
+                        buf.addLast(now to mag)
+                        while (buf.isNotEmpty() && now - buf.first().first > BUF_WINDOW_MS) buf.removeFirst()
+                    }
                 }
-            }
 
-            override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
+                override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
+            }
+            registered = sm.registerListener(listener, sensor, SensorManager.SENSOR_DELAY_GAME)
+            if (registered) listenerRef = listener
+            Log.i(TAG, "accelerometer fallback ${if (registered) "started" else "unavailable"}")
         }
-        registered = sm.registerListener(listener, sensor, SensorManager.SENSOR_DELAY_GAME)
-        if (registered) listenerRef = listener
-        Log.i(TAG, "accelerometer fallback ${if (registered) "started" else "unavailable"}")
     }
 
     /** 停止监听并清空缓冲（仅在对应功能全部关闭时调用） */
     fun stop(context: Context) {
-        val l = listenerRef ?: return
+        // 审计修 2026-10-26：与 ensureStarted 同锁，防并发下重复/交错注销
+        val l = synchronized(lock) {
+            val listener = listenerRef ?: return
+            listenerRef = null
+            registered = false
+            listener
+        }
         (context.getSystemService(Context.SENSOR_SERVICE) as? SensorManager)?.unregisterListener(l)
-        listenerRef = null
-        registered = false
         synchronized(lock) { buf.clear() }
         Log.i(TAG, "accelerometer fallback stopped")
     }

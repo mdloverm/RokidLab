@@ -58,6 +58,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -377,7 +378,7 @@ private fun TypingDots() {
  *
  * 展开状态分**两层**，各管各的（这正是"设置页开关"与"卡片箭头"不再打架的机制）：
  *  - **默认层** `expandByDefault`（设置页「展开过程」）：每帧实时读，改了就跟着变；
- *  - **手动层** `manual`（用户在这张卡上点过箭头）：非空即优先，覆盖默认层。
+ *  - **手动层** `hasManual`/`manualOpen`（用户在这张卡上点过箭头）：动过即优先，覆盖默认层。
  *  ⇒ 改设置页时**没手动动过的卡片**会一起变；他单独折过的那张保持原样，不会被弹开。
  *
  * @param msgId 用作 remember 的 key：不同消息各自记住自己的**手动**操作
@@ -394,11 +395,15 @@ private fun TraceBlock(
     usage: MsgUsage?,
     expandByDefault: Boolean,
 ) {
-    // null = 用户没单独动过这张卡 ⇒ 跟随设置页默认值；非 null = 用户点过 ⇒ 以他为准
-    var manual by remember(msgId) { mutableStateOf<Boolean?>(null) }
-    val expanded = manual ?: expandByDefault
+    // 没单独动过这张卡 ⇒ 跟随设置页默认值；动过 ⇒ 以用户点的为准
+    // ★ 审计修 2026-10-26：remember(msgId) 在 LazyColumn 回收组合后丢失（滚出屏幕再滚回来
+    //   折叠状态被重置）。改 rememberSaveable；Boolean? 不满足 rememberSaveable 的 T:Any
+    //   约束，拆成 hasManual（是否手动动过）+ manualOpen（手动后的开/关）两个可保存标志。
+    var hasManual by rememberSaveable(msgId) { mutableStateOf(false) }
+    var manualOpen by rememberSaveable(msgId) { mutableStateOf(false) }
+    val expanded = if (hasManual) manualOpen else expandByDefault
     // 是否已点开"看全部步骤"（默认只显示"最近若干步 + 文件操作"，见 [visibleTraceSteps]）
-    var showAll by remember(msgId) { mutableStateOf(false) }
+    var showAll by rememberSaveable(msgId) { mutableStateOf(false) }
     // AWAITING_CONFIRM 也算"进行中" —— 它同样在等一个外部回应（用户点头），
     // 若不算，卡片会提前收起那颗转圈点，用户反而看不到"正在等你确认"。
     val running = steps.any {
@@ -425,7 +430,10 @@ private fun TraceBlock(
             verticalAlignment = Alignment.CenterVertically,
             modifier = Modifier
                 .fillMaxWidth()
-                .clickable { manual = !expanded },
+                .clickable {
+                    hasManual = true
+                    manualOpen = !expanded
+                },
         ) {
             Icon(
                 imageVector = if (expanded) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore,

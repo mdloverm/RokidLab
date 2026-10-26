@@ -69,12 +69,9 @@ class GoalCheck private constructor(private val appContext: Context) {
         // 截止窗口限频推进 —— 否则临近截止的目标每过 2h 最小间隔就被催一次
         val touched = due.map { goal ->
             val orig = goal.nextCheckMs
-            GoalStore.get(appContext).setNextCheck(
-                goal.id,
-                GoalPolicy.nextCheckAfterSpeaking(goal.nextCheckMs, goal.deadlineMs, nowMs),
-                nowMs,
-            )
-            goal.id to orig
+            val advanced = GoalPolicy.nextCheckAfterSpeaking(goal.nextCheckMs, goal.deadlineMs, nowMs)
+            GoalStore.get(appContext).setNextCheck(goal.id, advanced, nowMs)
+            Triple(goal.id, orig, advanced)
         }
         val prompt = buildString {
             append("现在是")
@@ -94,8 +91,15 @@ class GoalCheck private constructor(private val appContext: Context) {
             titleOverride = appContext.getString(R.string.settings_goal_check),
             // 被主动派发互斥挤掉 / 模型回 [SKIP] = 这轮没说出去：恢复原检查点，下一轮自检照常再试
             onSkip = {
-                touched.forEach { (id, orig) ->
-                    GoalStore.get(appContext).setNextCheck(id, orig)
+                touched.forEach { (id, orig, advanced) ->
+                    // 审计修 2026-10-26：仅当检查点仍是本轮推进后的值才恢复；
+                    // 期间用户/Agent 改过目标（update_goal/放弃）时不得覆盖新值
+                    val current = GoalStore.get(appContext).all().firstOrNull { it.id == id }?.nextCheckMs
+                    if (current == advanced) {
+                        GoalStore.get(appContext).setNextCheck(id, orig)
+                    } else {
+                        Log.i(TAG, "skip restore for goal $id: checkpoint changed since trigger")
+                    }
                 }
             },
         )

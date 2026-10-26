@@ -51,6 +51,9 @@ object FileWorkspace {
     /** 单次读取回填给模型的上限（超出截断并说明，避免顶爆上下文） */
     private const val MAX_READ_CHARS = 60_000
 
+    /** 读取/合并前的字节数预检上限（审计修 2026-10-26：旧实现整文件 readBytes 后才截断，大文件直接 OOM） */
+    private const val MAX_READ_BYTES = 10L * 1024 * 1024
+
     /** 单次写入/追加的内容上限 */
     private const val MAX_WRITE_CHARS = 200_000
 
@@ -432,6 +435,10 @@ object FileWorkspace {
             ?: return "读取失败：路径不合法或越出项目目录（$path）"
         if (!file.exists()) return "读取失败：「$projName/${path.trim('/')}」不存在"
         if (file.isDirectory) return "读取失败：「$projName/${path.trim('/')}」是目录，不是文件"
+        // 审计修 2026-10-26：读取前按 file.length() 预检，超限直接拒绝，不再整份 readBytes 后才截断
+        if (file.length() > MAX_READ_BYTES) {
+            return "读取失败：「$projName/${path.trim('/')}」过大（${file.length()} 字节 > $MAX_READ_BYTES 字节），拒绝读取；请指向更小的文本文件"
+        }
         // 解码走 TextEncoding（判定 BOM/UTF-8/GBK）而不是硬编码 UTF-8：
         // 中文用户手上的 txt 常是 GBK/UTF-16，硬解会读出一整篇替换符 —— 那时模型会
         // "诚实地"把乱码当内容转述给用户，比报错更糟
@@ -493,6 +500,10 @@ object FileWorkspace {
             val row = queryDownloads(context, relDir).firstOrNull {
                 it.name == fileName && it.rel == relDir
             } ?: return "下载目录里没有「$display」"
+            // 审计修 2026-10-26：开流前按 MediaStore 记录的 size 预检，超限直接拒绝，不再整份 readBytes
+            if (row.size > MAX_READ_BYTES) {
+                return "读取失败：「下载/$display」过大（${row.size} 字节 > $MAX_READ_BYTES 字节），拒绝读取；请指向更小的文本文件"
+            }
             val text = runCatching {
                 context.contentResolver.openInputStream(
                     ContentUris.withAppendedId(MediaStore.Downloads.EXTERNAL_CONTENT_URI, row.id),
@@ -502,6 +513,10 @@ object FileWorkspace {
         }
         val file = File(legacyDownloadRoot(context), display)
         if (!file.isFile) return "下载目录里没有「$display」"
+        // 审计修 2026-10-26：读取前按 file.length() 预检（同 readProject）
+        if (file.length() > MAX_READ_BYTES) {
+            return "读取失败：「下载/$display」过大（${file.length()} 字节 > $MAX_READ_BYTES 字节），拒绝读取；请指向更小的文本文件"
+        }
         return clipRead("下载/$display", runCatching { TextEncoding.decode(file.readBytes()) }.getOrDefault(""))
     }
 
@@ -578,6 +593,10 @@ object FileWorkspace {
         val appending = !mode.trim().equals("overwrite", ignoreCase = true)
         if (appending && !file.isFile) {
             return "修改失败：要追加的文件不存在。追加只能用于已有文件；新建文件请用「保存代码文件」"
+        }
+        // 审计修 2026-10-26：读取原内容前按 file.length() 预检，超限直接拒绝（旧实现整份 readBytes 后才截断）
+        if (file.isFile && file.length() > MAX_READ_BYTES) {
+            return "修改失败：原文件过大（${file.length()} 字节 > $MAX_READ_BYTES 字节），拒绝读取原内容；请删除后新建，或指向更小的文件"
         }
         val old = if (file.isFile) runCatching { TextEncoding.decode(file.readBytes()) }.getOrDefault("") else ""
         val merged = if (appending) old + content else content
@@ -732,6 +751,10 @@ object FileWorkspace {
         }
         if (!file.isFile) {
             return "补丁失败：「$label」不存在。⚠️ 新建文件请用 operation=create，或先用「保存代码文件」。"
+        }
+        // 审计修 2026-10-26：读取原内容前按 file.length() 预检，超限直接拒绝
+        if (file.length() > MAX_READ_BYTES) {
+            return "补丁失败：「$label」过大（${file.length()} 字节 > $MAX_READ_BYTES 字节），拒绝读取原内容；请指向更小的文本文件"
         }
         val old = runCatching { TextEncoding.decode(file.readBytes()) }
             .getOrElse { return "补丁失败：无法读取原内容（${it.message}）" }

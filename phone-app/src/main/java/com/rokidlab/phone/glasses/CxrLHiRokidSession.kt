@@ -233,6 +233,12 @@ class CxrLHiRokidSession(
     private var glassesProbeJob: Job? = null
 
     /**
+     * requestGlassesHello 的「旧版眼镜端」超时判定协程。
+     * 审计修 2026-10-26：原先未跟踪，cleanup 后旧协程仍会把新会话误标 legacy；现随 [cleanup] 取消。
+     */
+    private var helloLegacyJob: Job? = null
+
+    /**
      * ADB 校验退避截止时刻（见 [ADB_VERIFY_BACKOFF_MS]）。0 = 不处于退避中，每轮都校验。
      * 只在探针协程内读写，协程单实例串行执行，故用 @Volatile 即可（无需额外同步）。
      */
@@ -264,9 +270,9 @@ class CxrLHiRokidSession(
     /** 最近一次成功同步时对应的眼镜端进程启动标记（HELLO 第 4 字段；null=旧版眼镜端未上报） */
     @Volatile
     private var syncedServiceStartAt: Long? = null
-    /** 补推进行中标志：HELLO 可能连来多条（探针应答），避免并发重复推 */
-    @Volatile
-    private var switchSyncInFlight = false
+    /** 补推进行中标志：HELLO 可能连来多条（探针应答），避免并发重复推。
+     *  审计修 2026-10-26：check-then-set 改 AtomicBoolean CAS，消除并发重复推窗口 */
+    private val switchSyncInFlight = java.util.concurrent.atomic.AtomicBoolean(false)
     /** 「拍照问 AI」图片回调超时兜底（takePhoto 成功但图片回调永不到达时复位状态） */
     /** 使用同步锁保护操作状态 */
     internal val operationLock = Any()
@@ -610,12 +616,12 @@ class CxrLHiRokidSession(
     }
 
     private fun syncBehaviorSwitchesToGlasses(serviceStartAt: Long?) {
-        if (switchSyncInFlight) return
         val epochChanged = serviceStartAt != null && syncedServiceStartAt != serviceStartAt
         val contDirty = continueDialogSynced != isContinueDialogEnabled()
         val quizDirty = keyQuizSynced != isKeyQuizEnabled()
         if (!epochChanged && !contDirty && !quizDirty) return
-        switchSyncInFlight = true
+        // 审计修 2026-10-26：原 check-then-set 有并发窗口，改 CAS 抢占（协程 finally 释放）
+        if (!switchSyncInFlight.compareAndSet(false, true)) return
         appScope.launch(Dispatchers.IO) {
             try {
                 // 在协程内、发送前一刻重读真值：缩小「用户刚点过开关」与本次补推的竞态窗口
@@ -641,7 +647,7 @@ class CxrLHiRokidSession(
                     syncedServiceStartAt = serviceStartAt
                 }
             } finally {
-                switchSyncInFlight = false
+                switchSyncInFlight.set(false)
             }
         }
     }
@@ -732,7 +738,8 @@ class CxrLHiRokidSession(
         contextProvider = { appContext },
         endpointProvider = {
             runCatching {
-                val app = appContext as LabApplication
+                // 审计修 2026-10-26：as 强转改安全转换（CCE 原被 runCatching 吞、语义含糊），null 即端点不可用
+                val app = appContext as? LabApplication ?: return@runCatching null
                 val route = runBlocking { app.routeManager.resolve(app.glassesIp, 5555) }
                 when (route) {
                     is ConnectionRoute.Wifi -> com.rokidlab.phone.platform.AdbEndpoint(route.ip, route.port)
@@ -743,13 +750,14 @@ class CxrLHiRokidSession(
             }.getOrNull()
         },
         onRouteFailure = {
-            runCatching { (appContext as LabApplication).routeManager.clearRouteCache() }
+            runCatching { (appContext as? LabApplication)?.routeManager?.clearRouteCache() }
         },
         // 后台线路升级：只读探测 WiFi 直连是否就绪，就绪则把共享会话从蓝牙隧道拆掉重建成 WiFi。
         // 只探 adbd(5555)，不调 resolve() —— resolve 会顺带建蓝牙隧道，与此处「只判可达」的语义不符。
         preferredEndpointProvider = {
             runCatching {
-                val app = appContext as LabApplication
+                // 审计修 2026-10-26：as 强转改安全转换，null 即端点不可用
+                val app = appContext as? LabApplication ?: return@runCatching null
                 val ip = app.glassesIp
                 if (ip.isNotBlank() && app.routeManager.isWifiReachable(ip)) {
                     com.rokidlab.phone.platform.AdbEndpoint(ip, 5555)
@@ -758,7 +766,7 @@ class CxrLHiRokidSession(
         },
         // WiFi 端点建链失败 → 记账（清缓存 + 记录断线信号），使下一次 resolve 优先落到蓝牙隧道
         onWifiFailure = {
-            runCatching { (appContext as LabApplication).routeManager.noteWifiFailure() }
+            runCatching { (appContext as? LabApplication)?.routeManager?.noteWifiFailure() }
         },
     )
 
@@ -1239,6 +1247,9 @@ class CxrLHiRokidSession(
         // 停常驻服务探针：它持有本次 link 的引用并周期发帧，不停会随会话重建越积越多
         glassesProbeJob?.cancel()
         glassesProbeJob = null
+        // 审计修 2026-10-26：取消 legacy 判定计时，避免 cleanup 后把新会话误标 legacy
+        helloLegacyJob?.cancel()
+        helloLegacyJob = null
         asrBridge.stop()
         // 环境音监听随链路停（状态不持久，默认关 —— 重连后由用户显式再开）
         ambientListen.markLinkDown()
@@ -1520,7 +1531,9 @@ class CxrLHiRokidSession(
             Log.i(TAG, "hello request sent -> $r (current: ${GlassesHandshake.describe()})")
         }.onFailure { Log.w(TAG, "hello request failed: ${it.message}") }
         // 超时未见通告 → 判为旧版眼镜端：后续副作用工具确认立即降级，不再空等 35s
-        appScope.launch {
+        // 审计修 2026-10-26：任务保存到 helloLegacyJob，cleanup 时取消（重复请求先撤旧计时）
+        helloLegacyJob?.cancel()
+        helloLegacyJob = appScope.launch {
             delay(GlassesHandshake.LEGACY_DETECT_DELAY_MS)
             GlassesHandshake.markLegacy()
         }

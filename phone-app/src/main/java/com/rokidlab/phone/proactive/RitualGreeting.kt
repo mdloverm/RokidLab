@@ -96,9 +96,12 @@ class RitualGreeting private constructor(private val appContext: Context) {
         // 晚安：免打扰开始前 EVENING_LEAD_MIN 分钟，窗口两侧各铺 EVENING_HALF_WINDOW_MIN
         if (prefs.getString(K_EVENING_DATE, null) != today) {
             val anchor = quietStart - EVENING_LEAD_MIN
-            val winStart = anchor - EVENING_HALF_WINDOW_MIN
-            val winEnd = anchor + EVENING_HALF_WINDOW_MIN
-            if (winStart >= 0 && nowMin in winStart until winEnd) {
+            var winStart = anchor - EVENING_HALF_WINDOW_MIN
+            var winEnd = anchor + EVENING_HALF_WINDOW_MIN
+            // 审计修 2026-10-26：免打扰开始早于 0:50 时 winStart<0，原 `winStart >= 0` 守卫
+            // 把晚安窗口整个静默丢掉；改为 +24h 跨午夜回绕（窗口落在当日深夜段）
+            if (winStart < 0) { winStart += 1440; winEnd += 1440 }
+            if (nowMin in winStart until winEnd) {
                 prefs.edit().putString(K_EVENING_DATE, today).apply()
                 Log.i(TAG, "evening ritual fired at ${t.hour}:${t.minute}")
                 dispatch(

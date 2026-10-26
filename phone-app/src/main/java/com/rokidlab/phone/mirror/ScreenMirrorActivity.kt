@@ -39,6 +39,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.mutableIntStateOf
@@ -104,6 +105,7 @@ class ScreenMirrorActivity : ComponentActivity() {
                             status = mirrorSession.connectionStatus,
                             isStreaming = mirrorSession.isStreaming,
                             startupPhase = mirrorSession.startupPhase,
+                            streamStarted = mirrorSession.streamStarted,
                             scale = mirrorSession.scale,
                             offsetX = mirrorSession.offsetX,
                             offsetY = mirrorSession.offsetY,
@@ -182,6 +184,7 @@ private fun ScreenMirrorUI(
     status: String,
     isStreaming: Boolean,
     startupPhase: Boolean,
+    streamStarted: Boolean,
     scale: Float,
     offsetX: Float,
     offsetY: Float,
@@ -201,6 +204,11 @@ private fun ScreenMirrorUI(
 
     // pointerInput 的闭包不会因 adbClient 变化而重建，用 rememberUpdatedState 保证触摸回调拿到最新引用
     val currentAdbClient by rememberUpdatedState(adbClient)
+    // 审计修 2026-10-26：scale/offset 不再作为 pointerInput 的 key（否则每次缩放/平移都重启手势），
+    // 手势回调改用 rememberUpdatedState 读取最新值
+    val currentScale by rememberUpdatedState(scale)
+    val currentOffsetX by rememberUpdatedState(offsetX)
+    val currentOffsetY by rememberUpdatedState(offsetY)
 
     // 同步 glasses 尺寸到本地
     LaunchedEffect(glassesWidth, glassesHeight) {
@@ -270,7 +278,9 @@ private fun ScreenMirrorUI(
         // 加载中或画面未就绪时显示状态文字。
         // startupPhase 覆盖「页面已打开但还没连上」的整段（启动宽限 / 路由解析 / 建链），
         // 这段时间 surface 其实已就绪，若不显式包含就会黑屏。
-        if (startupPhase || !surfaceReady || status.contains("Connecting") || status.contains("scrcpy") || status.contains("tunnel")) {
+        // 审计修 2026-10-26：原按 status 英文子串（Connecting/scrcpy/tunnel）判断"流未开始"，
+        // 状态文案本地化后中文语言包永不命中 → 改用显式 streamStarted 标志
+        if (startupPhase || !surfaceReady || !streamStarted) {
             Text(
                 text = status,
                 color = BrewTextBright,
@@ -279,12 +289,15 @@ private fun ScreenMirrorUI(
         }
 
         // 触摸事件
-        Log.i("ScreenMirror", "UI recompose: surfaceReady=$surfaceReady status=$status")
+        // 审计修 2026-10-26：重组日志移出组合体（组合可能被丢弃/重跑，副作用须放 SideEffect）
+        SideEffect {
+            Log.i("ScreenMirror", "UI recompose: surfaceReady=$surfaceReady status=$status")
+        }
         if (surfaceReady) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .pointerInput(glassesWidth, glassesHeight, containerWidth, containerHeight, scale, offsetX, offsetY) {
+                    .pointerInput(glassesWidth, glassesHeight, containerWidth, containerHeight) {
                         Log.i("ScreenMirror", "pointerInput started: g=${glassesWidth}x${glassesHeight} c=${containerWidth}x${containerHeight}")
                         awaitEachGesture {
                             Log.i("ScreenMirror", "gesture started")
@@ -318,8 +331,8 @@ private fun ScreenMirrorUI(
                                             if (prevDist > 0f) zoom = curDist / prevDist
                                         }
                                         val pan = centroid - prevCentroid
-                                        val newScale = (scale * zoom).coerceIn(0.5f, 4f)
-                                        onScaleChange(newScale, offsetX + pan.x, offsetY + pan.y)
+                                        val newScale = (currentScale * zoom).coerceIn(0.5f, 4f)
+                                        onScaleChange(newScale, currentOffsetX + pan.x, currentOffsetY + pan.y)
                                         changes.forEach { it.consume() }
                                     } else if (!anyPressed) {
                                         break
@@ -339,8 +352,8 @@ private fun ScreenMirrorUI(
                                             currentAdbClient?.sendKeyEvent("KEYCODE_BACK")
                                         } else {
                                             lastTapTime = now
-                                            val gx = mapToGlassesX(upPos.x, containerWidth, containerHeight, glassesWidth, glassesHeight, scale, offsetX, offsetY)
-                                            val gy = mapToGlassesY(upPos.y, containerWidth, containerHeight, glassesWidth, glassesHeight, scale, offsetX, offsetY)
+                                            val gx = mapToGlassesX(upPos.x, containerWidth, containerHeight, glassesWidth, glassesHeight, currentScale, currentOffsetX, currentOffsetY)
+                                            val gy = mapToGlassesY(upPos.y, containerWidth, containerHeight, glassesWidth, glassesHeight, currentScale, currentOffsetX, currentOffsetY)
                                             Log.i("ScreenMirror", "finger up: pos=${upPos.x.toInt()},${upPos.y.toInt()} -> glasses=$gx,$gy")
                                             if (gx in 0 until glassesWidth && gy in 0 until glassesHeight) {
                                                 currentAdbClient?.sendTap(gx, gy)

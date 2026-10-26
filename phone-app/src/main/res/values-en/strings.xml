@@ -834,6 +834,8 @@
     <string name="chat_ambient_listen">Listen nearby</string>
     <string name="chat_subtitle_ambient">Listening · Glass Playback</string>
     <string name="chat_clear_confirm">Clear messages of this conversation? This cannot be undone. The AI context memory of this conversation is cleared too.</string>
+    <!-- Audit fix 2026-10-26: visible hint when clear is blocked by generating gate -->
+    <string name="chat_clear_blocked_generating">AI is generating a reply, cannot clear the chat now</string>
 
     <!-- LeQi Chat - Agent Memory -->
     <string name="agent_section_title">Session Memory</string>
@@ -1675,6 +1677,9 @@
     <string name="connection_lost_reconnect">Connection lost. Please reconnect.</string>
     <string name="preview_failed_format">Preview failed: %s</string>
     <string name="image_download_failed">Image download failed</string>
+    <!-- 审计修 2026-10-26：文件管理无线路提示与通用操作失败文案 -->
+    <string name="fm_no_route_glasses">No route to glasses (WiFi and BT both unavailable)</string>
+    <string name="file_op_failed_format">Operation failed: %s</string>
     <string name="function_menu">Function Menu</string>
     <string name="preview_action">Preview</string>
     <string name="download_action">Download</string>
@@ -2008,6 +2013,11 @@
     <string name="local_exec_apt_setup">Configuring</string>
     <string name="local_exec_share_title">Shared Folder</string>
     <string name="local_exec_share_public">Linked to \"%1$s\" · mounted at /mnt/lab</string>
+    <!-- 审计修 2026-10-26：共享目录名/执行输出文本进语言包 -->
+    <string name="local_exec_share_dir">Download/Lab</string>
+    <string name="local_exec_launch_failed_fmt">Failed to launch: %1$s</string>
+    <string name="local_exec_no_output">(no output)</string>
+    <string name="local_exec_exit_code_fmt">Exit code %1$d</string>
     <string name="local_exec_share_private">Not granted · tap to link the Downloads folder</string>
     <string name="local_exec_share_unsupported">Linking requires Android 11 or later</string>
     <string name="local_exec_access_title">Accessibility Service</string>
@@ -2060,6 +2070,8 @@
     <string name="developer_release_notes">Release Notes</string>
     <string name="developer_release_changes">Changelog (one per line)</string>
     <string name="developer_preview_json">Preview/Edit JSON</string>
+    <!-- 审计修 2026-10-26：JSON 编辑器错误提示进语言包 -->
+    <string name="developer_json_format_error">JSON format error: %1$s</string>
     <string name="developer_apply_json">Apply JSON to Form</string>
     <string name="developer_apply_json_ok">✅ JSON parsed and applied to form</string>
     <string name="developer_error_invalid_json">❌ Invalid JSON: </string>

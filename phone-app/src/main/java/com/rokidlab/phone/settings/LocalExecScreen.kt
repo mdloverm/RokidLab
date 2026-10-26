@@ -447,7 +447,7 @@ internal fun LocalExecScreen(onBack: () -> Unit) {
                                 errorMsg = null
                                 val env = ProotShell.environmentReport(ctx)
                                 val smoke = withContext(Dispatchers.IO) { ProotShell.smokeTest(ctx) }
-                                report = env + "\n\n" + renderExec(smoke)
+                                report = env + "\n\n" + renderExec(ctx, smoke)
                                 task = Task.NONE
                             }
                         },
@@ -626,8 +626,9 @@ internal fun LocalExecScreen(onBack: () -> Unit) {
                         Spacer(Modifier.height(3.dp))
                         Text(
                             text = when {
+                                // 审计修 2026-10-26：目录名进语言包（原硬编码「下载/Lab」）
                                 status.sharePublic ->
-                                    ctx.getString(R.string.local_exec_share_public, "下载/Lab")
+                                    ctx.getString(R.string.local_exec_share_public, ctx.getString(R.string.local_exec_share_dir))
                                 Build.VERSION.SDK_INT < Build.VERSION_CODES.R ->
                                     ctx.getString(R.string.local_exec_share_unsupported)
                                 else -> ctx.getString(R.string.local_exec_share_private)
@@ -1121,16 +1122,17 @@ private fun formatSize(bytes: Long): String = when {
 
 /**
  * 执行结果 → 给用户看的文本：空的段落省掉，末尾带退出码。
+ * 审计修 2026-10-26：输出文本全部改走语言包（原硬编码中文）。
  */
-private fun renderExec(r: ExecResult): String {
-    if (!r.launched) return "未能启动：${r.failure}"
+private fun renderExec(ctx: android.content.Context, r: ExecResult): String {
+    if (!r.launched) return ctx.getString(R.string.local_exec_launch_failed_fmt, r.failure)
     val sb = StringBuilder()
     if (r.stdout.isNotBlank()) sb.append(r.stdout.trim())
     if (r.stderr.isNotBlank()) {
         if (sb.isNotEmpty()) sb.append("\n")
         sb.append(r.stderr.trim())
     }
-    if (sb.isEmpty()) sb.append("（没有输出）")
-    sb.append("\n\n退出码 ").append(r.code)
+    if (sb.isEmpty()) sb.append(ctx.getString(R.string.local_exec_no_output))
+    sb.append("\n\n").append(ctx.getString(R.string.local_exec_exit_code_fmt, r.code))
     return sb.toString()
 }

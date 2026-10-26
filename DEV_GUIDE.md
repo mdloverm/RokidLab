@@ -84,7 +84,7 @@ enum class AppLocale(val code: String, val displayName: String) {
 2. 在 `res/` 下创建对应 values 文件夹和 `strings.xml`，如 `res/values-ja/strings.xml`，以英文版为模板翻译。
 3. 在 Crowdin 项目中添加新语言，译者可直接在平台上翻译。
 
-> **翻译缺口状态（2026-09-12）**：✅ 已清零。中文 `values/strings.xml` 1100 条 = 英文 `values-en/strings.xml` 1100 条（此前缺 5 条：`guide_ready_title`、`guide_reinstall_link_btn`、`guide_skip_btn`、`unknown_author`、`wifi_config_success`，已补齐）。
+> **翻译缺口状态（2026-10-26 复核）**：✅ 无缺口。中文 `values/strings.xml` 1985 条 = 英文 `values-en/strings.xml` 1985 条（历史上缺的 5 条 `guide_ready_title`、`guide_reinstall_link_btn`、`guide_skip_btn`、`unknown_author`、`wifi_config_success` 已于 2026-09-12 补齐；RokidLink 模块 25 条同样对齐）。
 >
 > **构建期强制**：`phone-app` 的 `preBuild` 挂着 `checkI18nKeysSynced` 任务，校验 **phone-app 与 RokidLink 两模块** `values/` ↔ `values-en/` 的 `<string name>` 集合完全相等（只比 key，不比顺序与文案）。新增/删除中文条目而不同步英文 → 构建直接失败并列出差异键名。
 
@@ -97,8 +97,8 @@ enum class AppLocale(val code: String, val displayName: String) {
 | 文件 | 用途 |
 |------|------|
 | `design/theme/BrewColors.kt` | 配色接口，定义所有颜色字段 |
-| `design/theme/VelvetDarkColors.kt` | 默认暗色主题实现 |
-| `design/theme/CoolBlueColors.kt` | 浅蓝主题实现 |
+| `design/theme/VelvetDarkColors.kt` | 暗色主题实现 |
+| `design/theme/CoolBlueColors.kt` | 浅蓝主题实现（默认主题） |
 | `design/theme/BrewThemeManager.kt` | 主题管理器，切换主题 |
 
 #### 颜色接口
@@ -754,7 +754,7 @@ ToolGateway.call(context, name, arguments)
 | `RokidLink/src/main/java/.../AsrPushServer.kt` | `CTRL_TOOL_CALL = "__LAB_TOOL__"` 工具调用前缀常量 |
 | `phone-app/src/main/java/.../ai/ToolGateway.kt` | 手机端统一工具网关，单一入口调度 `ToolRegistry.execute`（执行前先过 `ApprovalGate.preExecute(AIUI_PAGE, …)`） |
 | `phone-app/src/main/java/.../ai/approval/ApprovalGate.kt` | **工具调用唯一审批入口**：合成 guard → 解析 Ask → 审计（详见 §8.2）。原 `ToolPolicy.kt` 已并入此类 |
-| `phone-app/src/main/java/.../ai/approval/ToolGuards.kt` | 9 个内置策略源（顺序 = 求值顺序）：页面准入 → 未知名 → 工具开关 → 无人值守白名单 → per-source 限流 → 页面 elevated 域确认 → 本机模式眼镜依赖 → Shell 分阶段审批 → 风险确认 |
+| `phone-app/src/main/java/.../ai/approval/ToolGuards.kt` | 10 个内置策略源（顺序 = 求值顺序）：页面准入 → 未知名 → 工具开关 → 分组收窄 → 无人值守白名单 → per-source 限流 → 页面 elevated 域确认 → 本机模式眼镜依赖 → Shell 分阶段审批 → 风险确认 |
 | `phone-app/src/main/java/.../glasses/AsrBridgeCoordinator.kt` | `__LAB_TOOL__` 前缀分流到 `onToolCall` 回调 |
 | `phone-app/src/main/java/.../glasses/CxrLHiRokidSession.kt` | `handleAiuiToolCall(payload)` 委派 ToolGateway，结果经 `sendAiuiHostMessage` 下发 |
 
@@ -958,7 +958,7 @@ L0  platform/                       能力与 hook 适配（CapabilityProbe / Sd
 
 ### 8.2 工具按域拆分与风险闸门
 
-**注册（`ToolRegistry`）**：全量 **52 个工具 / 13 个域**（info / knowledge / glasses / timer / media / display / web / files / aiui / phone / research / **vision** / **shell**；另有 `mcp` 域承载运行期动态工具，见 §8.2.1）。域集合决定会话装配：
+**注册（`ToolRegistry`）**：全量 **100+ 个工具 / 18 个域**（info / knowledge / glasses / timer / goal / media / display / web / files / aiui / phone / research / vision / hearing / shell / mcp / browser / screen；其中 `mcp` 域承载运行期动态工具，见 §8.2.1。工具总数随版本增长，文档不再写死精确值，以 `ToolRegistry` 运行期派生表为准）。域集合决定会话装配：
 
 | 会话 | 装配域 | 说明 |
 |---|---|---|
@@ -966,7 +966,7 @@ L0  platform/                       能力与 hook 适配（CapabilityProbe / Sd
 | 本地模型 | `SESSION_LOCAL_DOMAINS` = 空集 | 本地小模型背不动数十个 schema |
 | AIUI / 代码生成 | `SESSION_AIUI_DOMAINS` = aiui + files + info | 命中技能后切到子集省 token |
 
-**执行（`ai/tools/`）**：`ToolRegistry.execute` 解析参数后按 `toolNames` 路由到 20 个**静态** `ToolProvider` 之一（Info / Knowledge / Glasses / Timer / Media / Display / Web / Files / **Shell** / Aiui / Phone / Status / Subagent / Vision / **Motion** / Script / ScreenOp / WebPreview / Hearing / **Browser**；接口 `ToolProvider.kt` + schema `ToolSchemas.kt`），外加 1 个**动态** provider（`McpToolProvider`，工具集运行期才知道，见 §8.2.1）。
+**执行（`ai/tools/`）**：`ToolRegistry.execute` 解析参数后按 `toolNames` 路由到 25 个**静态** `ToolProvider` 之一（Info / Knowledge / Glasses / Timer / Goal / Media / Display / GlassHud / Web / Files / Shell / Run / WebPreview / Script / Ffmpeg / GlassesRecord / Aiui / Phone / Status / Subagent / Vision / Motion / Hearing / Browser / ScreenOp；接口 `ToolProvider.kt` + schema `ToolSchemas.kt`），外加 1 个**动态** provider（`McpToolProvider`，工具集运行期才知道，见 §8.2.1）。
 **新增工具 = 在对应 Provider 的 `tools()` 里加一条 `ToolEntry` + 在 `execute` 加一个分支**（风险档/副作用/要眼镜/过程文案都在那条声明里，六张表由它派生）；网关 / 协议 / JS / skill 全不动。
 ⚠️ 但**模型可见文案仍是手工同步的**：`OpenAiService` 系统提示词、其他 schema 的交叉引用、`assets/skills/aiui-dev/lab-runtime.md`。漏了这些不会编译错，只会让模型不知道该在什么时候用这个工具。
 ⚠️ **改完必跑** `python scripts/check_tool_wiring.py .`：它守住「每个 provider 的 `toolNames` ↔ `tools()` 双向相等」「声明必带 risk/schema/statusText」「字符串资源存在」等自洽性。工具名支持三种写法（字面量 / `接收者.常量` / 同 object 内**裸常量名**）。⚠️ 该脚本 2026-10-18 起**随仓库分发**（`scripts/`，477 行），并挂 `preBuild` 的 `checkToolWiring` 自动执行 —— 本地每次构建都会跑，漏跑的可能性只剩"没构建"。

@@ -36,6 +36,12 @@ internal class ScreenMirrorStateHolder(private val activity: ScreenMirrorActivit
 
     internal var ipAddress by mutableStateOf("192.168.1.168")
     internal var isStreaming by mutableStateOf(false)
+    /**
+     * 审计修 2026-10-26：视频流真正开始（H.264 首帧配置 / screencap 首帧）的显式标志。
+     * 替代 UI 层 status.contains("Connecting"/"scrcpy"/"tunnel") 的英文子串匹配——
+     * 状态文案已本地化，中文语言包下这些子串永远不命中，UI 分支失效。
+     */
+    internal var streamStarted by mutableStateOf(false)
 
     /**
      * 启动阶段（打开页面 → 启动宽限 → 路由解析 → 建链）：
@@ -57,10 +63,14 @@ internal class ScreenMirrorStateHolder(private val activity: ScreenMirrorActivit
     internal var glassesWidth by mutableIntStateOf(480)
     internal var glassesHeight by mutableIntStateOf(640)
     /** 当前连接是否蓝牙隧道线路 */
+    // 审计修 2026-10-26：mirror-connector 线程写、其他路径读，加 @Volatile 保证可见性
+    @Volatile
     internal var isBluetoothRoute = false
     @Volatile
     internal var isDestroyed = false
 
+    // 审计修 2026-10-26：connectToGlasses 在 mirror-connector 线程读写，加 @Volatile
+    @Volatile
     internal var isConnecting = false
 
     /** 把 screencap 降级模式的最新一帧绘制到可用 Surface（无解码器路径的显示兜底） */
@@ -101,6 +111,7 @@ internal class ScreenMirrorStateHolder(private val activity: ScreenMirrorActivit
         val useSurface = surfaceOverride ?: surface
         connectionStatus = activity.getString(R.string.mirror_starting)
         isStreaming = true
+        streamStarted = false  // 审计修 2026-10-26：重连时复位「首帧已到」标志
 
         Thread {
             val app = activity.application as LabApplication
@@ -157,6 +168,7 @@ internal class ScreenMirrorStateHolder(private val activity: ScreenMirrorActivit
             client.onFallbackFrame = { bitmap ->
                 fallbackFrame = bitmap
                 activity.runOnUiThread {
+                    streamStarted = true  // 审计修 2026-10-26：H.264 不可用时降级帧即为实际显示信号
                     if (glassesWidth != bitmap.width || glassesHeight != bitmap.height) {
                         glassesWidth = bitmap.width
                         glassesHeight = bitmap.height
@@ -175,6 +187,9 @@ internal class ScreenMirrorStateHolder(private val activity: ScreenMirrorActivit
                     // WiFi 首选建链失败 → 记账（清缓存 + 记失败时间），点「重试」时不再被
                     // 60s 线路缓存导向同一个已死的 WiFi，而是直接落到蓝牙隧道。
                     if (!isBluetoothRoute) app.routeManager.noteWifiFailure()
+                    // 审计修 2026-10-26：已占用蓝牙租约但 connect 失败 → 立即释放，
+                    // 否则 BACKGROUND 兜底轮询会一直让路给一个并不存在的投屏会话
+                    if (isBluetoothRoute) releaseChannelLease()
                     activity.runOnUiThread {
                         startupPhase = false
                         connectionStatus = activity.getString(R.string.mirror_connection_failed)
@@ -198,6 +213,7 @@ internal class ScreenMirrorStateHolder(private val activity: ScreenMirrorActivit
                         activity.runOnUiThread {
                             glassesWidth = w
                             glassesHeight = h
+                            streamStarted = true  // 审计修 2026-10-26：H.264 首帧配置完成，视频流真正开始
                             Log.i(TAG, "video size: ${w}x${h}")
                         }
                     }
@@ -226,6 +242,7 @@ internal class ScreenMirrorStateHolder(private val activity: ScreenMirrorActivit
                         // 待 surface 到位后由 onSurfaceReady 补画最新帧）
                         fallbackFrame = bitmap
                         activity.runOnUiThread {
+                            streamStarted = true  // 审计修 2026-10-26：screencap 首帧到达，视频流真正开始
                             if (glassesWidth != bitmap.width || glassesHeight != bitmap.height) {
                                 glassesWidth = bitmap.width
                                 glassesHeight = bitmap.height
@@ -269,6 +286,7 @@ internal class ScreenMirrorStateHolder(private val activity: ScreenMirrorActivit
     /** onCreate 初始化：进入启动态（页面显示「正在启动眼镜端...」） */
     internal fun init() {
         isStreaming = true
+        streamStarted = false  // 审计修 2026-10-26：进入启动态时复位「首帧已到」标志
         connectionStatus = activity.getString(R.string.mirror_starting)
     }
 

@@ -433,6 +433,10 @@ class MainActivity : AppCompatActivity() {
         // 不重置 RokidLink 运行状态 - 按键启动后整个会话内保持已启动
         // 每次回到前台尝试触发 ADB 连通性检测（内部保证每会话仅执行一次）
         testAdbOnFreshLaunch()
+        // 冷启动/回到前台时确保眼镜端 RokidLink 在运行（2026-10-26 接线：本方法自 v3.5 重构后
+        // 一直无调用点，冷启动只探测不拉起 → 眼镜端 Link 不会自动起来）。内部有引导 READY /
+        // 已运行去重 / 用户已停止 / 未授权 四道门，未授权场景交给引导流程。
+        ensureRokidLinkRunning()
     }
 
     private fun preferHighRefreshRate() {

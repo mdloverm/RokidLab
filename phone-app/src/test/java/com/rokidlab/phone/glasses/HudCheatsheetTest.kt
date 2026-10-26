@@ -132,4 +132,15 @@ class HudCheatsheetTest {
         assertTrue("语法段被误删", cheatsheet.contains("【语法"))
         assertTrue("语法段缺少 anim 行", cheatsheet.contains("anim"))
     }
+
+    @Test
+    fun `offset 位移与 head IMU 键在位`() {
+        // 2026-10-26 as=offset：模型要能从速查里发现 head_yaw/head_pitch 与 key2/amp 写法
+        val cs = GlassHudToolProvider.DSL_CHEATSHEET
+        assertTrue("offset 映射缺失", cs.contains("offset(数据位移"))
+        assertTrue("head_yaw 键缺失", cs.contains("head_yaw"))
+        assertTrue("head_pitch 键缺失", cs.contains("head_pitch"))
+        assertTrue("key2 双轴写法缺失", cs.contains("key2"))
+        assertTrue("amp 负值反向语义缺失", cs.contains("负值=反向"))
+    }
 }

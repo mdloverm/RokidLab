@@ -54,7 +54,6 @@ class ProactiveGatePolicyTest {
     ): GateDecision = ProactiveGatePolicy.admitSystemProactive(
         nowMs = nowMs,
         cooldownUntil = cooldownUntil,
-        todayKey = "2026-09-26",
         sentCountToday = sentCountToday,
         lastSentAt = lastSentAt,
         zone = zone,

@@ -83,6 +83,9 @@ internal object GlassHudToolProvider : ToolProvider {
      *   (number) 四键；比例映射(sweep/count/bar/progress)除数从硬编码 100 改为 El.bindMax
      *   （percent 恒 100、number 须显式 bind.max 2..999999，双端同步）；采集器按 HUD 活动
      *   窗口/绑定需求启停（HudDataHub.setCollectorDemand/touchHudActivity/hudHidden）。
+     * 2026-10-26 as=offset 数据位移映射 + head_yaw/head_pitch 双键：IMU 眼动/视差主题
+     *   （眼芯随头动）。⚠️ head 数据由眼镜端 SensorManager 本地注入 dataMap（HudOverlayController
+     *   HeadTracker，按 needsHead 启停），不走手机回环；手机预览无此键 = 零位移静态。
      */
     internal const val DSL_CHEATSHEET = """HUD 场景 DSL（480x640 单绿屏，绿黑两色体系）。创作规范（契约/构图/动画编排/参考图）见技能 hud-design。
 
@@ -90,12 +93,12 @@ internal object GlassHudToolProvider : ToolProvider {
 顶层：{"v":1,"bg":{"scanline":0.08,"grid":48,"gridOpacity":0.1},"macros":{"宏名":[元素...]},"scene":[元素...]}。
 zone 区域锚点（x,y 相对区域中心，缺省=区域中心）：top-center(图盒子224x133)/A(表盘左上)/B(表盘右上)/C(底部横带)/full(全屏,默认)。⚠️ 坐标空间＝中心原点：x,y 是元素定位点相对区域中心的偏移（full 画布中心=0,0；+x 向右，+y 向下；偏移可正可负，-150=中心左 150px），不是左上角绝对值——居中元素就写 x:0,y:0，不要换算成 240,320。定位规则所有元素一致：circle/dot/arc/polygon/ping=中心点；rect/image/brackets/ruler=框中心（极少数要左上角定位才加 "anchor":"topleft"）；line=(x,y)→(x2,y2) 两端；path 的 d 是以元素 x,y 为原点的局部坐标；text=基线锚点。
 元素 type 与专属字段：circle(r 或 rx/ry 椭圆,斜视角轨道) | arc(r,start,sweep) | line(x2,y2) | rect(w,h,radius圆角,anchor) | dot(r) | polygon(r,sides) | path(d：以元素 x,y 为原点的局部坐标,支持MLHVQCZ) | use(use=宏名,dx,dy,rot=整组旋转度,mirror=整组水平镜像,绕use定位点,不支持嵌套变换) | brackets(w,h,len,inset：以 x,y 为中心的四角角标框，w/h 缺省=全屏，len=臂长px，inset=框内缩px) | ruler(w,step,major：x,y=刻度行中心) | ping(r,interval,扩散脉冲) | text(content,size(8-48px,默认24),align(left/center)；x,y=文本基线锚点，content或bind必有其一；content 支持 \n 显式换行(≤4行,每行≤20字符,中文可用,行距=size*1.2),dir:"down" 逐字符纵排(不支持\n)) | image(id,w,h,anchor,mask:"circle"圆形蒙版直径=min(w,h)随呼吸缩放,blend:"screen"位图与下层墨线Screen叠印黑区透线亮区加亮,引用hud_image登记的图)。
-图片主视觉（两步式）：用户给了图（或要搜索/生成图当 HUD 中心视觉）→ 先调 hud_image 传图片地址拿到 id（最多 2 张，新登记顶掉最旧）→ 再在 scene 里引用 {"type":"image","id":"<返回的id>","x":0,"y":0,"w","h"}：x,y=框中心相对画面中心的偏移，**居中就写 x:0,y:0**（full 区域中心就是 0,0，不是 240,320）；w/h 是显示框，图按 contain 居中适配；支持 spin/scale/glow/pulse/fade 与 use 组变换，不支持 orbit/dashFlow；眼镜端图未送达时画虚线占位框。构图：image 放视觉重心，矢量元素做周围装饰与数据绑定。图片地址按优先级：①用户在对话里发过的图 —— 该轮用户消息会附带给它一个 file:// 本地路径，直接传路径（手机端自己读文件，别让用户重传 base64）；②http/https URL；③base64（仅前两者都不可得时）。主动找参考的工作流见技能 hud-design 第 4 节。
-数据绑定 bind：元素可加 {"bind":{"key":"数据键","as":"映射"}}，把实时数据映射到图形；as 可省略（arc→sweep、dot→count、text→text、其他→enum）。key 白名单：battery_glass/battery_phone(0-100，官方表盘已有电量，默认别用) | link(connected/disconnected) | ai_state(idle/busy) | music(playing/paused) | timer(剩余秒数) | calendar_next(距下一日程秒数) | unread(待读消息数) | gps_speed(km/h) | gps_bearing(度0-359,显示八方位N/NE/E/SE/S/SW/W/NW) | steps(今日步数) | tool_result(hud_display 工具写入的短文本)。as=sweep(仅arc,值/满量程×360) / count(仅dot,光点数=值/满量程×容量) / bar(仅rect,比例填充条：填充宽=w×值/满量程,clip裁剪,填充墨色 barFill:0-3默认3,轨道用元素自身stroke/fillInk画) / progress(仅line,从(x,y)按值比例描绘到(x2,y2),静态轨道另画一条line) / enum(任意图形,on=connected/busy/playing=正常亮度+呼吸,off=0.3倍亮度无呼吸) / text(text内容替换：电量"87%"、ON/OFF、IDLE/BUSY、PLAY/PAUSE、MM:SS、日程"45m"/"1h05"、消息数、速度整数、八方位、步数、tool_result 原文)。满量程 max：比例映射(sweep/count/bar/progress)的100%基准——percent键恒100(显式写max拒绝)；number键量程各异必须显式 "max":2..999999(如 {"key":"gps_speed","as":"bar","max":120}=120km/h满量程)；as=text/enum 给max拒绝。无数据空态：text显示"--"、sweep=0、count=0、enum置暗；bind弧/点阵建议配一条stroke 0的静态轨道。护栏：bind元素<=8。条件显隐：元素还可加 "bindOn":"link:connected"（enum键值匹配才显示，否则隐藏；反状态如 link:disconnected / ai_state:idle / music:paused 也合法）；数值键支持阈值 "bindOn":"timer:<300"（写法 key:比较符值，比较符 </<=/>/>=/==/!=；键限 battery_glass/battery_phone/timer/calendar_next/unread/gps_speed/gps_bearing/steps——如 battery_phone:<=20 低电量告警、unread:>0 有新消息才亮、timer:<300 倒计时紧迫态、gps_speed:>60 超速才亮；无数据时隐藏）。
+图片主视觉（两步式）：用户给了图（或要搜索/生成图当 HUD 中心视觉）→ 先调 hud_image 传图片地址拿到 id（最多 4 张，新登记顶掉最旧）→ 再在 scene 里引用 {"type":"image","id":"<返回的id>","x":0,"y":0,"w","h"}：x,y=框中心相对画面中心的偏移，**居中就写 x:0,y:0**（full 区域中心就是 0,0，不是 240,320）；w/h 是显示框，图按 contain 居中适配；支持 spin/scale/glow/pulse/fade 与 use 组变换，不支持 orbit/dashFlow；眼镜端图未送达时画虚线占位框。构图：image 放视觉重心，矢量元素做周围装饰与数据绑定。图片地址按优先级：①用户在对话里发过的图 —— 该轮用户消息会附带给它一个 file:// 本地路径，直接传路径（手机端自己读文件，别让用户重传 base64）；②http/https URL；③base64（仅前两者都不可得时）。主动找参考的工作流见技能 hud-design 第 4 节。
+数据绑定 bind：元素可加 {"bind":{"key":"数据键","as":"映射"}}，把实时数据映射到图形；as 可省略（arc→sweep、dot→count、text→text、其他→enum）。key 白名单：battery_glass/battery_phone(0-100，官方表盘已有电量，默认别用) | link(connected/disconnected) | ai_state(idle/busy) | music(playing/paused) | timer(剩余秒数) | calendar_next(距下一日程秒数) | unread(待读消息数) | gps_speed(km/h) | gps_bearing(度0-359,显示八方位N/NE/E/SE/S/SW/W/NW) | steps(今日步数) | head_yaw(转头角,右转=正,±90°,眼镜端IMU) | head_pitch(俯仰,抬头=正,±90°,眼镜端IMU) | tool_result(hud_display 工具写入的短文本)。as=sweep(仅arc,值/满量程×360) / count(仅dot,光点数=值/满量程×容量) / bar(仅rect,比例填充条：填充宽=w×值/满量程,clip裁剪,填充墨色 barFill:0-3默认3,轨道用元素自身stroke/fillInk画) / progress(仅line,从(x,y)按值比例描绘到(x2,y2),静态轨道另画一条line) / enum(任意图形,on=connected/busy/playing=正常亮度+呼吸,off=0.3倍亮度无呼吸) / text(text内容替换：电量"87%"、ON/OFF、IDLE/BUSY、PLAY/PAUSE、MM:SS、日程"45m"/"1h05"、消息数、速度整数、八方位、步数、tool_result 原文；可加 "format":"{v} km/h" 显示模板——{v}=显示值（含"--"空态），仅 as=text，≤20字符，必须含{v}，除{v}外不允许花括号，如 {"key":"gps_speed","as":"text","format":"{v} km/h"}；替换后超20字符截断) / offset(数据位移,任意图形：值/满量程×amp 像素位移——key 绑主轴(axis 默认x)、key2 绑另一轴(数值键,须≠key),amp=满量程最大位移px(|amp|1..160,负值=反向,做反相视差用),number/head键须显式max(如 max:90)；缺数据的轴零位移=元素停在原位,手机预览无 head 键=静态、真机随 IMU 实时滚动。典型眼动眼芯：{"bind":{"key":"head_yaw","as":"offset","axis":"x","max":90,"amp":18,"key2":"head_pitch"}}；指针/速度位移：{"key":"gps_speed","as":"offset","axis":"x","max":120,"amp":40})。满量程 max：比例映射(sweep/count/bar/progress/offset)的100%基准——percent键恒100(显式写max拒绝)；number键量程各异必须显式 "max":2..999999(如 {"key":"gps_speed","as":"bar","max":120}=120km/h满量程)；as=text/enum 给max拒绝。无数据空态：text显示"--"、sweep=0、count=0、enum置暗、offset零位移；bind弧/点阵建议配一条stroke 0的静态轨道。护栏：bind元素<=8。条件显隐：元素还可加 "bindOn":"link:connected"（enum键值匹配才显示，否则隐藏；反状态如 link:disconnected / ai_state:idle / music:paused 也合法）；数值键支持阈值 "bindOn":"timer:<300"（写法 key:比较符值，比较符 </<=/>/>=/==/!=；键限 battery_glass/battery_phone/timer/calendar_next/unread/gps_speed/gps_bearing/steps——如 battery_phone:<=20 低电量告警、unread:>0 有新消息才亮、timer:<300 倒计时紧迫态、gps_speed:>60 超速才亮；无数据时隐藏）。
 公共字段：zone,x,y,opacity(0-1),width(线宽px),stroke(墨色0暗-3亮,默认3),fillInk(-1不填充),dash([on,off]),anim,bindOn。
-anim：单对象或数组(最多2个组合)：{"type":"spin|orbit|pulse|fade|scale|glow|dashFlow|fall","period":秒,"phase":0-360错峰,"reverse":bool}；spin自转 orbit公转(orbitR:px) pulse/fade透明度呼吸 scale半径尺寸±amp呼吸(amp:0-0.9默认0.3,仅circle/dot/rect/polygon,rect绕自身中心) glow亮度±amp呼吸(amp:默认0.5) dashFlow蚂蚁线流动(speed:px/s默认30,需dash:[on,off],仅描边图形) fall匀速下落循环位移(speed:px/s默认90,出底回顶,数字雨/飘落类,任一元素可用)。
-v2 参数化与表达式（一套积木组合出效果，不再逐个加 type）：①宏参数：宏定义内字段值可写 "p.名字"(use 未提供即拒绝)或 "p.名字|缺省数字"，use 时 {"use":"名","p":{"名字":数字}}(≤6个)逐实例注入——同构不同值只定义一次；②属性表达式：几何字段(x/y/x2/y2/r/rx/ry/w/h/opacity/size/start/sweep)值可写 "expr:算式" 随帧求值（x/y/x2/y2 的求值结果=相对区域中心的偏移，与静态值同语义），变量 t(秒) i(元素序号) w/h(元素zone宽高) sw/sh(480/640)，函数 min/max/floor/abs/sin/cos(平滑波形,漂浮/波浪/心跳,均 StrictMath 跨设备逐位一致)/pow(a,b)(幂,加速落体/抛物线/缓动,如 pow(t%10,2)；NaN/Inf取0)/r01(n)(确定性伪随机0-1,100ms粒度,同帧同输出),运算 + - * / % 括号；expr 体内可引用宏参数 p.名字，如 "expr:(t*p.v0)%h"；③text 加 "dir":"down" 逐字符纵排。护栏：expr每条≤48字符、每元素≤3个、全场景≤48个、字面量≤6位、除零模零取0。
-护栏：展开后元素<=128、动画实例<=48(组合每项算1,每元素<=2)、宏嵌套<=2、JSON<=16000字符、image元素<=2，超限会被拒绝。
+anim：单对象或数组(最多2个组合)：{"type":"spin|orbit|pulse|fade|scale|glow|dashFlow|fall","period":秒,"phase":0-360错峰,"reverse":bool,"delay":秒(起始延迟,延迟期内元素停在首帧态,0-300),"once":bool(true=只播一个周期后冻结在终态——开机序列/入场动画)}；spin自转 orbit公转(orbitR:px) pulse/fade透明度呼吸 scale半径尺寸±amp呼吸(amp:0-0.9默认0.3,仅circle/dot/rect/polygon,rect绕自身中心) glow亮度±amp呼吸(amp:默认0.5) dashFlow蚂蚁线流动(speed:px/s默认30,需dash:[on,off],仅描边图形) fall匀速下落循环位移(speed:px/s默认90,出底回顶,数字雨/飘落类,任一元素可用)。入场编排：主体元素群用不同 delay 依次进场（如 0/0.5/1s）+ 一次性动画用 once，稳态循环动画不写 delay/once。
+v2 参数化与表达式（一套积木组合出效果，不再逐个加 type）：①宏参数：宏定义内字段值可写 "p.名字"(use 未提供即拒绝)或 "p.名字|缺省数字"，use 时 {"use":"名","p":{"名字":数字}}(≤6个)逐实例注入——同构不同值只定义一次；②属性表达式：几何字段(x/y/x2/y2/r/rx/ry/w/h/opacity/size/start/sweep/stroke)值可写 "expr:算式" 随帧求值（x/y/x2/y2 的求值结果=相对区域中心的偏移，与静态值同语义；stroke 求值结果四舍五入钳0-3=墨色档随帧变化，闪烁/信号渐变/故障抖亮），变量 t(秒) i(元素序号) w/h(元素zone宽高) sw/sh(480/640)，函数 min/max/floor/abs/sin/cos(平滑波形,漂浮/波浪/心跳,均 StrictMath 跨设备逐位一致)/pow(a,b)(幂,加速落体/抛物线/缓动,如 pow(t%10,2)；NaN/Inf取0)/r01(n)(确定性伪随机0-1,100ms粒度,同帧同输出),运算 + - * / % 括号；expr 体内可引用宏参数 p.名字，如 "expr:(t*p.v0)%h"；③text 加 "dir":"down" 逐字符纵排。护栏：expr每条≤48字符、每元素≤3个、全场景≤48个、字面量≤6位、除零模零取0。
+护栏：展开后元素<=128、动画实例<=48(组合每项算1,每元素<=2)、宏嵌套<=2、JSON<=16000字符、image元素<=4，超限会被拒绝。
 语法骨架（仅示范 JSON 形状，非设计参考）：{"v":1,"bg":{"scanline":0.08,"grid":48,"gridOpacity":0.1},"macros":{"名":[元素...]},"scene":[元素...]}"""
 
     override fun tools(): List<ToolEntry> = listOf(
@@ -182,7 +185,7 @@ v2 参数化与表达式（一套积木组合出效果，不再逐个加 type）
                     "返回资源 id 与尺寸；然后在 glass_hud 的 scene 里用 {\"type\":\"image\",\"id\":\"<返回的id>\",\"x\",\"y\",\"w\",\"h\"} 引用。" +
                     "适合「HUD 中间用这张图」的需求：登记后把 image 元素放构图重心，矢量元素做配套装饰。" +
                     "用户在对话里发过图时，该轮用户消息会附带给它一个 file:// 本地路径 —— 直接传那个路径（手机端自己读文件解码），不要改画矢量图、也不要找外部 URL。" +
-                    "最多登记 2 张，新登记会顶掉最旧的（返回的 id 随之过期）。",
+                    "最多登记 4 张，新登记会顶掉最旧的（返回的 id 随之过期）。",
                 parameters = mapOf(
                     "type" to "object",
                     "properties" to mapOf(
@@ -406,7 +409,7 @@ v2 参数化与表达式（一套积木组合出效果，不再逐个加 type）
 
     // ── hud_image：HUD 主视觉图片登记 ────────────────────────────
 
-    /** 登记图最长边（240px 足够 HUD 主视觉：240×240×4×2 ≈ 460KB 双端内存上限） */
+    /** 登记图最长边（240px 足够 HUD 主视觉：240×240×4×4 ≈ 0.9MB 双端内存上限） */
     private const val MAX_IMAGE_SIDE = 240
 
     /** 已登记图片表（id→位图）：HudDsl.MAX_IMAGES 槽 LRU，新登记顶掉最旧（旧 id 过期） */
@@ -415,7 +418,7 @@ v2 参数化与表达式（一套积木组合出效果，不再逐个加 type）
     private var imageSeq = 0
 
     /**
-     * 眼镜端图片缓存镜像（2 槽 LRU）：主题应用时据此**跳过眼镜端还持有的图**，
+     * 眼镜端图片缓存镜像（4 槽 LRU）：主题应用时据此**跳过眼镜端还持有的图**，
      * 场景不再排在图片重传后面 —— 2026-10-25「主题刷新慢」的修复主体。
      * 正确性契约（为何敢跳过）见 [GlassesImageCacheMirror] 类注释。
      */
@@ -551,13 +554,13 @@ v2 参数化与表达式（一套积木组合出效果，不再逐个加 type）
 
     /**
      * 主题应用路径的图片回灌（use/applyDsl 调用，先于场景下发）：
-     *  1. 登记表回灌 —— 主题落盘图按**原 id** 解码回 2 槽 LRU（聊天预览卡渲染用）；
+     *  1. 登记表回灌 —— 主题落盘图按**原 id** 解码回 4 槽 LRU（聊天预览卡渲染用）；
      *  2. 眼镜端补推 —— 落盘 JPEG 原字节零重压直推（TOPIC_HUD_IMAGE，先资源后场景）。
      *
      * ## 2026-10-25「主题刷新慢」修复：按镜像去重
      * 原来这里**每次应用都全量重推所有主题图**（每张 13–27KB Base64 走 CXR 串行链），
      * 场景被排在重传之后 —— 重复应用同一主题/主题间来回切时，绝大多数图眼镜端缓存里
-     * 还在（2 槽 LRU），纯属浪费。现在经 [GlassesImageCacheMirror] 判定：
+     * 还在（4 槽 LRU），纯属浪费。现在经 [GlassesImageCacheMirror] 判定：
      *  - 眼镜端仍持有同内容图 → **跳过重传**，场景立即下发（提速的主体）；
      *  - 镜像没有 / 推送失败 / 眼镜端世代变化（重连/重启）→ 照常重推（失败方向只有
      *    「多推」，占位框风险为零）。
@@ -569,6 +572,13 @@ v2 参数化与表达式（一套积木组合出效果，不再逐个加 type）
         synchronized(imageLock) {
             files.forEach { (id, bytes) ->
                 BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.let { registeredImages[id] = it }
+            }
+            // 审计修 2026-10-26：进程重启后 imageSeq 归零，新登记 "imgN" 会撞按原 id 回灌的主题图槽；
+            // 恢复主题图后把序号同步到已登记 imgN 的最大值
+            registeredImages.keys.forEach { id ->
+                if (id.startsWith("img")) {
+                    id.substring(3).toIntOrNull()?.let { if (it > imageSeq) imageSeq = it }
+                }
             }
             while (registeredImages.size > HudDsl.MAX_IMAGES) {
                 registeredImages.entries.iterator().let { it.next(); it.remove() }

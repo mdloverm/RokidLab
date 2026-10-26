@@ -2,19 +2,33 @@
 
 [简体中文](./README.md) | [English](./README.en.md)
 
-RokidLab is a companion **Android app for Rokid AR glasses**. It turns your phone into the glasses' control center: an app store, a voice AI assistant, two-way screen mirroring, device management tools and more.
+RokidLab is a companion **Android app for Rokid AR glasses**. At its core is **Leqi, an AI Agent** that controls the glasses, calls phone capabilities, and generates glasses-side smart apps through conversation — plus an app store, two-way screen mirroring, file manager, ADB toolkit and Bluetooth gamepad.
 
-## Features
+## Core: Leqi AI Agent
 
-- **App Store (RokidBrew)** — browse, install and update glasses apps; multi-source support (Gitee / GitHub)
-- **Leqi AI Assistant** — OpenAI-compatible chat (DeepSeek, Qwen, Kimi, Zhipu, Ollama and any custom provider), 34+ built-in tools (timers, weather, phone control, glasses status, shell, knowledge search…), multi-step agent tasks, long-term memory, knowledge base RAG
-- **Photo Q&A** — take a photo through the glasses, on-device OCR (PP-OCRv4, fully offline) and AI answers over voice
-- **Two-way screen mirroring** — phone screen on the glasses, glasses view on the phone
-- **File manager** — wireless file transfer between phone and glasses (ADB sync protocol)
-- **ADB toolkit** — connect the glasses over Wi-Fi directly (no adb.exe): app management, shell, system info, timers, input simulation
-- **Bluetooth gamepad** — phone as HID keyboard/mouse/gamepad for the glasses, with on-screen keyboard input
-- **On-device Linux** — optional proot Ubuntu environment for running Python/Node/MCP servers locally
-- **Glasses side (RokidLink)** — embedded companion app for the glasses, built and shipped inside the phone APK
+Leqi works as an agent — understanding intent, planning steps, calling tools, and speaking results through the glasses.
+
+- **Multi-provider chat** — OpenAI-compatible protocol; 12 built-in presets (DeepSeek, Kimi, Qwen, GLM, Volcengine, SiliconFlow, OpenAI, Anthropic, Gemini, xAI, OpenRouter, custom) + local Ollama
+- **Memory** — multi-turn session memory with rolling summarization; long-term memory (SQLite, mem0-style scoring, hybrid lexical+vector retrieval)
+- **Knowledge base RAG** — import txt docs, BM25 + vector dual recall, cited answers
+- **Photo Q&A** — glasses capture → on-device OCR (PP-OCRv4, fully offline) → RAG → AI voice answer
+- **100+ tools / 18 domains** — glasses control, timers, phone capabilities (calls, calendar, alarms), shell execution (proot Ubuntu), screen operations (accessibility), web search, weather, music, MCP, subagents
+- **Safety gates** — 3-tier risk classification, `ApprovalGate` with 10 guards, dual confirm channels (glasses/phone), head-gesture approval
+- **Proactive companion** — 5 scenarios, 7 proactive capabilities, adaptive frequency based on response rate
+- **AIUI agent generation** — say "make a pomodoro timer" → AI generates a complete glasses app (.aix), no code needed; built-in skill docs ensure compliant output; read-before-edit for precise modifications; Lab tool bridge lets pages call phone tools
+
+## Other Features
+
+- **App Store (RokidBrew)** — browse, install and update glasses apps; multi-source (Gitee / GitHub)
+- **Two-way screen mirroring** — glasses view on phone (scrcpy H.264); phone screen on glasses (MediaProjection + Socket)
+- **File manager** — wireless file transfer via ADB sync protocol; APK install to glasses
+- **ADB toolkit** — Wi-Fi direct connection (no adb.exe): app management, shell, system info, timers, input simulation
+- **Bluetooth gamepad** — phone as HID keyboard/mouse/gamepad; 14 customizable keys; smart reconnection
+- **Glasses side (RokidLink)** — embedded companion app, built and shipped inside the phone APK
+
+## Tech Stack
+
+Kotlin · Jetpack Compose (Material 3) · CXR-L SDK · ADB over TCP (custom) · Bluetooth HID · RFCOMM + Wi-Fi dual-route · OpenAI-compatible client · ToolRegistry · ApprovalGate · SQLite memory · BM25+vector RAG · PP-OCRv4/ONNX · proot Ubuntu · MCP client · MediaProjection · OkHttp 4.12
 
 ## Download
 
@@ -23,28 +37,34 @@ RokidLab is a companion **Android app for Rokid AR glasses**. It turns your phon
 | GitHub Releases | <https://github.com/mdloverm/RokidLab/releases> |
 | Gitee Releases (fast in China) | <https://gitee.com/dlover1314/RokidLab/releases> |
 
-Grab `RokidLab-v*-release.apk` — the glasses-side app (RokidLink) is bundled inside and can be installed from within the app.
+Grab `RokidLab-v*-release.apk` — the glasses-side app (RokidLink) is bundled inside.
 
 ## Build
 
-Requirements: Android Studio (or CLI only), JDK 17, Gradle 8.7 wrapper (AGP 8.5.0, Kotlin 2.0.21, compileSdk 34).
+Requirements: JDK 17, Gradle 8.7 wrapper (AGP 8.5.0, Kotlin 2.0.21, compileSdk 34).
 
 ```bash
-git clone https://github.com/mdloverm/RokidLab.git
-cd RokidLab
-./gradlew :phone-app:assembleDebug
+./gradlew :phone-app:assembleDebug        # phone app
+./gradlew :RokidLink:assembleDebug        # glasses service
+./gradlew :phone-app:testDebugUnitTest    # unit tests
 ```
 
-Release builds require signing properties (`RELEASE_KEYSTORE_*`, see `gradle.properties.example`) and will run unit tests + verification gates first. CI does this automatically:
+Release builds run signing gates + unit tests automatically. CI handles both debug and release.
 
-- **CI** (`.github/workflows/ci.yml`) — debug build + unit tests on every push/PR
-- **Release** (`.github/workflows/release.yml`) — pushing a `v*` tag builds signed release APKs and publishes a GitHub Release automatically
+## Documentation
 
-## Documentation (Chinese)
-
-- [DEV_GUIDE.md](./DEV_GUIDE.md) — developer guide
-- [UI-DESIGN.md](./UI-DESIGN.md) — UI design reference
+- [CHANGELOG.md](./CHANGELOG.md) — version history
+- [DEV_GUIDE.md](./DEV_GUIDE.md) — developer guide (Chinese)
+- [UI-DESIGN.md](./UI-DESIGN.md) — UI design reference (Chinese)
 
 ## Sponsors
 
-- 爱发电 (Afdian): <https://ifdian.net/a/rokidlab>
+- Afdian: <https://ifdian.net/a/rokidlab>
+
+## License
+
+MIT
+
+## Author
+
+**DLOVER**

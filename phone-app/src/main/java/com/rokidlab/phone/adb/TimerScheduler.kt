@@ -310,6 +310,15 @@ class TimerScheduler(private val appContext: Context) {
             // 个别 ROM 在权限被撤销时对 set*AndAllowWhileIdle 也抛 SecurityException：
             // 记日志并放弃（下一轮定时任务执行时的权限引导会让用户重新授权）
             Log.w(TAG, "arm failed (SecurityException): ${e.message}")
+            // 审计修 2026-10-26：闹钟挂不上时任务不能死挂在 running——置为非 running 并持久化，
+            // 收尾动作贴合 finishTask 的通知风格（日志 + syncHud）
+            synchronized(tasksLock) {
+                tasks = tasks.map {
+                    if (it.id == taskId) it.copy(running = false, nextTriggerAt = 0L) else it
+                }
+                saveTasks()
+            }
+            syncHud()
         }
     }
 
@@ -382,6 +391,9 @@ class TimerScheduler(private val appContext: Context) {
             saveTasks()
         }
         val updated = synchronized(tasksLock) { tasks.firstOrNull { it.id == taskId } } ?: return
+        // 审计修 2026-10-26：动作执行期间任务可能已被 stopTask 停止——arm 前重查 running，
+        // 否则 stopTask 的 cancelAlarm 之后又会被这里重新挂上闹钟（竞态）
+        if (!updated.running) return
         when (val s = task.schedule) {
             is TimerSchedule.Interval -> {
                 if (updated.executedCount >= s.count) {
@@ -832,7 +844,8 @@ class TimerScheduler(private val appContext: Context) {
                     .setPriority(Notification.PRIORITY_HIGH)
                     .build()
             }
-            nm.notify(System.currentTimeMillis().toInt(), notification)
+            // 审计修 2026-10-26：毫秒时间戳直接 toInt 会截断成负数且可能撞其它通知 id，掩掉符号位
+            nm.notify((System.currentTimeMillis() and 0x7FFFFFFFL).toInt(), notification)
         } catch (e: Exception) {
             Log.w(TAG, "postLocalNotification failed: ${e.message}")
         }
@@ -842,13 +855,23 @@ class TimerScheduler(private val appContext: Context) {
 
     private fun loadTasks(): List<TimerTask> {
         val raw = tasksPrefs.getString(KEY_TASKS, null) ?: return emptyList()
-        return try {
-            val arr = JSONArray(raw)
-            (0 until arr.length()).map { parseTask(arr.getJSONObject(it)) }
+        val arr = try {
+            JSONArray(raw)
         } catch (e: Exception) {
             Log.w(TAG, "loadTasks failed: ${e.message}")
-            emptyList()
+            return emptyList()
         }
+        // 审计修 2026-10-26：逐条解析——旧实现单条损坏记录会让整体 catch 返回 emptyList，
+        // 随后的 saveTasks 又把空列表写盘 → 全部任务静默丢失。坏记录记日志跳过，保留其余
+        val result = ArrayList<TimerTask>(arr.length())
+        for (i in 0 until arr.length()) {
+            try {
+                result.add(parseTask(arr.getJSONObject(i)))
+            } catch (e: Exception) {
+                Log.w(TAG, "loadTasks: skip corrupted task record #$i: ${e.message}")
+            }
+        }
+        return result
     }
 
     private fun saveTasks() {

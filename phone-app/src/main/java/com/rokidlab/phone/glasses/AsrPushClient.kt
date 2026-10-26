@@ -192,9 +192,14 @@ class AsrPushClient(
                 }
                 routeDesc = "WiFi($wifiIp:$WIFI_PORT)"
                 conn = s
+                // 审计修 2026-10-26：stop() 与建链竞态时 conn 赋值晚于 stop 的关闭动作，
+                // 新 socket 无人关；赋值后复查 running，已停则放弃本通道（异常进下方 catch 关闭 s）
+                if (!running) throw IllegalStateException("client stopped during openChannel")
                 return s.getInputStream()
             } catch (e: Exception) {
                 runCatching { s.close() }
+                // 审计修 2026-10-26：stop 后不再回落 RFCOMM（异常抛回读循环，由 running 检查退出）
+                if (!running) { conn = null; throw e }
                 Log.i(
                     TAG,
                     "WiFi 直连 $wifiIp:$WIFI_PORT 不可用（${e.javaClass.simpleName}: ${e.message}），回落 RFCOMM",
@@ -210,6 +215,12 @@ class AsrPushClient(
         s.connect()
         routeDesc = "RFCOMM"
         conn = s
+        // 审计修 2026-10-26：同 WiFi 分支 —— stop() 竞态窗口内建好的 socket 需就地关闭
+        if (!running) {
+            conn = null
+            runCatching { s.close() }
+            throw Exception("client stopped during openChannel")
+        }
         return s.inputStream
     }
 

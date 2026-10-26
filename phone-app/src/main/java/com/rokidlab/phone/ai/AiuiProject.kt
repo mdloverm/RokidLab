@@ -250,6 +250,14 @@ object AiuiProject {
         if (project.isBlank()) return "项目名为空"
         val dest = projectDir(context, project)
         return runCatching {
+            // 审计修 2026-10-26：旧实现先删旧项目再开 zip——坏包（非 zip / 缺 app.json）会把可编辑
+            // 源码清空。现在先校验 zip 可打开且含归一化后的 app.json 条目，通过后才删旧目录解压
+            val hasAppJson = java.util.zip.ZipFile(aix).use { zip ->
+                zip.entries().asSequence().any { e ->
+                    !e.isDirectory && e.name.removePrefix("/").removePrefix("package/") == "app.json"
+                }
+            }
+            if (!hasAppJson) return@runCatching "无效的 .aix 包（缺 app.json），旧项目未改动：${aix.name}"
             dest.deleteRecursively()
             if (!dest.mkdirs()) return@runCatching "无法创建项目目录：${dest.absolutePath}"
             java.util.zip.ZipFile(aix).use { zip ->
@@ -646,7 +654,11 @@ object AiuiProject {
                 try {
                     socket.use { s ->
                         s.soTimeout = 15_000
-                        val req = s.getInputStream().bufferedReader().readLine()?.trim() ?: return@use
+                        // 审计修 2026-10-26：整个请求只建一个 BufferedReader——旧实现读完请求行后
+                        // 又对同一输入流新建第二个 reader，第一个 reader 的 8KB 缓冲已吞掉整个请求头，
+                        // 第二个永远读不到 → Range 头恒解析不到、连接卡满 15s soTimeout
+                        val reader = s.getInputStream().bufferedReader()
+                        val req = reader.readLine()?.trim() ?: return@use
                         // 仅处理 GET，其余回 501
                         val parts = req.split(" ")
                         if (parts.size < 2 || parts[0] != "GET") {
@@ -658,9 +670,9 @@ object AiuiProject {
                         var rangeFrom = 0L
                         var rangeTo = file.length() - 1
                         var hasRange = false
-                        // 读剩余请求头，识别 Range: bytes=from-to
+                        // 读剩余请求头，识别 Range: bytes=from-to（审计修 2026-10-26：复用同一个 reader）
                         while (true) {
-                            val header = s.getInputStream().bufferedReader().readLine()?.trim() ?: break
+                            val header = reader.readLine()?.trim() ?: break
                             if (header.isEmpty()) break
                             if (header.startsWith("Range:", ignoreCase = true)) {
                                 val m = Regex("[^\\d]*(\\d*)\\s*-\\s*(\\d*)").find(header.substringAfter(':'))
@@ -747,7 +759,10 @@ object AiuiProject {
             to: Long,
         ) {
             val out = socket.getOutputStream()
-            val length = if (bodyFile != null && to >= from) (to - from + 1) else 0L
+            // 审计修 2026-10-26：Range 的 to 可能超出文件尾（客户端拿旧长度发续传请求），
+            // 不钳制会让 Content-Length 虚高、写循环读不到那么多字节，下载端按声明长度死等 → 先钳到真实尾
+            val effTo = if (bodyFile != null) minOf(to, bodyFile.length() - 1) else to
+            val length = if (bodyFile != null && effTo >= from) (effTo - from + 1) else 0L
             val head = StringBuilder()
                 .append("HTTP/1.1 ").append(status).append("\r\n")
                 .append("Content-Type: ").append(contentType).append("\r\n")

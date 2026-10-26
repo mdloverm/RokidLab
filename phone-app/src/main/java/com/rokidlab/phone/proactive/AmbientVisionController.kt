@@ -77,6 +77,10 @@ class AmbientVisionController private constructor(private val appContext: Contex
         sessionActiveCache = on
         Log.i(TAG, "walk-and-look session ${if (on) "started" else "stopped"}")
         if (on) start() else stop()
+        // 审计修 2026-10-26：走走拍拍与关怀提醒都关闭时，停掉手机加速度计兜底采样（防永不停止耗电）
+        if (!on && !CareReminder.get(appContext).isEnabled()) {
+            MobileMotionTracker.stop(appContext)
+        }
     }
 
     /**

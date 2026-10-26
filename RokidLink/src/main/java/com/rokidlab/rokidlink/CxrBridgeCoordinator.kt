@@ -855,6 +855,10 @@ internal class CxrBridgeCoordinator(
         assistantPage.stop()
         core.mainHandler.removeCallbacks(assistantWindowExpire)
         core.mainHandler.removeCallbacks(hideImageDebounced)
+        // 审计修 2026-10-26：下行健康观察与自愈观察任务此前未在销毁时取消，
+        // 服务销毁后仍会周期 postDelayed 甚至触发 self-heal 重启
+        cancelDownlinkWatch()
+        cancelSelfHealCheck()
         runCatching { core.bridge?.disconnectCXRDevice() }
         core.bridge = null
     }

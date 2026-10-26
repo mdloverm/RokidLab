@@ -648,7 +648,8 @@ internal fun DeveloperScreen(
                                 JSONObject(newText)
                                 null
                             } catch (e: Exception) {
-                                "JSON 格式错误: ${e.message}"
+                                // 审计修 2026-10-26：硬编码中文改走语言包
+                                ctx.getString(R.string.developer_json_format_error, e.message ?: "")
                             }
                         },
                         modifier = Modifier.fillMaxWidth().heightIn(min = 150.dp),
