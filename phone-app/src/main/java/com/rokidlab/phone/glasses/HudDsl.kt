@@ -88,13 +88,28 @@ internal object HudDsl {
     val BIND_NUMBER_KEYS = setOf("timer", "calendar_next", "unread", "gps_speed", "gps_bearing", "steps")
     /**
      * head 键：眼镜端 IMU（2026-10-26 as=offset 的头号用例——眼动/视差主题）。
-     * 数值型（归 number 类语义）：head_yaw 转头角（右转=正，±90°）、head_pitch 俯仰（抬头=正，±90°）。
+     * 数值型（归 number 类语义）：head_yaw 转头角（右转=正，±90°）、head_pitch 俯仰（低头=正，与屏幕 y 同向，±90°）。
      * ⚠️ 数据源在眼镜端本地注入 dataMap（IMU 不走手机回环，防延迟抖动）；手机预览无此键 = 零位移。
      */
     val BIND_HEAD_KEYS = setOf("head_yaw", "head_pitch")
-    /** text 键：自由短文本（仅 as=text；值由 hud_display 工具写入，≤20 字符） */
+    /**
+     * text 键：自由短文本（仅 as=text；值由 hud_display 工具写入，≤20 字符）
+     */
     val BIND_TEXT_KEYS = setOf("tool_result")
-    private val KNOWN_BIND_AS = setOf("sweep", "count", "enum", "text", "bar", "progress", "offset")
+    /**
+     * ext.* 动态数据键（2026-10-27 P1-2 插件数据生态入口；2026-10-25 首批 P1-2 之外的能力扩展）：
+     * "ext." + [a-z][a-z0-9_]{0,15}，值由 hud_display 的 data 参数写入（短名自动加前缀），
+     * 经 TOPIC_HUD_DATA 下行、眼镜端 dataMap 通用存储自动承接（解析器白名单同步放行）。
+     * 语义归 number 类：比例映射（sweep/count/bar/progress/offset/spark）须显式 bind.max；
+     * as=text 显示原值（数值/文本都行，语义由写入方定）；bindOn 相等与阈值比较都支持。
+     */
+    const val EXT_PREFIX = "ext."
+    private val EXT_SUFFIX = Regex("[a-z][a-z0-9_]{0,15}")
+
+    /** ext.* 动态键判定（双端同源；眼镜端 HudSceneParser.isExtKey 逐字节一致） */
+    fun isExtKey(key: String): Boolean = key.startsWith(EXT_PREFIX) && key.length > EXT_PREFIX.length &&
+        key.substring(EXT_PREFIX.length).matches(EXT_SUFFIX)
+    private val KNOWN_BIND_AS = setOf("sweep", "count", "enum", "text", "bar", "progress", "offset", "spark")
     /** bindOn 阈值比较符（三段式 "数值键:op:值"） */
     private val BIND_ON_OPS = setOf("<", "<=", ">", ">=", "==", "!=")
     /** 可做阈值比较的键 = percent + number（enum 键只支持两段式相等比较） */
@@ -234,12 +249,12 @@ internal object HudDsl {
      * ⚠️ 与 RokidLink `HudOverlayController` 内的解释逻辑同源双副本，改必须两端同步。
      */
     object HudBind {
-        /** percent/number/head 键数值化；enum 键、缺数据、非数值 → null */
+        /** percent/number/head/ext 键数值化；enum 键、缺数据、非数值 → null */
         fun numeric(key: String, value: String?): Double? {
             if (value.isNullOrEmpty()) return null
             return when {
-                key in BIND_PERCENT_KEYS || key in BIND_NUMBER_KEYS || key in BIND_HEAD_KEYS ->
-                    value.toDoubleOrNull()
+                key in BIND_PERCENT_KEYS || key in BIND_NUMBER_KEYS || key in BIND_HEAD_KEYS ||
+                    isExtKey(key) -> value.toDoubleOrNull()
                 else -> null
             }
         }
@@ -293,7 +308,8 @@ internal object HudDsl {
         /**
          * 条件解析（bindOn 与 HudThemeScheduler 情景规则的单一语义源；错误消息面向模型/用户自修正）：
          *  - "enum键:值"：相等比较（link/ai_state）
-         *  - "数值键:比较符值"（如 battery_phone:<=20）：阈值比较（percent/number 键）
+         *  - "ext.名:值"：相等比较（2026-10-27 P1-2 动态键；ext 键值语义由写入方定，相等/阈值都支持）
+         *  - "数值键:比较符值"（如 battery_phone:<=20）：阈值比较（percent/number/ext 键）
          * 数值键误写相等（如 timer:300）→ 定向提示阈值写法。
          */
         fun parseCond(cond: String): Cond {
@@ -304,11 +320,11 @@ internal object HudDsl {
             // rest 以比较符开头 → 阈值比较（<= 优先于 <：取最长匹配）
             val op = BIND_ON_OPS.filter { rest.startsWith(it) }.maxByOrNull { it.length }
             if (op != null) {
-                if (k !in BIND_NUMERIC_KEYS) {
+                if (k !in BIND_NUMERIC_KEYS && !isExtKey(k)) {
                     throw IllegalArgumentException(
                         "阈值比较 \"key:比较符值\" 仅支持数值键（percent：battery_glass/battery_phone；" +
-                            "number：timer/calendar_next/unread/gps_speed/gps_bearing/steps），" +
-                            "enum 键 link/ai_state/music 用 \"key:值\" 相等比较",
+                            "number：timer/calendar_next/unread/gps_speed/gps_bearing/steps；动态键 ext.*），" +
+                            "enum 键 link/ai_state/music 与 ext 键文本值用 \"key:值\" 相等比较",
                     )
                 }
                 val cv = rest.substring(op.length).trim().toFloatOrNull()
@@ -317,12 +333,12 @@ internal object HudDsl {
             }
             if (k in BIND_NUMERIC_KEYS) {
                 throw IllegalArgumentException(
-                    "数值键 $k 要做阈值比较请写 \"key:比较符值\"，如 $k:<300（相等比较仅 enum 键 link/ai_state/music）",
+                    "数值键 $k 要做阈值比较请写 \"key:比较符值\"，如 $k:<300（相等比较仅 enum 键与 ext.* 键）",
                 )
             }
-            if (k !in BIND_ENUM_KEYS || rest.isEmpty()) {
+            if ((k !in BIND_ENUM_KEYS && !isExtKey(k)) || rest.isEmpty()) {
                 throw IllegalArgumentException(
-                    "条件格式 \"key:值\"，key 仅 enum 键（link/ai_state/music），如 link:connected",
+                    "条件格式 \"key:值\"，key 仅 enum 键（link/ai_state/music）或动态键 ext.*，如 link:connected",
                 )
             }
             return Cond(k, null, 0f, rest)
@@ -385,6 +401,9 @@ internal object HudDsl {
                     n.coerceAtLeast(0).toString()
                 }
                 key in BIND_TEXT_KEYS -> value
+                // ext.* 动态键（2026-10-27 P1-2）：as=text 显示原值——数值/文本都行，
+                // 语义由写入方（hud_display 的 data）定，DSL 侧不做任何格式化
+                isExtKey(key) -> value
                 key == "link" -> if (value == "connected") "ON" else "OFF"
                 key == "ai_state" -> if (value == "busy") "BUSY" else "IDLE"
                 key == "music" -> if (value == "playing") "PLAY" else "PAUSE"
@@ -772,10 +791,14 @@ internal object HudDsl {
                 key in BIND_ENUM_KEYS -> "enum"
                 key in BIND_NUMBER_KEYS -> "number"
                 key in BIND_HEAD_KEYS -> "number"
+                // ext.* 动态键（2026-10-27 P1-2）：归 number 语义（比例映射须显式 max）；
+                // as=text 显示原值（displayText 有独立分支，数值/文本都行）
+                isExtKey(key) -> "number"
                 key in BIND_TEXT_KEYS -> "text"
                 else -> throw IllegalArgumentException(
                     "bind.key 不在白名单：$key（可选：battery_glass/battery_phone/link/ai_state/music/timer/" +
-                        "calendar_next/unread/gps_speed/gps_bearing/steps/head_yaw/head_pitch/tool_result）",
+                        "calendar_next/unread/gps_speed/gps_bearing/steps/head_yaw/head_pitch/tool_result、" +
+                        "或动态键 ext.名字——hud_display 的 data 参数写入）",
                 )
             }
             val asName = bind.optString("as").trim().ifEmpty {
@@ -787,7 +810,9 @@ internal object HudDsl {
                 }
             }
             if (asName !in KNOWN_BIND_AS) {
-                throw IllegalArgumentException("bind.as 不支持：$asName（可选 sweep/count/enum/text/bar/progress/offset）")
+                throw IllegalArgumentException(
+                    "bind.as 不支持：$asName（可选 sweep/count/enum/text/bar/progress/offset/spark）",
+                )
             }
             val asTypeOk = when (asName) {
                 "sweep" -> type == "arc"
@@ -795,24 +820,28 @@ internal object HudDsl {
                 "text" -> type == "text"
                 "bar" -> type == "rect"
                 "progress" -> type == "line"
+                // spark：历史趋势折线，host=line（(x,y)-(x2,y2) bbox 为趋势区，折线继承 stroke/width/dash）
+                "spark" -> type == "line"
                 // offset：任意元素可位移（dot 眼芯/image 主视觉/text 标签/line 指针都合法）
                 else -> true
             }
             if (!asTypeOk) {
                 throw IllegalArgumentException(
                     "bind.as=$asName 不适用于 type=$type（sweep→arc / count→dot / text→text / " +
-                        "bar→rect / progress→line / enum→任意图形 / offset→任意图形）",
+                        "bar→rect / progress→line / spark→line / enum→任意图形 / offset→任意图形）",
                 )
             }
             val asKeyOk = when (asName) {
                 // percent 恒 100 满量程；number/head 键量程各异须显式 max（2026-10-25 P1-2）
                 "sweep", "count", "bar", "progress", "offset" -> keyType == "percent" || keyType == "number"
+                // spark：窗口内自动 min/max 归一化，不需要 max（2026-10-27）
+                "spark" -> keyType == "percent" || keyType == "number"
                 "enum" -> keyType == "enum"
                 else -> true // text：任意键
             }
             if (!asKeyOk) {
                 throw IllegalArgumentException(
-                    "bind.as=$asName 不能绑定 $keyType 类键 $key（sweep/count/bar/progress/offset←percent 或 number+max、" +
+                    "bind.as=$asName 不能绑定 $keyType 类键 $key（sweep/count/bar/progress/offset/spark←percent 或 number、" +
                         "enum←enum、text←任意）",
                 )
             }
@@ -825,12 +854,15 @@ internal object HudDsl {
             // max 满量程（2026-10-25 P1-2：gps_speed/gps_bearing/steps 等 number 键量程各异）：
             //  - percent 键恒 100：显式 max 拒绝（冗余，且误导模型以为可调）
             //  - number/head 键比例映射（含 as=offset）：必须显式 max（钳 2..999999）
-            //  - as=text/enum 不按比例：拒绝 max
+            //  - as=text/enum/spark 不按比例：拒绝 max（spark 窗口内自动 min/max，2026-10-27）
             val proportional =
                 asName == "sweep" || asName == "count" || asName == "bar" || asName == "progress" || asName == "offset"
             if (bind.has("max")) {
                 if (!proportional) {
-                    throw IllegalArgumentException("bind.max 仅比例映射 as=sweep/count/bar/progress 支持（as=$asName 用原值）")
+                    throw IllegalArgumentException(
+                        "bind.max 仅比例映射 as=sweep/count/bar/progress 支持" +
+                            "（as=$asName " + if (asName == "spark") "窗口内自动 min/max 归一化，不用 max" else "用原值" + "）",
+                    )
                 }
                 if (keyType == "percent") {
                     throw IllegalArgumentException("percent 键 $key 满量程恒 100，不需要 bind.max")
@@ -895,8 +927,10 @@ internal object HudDsl {
                     if (k2 == key) {
                         throw IllegalArgumentException("bind.key2 与 key 相同（两轴须绑不同键，如 key:head_yaw + key2:head_pitch）")
                     }
-                    if (k2 !in BIND_PERCENT_KEYS && k2 !in BIND_NUMBER_KEYS && k2 !in BIND_HEAD_KEYS) {
-                        throw IllegalArgumentException("bind.key2 须是数值键（percent/number/head；给了 $k2）")
+                    if (k2 !in BIND_PERCENT_KEYS && k2 !in BIND_NUMBER_KEYS && k2 !in BIND_HEAD_KEYS && !isExtKey(k2)) {
+                        throw IllegalArgumentException(
+                            "bind.key2 须是数值键（percent/number/head/ext.*；给了 $k2）",
+                        )
                     }
                     el.bindKey2 = k2
                 }
@@ -1201,6 +1235,50 @@ internal object HudDsl {
         v.coerceIn(min, max).toFloat()
 
     private fun clampCoord(v: Float): Float = v.coerceIn(-50f, 690f)
+}
+
+/**
+ * as=spark 历史环形缓冲（2026-10-27；双端同源——手机 HudRenderer 与 RokidLink HudView 各持一份，
+ * 行为必须逐字节一致：时间采样节流 + 环形覆盖 + 缺数据记 NaN 缺口）。
+ *
+ * 设计要点：
+ *  - 时间采样而非值变化采样：每 [INTERVAL_MS] 采一次当前值，值不变画平线（趋势语义正确），
+ *    也避免「电池一小时不变 ⇒ 缓冲全空」的尴尬；
+ *  - 首帧立即采样（lastSampleMs=MIN_VALUE），趋势从场景应用即开始累积；
+ *  - 缺数据（numeric=null）记 [Float.NaN]，绘制时断线跳过，恢复后续上；
+ *  - 纯 Kotlin 零依赖：可 JVM 单测，也是双端能逐字节同源的原因。
+ */
+class SparkBuf {
+    private val vals = FloatArray(POINTS) { Float.NaN }
+    private var head = -1
+    private var count = 0
+    private var lastSampleMs = Long.MIN_VALUE
+
+    /** 到采样点就记一笔（未到 [INTERVAL_MS] 节流跳过）；v=null = 缺数据记 NaN 缺口 */
+    fun sample(nowMs: Long, v: Double?) {
+        if (lastSampleMs != Long.MIN_VALUE && nowMs - lastSampleMs < INTERVAL_MS) return
+        lastSampleMs = nowMs
+        head = (head + 1) % POINTS
+        vals[head] = v?.toFloat() ?: Float.NaN
+        if (count < POINTS) count++
+    }
+
+    /** 有效样本数（含 NaN 缺口在内的窗口长度） */
+    fun size(): Int = count
+
+    /** 按旧→新顺序遍历窗口；i = 窗口内序号 0..count-1，v = 值（可能 NaN=缺口） */
+    fun forEach(action: (i: Int, v: Float) -> Unit) {
+        for (k in 0 until count) {
+            val idx = (head - count + 1 + k + POINTS * 2) % POINTS
+            action(k, vals[idx])
+        }
+    }
+
+    companion object {
+        /** 窗口点数：32 点 × 1s ≈ 半分钟趋势（更多点对 240px 宽无意义） */
+        const val POINTS = 32
+        const val INTERVAL_MS = 1000L
+    }
 }
 
 // ══EXPR-SYNC-BEGIN══

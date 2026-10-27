@@ -62,35 +62,44 @@ class ConnectionService(private val session: com.rokidlab.phone.glasses.CxrLHiRo
         apkFile: File,
         onInstallResult: ((Boolean) -> Unit)?,
     ) {
+        // 用 lateinit 让 lambda 可以捕获自身构造完成后的引用
+        lateinit var myOp: CxrAppOperation
+        myOp = CxrAppOperation(
+            packageName = packageName,
+            timeoutMillis = 90_000,
+            timeoutMessage = session.appContext.getString(R.string.waiting_install_result, targetHostApp.displayName),
+            bindMessage = session.appContext.getString(R.string.binding_service, targetHostApp.displayName),
+            configureFailureMessage = session.appContext.getString(R.string.cxrl_config_failed),
+            bindFailureMessage = session.appContext.getString(R.string.service_bind_failed, targetHostApp.displayName, targetHostApp.displayName),
+            showConnectionStatus = true,
+            onReady = { link ->
+                android.util.Log.i("CxrLInstall", "connectAndUpload: onReady! Starting appUploadAndInstall...")
+                session.onStatus(session.appContext.getString(R.string.cxrl_ready_installing))
+                link.appUploadAndInstall(apkFile.absolutePath, glassAppCallback(
+                    onInstall = { success ->
+                        // 代际检查：session.pendingOperation 已被后一个 connectAndRunCustomAppOperation
+                        // （cleanup 开头就清掉了）替换，本回调是迟到的孤儿回调，绝不能清状态
+                        if (session.pendingOperation !== myOp) {
+                            android.util.Log.w("CxrLInstall", "connectAndUpload: onInstall skipped (orphan, pendingOp replaced)")
+                            return@glassAppCallback
+                        }
+                        completeActiveOperation()
+                        session.onStatus(if (success) session.appContext.getString(R.string.glasses_install_success) else session.appContext.getString(R.string.glasses_install_failed))
+                        session.onBusyChanged(false)
+                        onInstallResult?.invoke(success)
+                    },
+                ))
+            },
+            onFailure = {
+                if (session.pendingOperation === myOp) session.cleanup()
+                session.onBusyChanged(false)
+                onInstallResult?.invoke(false)
+            },
+        )
         connectAndRunCustomAppOperation(
             authToken = authToken,
             targetHostApp = targetHostApp,
-            operation = CxrAppOperation(
-                packageName = packageName,
-                timeoutMillis = 90_000,
-                timeoutMessage = session.appContext.getString(R.string.waiting_install_result, targetHostApp.displayName),
-                bindMessage = session.appContext.getString(R.string.binding_service, targetHostApp.displayName),
-                configureFailureMessage = session.appContext.getString(R.string.cxrl_config_failed),
-                bindFailureMessage = session.appContext.getString(R.string.service_bind_failed, targetHostApp.displayName, targetHostApp.displayName),
-                showConnectionStatus = true,
-                onReady = { link ->
-                    android.util.Log.i("CxrLInstall", "connectAndUpload: onReady! Starting appUploadAndInstall...")
-                    session.onStatus(session.appContext.getString(R.string.cxrl_ready_installing))
-                    link.appUploadAndInstall(apkFile.absolutePath, glassAppCallback(
-                        onInstall = { success ->
-                            completeActiveOperation()
-                            session.onStatus(if (success) session.appContext.getString(R.string.glasses_install_success) else session.appContext.getString(R.string.glasses_install_failed))
-                            session.onBusyChanged(false)
-                            onInstallResult?.invoke(success)
-                        },
-                    ))
-                },
-                onFailure = {
-                    session.cleanup()
-                    session.onBusyChanged(false)
-                    onInstallResult?.invoke(false)
-                },
-            ),
+            operation = myOp,
         )
     }
 
@@ -104,36 +113,42 @@ class ConnectionService(private val session: com.rokidlab.phone.glasses.CxrLHiRo
     }
 
     internal fun connectAndQuery(authToken: String, targetHostApp: RokidHostApp, packageName: String) {
+        lateinit var myOp: CxrAppOperation
+        myOp = CxrAppOperation(
+            packageName = packageName,
+            timeoutMillis = 30_000,
+            timeoutMessage = session.appContext.getString(R.string.query_timeout, packageName),
+            configureFailureMessage = session.appContext.getString(R.string.query_config_failed, packageName),
+            bindFailureMessage = session.appContext.getString(R.string.service_bind_failed, targetHostApp.displayName, targetHostApp.displayName),
+            onReady = { link ->
+                link.appIsInstalled(glassAppCallback(
+                    onQuery = { installed ->
+                        if (session.pendingOperation !== myOp) {
+                            android.util.Log.w("CxrLInstall", "connectAndQuery: onQuery skipped (orphan, pendingOp replaced)")
+                            return@glassAppCallback
+                        }
+                        completeActiveOperation()
+                        session.onQueryResult?.invoke(packageName, installed)
+                        queryNext(authToken, targetHostApp)
+                    },
+                ))
+            },
+            onFailure = {
+                // 查询失败 ≠ 未安装：上报 null（状态未知），由调用方决定保守策略。
+                // 绝不能伪造成 false —— 否则眼镜端残留的旧包（如 debug 签名旧版）会被误判为
+                // "未安装"而跳过卸载，直接覆盖安装时眼镜端 pm install 报
+                // INSTALL_FAILED_UPDATE_INCOMPATIBLE（用户可见的"系统报错"）。
+                session.onQueryResult?.invoke(packageName, null)
+                queryNext(authToken, targetHostApp)
+            },
+            onBindFailure = {
+                finishQueries()
+            },
+        )
         connectAndRunCustomAppOperation(
             authToken = authToken,
             targetHostApp = targetHostApp,
-            operation = CxrAppOperation(
-                packageName = packageName,
-                timeoutMillis = 30_000,
-                timeoutMessage = session.appContext.getString(R.string.query_timeout, packageName),
-                configureFailureMessage = session.appContext.getString(R.string.query_config_failed, packageName),
-                bindFailureMessage = session.appContext.getString(R.string.service_bind_failed, targetHostApp.displayName, targetHostApp.displayName),
-                onReady = { link ->
-                    link.appIsInstalled(glassAppCallback(
-                        onQuery = { installed ->
-                            completeActiveOperation()
-                            session.onQueryResult?.invoke(packageName, installed)
-                            queryNext(authToken, targetHostApp)
-                        },
-                    ))
-                },
-                onFailure = {
-                    // 查询失败 ≠ 未安装：上报 null（状态未知），由调用方决定保守策略。
-                    // 绝不能伪造成 false —— 否则眼镜端残留的旧包（如 debug 签名旧版）会被误判为
-                    // "未安装"而跳过卸载，直接覆盖安装时眼镜端 pm install 报
-                    // INSTALL_FAILED_UPDATE_INCOMPATIBLE（用户可见的"系统报错"）。
-                    session.onQueryResult?.invoke(packageName, null)
-                    queryNext(authToken, targetHostApp)
-                },
-                onBindFailure = {
-                    finishQueries()
-                },
-            ),
+            operation = myOp,
         )
     }
 
@@ -143,34 +158,40 @@ class ConnectionService(private val session: com.rokidlab.phone.glasses.CxrLHiRo
         packageName: String,
         onUninstallResult: ((Boolean) -> Unit)?,
     ) {
+        lateinit var myOp: CxrAppOperation
+        myOp = CxrAppOperation(
+            packageName = packageName,
+            timeoutMillis = 60_000,
+            timeoutMessage = session.appContext.getString(R.string.uninstall_timeout, packageName),
+            bindMessage = session.appContext.getString(R.string.binding_service, targetHostApp.displayName),
+            configureFailureMessage = session.appContext.getString(R.string.uninstall_config_failed, packageName),
+            bindFailureMessage = session.appContext.getString(R.string.service_bind_failed, targetHostApp.displayName, targetHostApp.displayName),
+            showConnectionStatus = true,
+            onReady = { link ->
+                session.onStatus(session.appContext.getString(R.string.cxrl_ready_uninstalling, packageName))
+                link.appUninstall(glassAppCallback(
+                    onUninstall = { success ->
+                        if (session.pendingOperation !== myOp) {
+                            android.util.Log.w("CxrLInstall", "connectAndUninstall: onUninstall skipped (orphan, pendingOp replaced)")
+                            return@glassAppCallback
+                        }
+                        completeActiveOperation()
+                        session.onStatus(if (success) session.appContext.getString(R.string.glasses_uninstall_success) else session.appContext.getString(R.string.glasses_uninstall_failed))
+                        session.onBusyChanged(false)
+                        onUninstallResult?.invoke(success)
+                    },
+                ))
+            },
+            onFailure = {
+                if (session.pendingOperation === myOp) session.cleanup()
+                session.onBusyChanged(false)
+                onUninstallResult?.invoke(false)
+            },
+        )
         connectAndRunCustomAppOperation(
             authToken = authToken,
             targetHostApp = targetHostApp,
-            operation = CxrAppOperation(
-                packageName = packageName,
-                timeoutMillis = 60_000,
-                timeoutMessage = session.appContext.getString(R.string.uninstall_timeout, packageName),
-                bindMessage = session.appContext.getString(R.string.binding_service, targetHostApp.displayName),
-                configureFailureMessage = session.appContext.getString(R.string.uninstall_config_failed, packageName),
-                bindFailureMessage = session.appContext.getString(R.string.service_bind_failed, targetHostApp.displayName, targetHostApp.displayName),
-                showConnectionStatus = true,
-                onReady = { link ->
-                    session.onStatus(session.appContext.getString(R.string.cxrl_ready_uninstalling, packageName))
-                    link.appUninstall(glassAppCallback(
-                        onUninstall = { success ->
-                            completeActiveOperation()
-                            session.onStatus(if (success) session.appContext.getString(R.string.glasses_uninstall_success) else session.appContext.getString(R.string.glasses_uninstall_failed))
-                            session.onBusyChanged(false)
-                            onUninstallResult?.invoke(success)
-                        },
-                    ))
-                },
-                onFailure = {
-                    session.cleanup()
-                    session.onBusyChanged(false)
-                    onUninstallResult?.invoke(false)
-                },
-            ),
+            operation = myOp,
         )
     }
 
@@ -182,58 +203,64 @@ class ConnectionService(private val session: com.rokidlab.phone.glasses.CxrLHiRo
         sendCmdAfterLaunch: String?,
         onLaunchResult: ((Boolean) -> Unit)?,
     ) {
+        lateinit var myOp: CxrAppOperation
+        myOp = CxrAppOperation(
+            packageName = packageName,
+            timeoutMillis = 30_000,
+            timeoutMessage = session.appContext.getString(R.string.launch_timeout, packageName),
+            bindMessage = session.appContext.getString(R.string.binding_service, targetHostApp.displayName),
+            configureFailureMessage = session.appContext.getString(R.string.launch_config_failed, packageName),
+            bindFailureMessage = session.appContext.getString(R.string.service_bind_failed, targetHostApp.displayName, targetHostApp.displayName),
+            showConnectionStatus = true,
+            onReady = { link ->
+                session.onStatus(session.appContext.getString(R.string.cxrl_ready_launching, packageName))
+                // 文档要求 appStart 使用 "${packageName}${activityClassName}" 格式
+                val entryUri = "$packageName$activityClass"
+                link.appStart(entryUri, object : IGlassAppCbk {
+                    override fun onInstallAppResult(success: Boolean) = Unit
+                    override fun onUnInstallAppResult(success: Boolean) = Unit
+                    override fun onOpenAppResult(success: Boolean) {
+                        if (session.pendingOperation !== myOp) {
+                            android.util.Log.w("CxrLInstall", "connectAndLaunch: onOpenAppResult skipped (orphan, pendingOp replaced)")
+                            return
+                        }
+                        if (success) {
+                            // 置一次性冷却标志：appStart 后眼镜端 RokidLink 会真实 resume，
+                            // 触发 Sys_App_Resume_Change 上行，消费该 resume 避免误触发拍照答题
+                            session.quizResumeCooling = true
+                            session.appScope.launch {
+                                delay(3000)
+                                session.quizResumeCooling = false
+                            }
+                            // SDK 的 appStart 内部会用传入 cbk 覆盖 setCXRGlassAppCbk，
+                            // 重新注册以恢复 onGlassAppResume 回调（按键答题 + ASR 打断信号都依赖它）
+                            session.registerKeyQuizResumeListener(link)
+                            if (sendCmdAfterLaunch != null) {
+                                // 眼镜端已启动，发送自定义命令触发自动操作
+                                val cmdResult = link.sendCustomCmd(sendCmdAfterLaunch, Caps())
+                                session.onStatus(session.appContext.getString(R.string.cmd_result, sendCmdAfterLaunch, cmdResult))
+                            }
+                        }
+                        completeActiveOperation()
+                        session.onStatus(if (success) session.appContext.getString(R.string.glasses_launch_success, packageName) else session.appContext.getString(R.string.glasses_launch_failed, packageName))
+                        session.onBusyChanged(false)
+                        onLaunchResult?.invoke(success)
+                    }
+                    override fun onStopAppResult(success: Boolean) = Unit
+                    override fun onGlassAppResume(resumed: Boolean) = Unit
+                    override fun onQueryAppResult(installed: Boolean) = Unit
+                })
+            },
+            onFailure = {
+                if (session.pendingOperation === myOp) session.cleanup()
+                session.onBusyChanged(false)
+                onLaunchResult?.invoke(false)
+            },
+        )
         connectAndRunCustomAppOperation(
             authToken = authToken,
             targetHostApp = targetHostApp,
-            operation = CxrAppOperation(
-                packageName = packageName,
-                timeoutMillis = 30_000,
-                timeoutMessage = session.appContext.getString(R.string.launch_timeout, packageName),
-                bindMessage = session.appContext.getString(R.string.binding_service, targetHostApp.displayName),
-                configureFailureMessage = session.appContext.getString(R.string.launch_config_failed, packageName),
-                bindFailureMessage = session.appContext.getString(R.string.service_bind_failed, targetHostApp.displayName, targetHostApp.displayName),
-                showConnectionStatus = true,
-                onReady = { link ->
-                    session.onStatus(session.appContext.getString(R.string.cxrl_ready_launching, packageName))
-                    // 文档要求 appStart 使用 "${packageName}${activityClassName}" 格式
-                    val entryUri = "$packageName$activityClass"
-                    link.appStart(entryUri, object : IGlassAppCbk {
-                        override fun onInstallAppResult(success: Boolean) = Unit
-                        override fun onUnInstallAppResult(success: Boolean) = Unit
-                        override fun onOpenAppResult(success: Boolean) {
-                            if (success) {
-                                // 置一次性冷却标志：appStart 后眼镜端 RokidLink 会真实 resume，
-                                // 触发 Sys_App_Resume_Change 上行，消费该 resume 避免误触发拍照答题
-                                session.quizResumeCooling = true
-                                session.appScope.launch {
-                                    delay(3000)
-                                    session.quizResumeCooling = false
-                                }
-                                // SDK 的 appStart 内部会用传入 cbk 覆盖 setCXRGlassAppCbk，
-                                // 重新注册以恢复 onGlassAppResume 回调（按键答题 + ASR 打断信号都依赖它）
-                                session.registerKeyQuizResumeListener(link)
-                                if (sendCmdAfterLaunch != null) {
-                                    // 眼镜端已启动，发送自定义命令触发自动操作
-                                    val cmdResult = link.sendCustomCmd(sendCmdAfterLaunch, Caps())
-                                    session.onStatus(session.appContext.getString(R.string.cmd_result, sendCmdAfterLaunch, cmdResult))
-                                }
-                            }
-                            completeActiveOperation()
-                            session.onStatus(if (success) session.appContext.getString(R.string.glasses_launch_success, packageName) else session.appContext.getString(R.string.glasses_launch_failed, packageName))
-                            session.onBusyChanged(false)
-                            onLaunchResult?.invoke(success)
-                        }
-                        override fun onStopAppResult(success: Boolean) = Unit
-                        override fun onGlassAppResume(resumed: Boolean) = Unit
-                        override fun onQueryAppResult(installed: Boolean) = Unit
-                    })
-                },
-                onFailure = {
-                    session.cleanup()
-                    session.onBusyChanged(false)
-                    onLaunchResult?.invoke(false)
-                },
-            ),
+            operation = myOp,
         )
     }
 
@@ -243,39 +270,45 @@ class ConnectionService(private val session: com.rokidlab.phone.glasses.CxrLHiRo
         packageName: String,
         onStopResult: ((Boolean) -> Unit)?,
     ) {
+        lateinit var myOp: CxrAppOperation
+        myOp = CxrAppOperation(
+            packageName = packageName,
+            timeoutMillis = 30_000,
+            timeoutMessage = session.appContext.getString(R.string.stop_timeout, packageName),
+            bindMessage = session.appContext.getString(R.string.binding_service, targetHostApp.displayName),
+            configureFailureMessage = session.appContext.getString(R.string.stop_config_failed, packageName),
+            bindFailureMessage = session.appContext.getString(R.string.service_bind_failed, targetHostApp.displayName, targetHostApp.displayName),
+            showConnectionStatus = true,
+            onReady = { link ->
+                session.onStatus(session.appContext.getString(R.string.cxrl_ready_stopping, packageName))
+                link.appStop(object : IGlassAppCbk {
+                    override fun onInstallAppResult(success: Boolean) = Unit
+                    override fun onUnInstallAppResult(success: Boolean) = Unit
+                    override fun onOpenAppResult(success: Boolean) = Unit
+                    override fun onStopAppResult(success: Boolean) {
+                        if (session.pendingOperation !== myOp) {
+                            android.util.Log.w("CxrLInstall", "connectAndStop: onStopAppResult skipped (orphan, pendingOp replaced)")
+                            return
+                        }
+                        completeActiveOperation()
+                        session.onStatus(if (success) session.appContext.getString(R.string.glasses_stop_success, packageName) else session.appContext.getString(R.string.glasses_stop_failed, packageName))
+                        session.onBusyChanged(false)
+                        onStopResult?.invoke(success)
+                    }
+                    override fun onGlassAppResume(resumed: Boolean) = Unit
+                    override fun onQueryAppResult(installed: Boolean) = Unit
+                })
+            },
+            onFailure = {
+                if (session.pendingOperation === myOp) session.cleanup()
+                session.onBusyChanged(false)
+                onStopResult?.invoke(false)
+            },
+        )
         connectAndRunCustomAppOperation(
             authToken = authToken,
             targetHostApp = targetHostApp,
-            operation = CxrAppOperation(
-                packageName = packageName,
-                timeoutMillis = 30_000,
-                timeoutMessage = session.appContext.getString(R.string.stop_timeout, packageName),
-                bindMessage = session.appContext.getString(R.string.binding_service, targetHostApp.displayName),
-                configureFailureMessage = session.appContext.getString(R.string.stop_config_failed, packageName),
-                bindFailureMessage = session.appContext.getString(R.string.service_bind_failed, targetHostApp.displayName, targetHostApp.displayName),
-                showConnectionStatus = true,
-                onReady = { link ->
-                    session.onStatus(session.appContext.getString(R.string.cxrl_ready_stopping, packageName))
-                    link.appStop(object : IGlassAppCbk {
-                        override fun onInstallAppResult(success: Boolean) = Unit
-                        override fun onUnInstallAppResult(success: Boolean) = Unit
-                        override fun onOpenAppResult(success: Boolean) = Unit
-                        override fun onStopAppResult(success: Boolean) {
-                            completeActiveOperation()
-                            session.onStatus(if (success) session.appContext.getString(R.string.glasses_stop_success, packageName) else session.appContext.getString(R.string.glasses_stop_failed, packageName))
-                            session.onBusyChanged(false)
-                            onStopResult?.invoke(success)
-                        }
-                        override fun onGlassAppResume(resumed: Boolean) = Unit
-                        override fun onQueryAppResult(installed: Boolean) = Unit
-                    })
-                },
-                onFailure = {
-                    session.cleanup()
-                    session.onBusyChanged(false)
-                    onStopResult?.invoke(false)
-                },
-            ),
+            operation = myOp,
         )
     }
 
@@ -415,6 +448,16 @@ class ConnectionService(private val session: com.rokidlab.phone.glasses.CxrLHiRo
     internal fun completeActiveOperation() {
         android.util.Log.i("CxrLInstall", "completeActiveOperation() called")
         synchronized(session.operationLock) {
+            // 代际保护：如果 pendingOperation 已被 cleanup() 清成 null，说明当前操作
+            // 已被后一个 connectAndRunCustomAppOperation 淘汰，本回调是迟到的孤儿回调，
+            // 绝不能再清状态——否则会把新操作的 timeoutJob/pendingOperation 也清掉，
+            // 导致新操作永远等不到 onReady 执行，isInstallingRokidLink 永远卡 true。
+            // （触发场景：reinstallRokidLinkOnGlasses 里 uninstall 的 SDK 回调在 cleanup 后
+            //  迟到到达 → 调 completeActiveOperation → 把紧接其后的 install 操作的状态清了）
+            if (session.pendingOperation == null) {
+                android.util.Log.w("CxrLInstall", "completeActiveOperation: pendingOperation already null (orphan late callback), skip")
+                return
+            }
             session.operationCompleted = true
             session.timeoutJob?.cancel()
             session.timeoutJob = null

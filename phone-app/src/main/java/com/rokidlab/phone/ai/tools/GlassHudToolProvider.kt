@@ -86,6 +86,10 @@ internal object GlassHudToolProvider : ToolProvider {
      * 2026-10-26 as=offset 数据位移映射 + head_yaw/head_pitch 双键：IMU 眼动/视差主题
      *   （眼芯随头动）。⚠️ head 数据由眼镜端 SensorManager 本地注入 dataMap（HudOverlayController
      *   HeadTracker，按 needsHead 启停），不走手机回环；手机预览无此键 = 零位移静态。
+     * 2026-10-27 P1-2 ext.* 动态数据键（插件数据生态入口）：bind.key 支持 "ext.名字"（后缀
+     *   [a-z][a-z0-9_]{0,15}），值由 hud_display 新增 data 参数写入（短名自动加前缀，hub 存量
+     *   上限 24），走 TOPIC_HUD_DATA 下行、眼镜 dataMap 通用承接（解析器两端同步放行）。
+     *   语义归 number（比例映射须显式 max）；as=text 显示原值；bindOn 相等/阈值都支持。
      */
     internal const val DSL_CHEATSHEET = """HUD 场景 DSL（480x640 单绿屏，绿黑两色体系）。创作规范（契约/构图/动画编排/参考图）见技能 hud-design。
 
@@ -94,7 +98,7 @@ internal object GlassHudToolProvider : ToolProvider {
 zone 区域锚点（x,y 相对区域中心，缺省=区域中心）：top-center(图盒子224x133)/A(表盘左上)/B(表盘右上)/C(底部横带)/full(全屏,默认)。⚠️ 坐标空间＝中心原点：x,y 是元素定位点相对区域中心的偏移（full 画布中心=0,0；+x 向右，+y 向下；偏移可正可负，-150=中心左 150px），不是左上角绝对值——居中元素就写 x:0,y:0，不要换算成 240,320。定位规则所有元素一致：circle/dot/arc/polygon/ping=中心点；rect/image/brackets/ruler=框中心（极少数要左上角定位才加 "anchor":"topleft"）；line=(x,y)→(x2,y2) 两端；path 的 d 是以元素 x,y 为原点的局部坐标；text=基线锚点。
 元素 type 与专属字段：circle(r 或 rx/ry 椭圆,斜视角轨道) | arc(r,start,sweep) | line(x2,y2) | rect(w,h,radius圆角,anchor) | dot(r) | polygon(r,sides) | path(d：以元素 x,y 为原点的局部坐标,支持MLHVQCZ) | use(use=宏名,dx,dy,rot=整组旋转度,mirror=整组水平镜像,绕use定位点,不支持嵌套变换) | brackets(w,h,len,inset：以 x,y 为中心的四角角标框，w/h 缺省=全屏，len=臂长px，inset=框内缩px) | ruler(w,step,major：x,y=刻度行中心) | ping(r,interval,扩散脉冲) | text(content,size(8-48px,默认24),align(left/center)；x,y=文本基线锚点，content或bind必有其一；content 支持 \n 显式换行(≤4行,每行≤20字符,中文可用,行距=size*1.2),dir:"down" 逐字符纵排(不支持\n)) | image(id,w,h,anchor,mask:"circle"圆形蒙版直径=min(w,h)随呼吸缩放,blend:"screen"位图与下层墨线Screen叠印黑区透线亮区加亮,引用hud_image登记的图)。
 图片主视觉（两步式）：用户给了图（或要搜索/生成图当 HUD 中心视觉）→ 先调 hud_image 传图片地址拿到 id（最多 4 张，新登记顶掉最旧）→ 再在 scene 里引用 {"type":"image","id":"<返回的id>","x":0,"y":0,"w","h"}：x,y=框中心相对画面中心的偏移，**居中就写 x:0,y:0**（full 区域中心就是 0,0，不是 240,320）；w/h 是显示框，图按 contain 居中适配；支持 spin/scale/glow/pulse/fade 与 use 组变换，不支持 orbit/dashFlow；眼镜端图未送达时画虚线占位框。构图：image 放视觉重心，矢量元素做周围装饰与数据绑定。图片地址按优先级：①用户在对话里发过的图 —— 该轮用户消息会附带给它一个 file:// 本地路径，直接传路径（手机端自己读文件，别让用户重传 base64）；②http/https URL；③base64（仅前两者都不可得时）。主动找参考的工作流见技能 hud-design 第 4 节。
-数据绑定 bind：元素可加 {"bind":{"key":"数据键","as":"映射"}}，把实时数据映射到图形；as 可省略（arc→sweep、dot→count、text→text、其他→enum）。key 白名单：battery_glass/battery_phone(0-100，官方表盘已有电量，默认别用) | link(connected/disconnected) | ai_state(idle/busy) | music(playing/paused) | timer(剩余秒数) | calendar_next(距下一日程秒数) | unread(待读消息数) | gps_speed(km/h) | gps_bearing(度0-359,显示八方位N/NE/E/SE/S/SW/W/NW) | steps(今日步数) | head_yaw(转头角,右转=正,±90°,眼镜端IMU) | head_pitch(俯仰,抬头=正,±90°,眼镜端IMU) | tool_result(hud_display 工具写入的短文本)。as=sweep(仅arc,值/满量程×360) / count(仅dot,光点数=值/满量程×容量) / bar(仅rect,比例填充条：填充宽=w×值/满量程,clip裁剪,填充墨色 barFill:0-3默认3,轨道用元素自身stroke/fillInk画) / progress(仅line,从(x,y)按值比例描绘到(x2,y2),静态轨道另画一条line) / enum(任意图形,on=connected/busy/playing=正常亮度+呼吸,off=0.3倍亮度无呼吸) / text(text内容替换：电量"87%"、ON/OFF、IDLE/BUSY、PLAY/PAUSE、MM:SS、日程"45m"/"1h05"、消息数、速度整数、八方位、步数、tool_result 原文；可加 "format":"{v} km/h" 显示模板——{v}=显示值（含"--"空态），仅 as=text，≤20字符，必须含{v}，除{v}外不允许花括号，如 {"key":"gps_speed","as":"text","format":"{v} km/h"}；替换后超20字符截断) / offset(数据位移,任意图形：值/满量程×amp 像素位移——key 绑主轴(axis 默认x)、key2 绑另一轴(数值键,须≠key),amp=满量程最大位移px(|amp|1..160,负值=反向,做反相视差用),number/head键须显式max(如 max:90)；缺数据的轴零位移=元素停在原位,手机预览无 head 键=静态、真机随 IMU 实时滚动。典型眼动眼芯：{"bind":{"key":"head_yaw","as":"offset","axis":"x","max":90,"amp":18,"key2":"head_pitch"}}；指针/速度位移：{"key":"gps_speed","as":"offset","axis":"x","max":120,"amp":40})。满量程 max：比例映射(sweep/count/bar/progress/offset)的100%基准——percent键恒100(显式写max拒绝)；number键量程各异必须显式 "max":2..999999(如 {"key":"gps_speed","as":"bar","max":120}=120km/h满量程)；as=text/enum 给max拒绝。无数据空态：text显示"--"、sweep=0、count=0、enum置暗、offset零位移；bind弧/点阵建议配一条stroke 0的静态轨道。护栏：bind元素<=8。条件显隐：元素还可加 "bindOn":"link:connected"（enum键值匹配才显示，否则隐藏；反状态如 link:disconnected / ai_state:idle / music:paused 也合法）；数值键支持阈值 "bindOn":"timer:<300"（写法 key:比较符值，比较符 </<=/>/>=/==/!=；键限 battery_glass/battery_phone/timer/calendar_next/unread/gps_speed/gps_bearing/steps——如 battery_phone:<=20 低电量告警、unread:>0 有新消息才亮、timer:<300 倒计时紧迫态、gps_speed:>60 超速才亮；无数据时隐藏）。
+数据绑定 bind：元素可加 {"bind":{"key":"数据键","as":"映射"}}，把实时数据映射到图形；as 可省略（arc→sweep、dot→count、text→text、其他→enum）。key 白名单：battery_glass/battery_phone(0-100，官方表盘已有电量，默认别用) | link(connected/disconnected) | ai_state(idle/busy) | music(playing/paused) | timer(剩余秒数) | calendar_next(距下一日程秒数) | unread(待读消息数) | gps_speed(km/h) | gps_bearing(度0-359,显示八方位N/NE/E/SE/S/SW/W/NW) | steps(今日步数) | head_yaw(转头角,右转=正,±90°,眼镜端IMU) | head_pitch(俯仰,低头=正与屏幕y同向,±90°,眼镜端IMU) | tool_result(hud_display 工具写入的短文本) | ext.名字(动态数据键:小写字母开头,小写字母/数字/下划线≤16,如 ext.mood/ext.focus_min;值由 hud_display 的 data 参数写入{"短名":"值"},≤20字符,空串=清除;语义=数值或文本都行,写入方自定)。as=sweep(仅arc,值/满量程×360) / count(仅dot,光点数=值/满量程×容量) / bar(仅rect,比例填充条：填充宽=w×值/满量程,clip裁剪,填充墨色 barFill:0-3默认3,轨道用元素自身stroke/fillInk画) / progress(仅line,从(x,y)按值比例描绘到(x2,y2),静态轨道另画一条line) / enum(任意图形,on=connected/busy/playing=正常亮度+呼吸,off=0.3倍亮度无呼吸) / text(text内容替换：电量"87%"、ON/OFF、IDLE/BUSY、PLAY/PAUSE、MM:SS、日程"45m"/"1h05"、消息数、速度整数、八方位、步数、tool_result 原文；可加 "format":"{v} km/h" 显示模板——{v}=显示值（含"--"空态），仅 as=text，≤20字符，必须含{v}，除{v}外不允许花括号，如 {"key":"gps_speed","as":"text","format":"{v} km/h"}；替换后超20字符截断) / offset(数据位移,任意图形：值/满量程×amp 像素位移——key 绑主轴(axis 默认x)、key2 绑另一轴(数值键,须≠key),amp=满量程最大位移px(|amp|1..160,负值=反向,做反相视差用),number/head键须显式max(如 max:90)；缺数据的轴零位移=元素停在原位,手机预览无 head 键=静态、真机随 IMU 实时滚动。典型眼动眼芯：{"bind":{"key":"head_yaw","as":"offset","axis":"x","max":90,"amp":18,"key2":"head_pitch"}}；指针/速度位移：{"key":"gps_speed","as":"offset","axis":"x","max":120,"amp":40}) / spark(历史趋势折线,仅line：(x,y)-(x2,y2) bbox 为趋势区,每秒采样当前值入 32 点环形缓冲≈半分钟,窗口内自动 min/max 归一化,旧左新右,不需要也不接受 max;折线继承元素 stroke/width/dash;缺数据断线,<2 个样本不画——轨道可另配一条静态 line;适合速度/步数/电量等连续量的趋势展示,数值跳变大的用趋势比数字更直观;示例 {"type":"line","x":-80,"y":-120,"x2":80,"y2":-80,"stroke":2,"bind":{"key":"gps_speed","as":"spark"}})。满量程 max：比例映射(sweep/count/bar/progress/offset)的100%基准——percent键恒100(显式写max拒绝)；number键量程各异必须显式 "max":2..999999(如 {"key":"gps_speed","as":"bar","max":120}=120km/h满量程)；as=text/enum/spark 给max拒绝。无数据空态：text显示"--"、sweep=0、count=0、enum置暗、offset零位移、spark<2样本不画；bind弧/点阵建议配一条stroke 0的静态轨道。护栏：bind元素<=8。条件显隐：元素还可加 "bindOn":"link:connected"（enum键值匹配才显示，否则隐藏；反状态如 link:disconnected / ai_state:idle / music:paused 也合法）；数值键支持阈值 "bindOn":"timer:<300"（写法 key:比较符值，比较符 </<=/>/>=/==/!=；键限 battery_glass/battery_phone/timer/calendar_next/unread/gps_speed/gps_bearing/steps——如 battery_phone:<=20 低电量告警、unread:>0 有新消息才亮、timer:<300 倒计时紧迫态、gps_speed:>60 超速才亮；无数据时隐藏）。
 公共字段：zone,x,y,opacity(0-1),width(线宽px),stroke(墨色0暗-3亮,默认3),fillInk(-1不填充),dash([on,off]),anim,bindOn。
 anim：单对象或数组(最多2个组合)：{"type":"spin|orbit|pulse|fade|scale|glow|dashFlow|fall","period":秒,"phase":0-360错峰,"reverse":bool,"delay":秒(起始延迟,延迟期内元素停在首帧态,0-300),"once":bool(true=只播一个周期后冻结在终态——开机序列/入场动画)}；spin自转 orbit公转(orbitR:px) pulse/fade透明度呼吸 scale半径尺寸±amp呼吸(amp:0-0.9默认0.3,仅circle/dot/rect/polygon,rect绕自身中心) glow亮度±amp呼吸(amp:默认0.5) dashFlow蚂蚁线流动(speed:px/s默认30,需dash:[on,off],仅描边图形) fall匀速下落循环位移(speed:px/s默认90,出底回顶,数字雨/飘落类,任一元素可用)。入场编排：主体元素群用不同 delay 依次进场（如 0/0.5/1s）+ 一次性动画用 once，稳态循环动画不写 delay/once。
 v2 参数化与表达式（一套积木组合出效果，不再逐个加 type）：①宏参数：宏定义内字段值可写 "p.名字"(use 未提供即拒绝)或 "p.名字|缺省数字"，use 时 {"use":"名","p":{"名字":数字}}(≤6个)逐实例注入——同构不同值只定义一次；②属性表达式：几何字段(x/y/x2/y2/r/rx/ry/w/h/opacity/size/start/sweep/stroke)值可写 "expr:算式" 随帧求值（x/y/x2/y2 的求值结果=相对区域中心的偏移，与静态值同语义；stroke 求值结果四舍五入钳0-3=墨色档随帧变化，闪烁/信号渐变/故障抖亮），变量 t(秒) i(元素序号) w/h(元素zone宽高) sw/sh(480/640)，函数 min/max/floor/abs/sin/cos(平滑波形,漂浮/波浪/心跳,均 StrictMath 跨设备逐位一致)/pow(a,b)(幂,加速落体/抛物线/缓动,如 pow(t%10,2)；NaN/Inf取0)/r01(n)(确定性伪随机0-1,100ms粒度,同帧同输出),运算 + - * / % 括号；expr 体内可引用宏参数 p.名字，如 "expr:(t*p.v0)%h"；③text 加 "dir":"down" 逐字符纵排。护栏：expr每条≤48字符、每元素≤3个、全场景≤48个、字面量≤6位、除零模零取0。
@@ -117,7 +121,7 @@ v2 参数化与表达式（一套积木组合出效果，不再逐个加 type）
                 description = "为眼镜设计并显示生成式 HUD 悬浮层（叠加在表盘之上的图形装饰层，非应用）。当用户说「给眼镜加个 HUD」「HUD 主题/设计 HUD 主题/换个 HUD 主题」「贾维斯界面」「魔法阵风格」「在右上角加个装饰」「关掉 HUD」时调用。" +
                     "⚠️ 排他：HUD 主题/悬浮层一律用本工具，不要用 aiui-dev 技能或 save_code_file/AIUI 应用做 HUD（那是网页小程序路线，不是 HUD）。" +
                     "⚠️ 创作规范必读：动手写 scene 前**必须先调用 load_skill(name=\"hud-design\")**——创作契约（立意三问/默认套路黑名单/构图范式轮换/多样性铁律）、动画编排手法、参考图工作流都在该技能里。跳过它直接凭下面的语法骨架生成，会产出千篇一律的「默认科幻脸」。" +
-                    "流程：先 action=preview 给用户看手机端预览（实时动画卡），按反馈修改，满意后 action=try 让用户在眼镜上试戴 60 秒，用户认可后 action=apply 常驻。" +
+                    "流程：先 action=preview 给用户看手机端预览（实时动画卡），按反馈修改，满意后 action=try 让用户在眼镜上试戴 60 秒，用户认可后 action=apply 常驻。⚠️ 常驻即入库：用户说「常驻/留下/一直显示/就这样用」时 apply **必须带 name**（从意象取名，如「眼睛」「赛博雨夜」；用户说过名字就用用户的），常驻同时存入主题库——apply 不带 name 只显示不保存，重启/切场景就找不回来了；用户明确说「不用保存」才省略 name。" +
                     "⚠️ scene 一致性（最高优先级纪律，2026-10-25 实测失守后加强）：对同一个设计做 try/apply/save 时**禁止重新生成 scene**——不传 scene 即自动沿用上一次 preview/try/apply 的 scene。用户说「预览/试戴/上屏/保存/就这个/可以」等动作词而没有要求修改设计时，一律不传 scene；只有用户明确说「改/换/调整/重新设计」时才传新 scene。用户要求修改时也应基于上一次的 scene 改字段，不要推倒重来。" +
                     "主题管理：用户说「保存这个主题/存为主题」用 action=save（带 name）；「列出我的主题」用 action=list；「用 xx 主题/切到 xx」用 action=use（带 name，直接常驻下发）；「改一下 xx 主题」用 action=load（带 name，返回主题 DSL 原文）→ 修改字段 → action=save 同名覆盖。" +
                     DSL_CHEATSHEET,
@@ -127,7 +131,7 @@ v2 参数化与表达式（一套积木组合出效果，不再逐个加 type）
                         "action" to mapOf(
                             "type" to "string",
                             "enum" to listOf("preview", "try", "apply", "hide", "save", "list", "use", "load"),
-                            "description" to "preview=只在手机对话里出实时预览卡；try=推眼镜试戴60秒自动收起；apply=常驻显示直到hide；hide=收起眼镜端HUD；save=把scene存为命名主题（同名覆盖）；list=列出已保存主题；use=应用命名主题（常驻下发，自动恢复主题图片）；load=返回主题 DSL 原文（用于微调后 save 同名覆盖）",
+                            "description" to "preview=只在手机对话里出实时预览卡；try=推眼镜试戴60秒自动收起；apply=常驻显示直到hide（带 name 则同时存为主题，同名覆盖）；hide=收起眼镜端HUD；save=把scene存为命名主题（同名覆盖）；list=列出已保存主题；use=应用命名主题（常驻下发，自动恢复主题图片）；load=返回主题 DSL 原文（用于微调后 save 同名覆盖）",
                         ),
                         "scene" to mapOf(
                             "type" to "string",
@@ -135,7 +139,7 @@ v2 参数化与表达式（一套积木组合出效果，不再逐个加 type）
                         ),
                         "name" to mapOf(
                             "type" to "string",
-                            "description" to "主题名。action=save/use/load 时必填。",
+                            "description" to "主题名。action=save/use/load 时必填；action=apply 时可选——带上则常驻的同时存为主题（用户说常驻时应带上）。",
                         ),
                     ),
                     "required" to listOf("action"),
@@ -153,19 +157,27 @@ v2 参数化与表达式（一套积木组合出效果，不再逐个加 type）
             sideEffect = true,
             schema = toolSchema(
                 name = "hud_display",
-                description = "把一条短文本（≤20 字符）实时写到眼镜 HUD 上：写入 tool_result 数据键，" +
-                    "已常驻场景里绑定 {\"bind\":{\"key\":\"tool_result\",\"as\":\"text\"}} 的 text 元素会立即更新。" +
-                    "仅当 apply 过含该绑定的场景才可见——没有就先 glass_hud 设计一个。" +
-                    "适合状态词（READY/DONE）、工具结果摘要、关键词提醒等短内容；text 传空串 = 清除。",
+                description = "把实时数据写到眼镜 HUD：两条路——① text：一条短文本（≤20 字符）写入 tool_result 数据键；" +
+                    "② data：批量写 ext.* 动态数据键（{\"键短名\":\"值\"}，值≤20 字符，空串=清除该键，" +
+                    "键会自动加 ext. 前缀，如 {\"mood\":\"calm\"} → ext.mood），" +
+                    "常驻场景里绑定 {\"bind\":{\"key\":\"ext.mood\",...}} 的元素立即更新——这是自定义数据进 HUD 的入口" +
+                    "（如专注分钟数、心情、倒计时状态、来自搜索/其他工具结果的数值）。" +
+                    "text 与 data 至少给一个。仅当 apply 过含相应绑定的场景才可见——没有就先 glass_hud 设计一个。" +
+                    "眼镜未连接时数据暂存（重连自动补发），手机预览实时可见。",
                 parameters = mapOf(
                     "type" to "object",
                     "properties" to mapOf(
                         "text" to mapOf(
                             "type" to "string",
-                            "description" to "要上屏的短文本，≤20 字符（绿屏建议 ASCII 短词）；空串=清除",
+                            "description" to "写入 tool_result 键的短文本，≤20 字符（绿屏建议 ASCII 短词）；空串=清除；不传=不动 tool_result",
+                        ),
+                        "data" to mapOf(
+                            "type" to "object",
+                            "description" to "批量写 ext.* 动态数据键：{\"短名\":\"值\"}（短名小写字母开头，小写字母/数字/下划线≤16；" +
+                                "值≤20 字符，空串=清除）。场景 bind 里引用全名 ext.短名。最多 24 个键",
+                            "additionalProperties" to mapOf("type" to "string"),
                         ),
                     ),
-                    "required" to listOf("text"),
                 ),
             ),
         ),
@@ -203,7 +215,7 @@ v2 参数化与表达式（一套积木组合出效果，不再逐个加 type）
     override fun execute(context: Context, name: String, args: JSONObject): String {
         return when (name) {
             "glass_hud" -> executeGlassHud(context, args)
-            "hud_display" -> pushToolResult(args)
+            "hud_display" -> pushHudData(args)
             "hud_image" -> executeHudImage(context, args)
             else -> throw IllegalArgumentException("未知工具: $name")
         }
@@ -252,8 +264,21 @@ v2 参数化与表达式（一套积木组合出效果，不再逐个加 type）
                 // try/apply 都会顶掉眼镜上常驻的主题（try 60s 后自动收起，原主题也不会回来）
                 // → 清 activeId，主题管理页的「停止」按钮随之退回「应用」
                 HudThemeStore.setActiveId(context, null)
+                // apply 带 name = 常驻同时入库（2026-10-26 实测「说常驻却没保存」：旧契约里 apply
+                // 不写主题库，用户得单独说 save。现在 apply+name 一步到位，cheatsheet 指引必带）
+                var savedNote = ""
+                if (action == "apply") {
+                    val themeName = args.optString("name").trim()
+                    if (themeName.isNotEmpty()) {
+                        savedNote = runCatching {
+                            val t = HudThemeStore.save(context, themeName, json, imagesForTheme(json))
+                            HudThemeStore.setActiveId(context, t.id)
+                            "，已存为主题「${t.name}」"
+                        }.getOrElse { "；⚠️ 主题入库失败：${it.message}" }
+                    }
+                }
                 if (action == "try") "已推到眼镜试戴（60 秒后自动收起）。满意就回复确认，我会用 apply 常驻。"
-                else "HUD 已常驻显示在眼镜上。"
+                else "HUD 已常驻显示在眼镜上$savedNote。"
             }
             GlassesPush.NOT_CONNECTED ->
                 "手机端预览卡已生成；眼镜未连接，未能下发。请连接眼镜后重试。"
@@ -272,6 +297,15 @@ v2 参数化与表达式（一套积木组合出效果，不再逐个加 type）
         return sceneDriftWarn(prev, next)
     }
 
+    /** 场景引用的登记图随主题落盘（重启/换机后应用不丢图；缩略图渲染也带图）——save 与 apply 入库共用 */
+    private fun imagesForTheme(dsl: String): Map<String, Bitmap> {
+        val refIds = runCatching { HudDsl.parse(dsl).elements.mapNotNull { it.imageId } }
+            .getOrDefault(emptyList()).distinct()
+        return synchronized(imageLock) {
+            refIds.mapNotNull { id -> registeredImages[id]?.let { id to it } }.toMap()
+        }
+    }
+
     // ── 主题管理（save / list / use）────────────────────────────
 
     private fun saveTheme(context: Context, args: JSONObject): String {
@@ -283,12 +317,7 @@ v2 参数化与表达式（一套积木组合出效果，不再逐个加 type）
         if (dsl.isNullOrBlank()) return "缺 scene 字段（要保存的场景 DSL）。想保存上一次的设计就直接不传 scene"
         val drift = driftWarnIfExplicit(args, lastSceneJson(context), dsl)
         return try {
-            // 场景引用的登记图随主题落盘（重启/换机后应用不丢图；缩略图渲染也带图）
-            val refIds = runCatching { HudDsl.parse(dsl).elements.mapNotNull { it.imageId } }
-                .getOrDefault(emptyList()).distinct()
-            val images = synchronized(imageLock) {
-                refIds.mapNotNull { id -> registeredImages[id]?.let { id to it } }.toMap()
-            }
+            val images = imagesForTheme(dsl)
             val t = HudThemeStore.save(context, name, dsl, images)
             rememberScene(context, dsl)
             val note = if (images.isNotEmpty()) "（已随主题保存 ${images.size} 张图片）" else ""
@@ -362,27 +391,61 @@ v2 参数化与表达式（一套积木组合出效果，不再逐个加 type）
             else -> "已发送收起指令，但眼镜可能未连接；若 HUD 仍在请稍后重试。"
         }
 
-    // ── hud_display：工具结果上屏（tool_result 键）────────────────
+    // ── hud_display：工具结果上屏（tool_result 键 + ext.* 动态键）────────────────
 
     /**
-     * 把一条短文本写入 HudDataHub 的 `tool_result` 键（≤20 字符护栏在 hub 侧再截一刀）。
-     * 数据经 TOPIC_HUD_DATA 事件下行，已 apply 场景中绑定该键的 text 元素即时更新；
+     * 把实时数据写入 HudDataHub：text → tool_result 键、data → ext.* 动态键（短名自动加前缀）。
+     * 数据经 TOPIC_HUD_DATA 事件下行，已 apply 场景中绑定相应键的元素即时更新；
      * 手机预览卡取 HudDataHub.current() 同步可见。眼镜未连接时数据暂存 hub（只影响预览），
      * 如实回报，不假装已上屏。
+     *
+     * text 兼容语义：传了（含空串）就写 tool_result（空串=清除）；不传就不动它 ——
+     * 模型只更新 ext 数据时不会误清 tool_result。
      */
-    private fun pushToolResult(args: JSONObject): String {
-        val text = args.optString("text").trim()
-        if (text.length > HudDsl.MAX_TEXT_CHARS) {
+    private fun pushHudData(args: JSONObject): String {
+        val hasText = args.has("text")
+        val text = if (hasText) args.optString("text").trim() else null
+        val data = args.optJSONObject("data")
+        if (!hasText && data == null) {
+            return "缺参数：text（tool_result 短文本）或 data（ext.* 动态键批量写入）至少给一个"
+        }
+        if (hasText && text!!.length > HudDsl.MAX_TEXT_CHARS) {
             return "text 过长（${text.length} > ${HudDsl.MAX_TEXT_CHARS} 字符），请精简后重试"
+        }
+        // data 先整批预校验（长度+键名，任一项非法即短路返回，避免半套数据上屏）；
+        // 数量上限依赖 hub 内存量，写入时仍可能失败——届时如实回报（text 可能已写入）
+        if (data != null && data.length() > 0) {
+            for (k in data.keys()) {
+                val v = data.optString(k)
+                if (v.trim().length > HudDsl.MAX_TEXT_CHARS) {
+                    return "data.$k 值过长（${v.trim().length} > ${HudDsl.MAX_TEXT_CHARS} 字符），请精简后重试"
+                }
+                if (!HudDsl.isExtKey(HudDsl.EXT_PREFIX + k)) {
+                    return "data 键名非法：$k（短名限小写字母开头，小写字母/数字/下划线 ≤16 字符，如 mood/focus_min）"
+                }
+            }
         }
         // P1-2：hud_display 是一次 HUD 活动 ⇒ 刷新采集窗口（不改绑定需求）
         HudDataHub.touchHudActivity()
-        HudDataHub.updateToolResult(text)
-        if (text.isEmpty()) return "已清除 HUD 上的工具结果文本。"
-        val live = GlassesHandshake.supports(LinkProtocol.Cap.HUD) == true &&
-            GlassToolConfirmChannel.global.liveSession() != null
-        return if (live) "已上屏：HUD 上绑定 tool_result 的文本已实时更新。"
-        else "已写入 HUD 数据（手机预览实时可见）；眼镜未连接，重连后自动补发上屏。"
+        if (hasText) HudDataHub.updateToolResult(text!!)
+        val written = ArrayList<String>()
+        if (data != null) {
+            for (k in data.keys()) {
+                val err = HudDataHub.updateExt(HudDsl.EXT_PREFIX + k, data.optString(k))
+                if (err != null) return "已写入 text，但 data.$k 失败：$err"
+                written.add(HudDsl.EXT_PREFIX + k)
+            }
+        }
+        return buildString {
+            if (hasText) append(if (text!!.isEmpty()) "已清除 HUD 上的工具结果文本。" else "已上屏：tool_result 已实时更新。")
+            if (written.isNotEmpty()) {
+                if (hasText) append(" ")
+                append("已写入动态键：${written.joinToString()}。")
+            }
+            val live = GlassesHandshake.supports(LinkProtocol.Cap.HUD) == true &&
+                GlassToolConfirmChannel.global.liveSession() != null
+            if (!live) append("眼镜未连接：数据已暂存（重连后自动补发），手机预览实时可见。")
+        }.ifEmpty { "已写入 HUD 数据。" }
     }
 
     /**

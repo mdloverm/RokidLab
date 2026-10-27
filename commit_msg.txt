@@ -1,0 +1,24 @@
+feat(hud): add HUD DSL & fix reinstall stuck, bump v5.2
+
+HUD DSL + Cheatsheet + skills/hud-design/SKILL.md integration.
+
+fix(cxr): orphan late callback corrupts next op pendingOperation
+
+reinstallRokidLinkOnGlasses chains query->stop->uninstall->install,
+each opens a fresh connectAndRunCustomAppOperation that cleanup()s
+the previous one. If the previous SDK callback arrives after cleanup,
+it calls completeActiveOperation() which clears the *next* op's
+pendingOperation + timeoutJob -> next op becomes orphan, never fires
+onReady -> isInstallingRokidLink stuck at true forever.
+
+Fix:
+- ConnectionService.completeActiveOperation(): bail out if
+  pendingOperation is already null (orphan-callback guard)
+- All 5 connectAnd* methods capture lateinit var myOp and check
+  session.pendingOperation !== myOp before mutating state
+  (per-op generation guard)
+- onFailure: only cleanup() if pendingOperation === myOp
+- installRokidLinkToGlasses: add 120s timeout safety net to force-
+  reset isInstallingRokidLink even if SDK callback is lost
+
+Bump versionCode 37->38, versionName stays 5.2.

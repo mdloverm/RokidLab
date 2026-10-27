@@ -1005,4 +1005,159 @@ class HudBindDslTest {
             parse("""{"type":"dot","x":0,"y":0,"r":6,"bind":{"key":"head_yaw","as":"offset","max":1,"amp":18}}""")
         }
     }
+
+    // ── as=spark 历史趋势（2026-10-27）──
+
+    @Test
+    fun `spark 绑 line 合法`() {
+        val s = parse("""{"type":"line","x":-40,"y":100,"x2":40,"y2":60,"stroke":3,"bind":{"key":"gps_speed","as":"spark"}}""")
+        assertEquals("spark", s.elements[0].bindAs)
+        assertEquals("gps_speed", s.elements[0].bindKey)
+    }
+
+    @Test
+    fun `spark 非 line 拒绝`() {
+        assertThrows(IllegalArgumentException::class.java) {
+            parse("""{"type":"rect","x":0,"y":0,"w":80,"h":40,"bind":{"key":"gps_speed","as":"spark"}}""")
+        }
+    }
+
+    @Test
+    fun `spark enum 键拒绝`() {
+        assertThrows(IllegalArgumentException::class.java) {
+            parse("""{"type":"line","x":-40,"y":100,"x2":40,"y2":60,"bind":{"key":"music","as":"spark"}}""")
+        }
+    }
+
+    /** spark 窗口内自动 min/max 归一化，bind.max 语义不适用 → 拒绝 */
+    @Test
+    fun `spark 拒绝 max`() {
+        assertThrows(IllegalArgumentException::class.java) {
+            parse("""{"type":"line","x":-40,"y":100,"x2":40,"y2":60,"bind":{"key":"gps_speed","as":"spark","max":120}}""")
+        }
+    }
+
+    /** spark 不需要 max（与 sweep/bar 等比例映射的「number 必须给 max」不同） */
+    @Test
+    fun `spark number 键免 max`() {
+        parse("""{"type":"line","x":-40,"y":100,"x2":40,"y2":60,"bind":{"key":"steps","as":"spark"}}""")
+    }
+
+    /** SparkBuf：首帧即采、1s 节流、环形覆盖、NaN 缺口、旧→新遍历 */
+    @Test
+    fun `SparkBuf 采样与环形语义`() {
+        val b = SparkBuf()
+        b.sample(0L, 10.0)
+        b.sample(500L, 20.0)   // 未到 1s：节流跳过
+        b.sample(1000L, 20.0)
+        b.sample(2000L, 30.0)
+        b.sample(3000L, null)  // 缺数据 → NaN 缺口
+        b.sample(4000L, 50.0)
+        val got = mutableListOf<Float>()
+        b.forEach { _, v -> got.add(v) }
+        assertEquals(listOf(10f, 20f, 30f, Float.NaN, 50f), got)
+        assertEquals(5, b.size())
+    }
+
+    /** SparkBuf：超过 32 点环形覆盖最旧；同毫秒重复采样不重复计数 */
+    @Test
+    fun `SparkBuf 环形覆盖最旧`() {
+        val b = SparkBuf()
+        for (i in 0 until 40) b.sample(i * 1000L, i.toDouble())
+        assertEquals(SparkBuf.POINTS, b.size())
+        val got = mutableListOf<Float>()
+        b.forEach { _, v -> got.add(v) }
+        assertEquals(8f, got.first(), 1e-4f)  // 最旧 0..7 已被覆盖
+        assertEquals(39f, got.last(), 1e-4f)
+    }
+
+    // ── ext.* 动态数据键（2026-10-27 P1-2 插件数据生态入口）──
+
+    @Test
+    fun `isExtKey 键名规则`() {
+        assertTrue(HudDsl.isExtKey("ext.mood"))
+        assertTrue(HudDsl.isExtKey("ext.focus_min2"))
+        assertTrue(HudDsl.isExtKey("ext.a_b_c"))
+        // 后缀非法：大写/数字开头/空/超长/含点
+        org.junit.Assert.assertFalse(HudDsl.isExtKey("ext.Mood"))
+        org.junit.Assert.assertFalse(HudDsl.isExtKey("ext.9bad"))
+        org.junit.Assert.assertFalse(HudDsl.isExtKey("ext."))
+        org.junit.Assert.assertFalse(HudDsl.isExtKey("ext.abcdefghijklmnopq")) // 17 字符 > 16
+        org.junit.Assert.assertFalse(HudDsl.isExtKey("ext.a.b"))
+        org.junit.Assert.assertFalse(HudDsl.isExtKey("mood"))
+        org.junit.Assert.assertFalse(HudDsl.isExtKey("tool_result"))
+    }
+
+    @Test
+    fun `bind key ext 文本与数值映射可解析`() {
+        // as=text 显示原值（数值/文本都行）
+        val txt = parse("""{"type":"text","x":10,"y":10,"bind":{"key":"ext.mood","as":"text"}}""").elements.single()
+        assertEquals("ext.mood", txt.bindKey)
+        assertEquals("text", txt.bindAs)
+        // 比例映射归 number 语义：须显式 max
+        val arc = parse("""{"type":"arc","x":10,"y":10,"r":20,"bind":{"key":"ext.focus_min","as":"sweep","max":60}}""")
+            .elements.single()
+        assertEquals(60f, arc.bindMax, 1e-4f)
+        // 缺 max 拒绝
+        assertThrows(IllegalArgumentException::class.java) {
+            parse("""{"type":"arc","x":10,"y":10,"r":20,"bind":{"key":"ext.focus_min","as":"sweep"}}""")
+        }
+    }
+
+    @Test
+    fun `bind key ext 名字非法拒绝`() {
+        assertThrows(IllegalArgumentException::class.java) {
+            parse("""{"type":"text","x":10,"y":10,"bind":{"key":"ext.Mood","as":"text"}}""")
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            parse("""{"type":"text","x":10,"y":10,"bind":{"key":"ext.9bad","as":"text"}}""")
+        }
+    }
+
+    @Test
+    fun `displayText ext 显示原文`() {
+        assertEquals("calm", HudDsl.HudBind.displayText("ext.mood", "calm", 0, 0))
+        assertEquals("25", HudDsl.HudBind.displayText("ext.focus_min", "25", 0, 0))
+        assertEquals("--", HudDsl.HudBind.displayText("ext.mood", null, 0, 0))
+        assertEquals("--", HudDsl.HudBind.displayText("ext.mood", "", 0, 0))
+    }
+
+    @Test
+    fun `numeric ext 数值化`() {
+        assertEquals(25.0, HudDsl.HudBind.numeric("ext.focus_min", "25")!!, 1e-9)
+        assertNull(HudDsl.HudBind.numeric("ext.mood", "calm")) // 非数值 ext 文本 = null（空态）
+        assertNull(HudDsl.HudBind.numeric("ext.focus_min", null))
+    }
+
+    @Test
+    fun `bindOn ext 相等与阈值比较`() {
+        // 两段相等
+        val c1 = HudDsl.HudBind.parseCond("ext.mood:calm")
+        assertNull(c1.op)
+        assertEquals("ext.mood", c1.key)
+        assertEquals("calm", c1.valStr)
+        assertTrue(c1.match("calm"))
+        org.junit.Assert.assertFalse(c1.match("busy"))
+        // 三段阈值
+        val c2 = HudDsl.HudBind.parseCond("ext.focus_min:<10")
+        assertEquals("<", c2.op)
+        assertEquals(10f, c2.cmp, 1e-4f)
+        assertTrue(c2.match("5"))
+        org.junit.Assert.assertFalse(c2.match("15"))
+        org.junit.Assert.assertFalse(c2.match(null)) // 无数据 → 隐藏
+        // 非法键名拒绝
+        assertThrows(IllegalArgumentException::class.java) { HudDsl.HudBind.parseCond("ext.Bad:x") }
+    }
+
+    @Test
+    fun `bind offset key2 接受 ext 键`() {
+        val el = parse(
+            """{"type":"dot","x":0,"y":0,"r":4,"bind":{"key":"ext.head_x","as":"offset","max":100,"amp":20,"key2":"ext.head_y"}}""",
+        ).elements.single()
+        assertEquals("ext.head_y", el.bindKey2)
+        // key2 非法名拒绝
+        assertThrows(IllegalArgumentException::class.java) {
+            parse("""{"type":"dot","x":0,"y":0,"r":4,"bind":{"key":"ext.head_x","as":"offset","max":100,"amp":20,"key2":"ext.Bad"}}""")
+        }
+    }
 }

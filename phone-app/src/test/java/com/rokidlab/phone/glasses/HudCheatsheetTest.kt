@@ -143,4 +143,20 @@ class HudCheatsheetTest {
         assertTrue("key2 双轴写法缺失", cs.contains("key2"))
         assertTrue("amp 负值反向语义缺失", cs.contains("负值=反向"))
     }
+
+    @Test
+    fun `ext 动态键在速查与工具描述咬合`() {
+        // 2026-10-27 P1-2 ext.*：bind 侧（速查键表）与写入侧（hud_display schema）必须同时在位——
+        // 缺一侧模型就会发现不了这条数据通路
+        val cs = GlassHudToolProvider.DSL_CHEATSHEET
+        assertTrue("ext 键表缺失", cs.contains("ext.名字"))
+        val hudDisplay = GlassHudToolProvider.tools().first { it.name == "hud_display" }
+        val desc = hudDisplay.schema.getJSONObject("function").getString("description")
+        assertTrue("hud_display 描述缺 data 参数说明", desc.contains("data"))
+        val props = hudDisplay.schema.getJSONObject("function").getJSONObject("parameters").getJSONObject("properties")
+        assertTrue("hud_display schema 缺 data 属性", props.has("data"))
+        // required 必须不含 text（模型只更新 ext 数据时不能被迫传 text，空串会误清 tool_result）
+        val required = hudDisplay.schema.getJSONObject("function").getJSONObject("parameters").optJSONArray("required")
+        assertTrue("hud_display required 必须为空（text/data 至少其一在 execute 校验）", required == null || required.length() == 0)
+    }
 }

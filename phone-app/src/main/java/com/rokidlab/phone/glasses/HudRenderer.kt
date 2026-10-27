@@ -25,10 +25,14 @@ internal object HudRenderer {
 
     private const val BG = 0xFF050805.toInt()
 
+    // ── as=spark 历史缓冲（与眼镜端 HudView 同源；按 key 存，场景切换即清）──
+    private val sparkBufs = HashMap<String, SparkBuf>()
+    private var sparkSceneRef: HudDsl.Scene? = null
+
     /** 渲染成 480x640 ARGB 位图（深底，不透明；静态帧 t=0） */
     fun render(scene: HudDsl.Scene, images: Map<String, Bitmap> = emptyMap()): Bitmap {
         val bmp = Bitmap.createBitmap(HudDsl.SCREEN_W, HudDsl.SCREEN_H, Bitmap.Config.ARGB_8888)
-        renderFrame(scene, 0f, Canvas(bmp), images = images)
+        renderFrame(scene, 0f, Canvas(bmp), images = images, sparkSample = false)
         return bmp
     }
 
@@ -48,8 +52,14 @@ internal object HudRenderer {
         data: Map<String, String> = emptyMap(),
         anchors: Map<String, Long> = emptyMap(),
         images: Map<String, Bitmap> = emptyMap(),
+        sparkSample: Boolean = true,
     ) {
         val nowMs = android.os.SystemClock.elapsedRealtime()
+        // spark 历史：场景换了（新预览/新主题）就清空——上一场的趋势不能带进新场景
+        if (scene !== sparkSceneRef) {
+            sparkSceneRef = scene
+            sparkBufs.clear()
+        }
         canvas.drawColor(BG)
         drawBackground(canvas, scene)
         val paint = Paint(Paint.ANTI_ALIAS_FLAG)
@@ -58,7 +68,7 @@ internal object HudRenderer {
             val base = if (el.exprs.isEmpty()) el else applyExpr(el, tMs, idx)
             // as=offset 数据位移（2026-10-26；expr 之后叠加，两条路径都生效；与眼镜端同步）
             val e = applyOffset(base, el, data)
-            drawEl(canvas, paint, e, tMs, data, anchors, nowMs, images)
+            drawEl(canvas, paint, e, tMs, data, anchors, nowMs, images, sparkSample)
         }
     }
 
@@ -107,6 +117,7 @@ internal object HudRenderer {
         anchors: Map<String, Long>,
         nowMs: Long,
         images: Map<String, Bitmap>,
+        sparkSample: Boolean,
     ) {
         val bindKey = el.bindKey
         // bindOn 条件显隐：条件不满足（含无数据）→ 整元素不画
@@ -326,6 +337,52 @@ internal object HudRenderer {
             val v = HudDsl.HudBind.numeric(bindKey, data[bindKey])
             val pct = ((v ?: 0.0) / el.bindMax.toDouble()).toFloat().coerceIn(0f, 1f)
             canvas.drawLine(el.x, el.y, el.x + (el.x2 - el.x) * pct, el.y + (el.y2 - el.y) * pct, paint)
+            canvas.restore()
+            return
+        }
+        // bind as=spark（2026-10-27）：line 历史趋势折线——(x,y)-(x2,y2) bbox 为趋势区，
+        // 每秒采样当前值入环形缓冲（32 点 ≈ 半分钟），窗口内 min/max 归一化，旧左新右；
+        // 缺数据 = NaN 缺口断线；<2 有效样本不画（轨道自己配静态 line，同 count/progress 惯例）。
+        // 静态缩略图（sparkSample=false）不采样不绘制，避免一次性渲染污染缓冲；与眼镜端同步。
+        if (el.type == "line" && el.bindAs == "spark" && bindKey != null) {
+            val buf = sparkBufs.getOrPut(bindKey) { SparkBuf() }
+            if (sparkSample) buf.sample(nowMs, HudDsl.HudBind.numeric(bindKey, data[bindKey]))
+            var minV = Float.MAX_VALUE
+            var maxV = -Float.MAX_VALUE
+            var valid = 0
+            buf.forEach { _, v ->
+                if (!v.isNaN()) {
+                    if (v < minV) minV = v
+                    if (v > maxV) maxV = v
+                    valid++
+                }
+            }
+            if (valid >= 2) {
+                val range = (maxV - minV).coerceAtLeast(1e-6f)
+                // bbox 中心锚定缩放（同 bar：geoScale 只缩放区域，不改折线归一化语义）
+                val cx = (el.x + el.x2) / 2f
+                val cy = (el.y + el.y2) / 2f
+                val halfW = Math.abs(el.x2 - el.x) / 2f * geoScale
+                val halfH = Math.abs(el.y2 - el.y) / 2f * geoScale
+                val left = cx - halfW
+                val right = cx + halfW
+                val bottom = cy + halfH
+                val zoneH = halfH * 2f
+                val path = Path()
+                var penDown = false
+                val n = buf.size().coerceAtLeast(2)
+                buf.forEach { i, v ->
+                    if (v.isNaN()) {
+                        penDown = false // 缺口：断线
+                    } else {
+                        val px = left + (right - left) * (i.toFloat() / (n - 1).coerceAtLeast(1))
+                        val py = bottom - zoneH * ((v - minV) / range)
+                        if (penDown) path.lineTo(px, py) else path.moveTo(px, py)
+                        penDown = true
+                    }
+                }
+                canvas.drawPath(path, paint)
+            }
             canvas.restore()
             return
         }

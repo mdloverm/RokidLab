@@ -371,6 +371,30 @@ object HudDataHub {
     /** hud_display 工具写入的短文本（≤20 字符，超出截断）；空串 = 清除 */
     fun updateToolResult(text: String) = update("tool_result", text.trim().take(HudDsl.MAX_TEXT_CHARS))
 
+    // ── ext.* 动态数据键（2026-10-27 P1-2 插件数据生态入口）────────────────
+
+    /** hub 内 ext.* 键存量上限（防 dataMap 膨胀；键是模型起的，必须有总量闸门） */
+    const val MAX_EXT_KEYS = 24
+
+    /**
+     * 写入一个 ext.* 动态键（hud_display 的 data 参数逐项调用；键须带 ext. 前缀且后缀
+     * [a-z][a-z0-9_]{0,15}，与 HudDsl.isExtKey 同规则）。值 trim 后 ≤20 字符（超限截断，
+     * 与 tool_result 同惯例）；空串 = 清除该键。返回 null = 成功，非 null = 模型可读错误。
+     */
+    fun updateExt(key: String, value: String): String? {
+        if (!HudDsl.isExtKey(key)) {
+            return "ext 键名非法：$key（格式 ext.名字，名字限小写字母开头，小写字母/数字/下划线 ≤16 字符，如 ext.focus_min）"
+        }
+        val v = value.trim().take(HudDsl.MAX_TEXT_CHARS)
+        // 数量闸门：仅新增键时检查（覆盖已有键的更新不占新名额）
+        // ⚠️ 显式 containsKey：ConcurrentHashMap 的 `in` 走 containsValue 语义（KT-18053）
+        if (!data.containsKey(key) && data.keys.count { HudDsl.isExtKey(it) } >= MAX_EXT_KEYS) {
+            return "ext 键已达上限（$MAX_EXT_KEYS 个），请先清除不用的键（值传空串）再写入"
+        }
+        update(key, v)
+        return null
+    }
+
     /** 预览卡取实时数据（key→原始值）；[currentAnchors] 供 timer 走秒 */
     fun current(): Map<String, String> = HashMap(data)
 

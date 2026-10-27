@@ -163,6 +163,23 @@ internal class RokidLinkController(private val activity: MainActivity) {
                     activity.fileManagerState = activity.fileManagerState.copy(isInstallingRokidLink = true)
                 }
 
+                // Defense-in-depth 超时安全网：SDK 回调若彻底丢失（眼镜断连/协议异常），
+                // 120s 后强制重置 isInstallingRokidLink，避免 UI 永远卡在"正在安装中"。
+                // 正常回调先到时，isInstalling 已是 false，这次重置幂等无副作用。
+                activity.lifecycleScope.launch(Dispatchers.IO) {
+                    delay(120_000)
+                    val stillInstalling = activity.screenMirrorState.isInstallingRokidLink
+                    if (stillInstalling) {
+                        android.util.Log.w("RokidLinkInstall", "installRokidLinkToGlasses: timeout after 120s, force reset isInstallingRokidLink")
+                        activity.runOnUiThread {
+                            activity.screenMirrorState = activity.screenMirrorState.copy(isInstallingRokidLink = false)
+                            activity.phoneMirrorState = activity.phoneMirrorState.copy(isInstallingRokidLink = false)
+                            activity.fileManagerState = activity.fileManagerState.copy(isInstallingRokidLink = false)
+                            activity.updateBusy(false)
+                        }
+                    }
+                }
+
                 runCatching {
                     val apkInputStream = activity.assets.open("RokidLink.apk")
                     val tempFile = File(activity.cacheDir, "RokidLink.apk")

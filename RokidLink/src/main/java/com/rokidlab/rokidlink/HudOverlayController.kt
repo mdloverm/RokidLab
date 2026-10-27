@@ -47,8 +47,42 @@ import org.json.JSONObject
  * 嵌套类 [HudView]（非 inner）无法访问外部类实例成员，companion 成员对嵌套类可见；
  * phone-app 侧 HudRenderer 是 object 无此问题。
  */
-internal class HudOverlayController(
-    private val service: KeyButtonService,
+/**
+ * as=spark 历史环形缓冲（2026-10-27；与 phone-app HudDsl.SparkBuf 同源同步——
+ * 时间采样节流 + 环形覆盖 + 缺数据记 NaN 缺口，行为必须逐字节一致）。
+ * 每 [INTERVAL_MS] 采一笔；首帧立即采样；缺数据记 NaN 绘制时断线；纯 Kotlin 零依赖。
+ */
+private class SparkBuf {
+    private val vals = FloatArray(POINTS) { Float.NaN }
+    private var head = -1
+    private var count = 0
+    private var lastSampleMs = Long.MIN_VALUE
+
+    fun sample(nowMs: Long, v: Double?) {
+        if (lastSampleMs != Long.MIN_VALUE && nowMs - lastSampleMs < INTERVAL_MS) return
+        lastSampleMs = nowMs
+        head = (head + 1) % POINTS
+        vals[head] = v?.toFloat() ?: Float.NaN
+        if (count < POINTS) count++
+    }
+
+    fun size(): Int = count
+
+    /** 按旧→新顺序遍历窗口；i = 窗口内序号，v = 值（可能 NaN=缺口） */
+    fun forEach(action: (i: Int, v: Float) -> Unit) {
+        for (k in 0 until count) {
+            val idx = (head - count + 1 + k + POINTS * 2) % POINTS
+            action(k, vals[idx])
+        }
+    }
+
+    companion object {
+        const val POINTS = 32
+        const val INTERVAL_MS = 1000L
+    }
+}
+
+internal class HudOverlayController(    private val service: KeyButtonService,
     private val core: KeyServiceCore,
 ) {
     // ── 元素模型（扁平，坐标已换算为屏幕绝对值）──
@@ -227,7 +261,17 @@ internal class HudOverlayController(
         val BIND_HEAD_KEYS = setOf("head_yaw", "head_pitch")
         // text 键：自由短文本（仅 as=text；值由手机端 hud_display 工具写入，≤20 字符）
         val BIND_TEXT_KEYS = setOf("tool_result")
-        private val KNOWN_BIND_AS = setOf("sweep", "count", "enum", "text", "bar", "progress", "offset")
+        // ext.* 动态数据键（2026-10-27 P1-2 插件数据生态入口；与手机端 HudDsl.isExtKey 逐字节同源）：
+        // "ext." + [a-z][a-z0-9_]{0,15}，值由手机端 hud_display 的 data 参数写入，经 TOPIC_HUD_DATA
+        // 下行（dataMap 通用存储自动承接）。语义归 number 类（比例映射须显式 bind.max）；
+        // as=text 显示原值；bindOn 相等与阈值比较都支持。
+        const val EXT_PREFIX = "ext."
+        private val EXT_SUFFIX = Regex("[a-z][a-z0-9_]{0,15}")
+
+        fun isExtKey(key: String): Boolean =
+            key.startsWith(EXT_PREFIX) && key.length > EXT_PREFIX.length &&
+                key.substring(EXT_PREFIX.length).matches(EXT_SUFFIX)
+        private val KNOWN_BIND_AS = setOf("sweep", "count", "enum", "text", "bar", "progress", "offset", "spark")
         /** bindOn 阈值比较符（三段式 "数值键:op:值"；与手机端 HudDsl 同步） */
         private val BIND_ON_OPS = setOf("<", "<=", ">", ">=", "==", "!=")
         /** 可做阈值比较的键 = percent + number（enum 键只支持两段式相等比较） */
@@ -569,10 +613,13 @@ internal class HudOverlayController(
                     key in BIND_ENUM_KEYS -> "enum"
                     key in BIND_NUMBER_KEYS -> "number"
                     key in BIND_HEAD_KEYS -> "number"
+                    // ext.* 动态键（2026-10-27 P1-2）：归 number 语义（比例映射须显式 max）；与手机端同步
+                    isExtKey(key) -> "number"
                     key in BIND_TEXT_KEYS -> "text"
                     else -> throw IllegalArgumentException(
                         "bind.key 不在白名单：$key（可选：battery_glass/battery_phone/link/ai_state/music/timer/" +
-                            "calendar_next/unread/gps_speed/gps_bearing/steps/head_yaw/head_pitch/tool_result）",
+                            "calendar_next/unread/gps_speed/gps_bearing/steps/head_yaw/head_pitch/tool_result、" +
+                            "或动态键 ext.名字——hud_display 的 data 参数写入）",
                     )
                 }
                 val asName = bind.optString("as").trim().ifEmpty {
@@ -590,6 +637,8 @@ internal class HudOverlayController(
                     "text" -> type == "text"
                     "bar" -> type == "rect"
                     "progress" -> type == "line"
+                    // spark：历史趋势折线，host=line（(x,y)-(x2,y2) bbox 为趋势区；与手机端同步）
+                    "spark" -> type == "line"
                     // offset：任意元素可位移（dot 眼芯/image 主视觉/text 标签都合法；与手机端同步）
                     else -> true
                 }
@@ -597,13 +646,15 @@ internal class HudOverlayController(
                 val asKeyOk = when (asName) {
                     // percent 恒 100 满量程；number/head 键量程各异须显式 max（2026-10-25 P1-2，与手机端同步）
                     "sweep", "count", "bar", "progress", "offset" -> keyType == "percent" || keyType == "number"
+                    // spark：窗口内自动 min/max 归一化，不需要 max（2026-10-27，与手机端同步）
+                    "spark" -> keyType == "percent" || keyType == "number"
                     "enum" -> keyType == "enum"
                     else -> true
                 }
                 if (!asKeyOk) {
                     throw IllegalArgumentException(
                         "bind.as=$asName 不能绑定 $keyType 类键 $key" +
-                            "（sweep/count/bar/progress/offset←percent 或 number+max、enum←enum、text←任意）",
+                            "（sweep/count/bar/progress/offset/spark←percent 或 number、enum←enum、text←任意）",
                     )
                 }
                 el.bindKey = key
@@ -613,12 +664,15 @@ internal class HudOverlayController(
                 // max 满量程（2026-10-25 P1-2，与手机端 HudDsl 同步）：
                 //  - percent 键恒 100：显式 max 拒绝（冗余）
                 //  - number/head 键比例映射（含 as=offset）：必须显式 max（钳 2..999999）
-                //  - as=text/enum 不按比例：拒绝 max
+                //  - as=text/enum/spark 不按比例：拒绝 max（spark 窗口内自动 min/max，2026-10-27）
                 val proportional =
                     asName == "sweep" || asName == "count" || asName == "bar" || asName == "progress" || asName == "offset"
                 if (bind.has("max")) {
                     if (!proportional) {
-                        throw IllegalArgumentException("bind.max 仅比例映射 as=sweep/count/bar/progress 支持（as=$asName 用原值）")
+                        throw IllegalArgumentException(
+                            "bind.max 仅比例映射 as=sweep/count/bar/progress 支持" +
+                                "（as=$asName " + if (asName == "spark") "窗口内自动 min/max 归一化，不用 max" else "用原值" + "）",
+                        )
                     }
                     if (keyType == "percent") {
                         throw IllegalArgumentException("percent 键 $key 满量程恒 100，不需要 bind.max")
@@ -683,8 +737,10 @@ internal class HudOverlayController(
                                 "bind.key2 与 key 相同（两轴须绑不同键，如 key:head_yaw + key2:head_pitch）",
                             )
                         }
-                        if (k2 !in BIND_PERCENT_KEYS && k2 !in BIND_NUMBER_KEYS && k2 !in BIND_HEAD_KEYS) {
-                            throw IllegalArgumentException("bind.key2 须是数值键（percent/number/head；给了 $k2）")
+                        if (k2 !in BIND_PERCENT_KEYS && k2 !in BIND_NUMBER_KEYS && k2 !in BIND_HEAD_KEYS &&
+                            !isExtKey(k2)
+                        ) {
+                            throw IllegalArgumentException("bind.key2 须是数值键（percent/number/head/ext.*；给了 $k2）")
                         }
                         el.bindKey2 = k2
                     }
@@ -712,11 +768,11 @@ internal class HudOverlayController(
             // rest 以比较符开头 → 阈值比较（<= 优先于 <：取最长匹配）
             val op = BIND_ON_OPS.filter { rest.startsWith(it) }.maxByOrNull { it.length }
             if (op != null) {
-                if (k !in BIND_NUMERIC_KEYS) {
+                if (k !in BIND_NUMERIC_KEYS && !isExtKey(k)) {
                     throw IllegalArgumentException(
                         "bindOn 阈值比较 \"key:比较符值\" 仅支持数值键（percent：battery_glass/battery_phone；" +
-                            "number：timer/calendar_next/unread/gps_speed/gps_bearing/steps），" +
-                            "enum 键 link/ai_state/music 用 \"key:值\" 相等比较",
+                            "number：timer/calendar_next/unread/gps_speed/gps_bearing/steps；动态键 ext.*），" +
+                            "enum 键 link/ai_state/music 与 ext 键文本值用 \"key:值\" 相等比较",
                     )
                 }
                 val cv = rest.substring(op.length).trim().toFloatOrNull()
@@ -728,11 +784,13 @@ internal class HudOverlayController(
             } else {
                 if (k in BIND_NUMERIC_KEYS) {
                     throw IllegalArgumentException(
-                        "数值键 $k 要做阈值比较请写 \"key:比较符值\"，如 $k:<300（相等比较仅 enum 键 link/ai_state/music）",
+                        "数值键 $k 要做阈值比较请写 \"key:比较符值\"，如 $k:<300（相等比较仅 enum 键与 ext.* 键）",
                     )
                 }
-                if (k !in BIND_ENUM_KEYS || rest.isEmpty()) {
-                    throw IllegalArgumentException("bindOn 格式 \"key:值\"，key 仅 enum 键（link/ai_state/music）")
+                if ((k !in BIND_ENUM_KEYS && !isExtKey(k)) || rest.isEmpty()) {
+                    throw IllegalArgumentException(
+                        "bindOn 格式 \"key:值\"，key 仅 enum 键（link/ai_state/music）或动态键 ext.*",
+                    )
                 }
                 el.bindOn = bo
                 el.bindOnKey = k
@@ -1054,9 +1112,9 @@ internal class HudOverlayController(
     // ⚠️ 数据在眼镜端本地注入 dataMap（眼动跟随要的是转头即动，走手机回环延迟/抖动不可接受）；
     // 手机端永不发送 head 键 ⇒ 无覆盖冲突；手机预览无此键 = 零位移（预览静态、真机动，语义见 cheatsheet）。
 
-    /** 方向约定（真机实测校准点）：右转 → head_yaw 正、抬头 → head_pitch 正。若实测方向反了，只翻这里 */
-    private val HEAD_YAW_SIGN = -1f   // getOrientation 方位角逆时针为正 → 右转取负
-    private val HEAD_PITCH_SIGN = 1f
+    /** 方向约定（真机实测校准点）：右转 → head_yaw 正、低头 → head_pitch 正（与屏幕 y 同向，眼芯跟随=抬头即上移）。若实测方向反了，只翻这里 */
+    private val HEAD_YAW_SIGN = 1f    // 前向航向 atan2(东,北)：右转（俯视顺时针）航向增大 → 正
+    private val HEAD_PITCH_SIGN = 1f  // asin(前向天顶分量)：低头（前向朝下）为正 → 正
 
     private val sensorManager: SensorManager? by lazy {
         service.getSystemService(Context.SENSOR_SERVICE) as? SensorManager
@@ -1065,22 +1123,50 @@ internal class HudOverlayController(
     /** 低通滤波后的当前头姿（度）；写 dataMap 节流 + 死区，静止时零重绘 */
     private val headListener = object : SensorEventListener {
         private val rotMatrix = FloatArray(16)
-        private val orient = FloatArray(3)
         private var filtYaw = 0f
         private var filtPitch = 0f
         private var lastWriteMs = 0L
+        private var lastMotionMs = 0L      // 最近一次真实头部运动时刻（静止回中的抑制器）
+        private var prevYawRaw = 0f        // 帧间差运动检测的上一帧原始角
+        private var prevPitchRaw = 0f
+        /** yaw 零位参考（tracker 启动后首个采样的航向）：RV 首采样即当前头向，归零让场景应用时眼芯居中 */
+        var yawRefDeg: Float? = null
 
         override fun onSensorChanged(event: SensorEvent) {
             if (event.sensor.type != Sensor.TYPE_GAME_ROTATION_VECTOR) return
-            // GAME_ROTATION_VECTOR：无磁力计依赖、无地磁漂移干扰（ yaw 缓慢漂移对视差主题可忽略）
+            // TYPE_GAME_ROTATION_VECTOR（2026-10-26 晚定案，勿再换）：本机 IMU = icm4x6xx（加速度+陀螺，
+            // 无磁力计），QTI 融合层只产出 GRV——dumpsys sensorservice 全表无 rotation_vector(6)。
+            // 曾试切 TYPE_ROTATION_VECTOR（误推断「AIUI 在用⇒硬件必有」），getDefaultSensor 返 null
+            // ⇒ tracker 静默不启动 ⇒ 眼芯纹丝不动。AIUI 的 absoluteOrientation 另有通道，不能作选型依据。
+            // GRV 无磁力计 ⇒ yaw 纯陀螺积分必漂移 ⇒ 静止回中（下方）是主补丁而非兜底。
+            // 矩阵方向与符号（两轮真机校准，勿改回）：「世界→设备」矩阵取第 2 行 rotMatrix[2]/[6]/[10]
+            // = 设备 Z 轴（屏法线朝眼）的世界方向 = 视线轴负向，atan2(Fx,Fy) 即航向、Fz 即俯仰；
+            // pitch「低头=正」（与屏幕 y 同向，眼芯跟随自然）、yaw 右转=正。
             SensorManager.getRotationMatrixFromVector(rotMatrix, event.values)
-            SensorManager.getOrientation(rotMatrix, orient)
-            val yaw = HEAD_YAW_SIGN * Math.toDegrees(orient[0].toDouble()).toFloat()
-            val pitch = HEAD_PITCH_SIGN * Math.toDegrees(orient[1].toDouble()).toFloat()
+            val fx = rotMatrix[2].toDouble(); val fy = rotMatrix[6].toDouble(); val fz = rotMatrix[10].toDouble()
+            val pitch = HEAD_PITCH_SIGN * Math.toDegrees(Math.asin(fz.coerceIn(-1.0, 1.0))).toFloat()
+            val heading = Math.toDegrees(Math.atan2(fx, fy)).toFloat()
+            if (yawRefDeg == null) yawRefDeg = heading
+            var rel = heading - yawRefDeg!!
+            while (rel > 180f) rel -= 360f // ±180° 回绕：参考航向附近的跨界不能突跳
+            while (rel < -180f) rel += 360f
+            val yaw = HEAD_YAW_SIGN * rel
             // 低通（EMA 0.35）滤高频抖动；回调在主线程（registerListener 未传 Handler）
             filtYaw += (yaw - filtYaw) * 0.35f
             filtPitch += (pitch - filtPitch) * 0.35f
             val now = SystemClock.elapsedRealtime()
+            // 运动检测（原始值帧间差 >0.25°/帧 ≈ 7.6°/s）：任何头部运动都推迟「静止回中」
+            if (kotlin.math.abs(yaw - prevYawRaw) > 0.25f || kotlin.math.abs(pitch - prevPitchRaw) > 0.25f) {
+                lastMotionMs = now
+            }
+            prevYawRaw = yaw; prevPitchRaw = pitch
+            // 停即快回中（2026-10-26 用户拍板「不要 2.5s 等待，迅速回中」）：头一停（当帧无运动）
+            // filtYaw 立即 ×0.82/帧 指数回中——回调 ~50Hz，约 0.3s 归位，视觉=甩头停下眼球立刻弹回；
+            // <0.45° 直接归零。仅 yaw——pitch 是重力绝对参考，回中反而会跟真实头姿打架。
+            // 运动检测仍保留：转头过程中不回中（否则跟真实头姿打架）。
+            if (now - lastMotionMs > 60L) {
+                if (kotlin.math.abs(filtYaw) < 0.45f) filtYaw = 0f else filtYaw *= 0.82f
+            }
             if (now - lastWriteMs < 33) return // 写入节流 ≤30Hz（与 HUD 重绘率同量级）
             // 死区 0.4°：头静止时不写不 invalidate（省电；首次必然写入——dataMap 缺键当 999）
             val curYaw = dataMap["head_yaw"]?.toFloatOrNull() ?: 999f
@@ -1093,6 +1179,13 @@ internal class HudOverlayController(
         }
 
         override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
+
+        /** 新场景开始：滤波态/运动检测态清零（stopHeadTracker 只清 dataMap，不清这里） */
+        fun resetForNewScene() {
+            filtYaw = 0f; filtPitch = 0f
+            prevYawRaw = 0f; prevPitchRaw = 0f
+            lastMotionMs = 0L; lastWriteMs = 0L
+        }
     }
 
     private fun startHeadTracker() {
@@ -1103,6 +1196,8 @@ internal class HudOverlayController(
             return
         }
         runCatching { sm.unregisterListener(headListener) }
+        headListener.yawRefDeg = null // 场景应用=新零位：眼芯从居中开始跟
+        headListener.resetForNewScene()
         runCatching { sm.registerListener(headListener, s, SensorManager.SENSOR_DELAY_GAME) }
         Log.i(TAG, "head tracker started")
     }
@@ -1314,6 +1409,9 @@ internal class HudOverlayController(
         private val bg: Bitmap? = buildBg(scene)
         private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
         private val tmpPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+        // as=spark 历史缓冲（按 key；HudView 每 Scene 一个实例 ⇒ 场景切换自动全新缓冲，
+        // 与手机端「scene 换引用即 clear」语义一致）
+        private val sparkBufs = HashMap<String, SparkBuf>()
 
         override fun onDraw(canvas: Canvas) {
             bg?.let { canvas.drawBitmap(it, 0f, 0f, null) }
@@ -1325,7 +1423,7 @@ internal class HudOverlayController(
                 val base = if (el.exprs.isEmpty()) el else applyExpr(el, tMs, idx)
                 // as=offset 数据位移（2026-10-26；expr 之后叠加；head 键由本端 IMU 实时写入 dataMap）
                 val e = applyOffset(base, el, data)
-                drawEl(canvas, paint, tmpPaint, e, tMs, data, anchors, nowMs)
+                drawEl(canvas, paint, tmpPaint, e, tMs, data, anchors, nowMs, sparkBufs)
             }
         }
 
@@ -1530,12 +1628,12 @@ internal class HudOverlayController(
 
         // ── bind 取值解释（与手机端 HudDsl.HudBind 同源；改必须两端同步）──
 
-        /** percent/number/head 键数值化；enum 键、缺数据、非数值 → null（与手机端 HudBind.numeric 同步） */
+        /** percent/number/head/ext 键数值化；enum 键、缺数据、非数值 → null（与手机端 HudBind.numeric 同步） */
         private fun bindNumeric(key: String, value: String?): Double? {
             if (value.isNullOrEmpty()) return null
             return when {
                 key in HudSceneParser.BIND_PERCENT_KEYS || key in HudSceneParser.BIND_NUMBER_KEYS ||
-                    key in HudSceneParser.BIND_HEAD_KEYS -> value.toDoubleOrNull()
+                    key in HudSceneParser.BIND_HEAD_KEYS || HudSceneParser.isExtKey(key) -> value.toDoubleOrNull()
                 else -> null
             }
         }
@@ -1660,6 +1758,8 @@ internal class HudOverlayController(
                     n.coerceAtLeast(0).toString()
                 }
                 key in HudSceneParser.BIND_TEXT_KEYS -> value
+                // ext.* 动态键（2026-10-27 P1-2）：as=text 显示原值——数值/文本都行，与手机端同步
+                HudSceneParser.isExtKey(key) -> value
                 key == "link" -> if (value == "connected") "ON" else "OFF"
                 key == "ai_state" -> if (value == "busy") "BUSY" else "IDLE"
                 key == "music" -> if (value == "playing") "PLAY" else "PAUSE"
@@ -1676,6 +1776,7 @@ internal class HudOverlayController(
             data: Map<String, String>,
             anchors: Map<String, Long>,
             nowMs: Long,
+            sparkBufs: HashMap<String, SparkBuf>,
         ) {
             val bindKey = el.bindKey
             // bindOn 条件显隐：条件不满足（含无数据）→ 整元素不画
@@ -1893,6 +1994,52 @@ internal class HudOverlayController(
                 val v = bindNumeric(bindKey, data[bindKey])
                 val pct = ((v ?: 0.0) / el.bindMax.toDouble()).toFloat().coerceIn(0f, 1f)
                 canvas.drawLine(el.x, el.y, el.x + (el.x2 - el.x) * pct, el.y + (el.y2 - el.y) * pct, paint)
+                canvas.restore()
+                return
+            }
+            // bind as=spark（2026-10-27，与手机端 HudRenderer 同步）：line 历史趋势折线——
+            // (x,y)-(x2,y2) bbox 为趋势区，每秒采样入环形缓冲（32 点 ≈ 半分钟），
+            // 窗口内 min/max 归一化，旧左新右；缺数据 = NaN 缺口断线；<2 有效样本不画
+            // （轨道自己配静态 line，同 count/progress 惯例）。
+            if (el.type == "line" && el.bindAs == "spark" && bindKey != null) {
+                val buf = sparkBufs.getOrPut(bindKey) { SparkBuf() }
+                buf.sample(nowMs, bindNumeric(bindKey, data[bindKey]))
+                var minV = Float.MAX_VALUE
+                var maxV = -Float.MAX_VALUE
+                var valid = 0
+                buf.forEach { _, v ->
+                    if (!v.isNaN()) {
+                        if (v < minV) minV = v
+                        if (v > maxV) maxV = v
+                        valid++
+                    }
+                }
+                if (valid >= 2) {
+                    val range = (maxV - minV).coerceAtLeast(1e-6f)
+                    // bbox 中心锚定缩放（同 bar：geoScale 只缩放区域，不改折线归一化语义）
+                    val cx = (el.x + el.x2) / 2f
+                    val cy = (el.y + el.y2) / 2f
+                    val halfW = Math.abs(el.x2 - el.x) / 2f * geoScale
+                    val halfH = Math.abs(el.y2 - el.y) / 2f * geoScale
+                    val left = cx - halfW
+                    val right = cx + halfW
+                    val bottom = cy + halfH
+                    val zoneH = halfH * 2f
+                    val path = Path()
+                    var penDown = false
+                    val n = buf.size().coerceAtLeast(2)
+                    buf.forEach { i, v ->
+                        if (v.isNaN()) {
+                            penDown = false // 缺口：断线
+                        } else {
+                            val px = left + (right - left) * (i.toFloat() / (n - 1).coerceAtLeast(1))
+                            val py = bottom - zoneH * ((v - minV) / range)
+                            if (penDown) path.lineTo(px, py) else path.moveTo(px, py)
+                            penDown = true
+                        }
+                    }
+                    canvas.drawPath(path, paint)
+                }
                 canvas.restore()
                 return
             }

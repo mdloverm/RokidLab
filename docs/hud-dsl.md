@@ -164,8 +164,23 @@ text 显示 `--`，sweep=0、count=0、enum 置暗（0.3 倍亮度、无呼吸�
 | `gps_bearing` | number | 度 0–359（空=无定位） | 八方位 `N/NE/E/SE/S/SW/W/NW` | 同上 |
 | `steps` | number | 今日步数（按本地日切基线） | 条数 | 需身体活动权限；不支持计步传感器显示 `--` |
 | `head_yaw` | number | 转头角（右转=正，±90°） | 取整度数 | **眼镜端 IMU 本地注入**（不走手机回环）；手机预览无此键=零位移 |
-| `head_pitch` | number | 俯仰角（抬头=正，±90°） | 取整度数 | 同上 |
+| `head_pitch` | number | 俯仰角（低头=正，与屏幕 y 同向，±90°） | 取整度数 | 同上 |
 | `tool_result` | text | 自由短文本（≤20 字符） | 原文 | `hud_display` 工具写入（AI 显式控制，非自动推送） |
+| `ext.名字` | number* | 动态值（数值或文本，写入方自定） | 原文 | **动态数据键**（2026-10-27 P1-2，见下节） |
+
+\* ext 键归 number 语义（比例映射须显式 `max`），但 `as=text` 显示原文——数值/文本都行。
+
+**ext.* 动态数据键（2026-10-27 P1-2，插件数据生态入口）**：
+
+- 键名：`ext.` + `[a-z][a-z0-9_]{0,15}`（如 `ext.mood`、`ext.focus_min`）；不在内建白名单里的
+  自定义数据一律走 ext 前缀，解析器两端（手机/眼镜）按此规则放行
+- 写入：`hud_display` 工具新增 `data` 参数——`{"data":{"mood":"calm","focus":25}}`（短名自动加
+  `ext.` 前缀），值 ≤20 字符、空串=清除；hub 存量上限 24 个 ext 键
+- 语义自定：`as=text` 显示原文（数值/文本都行）；`as=sweep/count/bar/progress/offset/spark`
+  走数值路径（须显式 `max`，值须可解析为数字，否则空态）；`bindOn` 相等
+  （`"bindOn":"ext.mood:calm"`）与阈值（`"bindOn":"ext.focus_min:<10"`）都支持；`key2` 也可用 ext 键
+- 典型链路：AI 从对话/搜索/其他工具拿到数值 → hud_display data 写入 → 常驻场景的 bind 元素
+  实时更新（如专注分钟环形弧、心情徽章、倒计时进度条）
 
 **as 映射**（`as` 可省略，按元素类型推断：arc→sweep、dot→count、text→text、其他→enum）：
 
@@ -178,9 +193,21 @@ text 显示 `--`，sweep=0、count=0、enum 置暗（0.3 倍亮度、无呼吸�
 | `enum` | 任意图形 | on（connected/busy/playing）= 正常亮度+呼吸；off = 0.3 倍亮度、无呼吸 | enum |
 | `text` | text | 文本替换为显示值（见上表） | 全部 |
 | `offset` | 任意图形 | **数据位移**（2026-10-26）：位移 = 值/满量程×`amp` px，钳 ±\|amp\|；key 绑主轴（`axis` 默认 x），`key2` 绑另一轴（数值键，须≠key） | percent 或 number+max |
+| `spark` | line | **历史趋势折线**（2026-10-27）：(x,y)-(x2,y2) bbox 为趋势区，每秒采样当前值入 32 点环形缓冲（≈半分钟），窗口内自动 min/max 归一化，旧左新右；折线继承元素 stroke/width/dash | percent 或 number |
 
-`bar`/`progress`/`offset` 必须显式写 `as`（推断表不含它们）；`bar` 可配 `"barFill":0-3` 指定填充墨色
+`bar`/`progress`/`offset`/`spark` 必须显式写 `as`（推断表不含它们）；`bar` 可配 `"barFill":0-3` 指定填充墨色
 （仅 as=bar 的 rect 有效，越界钳制）。
+
+**as=spark 历史趋势（2026-10-27）**：
+
+- 语义：把数值键的**过去 ≈30 秒**画成折线（sparkline）——趋势一眼可读，比数字更省注意力
+- 区：`(x,y)-(x2,y2)` 的包围盒；旧样本在左、最新在右；窗口内自动 min/max 归一化
+  （全等值画水平中线），**不需要也不接受 `max`**
+- 采样：每秒 1 笔入环形缓冲（32 点，双端同源 `SparkBuf`），缺数据 = NaN 缺口断线，恢复后续上；
+  <2 个有效样本不绘制（轨道可另配一条静态 line，同 count/progress 惯例）
+- 预览语义：手机预览逐帧采样真实数据源，趋势随预览时长逐渐成形；主题库静态缩略图**不采样**
+  （`render()` 走 `sparkSample=false`，避免一次性渲染污染缓冲）
+- 适合：速度/步数/电量等连续量；数值跳变类（unread、ai_state）用趋势意义不大
 
 **as=offset 数据位移（2026-10-26，IMU 眼动/视差的头号用例）**：
 
@@ -202,7 +229,8 @@ displayText 结果占位符（含 `--` 空态也替换，标签保持可见）�
 
 **满量程 max（2026-10-25 P1-2）**：比例映射（sweep/count/bar/progress/offset）的 100% 基准。percent 键
 恒 100（显式写 `max` 拒绝）；number 键量程各异（km/h、度、步数）**必须显式** `"max": 2..999999`
-（如 `{"key":"gps_speed","as":"bar","max":120}` = 120km/h 满量程）；as=text/enum 不按比例，给 max 拒绝。
+（如 `{"key":"gps_speed","as":"bar","max":120}` = 120km/h 满量程）；as=text/enum/spark 不按比例，
+给 max 拒绝（spark 窗口内自动 min/max）。
 缺 max 的 number 键比例映射解析期拒绝并提示「只要原值显示请用 as=text」。
 
 护栏：单场景 bind 元素 ≤ 8；bind 元素建议配一条 ink 0 的静态轨道（弧/点阵底下），无数据时不至于空白。
@@ -289,7 +317,7 @@ unread/gps_speed/gps_bearing/steps）。
 数据下行：`AiChannel.TOPIC_HUD_DATA = "rokidlab_hud_data"`，载荷 `[cmd, version, count, k1, v1, …]`
 （事件驱动小包+节流，只发变化的键；眼镜端存 dataMap，更新即重绘。键白名单见「数据绑定」表）。
 重连时手机端全量重发（`HudDataHub.resendAll`），新会话的眼镜端 dataMap 不缺历史键。
-`tool_result` 键由 `hud_display` 工具写入（AI 显式把工具结果/状态词上屏），其余键由手机端系统状态采集。
+`tool_result` 与 `ext.*` 动态键由 `hud_display` 工具写入（AI 显式控制，非自动推送），其余键由手机端系统状态采集。
 
 采集键启停（2026-10-25 P1-2）：gps_speed/gps_bearing/steps/music 由手机端按需采集——场景绑定这些键
 ⇒ 采集器常开；未绑定则活动窗口兜底（glass_hud 下发/hud_display 后续期 10 分钟），`hide` 或空闲超时即停

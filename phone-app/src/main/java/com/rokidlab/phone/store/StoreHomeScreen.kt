@@ -161,7 +161,9 @@ internal fun BrewPhoneApp(
     mediaLoader: MediaLoader,
     app: LabApplication,
 ) {
-    var currentPage by rememberSaveable { mutableStateOf(NavPage.STORE) }
+    // 2026-10-27：冷启动默认落在「乐奇聊天」页（用户要求：进 App 即聊天）；
+    // rememberSaveable 只影响进程内重建恢复，冷启动无 Bundle 时用此初始值
+    var currentPage by rememberSaveable { mutableStateOf(NavPage.CHAT) }
     var selectedApp by remember { mutableStateOf<BrewApp?>(null) }
     var query by remember { mutableStateOf("") }
     var categoryFilter by remember { mutableStateOf<String?>(null) }
