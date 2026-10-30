@@ -75,12 +75,22 @@ internal object GlassHudToolProvider : ToolProvider {
      */
     internal fun isPreviewCaption(context: Context?, text: String): Boolean {
         if (text.isBlank()) return true
+        // 历史消息：≤5.2 的 caption 是硬编码中文（当时不分语言），按数据原样认
+        if (text in LEGACY_PREVIEW_CAPTIONS) return true
         val ctx = context ?: return false
         if (text == previewCaption(ctx)) return true
         return CAPTION_LOCALES.any { locale ->
             runCatching { captionIn(ctx, locale) == text }.getOrDefault(false)
         }
     }
+
+    /**
+     * 历史版本写入消息正文的 caption 原文（**数据格式常量，不是 UI 文案**）。
+     *
+     * ≤5.2 的 caption 是硬编码 "HUD 预览"，与当时的界面语言无关；这类旧消息切语言后
+     * 任何本地资源都对不上，只能按原文识别。新增文案一律走 [previewCaption]，勿在此追加。
+     */
+    private val LEGACY_PREVIEW_CAPTIONS = listOf("HUD 预览")
 
     /**
      * App 打包的全部语言，与 `res/values*` 目录一一对应
