@@ -319,6 +319,12 @@ internal class CxrBridgeCoordinator(
             })
             Log.i(TAG, "subscribe(${KeyButtonService.AI_CONFIG_TOPIC}) -> $aiCfgResult")
 
+            // 抬头唤醒配置（开关/动作/目标应用/角度阈值）+ 校准指令
+            val headUpResult = core.bridge?.subscribe(KeyButtonService.HEADUP_TOPIC, CXRServiceBridge.MsgCallback { _, args, _ ->
+                configHandlers.handleHeadUpConfig(args)
+            })
+            Log.i(TAG, "subscribe(${KeyButtonService.HEADUP_TOPIC}) -> $headUpResult")
+
             // 订阅 "Ai" 频道：拦截官方 AI 链路的 ASR 文字，改用 Lab 模型回复。
             // 广播式路由，与 AssistServer 的订阅不冲突（已真机验证）。
             val aiResult = core.bridge?.subscribe(KeyButtonService.AI_TOPIC, CXRServiceBridge.MsgCallback { _, args, _ ->

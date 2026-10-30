@@ -34,8 +34,24 @@ internal class HeadImuService(
 ) {
     companion object {
         private const val TAG = KeyButtonService.TAG
-        /** 目标采样周期 50ms ≈ 20Hz */
-        private const val SAMPLE_PERIOD_US = 50_000
+        /**
+         * 亮屏采样周期 50ms ≈ 20Hz。
+         * 亮屏时用户在看屏幕，手势/眼动要跟手，保持原速率。
+         */
+        private const val SAMPLE_PERIOD_ON_US = 50_000
+        /**
+         * 息屏采样周期 200ms = 5Hz（2026-10-28 省电实测驱动）。
+         *
+         * 为什么不是直接停流：息屏期间 MotionBuffer 仍被两类消费者读——
+         * ① 用户自定义运动规则（走/停判定，`DATA_STALE_MS=2000` 要求至少每 2s 有样本）；
+         * ② 审批手势的缓冲新鲜度检查。
+         * 而手机端会话探针（`CxrLHiRokidSession.probeGlassesResidentServiceOnce`）发现缓冲
+         * stale > 15s 就会补发 imu_start —— 于是「息屏 2min 停流」与「探针重开」形成
+         * 120s 跑 / 72s 停的循环，实测占空比 62.5%（≈12.5Hz 等效）。
+         * ⇒ 单纯加宽限时长治不好（探针照样重开），把息屏速率降 4 倍才是正解：
+         *   等效采样率 62.5% × 5Hz ≈ 3.1Hz，仍满足 2s 新鲜度要求。
+         */
+        private const val SAMPLE_PERIOD_OFF_US = 200_000
         /** 批量上行间隔 */
         private const val BATCH_INTERVAL_MS = 500L
         /** 传感器事件降频下限：两次入样至少间隔 45ms（防 GAME 档实际频率高于预期） */
@@ -44,6 +60,9 @@ internal class HeadImuService(
          * 灭屏自动停流宽限（2026-10-24 省电实测驱动，见类注释）。
          * 息屏超过该时长且手机端没有新指令就停流让传感器休眠，亮屏恢复。
          * 取 2min：覆盖「亮屏→灭屏→又亮屏」的正常交互间隙，只砍长时待机。
+         *
+         * ⚠️ 2026-10-28：本机制会被手机端探针周期性抵消（见 SAMPLE_PERIOD_OFF_US 注释）。
+         * 保留它是因为「手机端彻底不在场」时仍能归零；正常存量场景的实际收益来自降频。
          */
         private const val SCREEN_OFF_STOP_GRACE_MS = 120_000L
     }
@@ -74,8 +93,13 @@ internal class HeadImuService(
                 if (userEnabled && !running) {
                     Log.i(TAG, "screen on: resuming imu stream (phone had it enabled)")
                     start()
+                } else if (running) {
+                    // 已在跑：只把速率提回 20Hz（息屏期间可能是 5Hz 的降频态）
+                    applyRate()
                 }
             } else {
+                // 息屏：先降到 5Hz（保新鲜度、砍 4 倍开销），再按宽限决定是否彻底停流
+                if (running) applyRate()
                 refreshAutoStop()
             }
         }
@@ -84,6 +108,10 @@ internal class HeadImuService(
     /** 采集运行中（volatile：start/stop 来自 CXR 回调线程，传感器回调读） */
     @Volatile
     private var running = false
+
+    /** 当前实际注册的采样周期（µs）：亮屏 20Hz / 息屏 5Hz，见 [applyRate] */
+    @Volatile
+    private var currentPeriodUs = 50_000
 
     /** 待上行批次（传感器回调线程写 / main handler 线程取走，锁保护） */
     private val batch = ArrayList<AiChannel.ImuSample>(32)
@@ -172,20 +200,13 @@ internal class HeadImuService(
         synchronized(batch) { batch.clear() }
         lastAcceptMs.clear()
         running = true
-        val accel = sm.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
-        val gyro = sm.getDefaultSensor(Sensor.TYPE_GYROSCOPE)
-        val rot = sm.getDefaultSensor(Sensor.TYPE_GAME_ROTATION_VECTOR)
-        if (accel == null || gyro == null || rot == null) {
-            Log.w(TAG, "imu start: missing sensors accel=${accel != null} gyro=${gyro != null} rot=${rot != null}")
-        }
         // 旋转向量可能未就绪：四元数先置单位阵，首个旋转向量事件到位后自然覆盖
         synchronized(sampleLock) {
             if (!hasQuat) { lastQuat[0] = 1f }
         }
+        val startPeriod = if (ScreenStateHub.isScreenOn) SAMPLE_PERIOD_ON_US else SAMPLE_PERIOD_OFF_US
         try {
-            accel?.let { sm.registerListener(sensorListener, it, SAMPLE_PERIOD_US) }
-            gyro?.let { sm.registerListener(sensorListener, it, SAMPLE_PERIOD_US) }
-            rot?.let { sm.registerListener(sensorListener, it, SAMPLE_PERIOD_US) }
+            registerAll(startPeriod)
         } catch (e: Exception) {
             Log.e(TAG, "imu registerListener failed", e)
             running = false
@@ -194,7 +215,44 @@ internal class HeadImuService(
         scheduleBatch()
         userEnabled = true
         refreshAutoStop()
-        Log.i(TAG, "imu stream started (20Hz, batch=${BATCH_INTERVAL_MS}ms)")
+        Log.i(TAG, "imu stream started (period=${currentPeriodUs}us, batch=${BATCH_INTERVAL_MS}ms)")
+    }
+
+    /**
+     * 按当前屏幕态注册/重注册三个传感器（幂等）。
+     * 重注册前必须先反注册：同一 listener 对同一 sensor 重复 register 在部分 ROM 上会
+     * 产生双份回调（采样翻倍，与降频目的相反）。
+     */
+    private fun registerAll(periodUs: Int) {
+        val sm = sensorManager ?: return
+        runCatching { sm.unregisterListener(sensorListener) }
+        val accel = sm.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
+        val gyro = sm.getDefaultSensor(Sensor.TYPE_GYROSCOPE)
+        val rot = sm.getDefaultSensor(Sensor.TYPE_GAME_ROTATION_VECTOR)
+        if (accel == null || gyro == null || rot == null) {
+            Log.w(TAG, "imu register: missing sensors accel=${accel != null} gyro=${gyro != null} rot=${rot != null}")
+        }
+        accel?.let { sm.registerListener(sensorListener, it, periodUs) }
+        gyro?.let { sm.registerListener(sensorListener, it, periodUs) }
+        rot?.let { sm.registerListener(sensorListener, it, periodUs) }
+        currentPeriodUs = periodUs
+        // 降频后旧的入样时刻表会让前几帧被 MIN_SAMPLE_INTERVAL 白白丢掉，重注册时清掉
+        lastAcceptMs.clear()
+    }
+
+    /**
+     * 屏幕态变化时按需换档：息屏 5Hz、亮屏 20Hz。
+     * 只在流在跑时动作；未跑时的速率由下次 [start] 的 [SAMPLE_PERIOD_ON_US] 决定。
+     */
+    private fun applyRate() {
+        if (!running) return
+        val want = if (ScreenStateHub.isScreenOn) SAMPLE_PERIOD_ON_US else SAMPLE_PERIOD_OFF_US
+        if (want == currentPeriodUs) return
+        runCatching { registerAll(want) }
+            .onFailure { Log.w(TAG, "imu rate switch to ${want}us failed: ${it.message}") }
+            .onSuccess {
+                Log.i(TAG, "imu rate -> ${if (ScreenStateHub.isScreenOn) "20Hz" else "5Hz"} (screen ${if (ScreenStateHub.isScreenOn) "on" else "off"})")
+            }
     }
 
     /** 停止采集（幂等）：反注册传感器 + 停定时器 + 清缓冲。userEnabled 不动（自动停流靠它恢复） */

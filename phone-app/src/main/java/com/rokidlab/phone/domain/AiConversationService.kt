@@ -1050,6 +1050,47 @@ class AiConversationService(private val session: com.rokidlab.phone.glasses.CxrL
     }
 
     /**
+     * 打开眼镜端官方 AI 助手界面（抬头唤醒 action=assistant）。
+     *
+     * 眼镜端检测到抬头后推 [LinkProtocol.MARKER_OPEN_AI] 上来，本方法下发
+     * **入站** `KeyDown_Client`（privacy_level=2）→ 官方 `AIPhoneOpenHandler`
+     * 约 500ms 后自开 `ai_assist` 场景（与官方 App 文字输入时序一致，见下方
+     * [sendAiTextViaLink] 的实测记录）。
+     *
+     * 为什么必须手机端代发：
+     * ① 眼镜本机 `sendAi("KeyDown_Client")` 是**出站**帧，官方分发器收不到
+     *    （同 [requestGlassesContinueDialog] 的坑，真机实测 21:07:32）；
+     * ② `startActivity(SpriteMainActivity)` 也不行 —— 那是 launcher 桌面
+     *    （`resolve-activity --brief` 实证 isDefault=true），拉过去只是把桌面放回前台。
+     *
+     * 只发 `KeyDown_Client` 而**不发** `open`：官方收到 KeyDown 后会自己开场景，
+     * 补发 `open` 会与之竞态导致 startNewTalk 跑两次（双气泡，2026-09-17 实测教训）。
+     * 抬头唤醒只要"界面出现"，不需要写任何文字。
+     */
+    internal fun requestGlassesOpenAi(): Boolean {
+        val link = session.cxrLink
+        if (link == null || !session.cxrlConnected) {
+            Log.w(TAG, "requestGlassesOpenAi: no active link, skipped (phone not connected to glasses)")
+            return false
+        }
+        return try {
+            val caps = Caps()
+            caps.write("KeyDown_Client")
+            caps.write("{\"privacy_level\":2}")
+            val r = synchronized(session.aiCmdLock) {
+                // 加锁期间链路可能被 cleanup 替换，复查同一条 link 再发
+                if (session.cxrLink !== link || !session.cxrlConnected) return@synchronized -1
+                link.sendCustomCmd(LinkProtocol.CXR_CHANNEL_AI, caps)
+            }
+            Log.i(TAG, "headup open-ai: sendCustomCmd(Ai, KeyDown_Client, privacy_level=2) -> $r")
+            r == 0
+        } catch (e: Exception) {
+            Log.e(TAG, "requestGlassesOpenAi failed", e)
+            false
+        }
+    }
+
+    /**
      * 用已连接的 CXRLink 直接发送 AI 文字指令。
      *
      * 完整流程（复刻官方 App 行为，12:18:45 日志验证）：
@@ -2485,27 +2526,34 @@ private fun executeToolInTurn(
                     // 而真正能修的动作（压掉历史再发一次）代码里根本没有。现在命中"输入超长"
                     // 就强压历史 + 整体重建消息序列 + 原地重试同一轮（最多
                     // [MAX_OVERFLOW_RECOVERIES] 次，且压缩无进展时不重试，见 catch 内判据）。
+                    // ★ 流式标记扣留（2026-10-29）：菜单后续轮/路由子集轮是流式的，模型按约定回
+                    //   "[TOOLS] 名字"/"[NEED_TOOLS]" 时增量会实时闪进气泡 —— 用户看到"气泡里
+                    //   显示正在调用的工具"。扣留器把可能是内部标记的尾巴先扣住：构成标记就丢弃
+                    //   （该轮反正会被点名/升级分支消费），不是就照常吐出（final 回复里合法的
+                    //   "[" 不受影响）。streamedBuf 与 UI 都从它的 emit 取，两边保持一致。
+                    val streamHoldback = if (onDelta == null) {
+                        null
+                    } else {
+                        com.rokidlab.phone.ai.InternalMarkerGuard.StreamMarkerHoldback { clean ->
+                            streamedBuf.append(clean)
+                            onDelta.invoke(clean)
+                        }
+                    }
                     fun callModel(): com.rokidlab.phone.ai.ChatTurn = try {
                         service.chatTurnStream(
                             messages,
                             tools = activeTools,
                             // 闲聊快路/菜单探测轮不流式：模型可能按约定回复 [NEED_TOOLS]/[TOOLS] 标记，
                             // 流出去会闪现在聊天气泡里（探测回复都很短，损失可忽略）
-                            onDelta = if (fastPathActive || menuProbeActive) {
+                            onDelta = if (fastPathActive || menuProbeActive || streamHoldback == null) {
                             null
                         } else {
                             // ★ 2026-10-09：旁路一份到 streamedBuf —— 打断时用它把半截正文
                             // 落进事件流（见 finishTurn 的 partialReply）。改造前这半截只到 UI，
                             // 模型侧完全失忆。**必须与推给 UI 的是同一份增量**，否则落盘内容
                             // 与用户看到的对不上，续做时模型会以为自己说过别的话。
-                            if (onDelta == null) {
-                                null
-                            } else {
-                                { delta ->
-                                    streamedBuf.append(delta)
-                                    onDelta.invoke(delta)
-                                }
-                            }
+                            // （旁路在 streamHoldback 的 emit 里完成：扣住的标记两边都看不到）
+                            { delta -> streamHoldback.push(delta) }
                         },
                             isCancelled = isSuperseded,
                             // 计划续做轮强制出手（P1 协议现代化 tool_choice）：防止模型又出一轮
@@ -2822,6 +2870,11 @@ private fun executeToolInTurn(
                         continue
                     }
                     fastPathActive = false
+                    // 流式扣留放行（2026-10-29）：走到这里 = 本轮不是被"点名/升级"消费的标记轮，
+                    // 把仍扣住的尾巴（final 回复末尾未闭合的 "[" 等）照常吐给 UI，不吞正文。
+                    // 上方各 continue 分支（菜单点名/全量兜底/probe 升级/标记重升级）不经过这里，
+                    // 它们扣住的标记自然丢弃 —— 那正是本修复的目的。
+                    streamHoldback?.flush()
                     // ⚠️ 路由子集**不再自动扩全量**（2026-09-29 第七轮，实测教训：一条天气消息
                     // 42.4k token，其中 ~30k 是扩全量后第 2/3 轮的全价 83 Schema，且扩全量打断
                     // 缓存前缀让第 2 轮全 miss）。子集贯穿本轮：多步意图由路由并集覆盖；模型中途
@@ -3537,12 +3590,17 @@ private fun executeToolInTurn(
                         if (img.isNullOrBlank()) return@forEachIndexed
                         // 图片来源决定说明文字：截图说成"眼镜拍到的画面"会让模型对着一张手机屏幕
                         // 讲"现实世界"，两次转述都错
-                        val caption = if (turn.toolCalls[idx].name ==
-                            com.rokidlab.phone.ai.ScreenCaptureTools.TOOL_CAPTURE
-                        ) {
-                            "这是刚才截取的用户手机屏幕画面，请据此回答用户的问题。"
-                        } else {
-                            "这是刚才用眼镜拍到的画面，请据此回答用户的问题。"
+                        val caption = when (turn.toolCalls[idx].name) {
+                            com.rokidlab.phone.ai.ScreenCaptureTools.TOOL_CAPTURE ->
+                                "这是刚才截取的用户手机屏幕画面，请据此回答用户的问题。"
+                            // glass_hud 渲染帧（视觉闭环 2026-10-30 P0）：告知这是模型自己刚设计的
+                            // HUD，并给出自查清单 —— 让它对照修正，而不是当作"用户发来的图"回答
+                            "glass_hud" ->
+                                "这是你刚才用 glass_hud 设计的 HUD 场景的渲染帧（480x640 静态帧，与预览卡/眼镜同源）。" +
+                                    "请对照用户意象自查：构图是否成立、元素有无重叠/越界、墨色层次是否分明、密度是否合适；" +
+                                    "有偏差就修正 scene 重新 preview，没问题再交付。"
+                            else ->
+                                "这是刚才用眼镜拍到的画面，请据此回答用户的问题。"
                         }
                         messages.put(JSONObject().apply {
                             put("role", "user")
@@ -3607,20 +3665,21 @@ private fun executeToolInTurn(
                             Log.i(TAG, "aiuiMode on: tools switched to SESSION_AIUI_DOMAINS subset (${activeTools.size} schemas), messages NOT rebuilt (in-flight tool results)")
                         }
                     }
-                    // ★ token 记账（2026-10-06）：在**分账结算之前**，因为两者任一触顶都要收尾，
-                    //   而收尾分支的文案要能区分是"轮次用完"还是"预算用完"。
-                    //   口径：服务端 usage 优先；端点不给（部分实现忽略
-                    //   stream_options.include_usage）时用 TokenMeter 估算本轮**新增**内容
-                    //   （输出 + 工具结果），prompt 部分不重复计 —— 历史每轮都要重发，
-                    //   把 prompt 全额累加会让数字虚高到第 2 轮就误触顶。
-                    val estThisRound = com.rokidlab.phone.ai.compaction.TokenMeter.count(
-                        (turn.content ?: "") + results.joinToString("") { it ?: "" },
+                    // ★ token 记账（2026-10-06 引入；2026-10-29 改**增量口径**）：在**分账结算之前**，
+                    //   因为两者任一触顶都要收尾，而收尾分支的文案要能区分是"轮次用完"还是"预算用完"。
+                    //   每轮只计**新增**：输出（正文）+ 新增输入（工具结果回灌）—— prompt（人设+记忆+
+                    //   工具 schema，固定 10~33k）每轮原样重发，**两条路径都不计**：usage 路径取
+                    //   completionTokens 而非 totalTokens（全额累计是账单口径，deepseek 131k 下每次
+                    //   计 4 万、约 10 次烧满总预算，用户看到"没聊几句复杂任务就断"）；估算路径同语义。
+                    val estNewInput = com.rokidlab.phone.ai.compaction.TokenMeter.count(
+                        results.joinToString("") { it ?: "" },
                     )
-                    val charged = tokenBudget.chargeRound(turn.usage, estThisRound)
+                    val estOutput = com.rokidlab.phone.ai.compaction.TokenMeter.count(turn.content ?: "")
+                    val charged = tokenBudget.chargeRound(turn.usage, estNewInput, estOutput)
                     // ★ 实时 token 计量（2026-10-12 对标 Codex）：每轮计费后刷新的累计值，
                     //   过程卡在生成中显示「≈N tokens」（ChatStateHolder.liveTokens）。
                     com.rokidlab.phone.store.ChatStateHolder.setLiveTokens(tokenBudget.total)
-                    if (turn.usage != null || estThisRound > 0) {
+                    if (turn.usage != null || estNewInput + estOutput > 0) {
                         Log.i(
                             TAG,
                             "token round=$round charged=$charged total=${tokenBudget.total} " +

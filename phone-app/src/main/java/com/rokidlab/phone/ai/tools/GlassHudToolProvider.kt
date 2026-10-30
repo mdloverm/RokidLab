@@ -1,8 +1,10 @@
 package com.rokidlab.phone.ai.tools
 
 import android.content.Context
+import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Canvas
 import android.os.Handler
 import android.os.Looper
 import android.util.Base64
@@ -17,10 +19,15 @@ import com.rokidlab.phone.glasses.AiChannel
 import com.rokidlab.phone.glasses.GlassesHandshake
 import com.rokidlab.phone.glasses.HudDataHub
 import com.rokidlab.phone.glasses.HudDsl
+import com.rokidlab.phone.glasses.HudParts
+import com.rokidlab.phone.glasses.HudRenderer
 import com.rokidlab.phone.glasses.HudThemeStore
 import com.rokidlab.phone.glasses.LinkProtocol
 import com.rokidlab.phone.store.ChatStateHolder
+import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
+import java.util.Locale
 
 /**
  * 生成式 HUD 工具（`glass_hud`）：对话里设计眼镜端悬浮 HUD。
@@ -32,6 +39,11 @@ import org.json.JSONObject
  *    apply = 常驻直到 hide；下发同时也在对话里放一张预览图留档。
  *  - `hide`：收起眼镜端 HUD。
  *
+ * 视觉闭环（2026-10-30 P0，docs/hud-dsl-framework.md 决策 3）：agent 不再盲画——
+ * `preview` 显式传了新 scene 时自动渲染一帧挂给模型自查（构图/密度/墨色层次）；
+ * `look` 动作可随时主动取当前设计的渲染帧（可传 t 指定时刻）。帧只在模型能看图时
+ * 附上（不许空头承诺）；收尾轮与 look_at_view/capture_screen 同规则被摘除。
+ *
  * 实现要点（继承 show_image 的教训）：
  *  - 工具跑在 worker 线程（ToolGateway.call），渲染/落盘在此线程做；ChatStateHolder 是
  *    Compose 快照状态，写它必须切主线程。
@@ -42,11 +54,47 @@ internal object GlassHudToolProvider : ToolProvider {
     private const val TAG = "GlassHudToolProvider"
 
     /**
-     * 预览卡在对话流里的 caption（2026-10-25 提为常量）：关闭预览时要认出它——
+     * 预览卡在对话流里的 caption（2026-10-30 本地化）：关闭预览时要认出它——
      * 合并进 AI 回复气泡的预览图，caption 只是占位文案，图没了它也没有存在意义
      * （见 [ChatStateHolder.dismissHudPreview]，两边必须同一份判据）。
+     *
+     * ⚠️ caption 会被**持久化进消息正文**，故判据不能写死某一种语言的字面量：
+     * 统一走本函数取当前语言的资源，再与正文比较（见 [isPreviewCaption]）。
      */
-    internal const val HUD_PREVIEW_CAPTION = "HUD 预览"
+    internal fun previewCaption(context: Context): String =
+        context.getString(R.string.hud_preview_title)
+
+    /**
+     * 「这段正文是否只是预览卡的占位文案」——[ChatStateHolder.dismissHudPreview] 的唯一判据。
+     *
+     * 空正文同样算：预览卡不强制带 caption（图本身就是内容）。
+     *
+     * ⚠️ 必须按**全部语言形态**比较，不能只比当前语言：caption 随消息一起落盘，
+     * 用户切过语言后旧消息里仍是创建时那种语言的文案。只比当前资源会让旧预览卡
+     * 认不出来 —— 关闭时退化成「只摘图」，把 caption 文本留在气泡里。
+     */
+    internal fun isPreviewCaption(context: Context?, text: String): Boolean {
+        if (text.isBlank()) return true
+        val ctx = context ?: return false
+        if (text == previewCaption(ctx)) return true
+        return CAPTION_LOCALES.any { locale ->
+            runCatching { captionIn(ctx, locale) == text }.getOrDefault(false)
+        }
+    }
+
+    /**
+     * App 打包的全部语言，与 `res/values*` 目录一一对应
+     * （`values` = 中文默认，`values-en` = 英文）。**新增语言目录时同步补这里**，
+     * 否则旧消息的 caption 会漏判。
+     */
+    private val CAPTION_LOCALES = listOf(Locale.SIMPLIFIED_CHINESE, Locale.ENGLISH)
+
+    /** 取指定语言下的 caption 文案（用于比对历史消息里另一种语言的落盘值）。 */
+    private fun captionIn(context: Context, locale: Locale): String {
+        val cfg = Configuration(context.resources.configuration)
+        cfg.setLocale(locale)
+        return context.createConfigurationContext(cfg).getString(R.string.hud_preview_title)
+    }
 
     override val toolNames = setOf("glass_hud", "hud_display", "hud_image")
 
@@ -63,7 +111,7 @@ internal object GlassHudToolProvider : ToolProvider {
      *   并入契约①③④，物理纪律并入契约⑤。
      * 2026-10-25 三连修（用户实测反馈）：
      *   ① 「让做很多动画还是做不了/不会组合」⇒ 契约⑤的克制被模型当成硬顶，新增【动画编排】段：
-     *      预算明示（48 实例/128 元素/16000 字符）+ 组合模式（每元素≤2）+ 编排三法
+     *      预算明示（48 实例/256 元素/32000 字符）+ 组合模式（每元素≤2）+ 编排三法
      *      （分组错峰/类型混搭/宏实例化）+ 明确「用户要求丰富时契约让位」；
      *   ② 「不主动找参考」⇒ 图片节增加主动参考工作流（search_web→fetch_webpage→hud_image）；
      *   ③ 「预览/保存跟设计有出入」⇒ 工具无状态（scene 每次重传、模型重新生成即漂移）⇒
@@ -96,13 +144,15 @@ internal object GlassHudToolProvider : ToolProvider {
 【语法（写错会被解析器拒绝并回传原因，修正后原样重试即可）】
 顶层：{"v":1,"bg":{"scanline":0.08,"grid":48,"gridOpacity":0.1},"macros":{"宏名":[元素...]},"scene":[元素...]}。
 zone 区域锚点（x,y 相对区域中心，缺省=区域中心）：top-center(图盒子224x133)/A(表盘左上)/B(表盘右上)/C(底部横带)/full(全屏,默认)。⚠️ 坐标空间＝中心原点：x,y 是元素定位点相对区域中心的偏移（full 画布中心=0,0；+x 向右，+y 向下；偏移可正可负，-150=中心左 150px），不是左上角绝对值——居中元素就写 x:0,y:0，不要换算成 240,320。定位规则所有元素一致：circle/dot/arc/polygon/ping=中心点；rect/image/brackets/ruler=框中心（极少数要左上角定位才加 "anchor":"topleft"）；line=(x,y)→(x2,y2) 两端；path 的 d 是以元素 x,y 为原点的局部坐标；text=基线锚点。
-元素 type 与专属字段：circle(r 或 rx/ry 椭圆,斜视角轨道) | arc(r,start,sweep) | line(x2,y2) | rect(w,h,radius圆角,anchor) | dot(r) | polygon(r,sides) | path(d：以元素 x,y 为原点的局部坐标,支持MLHVQCZ) | use(use=宏名,dx,dy,rot=整组旋转度,mirror=整组水平镜像,绕use定位点,不支持嵌套变换) | brackets(w,h,len,inset：以 x,y 为中心的四角角标框，w/h 缺省=全屏，len=臂长px，inset=框内缩px) | ruler(w,step,major：x,y=刻度行中心) | ping(r,interval,扩散脉冲) | text(content,size(8-48px,默认24),align(left/center)；x,y=文本基线锚点，content或bind必有其一；content 支持 \n 显式换行(≤4行,每行≤20字符,中文可用,行距=size*1.2),dir:"down" 逐字符纵排(不支持\n)) | image(id,w,h,anchor,mask:"circle"圆形蒙版直径=min(w,h)随呼吸缩放,blend:"screen"位图与下层墨线Screen叠印黑区透线亮区加亮,引用hud_image登记的图)。
+元素 type 与专属字段：circle(r 或 rx/ry 椭圆,斜视角轨道) | arc(r,start,sweep) | line(x2,y2) | rect(w,h,radius圆角,anchor) | dot(r) | polygon(r,sides 或 pts:"x,y x,y ..." 任意顶点3-16个——局部坐标以元素x,y为原点同path.d,与sides二选一,scale呼吸围绕定位点缩放) | path(d：以元素 x,y 为原点的局部坐标,支持MLHVQCZA,A=SVG椭圆弧7参 A rx ry rot large-arc sweep x y,rot任意角度) | use(use=宏名,dx,dy,rot=整组旋转度,mirror=整组水平镜像,绕use定位点,不支持嵌套变换) | brackets(w,h,len,inset：以 x,y 为中心的四角角标框，w/h 缺省=全屏，len=臂长px，inset=框内缩px) | ruler(w,step,major：x,y=刻度行中心) | ping(r,interval,扩散脉冲) | text(content,size(8-48px,默认24),align(left/center)；x,y=文本基线锚点，content或bind必有其一；content 支持 \n 显式换行(≤4行,每行≤20字符,中文可用,行距=size*1.2),dir:"down" 逐字符纵排(不支持\n),hollow:true 空心字(描边填充,描边宽=size/14随字号缩放),mw:marquee滚动窗口宽40-480px(仅marquee动画消费,缺省滚到区域右缘,配marquee时单行上限放宽到60字),font:"mono|bold|italic|bolditalic"字体样式 或 "font:名字"自定义字体(需先把 ttf 投放到双端 filesDir/hud_fonts/名字.ttf,未投放回退默认),arcR:弧排半径px(24-400,正=顶弧外凸/负=底弧内凹,逐字符沿弧排布+切向旋转,表盘环形刻度字/弧排标语,与dir:down/marquee/fall互斥,align忽略);content 可内联插值 {expr:算式}——如 "FPS {expr:floor(t*10)%60}",每帧求值拼进文本,≤4段/源文≤40字符/单行,不与 bind as=text、marquee 共存) | image(id,w,h,anchor,mask:"circle|round"蒙版——circle 直径=min(w,h)随呼吸缩放/round 圆角矩形(圆角=min(w,h)/8),blend:"screen|add|multiply"位图与下层叠印——screen黑区透线亮区加亮/add加色/multiply压暗,引用hud_image登记的图,rot:自转度-360..360(绕框中心,mask/blend随转),frames:["帧id",...]帧序列2-4帧循环(frameMs:每帧ms默认250钳60-5000,与id二选一,帧id须已登记;场景引用的不同图id总数≤4——共享4槽缓存)。
 图片主视觉（两步式）：用户给了图（或要搜索/生成图当 HUD 中心视觉）→ 先调 hud_image 传图片地址拿到 id（最多 4 张，新登记顶掉最旧）→ 再在 scene 里引用 {"type":"image","id":"<返回的id>","x":0,"y":0,"w","h"}：x,y=框中心相对画面中心的偏移，**居中就写 x:0,y:0**（full 区域中心就是 0,0，不是 240,320）；w/h 是显示框，图按 contain 居中适配；支持 spin/scale/glow/pulse/fade 与 use 组变换，不支持 orbit/dashFlow；眼镜端图未送达时画虚线占位框。构图：image 放视觉重心，矢量元素做周围装饰与数据绑定。图片地址按优先级：①用户在对话里发过的图 —— 该轮用户消息会附带给它一个 file:// 本地路径，直接传路径（手机端自己读文件，别让用户重传 base64）；②http/https URL；③base64（仅前两者都不可得时）。主动找参考的工作流见技能 hud-design 第 4 节。
-数据绑定 bind：元素可加 {"bind":{"key":"数据键","as":"映射"}}，把实时数据映射到图形；as 可省略（arc→sweep、dot→count、text→text、其他→enum）。key 白名单：battery_glass/battery_phone(0-100，官方表盘已有电量，默认别用) | link(connected/disconnected) | ai_state(idle/busy) | music(playing/paused) | timer(剩余秒数) | calendar_next(距下一日程秒数) | unread(待读消息数) | gps_speed(km/h) | gps_bearing(度0-359,显示八方位N/NE/E/SE/S/SW/W/NW) | steps(今日步数) | head_yaw(转头角,右转=正,±90°,眼镜端IMU) | head_pitch(俯仰,低头=正与屏幕y同向,±90°,眼镜端IMU) | tool_result(hud_display 工具写入的短文本) | ext.名字(动态数据键:小写字母开头,小写字母/数字/下划线≤16,如 ext.mood/ext.focus_min;值由 hud_display 的 data 参数写入{"短名":"值"},≤20字符,空串=清除;语义=数值或文本都行,写入方自定)。as=sweep(仅arc,值/满量程×360) / count(仅dot,光点数=值/满量程×容量) / bar(仅rect,比例填充条：填充宽=w×值/满量程,clip裁剪,填充墨色 barFill:0-3默认3,轨道用元素自身stroke/fillInk画) / progress(仅line,从(x,y)按值比例描绘到(x2,y2),静态轨道另画一条line) / enum(任意图形,on=connected/busy/playing=正常亮度+呼吸,off=0.3倍亮度无呼吸) / text(text内容替换：电量"87%"、ON/OFF、IDLE/BUSY、PLAY/PAUSE、MM:SS、日程"45m"/"1h05"、消息数、速度整数、八方位、步数、tool_result 原文；可加 "format":"{v} km/h" 显示模板——{v}=显示值（含"--"空态），仅 as=text，≤20字符，必须含{v}，除{v}外不允许花括号，如 {"key":"gps_speed","as":"text","format":"{v} km/h"}；替换后超20字符截断) / offset(数据位移,任意图形：值/满量程×amp 像素位移——key 绑主轴(axis 默认x)、key2 绑另一轴(数值键,须≠key),amp=满量程最大位移px(|amp|1..160,负值=反向,做反相视差用),number/head键须显式max(如 max:90)；缺数据的轴零位移=元素停在原位,手机预览无 head 键=静态、真机随 IMU 实时滚动。典型眼动眼芯：{"bind":{"key":"head_yaw","as":"offset","axis":"x","max":90,"amp":18,"key2":"head_pitch"}}；指针/速度位移：{"key":"gps_speed","as":"offset","axis":"x","max":120,"amp":40}) / spark(历史趋势折线,仅line：(x,y)-(x2,y2) bbox 为趋势区,每秒采样当前值入 32 点环形缓冲≈半分钟,窗口内自动 min/max 归一化,旧左新右,不需要也不接受 max;折线继承元素 stroke/width/dash;缺数据断线,<2 个样本不画——轨道可另配一条静态 line;适合速度/步数/电量等连续量的趋势展示,数值跳变大的用趋势比数字更直观;示例 {"type":"line","x":-80,"y":-120,"x2":80,"y2":-80,"stroke":2,"bind":{"key":"gps_speed","as":"spark"}})。满量程 max：比例映射(sweep/count/bar/progress/offset)的100%基准——percent键恒100(显式写max拒绝)；number键量程各异必须显式 "max":2..999999(如 {"key":"gps_speed","as":"bar","max":120}=120km/h满量程)；as=text/enum/spark 给max拒绝。无数据空态：text显示"--"、sweep=0、count=0、enum置暗、offset零位移、spark<2样本不画；bind弧/点阵建议配一条stroke 0的静态轨道。护栏：bind元素<=8。条件显隐：元素还可加 "bindOn":"link:connected"（enum键值匹配才显示，否则隐藏；反状态如 link:disconnected / ai_state:idle / music:paused 也合法）；数值键支持阈值 "bindOn":"timer:<300"（写法 key:比较符值，比较符 </<=/>/>=/==/!=；键限 battery_glass/battery_phone/timer/calendar_next/unread/gps_speed/gps_bearing/steps——如 battery_phone:<=20 低电量告警、unread:>0 有新消息才亮、timer:<300 倒计时紧迫态、gps_speed:>60 超速才亮；无数据时隐藏）。
-公共字段：zone,x,y,opacity(0-1),width(线宽px),stroke(墨色0暗-3亮,默认3),fillInk(-1不填充),dash([on,off]),anim,bindOn。
-anim：单对象或数组(最多2个组合)：{"type":"spin|orbit|pulse|fade|scale|glow|dashFlow|fall","period":秒,"phase":0-360错峰,"reverse":bool,"delay":秒(起始延迟,延迟期内元素停在首帧态,0-300),"once":bool(true=只播一个周期后冻结在终态——开机序列/入场动画)}；spin自转 orbit公转(orbitR:px) pulse/fade透明度呼吸 scale半径尺寸±amp呼吸(amp:0-0.9默认0.3,仅circle/dot/rect/polygon,rect绕自身中心) glow亮度±amp呼吸(amp:默认0.5) dashFlow蚂蚁线流动(speed:px/s默认30,需dash:[on,off],仅描边图形) fall匀速下落循环位移(speed:px/s默认90,出底回顶,数字雨/飘落类,任一元素可用)。入场编排：主体元素群用不同 delay 依次进场（如 0/0.5/1s）+ 一次性动画用 once，稳态循环动画不写 delay/once。
-v2 参数化与表达式（一套积木组合出效果，不再逐个加 type）：①宏参数：宏定义内字段值可写 "p.名字"(use 未提供即拒绝)或 "p.名字|缺省数字"，use 时 {"use":"名","p":{"名字":数字}}(≤6个)逐实例注入——同构不同值只定义一次；②属性表达式：几何字段(x/y/x2/y2/r/rx/ry/w/h/opacity/size/start/sweep/stroke)值可写 "expr:算式" 随帧求值（x/y/x2/y2 的求值结果=相对区域中心的偏移，与静态值同语义；stroke 求值结果四舍五入钳0-3=墨色档随帧变化，闪烁/信号渐变/故障抖亮），变量 t(秒) i(元素序号) w/h(元素zone宽高) sw/sh(480/640)，函数 min/max/floor/abs/sin/cos(平滑波形,漂浮/波浪/心跳,均 StrictMath 跨设备逐位一致)/pow(a,b)(幂,加速落体/抛物线/缓动,如 pow(t%10,2)；NaN/Inf取0)/r01(n)(确定性伪随机0-1,100ms粒度,同帧同输出),运算 + - * / % 括号；expr 体内可引用宏参数 p.名字，如 "expr:(t*p.v0)%h"；③text 加 "dir":"down" 逐字符纵排。护栏：expr每条≤48字符、每元素≤3个、全场景≤48个、字面量≤6位、除零模零取0。
-护栏：展开后元素<=128、动画实例<=48(组合每项算1,每元素<=2)、宏嵌套<=2、JSON<=16000字符、image元素<=4，超限会被拒绝。
+数据绑定 bind：元素可加 {"bind":{"key":"数据键","as":"映射"}}，把实时数据映射到图形；as 可省略（arc→sweep、dot→count、text→text、其他→enum）。key 白名单：battery_glass/battery_phone(0-100，官方表盘已有电量，默认别用) | link(connected/disconnected) | ai_state(idle/busy) | music(playing/paused) | timer(剩余秒数) | calendar_next(距下一日程秒数) | unread(待读消息数) | gps_speed(km/h) | gps_bearing(度0-359,显示八方位N/NE/E/SE/S/SW/W/NW) | steps(今日步数) | head_yaw(转头角,右转=正,±90°,眼镜端IMU) | head_pitch(俯仰,低头=正与屏幕y同向,±90°,眼镜端IMU) | clock_h/clock_m/clock_s(时0-23/分0-59/秒0-59,本地时钟键不走数据通道,秒针arc配 sweep:"expr:v*6") | clock_hm(时:分"14:30",本地时钟) | date_short(月-日"10-30",本地时钟) | weekday(周几"周五",本地时钟) | music_pos(播放进度0-100,放歌时系统自动推,2s一档) | tool_result(hud_display 工具写入的短文本) | ext.名字(动态数据键:小写字母开头,小写字母/数字/下划线≤16,如 ext.mood/ext.focus_min;值由 hud_display 的 data 参数写入{"短名":"值"},≤20字符,空串=清除;语义=数值或文本都行,写入方自定;推荐键名约定:ext.temp/ext.cond=天气温度℃/天况、ext.now_title/ext.now_artist=歌名/歌手——get_weather/get_now_playing 取数后经 data 写入,主题绑同名键即显示)。as=sweep(仅arc,值/满量程×360) / count(仅dot,光点数=值/满量程×容量) / bar(仅rect,比例填充条：填充宽=w×值/满量程,clip裁剪,填充墨色 barFill:0-3默认3,轨道用元素自身stroke/fillInk画) / progress(仅line,从(x,y)按值比例描绘到(x2,y2),静态轨道另画一条line) / enum(任意图形,on=connected/busy/playing=正常亮度+呼吸,off=0.3倍亮度无呼吸) / text(text内容替换：电量"87%"、ON/OFF、IDLE/BUSY、PLAY/PAUSE、MM:SS、日程"45m"/"1h05"、消息数、速度整数、八方位、步数、tool_result 原文；可加 "format":"{v} km/h" 显示模板——{v}=显示值（含"--"空态），仅 as=text，≤20字符，必须含{v}，除{v}外不允许花括号，如 {"key":"gps_speed","as":"text","format":"{v} km/h"}；替换后超20字符截断) / offset(数据位移,任意图形：值/满量程×amp 像素位移——key 绑主轴(axis 默认x)、key2 绑另一轴(数值键,须≠key),amp=满量程最大位移px(|amp|1..160,负值=反向,做反相视差用),number/head键须显式max(如 max:90)；缺数据的轴零位移=元素停在原位,手机预览无 head 键=静态、真机随 IMU 实时滚动。典型眼动眼芯：{"bind":{"key":"head_yaw","as":"offset","axis":"x","max":90,"amp":18,"key2":"head_pitch"}}；指针/速度位移：{"key":"gps_speed","as":"offset","axis":"x","max":120,"amp":40}) / spark(历史趋势折线,仅line：(x,y)-(x2,y2) bbox 为趋势区,每秒采样当前值入 32 点环形缓冲≈半分钟,窗口内自动 min/max 归一化,旧左新右,不需要也不接受 max;折线继承元素 stroke/width/dash;缺数据断线,<2 个样本不画——轨道可另配一条静态 line;适合速度/步数/电量等连续量的趋势展示,数值跳变大的用趋势比数字更直观;示例 {"type":"line","x":-80,"y":-120,"x2":80,"y2":-80,"stroke":2,"bind":{"key":"gps_speed","as":"spark"}})。满量程 max：比例映射(sweep/count/bar/progress/offset)的100%基准——percent键恒100(显式写max拒绝)；number键量程各异必须显式 "max":2..999999(如 {"key":"gps_speed","as":"bar","max":120}=120km/h满量程)；as=text/enum/spark 给max拒绝。无数据空态：text显示"--"、sweep=0、count=0、enum置暗、offset零位移、spark<2样本不画；bind弧/点阵建议配一条stroke 0的静态轨道。淡出 fadeMs：bind 元素可加 "fadeMs":100..10000(毫秒,任意as可用,缺省0=不淡出)——键值变化后元素线性淡出(alpha=1-(now-新值到达时刻)/fadeMs,新值到达即重新全亮)。歌词逐字流：放歌时系统每 250ms 把歌词字推进系统预留键 ext.lc0(最新字)~ext.lc7(最老字,播放停止自动清空,不占ext 24键名额,hud_display 别写它们会被覆写)；主题把 8 个 text 元素分别 bind {"key":"ext.lcN","as":"text","fadeMs":3000..5000} 摆进画面(位置随机/错落/纵排皆可,可配 spin/scale)即得「新字进、老字淡出」的歌词逐字特效。护栏：bind元素<=8。条件显隐：元素还可加 "bindOn":"link:connected"（enum键值匹配才显示，否则隐藏；反状态如 link:disconnected / ai_state:idle / music:paused 也合法）；数值键支持阈值 "bindOn":"timer:<300"（写法 key:比较符值，比较符 </<=/>/>=/==/!=；键限 battery_glass/battery_phone/timer/calendar_next/unread/gps_speed/gps_bearing/steps/music_pos/clock_h/clock_m/clock_s——如 battery_phone:<=20 低电量告警、unread:>0 有新消息才亮、timer:<300 倒计时紧迫态、gps_speed:>60 超速才亮；无数据时隐藏）。
+公共字段：zone,x,y,opacity(0-1),width(线宽px),stroke(墨色0暗-3亮,默认3),color(ok/warn/danger/info/accent1..4 或 "#RRGGBB"——彩色预留方案：彩屏硬件直用原色,当前单绿眼镜按亮度自动降级为明暗档,主题写一次两代硬件通用;未设=用stroke墨档,老主题零影响),fillInk(-1不填充),grad({"from":端点色,"to":端点色,"angle":度}线性填充渐变——端点色=墨档"0"-"3"或 token/#RRGGBB,angle=屏幕数学角:90=上→下(缺省)/0=左→右,渐变沿元素包围盒定向;存在即启用填充并覆盖fillInk平涂,描边不变;仅 rect/circle/dot/polygon/path;做表盘底光/进度条亮头/描边区域内部的深度感),dash([on,off]),anim,bindOn,eid(可选元素标识,如 "eid":"moon"——命名后 edit 可按 id 定位,解析/渲染两端均忽略)。
+anim：单对象或数组(最多2个组合)：{"type":"spin|orbit|pulse|fade|scale|glow|dashFlow|fall|marquee","period":秒,"phase":0-360错峰,"reverse":bool,"delay":秒(起始延迟,延迟期内元素停在首帧态,0-300),"once":bool(true=只播一个周期后冻结在终态——开机序列/入场动画),"ease":"linear|in|out|inout|back"(缓动:呼吸类pulse/fade/scale/glow=三角波整形循环无断裂;spin/orbit须配once——back可回弹落位,orbit越整圆无意义钳回;fall/marquee/dashFlow不支持)}；spin自转 orbit公转(orbitR:px) pulse/fade透明度呼吸 scale半径尺寸±amp呼吸(amp:0-0.9默认0.3,仅circle/dot/rect/polygon,rect绕自身中心) glow亮度±amp呼吸(amp:默认0.5) dashFlow蚂蚁线流动(speed:px/s默认30,需dash:[on,off],仅描边图形) fall匀速下落循环位移(speed:px/s默认90,出底回顶,数字雨/飘落类,任一元素可用) marquee跑马灯(仅text:水平循环滚动,speed:px/s默认60,默认右→左、reverse:true左→右;裁剪窗口=text新字段"mw"40-480px缺省滚到区域右缘;循环距离=文本宽+窗口宽无缝循环——尾滚出左缘瞬间头从右缘进入;忽略period/phase,delay/once可用;与dir:"down"/\n多行/fall互斥被拒;align忽略;单行字符上限放宽到60——长公告/滚动通知/bind短文本歌词用;bind as=text 时替换后文本仍按20字符截断,超长滚动用content)。入场编排：主体元素群用不同 delay 依次进场（如 0/0.5/1s）+ 一次性动画用 once，稳态循环动画不写 delay/once。
+v2 参数化与表达式（一套积木组合出效果，不再逐个加 type）：①宏参数：宏定义内字段值可写 "p.名字"(use 未提供即拒绝)或 "p.名字|缺省"（数值字段缺省写数字；枚举/颜色字段 color/font/mask/blend/grad.from/to 可写字符串，如 "p.c|info"），use 时 {"use":"名","p":{"名字":数字或字符串}}(≤6个)逐实例注入——同构不同值只定义一次；②属性表达式：几何字段(x/y/x2/y2/r/rx/ry/w/h/opacity/size/start/sweep/stroke)值可写 "expr:算式" 随帧求值（x/y/x2/y2 的求值结果=相对区域中心的偏移，与静态值同语义；stroke 求值结果四舍五入钳0-3=墨色档随帧变化，闪烁/信号渐变/故障抖亮），变量 t(秒) i(元素序号) v(本元素 bind 键数值化,无绑定/非数值=0——数据×时间混合表达:秒针 sweep:"expr:v*6"、数据随值呼吸 opacity:"expr:0.3+0.7*v/100"、clock_h 分针 sweep:"expr:v/60*360") w/h(元素zone宽高) sw/sh(480/640)，函数 min/max/floor/abs/sin/cos(平滑波形,漂浮/波浪/心跳,均 StrictMath 跨设备逐位一致)/pow(a,b)(幂,加速落体/抛物线/缓动,如 pow(t%10,2)；NaN/Inf取0)/r01(n)(确定性伪随机0-1,100ms粒度,同帧同输出),运算 + - * / % 括号；expr 体内可引用宏参数 p.名字，如 "expr:(t*p.v0)%h"；③text 加 "dir":"down" 逐字符纵排。护栏：expr每条≤48字符、每元素≤3个、全场景≤48个、字面量≤6位、除零模零取0。
+部件库(part:)：设计中发现值得复用的元素组合→action=part_save（part=部件名[小写蛇形≤16]、elements=元素数组，字段值可写 "p.名字|缺省" 参数化）存为带参部件，用户积累、跨主题复用；场景里 {"type":"use","use":"part:名","p":{...}} 引用（use 的 p 注入/嵌套≤2/组变换全部通用，部件可套部件）；action=part_list 查看；部件随场景物化下发，眼镜端零感知，主题保存自动自包含。
+护栏：展开后元素<=256、动画实例<=48(组合每项算1,每元素<=2)、宏嵌套<=2、JSON<=32000字符、image元素<=4(引用的不同图片id也<=4)，超限会被拒绝。
+修改设计（重要）：局部修改/微调一律 action=edit + ops——{"op":"set/remove/insert/move/bg",...} 按 eid 或 index 定位，只输出改动部分，不重传整段 scene（大场景整段重传会撞模型单轮输出上限，JSON 被截断必失败）。设计时给关键元素带 "eid":"名" 作编辑锚。
 语法骨架（仅示范 JSON 形状，非设计参考）：{"v":1,"bg":{"scanline":0.08,"grid":48,"gridOpacity":0.1},"macros":{"名":[元素...]},"scene":[元素...]}"""
 
     override fun tools(): List<ToolEntry> = listOf(
@@ -120,26 +170,53 @@ v2 参数化与表达式（一套积木组合出效果，不再逐个加 type）
                 name = "glass_hud",
                 description = "为眼镜设计并显示生成式 HUD 悬浮层（叠加在表盘之上的图形装饰层，非应用）。当用户说「给眼镜加个 HUD」「HUD 主题/设计 HUD 主题/换个 HUD 主题」「贾维斯界面」「魔法阵风格」「在右上角加个装饰」「关掉 HUD」时调用。" +
                     "⚠️ 排他：HUD 主题/悬浮层一律用本工具，不要用 aiui-dev 技能或 save_code_file/AIUI 应用做 HUD（那是网页小程序路线，不是 HUD）。" +
-                    "⚠️ 创作规范必读：动手写 scene 前**必须先调用 load_skill(name=\"hud-design\")**——创作契约（立意三问/默认套路黑名单/构图范式轮换/多样性铁律）、动画编排手法、参考图工作流都在该技能里。跳过它直接凭下面的语法骨架生成，会产出千篇一律的「默认科幻脸」。" +
-                    "流程：先 action=preview 给用户看手机端预览（实时动画卡），按反馈修改，满意后 action=try 让用户在眼镜上试戴 60 秒，用户认可后 action=apply 常驻。⚠️ 常驻即入库：用户说「常驻/留下/一直显示/就这样用」时 apply **必须带 name**（从意象取名，如「眼睛」「赛博雨夜」；用户说过名字就用用户的），常驻同时存入主题库——apply 不带 name 只显示不保存，重启/切场景就找不回来了；用户明确说「不用保存」才省略 name。" +
-                    "⚠️ scene 一致性（最高优先级纪律，2026-10-25 实测失守后加强）：对同一个设计做 try/apply/save 时**禁止重新生成 scene**——不传 scene 即自动沿用上一次 preview/try/apply 的 scene。用户说「预览/试戴/上屏/保存/就这个/可以」等动作词而没有要求修改设计时，一律不传 scene；只有用户明确说「改/换/调整/重新设计」时才传新 scene。用户要求修改时也应基于上一次的 scene 改字段，不要推倒重来。" +
-                    "主题管理：用户说「保存这个主题/存为主题」用 action=save（带 name）；「列出我的主题」用 action=list；「用 xx 主题/切到 xx」用 action=use（带 name，直接常驻下发）；「改一下 xx 主题」用 action=load（带 name，返回主题 DSL 原文）→ 修改字段 → action=save 同名覆盖。" +
+                    "⚠️ 创作纪律必读：动手写 scene 前**必须先调用 load_skill(name=\"hud-design\")**——意象→设计推导链（构图/配色/动效必须回溯到用户当轮意象）、默认套路黑名单、多样性铁律、正交示例、参考图工作流都在该技能里。跳过它直接凭下面的语法骨架生成，会产出千篇一律的「默认科幻脸」。" +
+                    "流程：先 action=preview 给用户看手机端预览（实时动画卡）——preview 传了新 scene 时系统会自动附一张渲染帧给你，**先看图自查**（构图与用户意象是否一致、元素有无重叠/越界、墨色层次、密度），有偏差就先修正再交用户；中途随时可用 action=look 主动取帧自查。按反馈修改，满意后 action=try 让用户在眼镜上试戴 60 秒，用户认可后 action=apply 常驻。⚠️ 常驻即入库：用户说「常驻/留下/一直显示/就这样用」时 apply **必须带 name**（从意象取名，如「眼睛」「赛博雨夜」；用户说过名字就用用户的），常驻同时存入主题库——apply 不带 name 只显示不保存，重启/切场景就找不回来了；用户明确说「不用保存」才省略 name。" +
+                    "⚠️ scene 一致性（最高优先级纪律，2026-10-25 实测失守后加强）：对同一个设计做 try/apply/save 时**禁止重新生成 scene**——不传 scene 即自动沿用上一次 preview/try/apply 的 scene。用户说「预览/试戴/上屏/保存/就这个/可以」等动作词而没有要求修改设计时，一律不传 scene；只有用户明确说「改/换/调整/重新设计」时才动 scene。⚠️ 修改/微调一律用 action=edit（ops 只输出改动部分，不重传整段）——整段重传大 scene 会撞模型单轮输出上限导致 JSON 被截断（截断的调用必然失败）；推倒重来才整段重传。" +
+                    "主题管理：用户说「保存这个主题/存为主题」用 action=save（带 name）；「列出我的主题」用 action=list；「用 xx 主题/切到 xx」用 action=use（带 name，直接常驻下发）；「改一下 xx 主题」用 action=load（带 name，返回原文并记为编辑底稿）→ action=edit + ops 微调 → action=save 同名覆盖（save 不传 scene 即保存当前底稿）。" +
                     DSL_CHEATSHEET,
                 parameters = mapOf(
                     "type" to "object",
                     "properties" to mapOf(
                         "action" to mapOf(
                             "type" to "string",
-                            "enum" to listOf("preview", "try", "apply", "hide", "save", "list", "use", "load"),
-                            "description" to "preview=只在手机对话里出实时预览卡；try=推眼镜试戴60秒自动收起；apply=常驻显示直到hide（带 name 则同时存为主题，同名覆盖）；hide=收起眼镜端HUD；save=把scene存为命名主题（同名覆盖）；list=列出已保存主题；use=应用命名主题（常驻下发，自动恢复主题图片）；load=返回主题 DSL 原文（用于微调后 save 同名覆盖）",
+                            "enum" to listOf("preview", "try", "apply", "look", "hide", "save", "list", "use", "load", "edit", "part_save", "part_list"),
+                            "description" to "preview=只在手机对话里出实时预览卡（显式传新 scene 时自动附一张渲染帧供你看图自查）；try=推眼镜试戴60秒自动收起；apply=常驻显示直到hide（带 name 则同时存为主题，同名覆盖）；look=渲染当前设计的一帧静态图附给你（看图自查构图/密度/墨色层次，scene 省略=沿用上次设计）；hide=收起眼镜端HUD；save=把scene存为命名主题（同名覆盖）；list=列出已保存主题；use=应用命名主题（常驻下发，自动恢复主题图片）；load=返回主题 DSL 原文并记为编辑底稿（后续 edit 微调）；edit=局部更新当前设计（ops 数组只输出改动——修改/微调一律用它，整段重传大 scene 会撞模型输出上限被截断）；part_save=把可复用元素组存为带参部件（part+elements，同名覆盖）；part_list=列出已有部件",
+                        ),
+                        "ops" to mapOf(
+                            "type" to "array",
+                            // 严格端点（DeepSeek 等）要求数组必须声明 items，缺失会让整请求 400
+                            "items" to mapOf("type" to "object"),
+                            "description" to "action=edit 必填。编辑操作数组，依序应用在上一次设计（或显式 scene 底稿）上：" +
+                                "{\"op\":\"set\",\"id\":\"名\"|\"index\":n,\"fields\":{字段:值}}=合并字段进元素；" +
+                                "{\"op\":\"remove\",\"id\"|\"index\"}=删除元素；" +
+                                "{\"op\":\"insert\",\"element\":{...},\"index\":n(缺省=追加到末尾)}=插入元素；" +
+                                "{\"op\":\"move\",\"id\"|\"index\",\"to\":n}=调 z 序（移到下标 to）；" +
+                                "{\"op\":\"bg\",\"fields\":{...}}=合并进顶层 bg。" +
+                                "定位：id=元素的 \"eid\":\"名\" 字段，index=scene 数组下标（0 起，load 返回的原文里可数）。" +
+                                "例：{\"op\":\"set\",\"id\":\"moon\",\"fields\":{\"opacity\":0.6}}",
                         ),
                         "scene" to mapOf(
                             "type" to "string",
-                            "description" to "HUD 场景 DSL JSON 字符串。**仅在用户明确要求「设计/修改/更换」时才传**；用户只说预览/试戴/保存等动作词时不要传（不传即自动沿用上一次设计，预览/保存与设计零出入）。action=preview/try/apply/save 时要设计的场景；action=hide/list/use/load 时省略。",
+                            "description" to "HUD 场景 DSL JSON 字符串。**仅首次设计或推倒重来时才传**；用户只说预览/试戴/保存等动作词时不要传（不传即自动沿用上一次设计，预览/保存与设计零出入）。⚠️ 局部修改/微调不要整段重传 scene（大场景会撞模型输出上限被截断）——用 action=edit + ops 只输出改动。action=preview/try/apply/save 时要设计的场景；action=edit 时可选（省略=编辑上一次设计）；action=look 时可选（省略=看上一次设计）；action=hide/list/use/load 时省略。",
+                        ),
+                        "t" to mapOf(
+                            "type" to "number",
+                            "description" to "action=look 的渲染时刻（秒，0-300，默认 3——多数场景已过入场 delay 接近稳态）。检查 once 入场动画终态传大值（如 30），检查首帧传 0",
                         ),
                         "name" to mapOf(
                             "type" to "string",
                             "description" to "主题名。action=save/use/load 时必填；action=apply 时可选——带上则常驻的同时存为主题（用户说常驻时应带上）。",
+                        ),
+                        "part" to mapOf(
+                            "type" to "string",
+                            "description" to "部件名。action=part_save 时必填：[a-z] 开头小写字母/数字/下划线 ≤16（如 rain、eye_core）",
+                        ),
+                        "elements" to mapOf(
+                            "type" to "array",
+                            // 同上：数组必须带 items
+                            "items" to mapOf("type" to "object"),
+                            "description" to "action=part_save 的部件元素数组：从当前设计抽取的元素列表（字段值可写 \"p.名字|缺省\" 做参数化，与宏参数机制通用）。场景里以 {\"type\":\"use\",\"use\":\"part:部件名\",\"p\":{...}} 引用",
                         ),
                     ),
                     "required" to listOf("action"),
@@ -213,11 +290,25 @@ v2 参数化与表达式（一套积木组合出效果，不再逐个加 type）
     )
 
     override fun execute(context: Context, name: String, args: JSONObject): String {
+        ensureCustomFontLoader(context)
         return when (name) {
             "glass_hud" -> executeGlassHud(context, args)
             "hud_display" -> pushHudData(args)
             "hud_image" -> executeHudImage(context, args)
             else -> throw IllegalArgumentException("未知工具: $name")
+        }
+    }
+
+    /**
+     * 自定义字体加载器注入（2026-10-30）：HudRenderer 无 Context，宿主在此挂实现——
+     * 读 filesDir/hud_fonts/<名字>.ttf（与眼镜端投放约定同目录同名）。进程内只注一次。
+     */
+    private fun ensureCustomFontLoader(context: Context) {
+        if (HudRenderer.customFontLoader != null) return
+        val appContext = context.applicationContext
+        HudRenderer.customFontLoader = { id ->
+            val f = java.io.File(appContext.filesDir, "hud_fonts/$id.ttf")
+            if (f.isFile) runCatching { android.graphics.Typeface.createFromFile(f) }.getOrNull() else null
         }
     }
 
@@ -227,24 +318,96 @@ v2 参数化与表达式（一套积木组合出效果，不再逐个加 type）
             "preview" -> preview(context, args)
             "try" -> push(context, args, action)
             "apply" -> push(context, args, action)
+            "look" -> look(context, args)
             "hide" -> hide(context)
             "save" -> saveTheme(context, args)
             "list" -> listThemes(context)
             "use" -> useTheme(context, args)
             "load" -> loadTheme(context, args)
-            else -> "action 必须是 preview/try/apply/hide/save/list/use/load"
+            "edit" -> editScene(context, args)
+            "part_save" -> savePart(context, args)
+            "part_list" -> listParts(context)
+            else -> "action 必须是 preview/try/apply/look/hide/save/list/use/load/edit/part_save/part_list"
         }
     }
 
     // ── preview ──────────────────────────────────────────────────
 
     private fun preview(context: Context, args: JSONObject): String {
-        val (_, json) = resolveAndParseScene(context, args) ?: return lastParseError ?: "缺 scene 字段"
+        val explicit = args.optString("scene").trim().isNotEmpty()
+        val (scene, json) = resolveAndParseScene(context, args) ?: return lastParseError ?: "缺 scene 字段"
         rememberScene(context, json)
-        postPreviewToChat(json)
+        postPreviewToChat(context, json)
+        // 视觉闭环（2026-10-30 P0）：显式传了新 scene = 本轮有设计产出 ⇒ 自动附一帧给模型自查；
+        // 省略 scene（沿用上次设计）= 上次已看过，重复注入同一帧只烧 token 不产生信息
+        val lookNote = if (explicit) attachFrame(context, scene, lookTimeOf(args)) else ""
         return "HUD 实时预览卡已生成（对话中的动画预览，480x640 真实比例，点击可放大；与眼镜渲染同源）。" +
+            lookNote +
             "请等用户反馈：不满意就修改 scene 重新 preview；满意后用 action=try 推到眼镜试戴。"
     }
+
+    // ── look（视觉闭环：模型主动取渲染帧自查）────────────────────
+
+    private fun look(context: Context, args: JSONObject): String {
+        if (args.optString("scene").trim().isEmpty() && lastSceneJson(context) == null) {
+            return "还没有可看的设计：先 action=preview 设计一个，或显式传 scene。"
+        }
+        val (scene, _) = resolveAndParseScene(context, args) ?: return lastParseError ?: "缺 scene 字段"
+        val tSec = lookTimeOf(args)
+        val note = attachFrame(context, scene, tSec)
+        return if (note.isNotEmpty()) note +
+            "本次为 action=look 主动取帧：自查通过就直接答复用户；要调整就基于本设计改 scene 重新 preview。"
+        else "渲染帧已生成，但当前不能附图（未开启「图像理解」或模型不支持看图）——" +
+            "如实告诉用户你看不到画面内容即可，不要编造画面。"
+    }
+
+    /**
+     * 渲染一帧当前设计并挂给模型（视觉闭环 2026-10-30 P0，docs/hud-dsl-framework.md 决策 3）。
+     *
+     * 渲染与预览卡完全同源（HudRenderer.renderFrame + hud_image 登记图 + HudDataHub 实时数据），
+     * 即「模型看到的帧 = 用户预览卡/眼镜所见」；sparkSample=false 不污染 spark 趋势缓冲。
+     *
+     * @return 已附帧时的自查引导语；未附（模型不能看图）= 空串，调用方**不得**承诺图片
+     */
+    private fun attachFrame(context: Context, scene: HudDsl.Scene, tSec: Float): String {
+        val attached = runCatching {
+            // hud_image 登记图：miss 时 renderFrame 画占位虚线框（与眼镜端同语义）
+            val images = scene.elements.mapNotNull { el ->
+                el.imageId?.let { id -> imageFor(id)?.let { id to it } }
+            }.toMap()
+            val bmp = Bitmap.createBitmap(HudDsl.SCREEN_W, HudDsl.SCREEN_H, Bitmap.Config.ARGB_8888)
+            val canvas = Canvas(bmp)
+            // 环境模拟底（2026-10-30）：眼镜端透出真实环境、从不铺底色。自查帧若用黑底，
+            // 模型会按黑底的虚高对比度判断「墨色层次分明」，戴上去照样糊——所以自查帧
+            // 与预览卡共用同一套环境底（HudRenderer.drawEnvironmentBackdrop 单一实现）。
+            HudRenderer.drawEnvironmentBackdrop(canvas)
+            HudRenderer.renderFrame(
+                scene, tSec * 1000f, canvas,
+                data = HudDataHub.current(), anchors = HudDataHub.currentAnchors(),
+                images = images, sparkSample = false, opaqueBg = false,
+            )
+            val out = ByteArrayOutputStream()
+            bmp.compress(Bitmap.CompressFormat.JPEG, 85, out)
+            bmp.recycle()
+            VisionToolProvider.offerRenderFrame(context, out.toByteArray())
+        }.getOrDefault(false)
+        if (!attached) return ""
+        return "已附 t=${fmtT(tSec)}s 渲染帧。请先看图自查：" +
+            "构图与用户意象是否一致、元素有无重叠/越界、墨色层次是否分明、密度是否合适；" +
+            "有偏差就基于本设计修正 scene 重新 preview，没问题再交付。"
+    }
+
+    /** look/自查帧默认时刻（秒）：3s —— 多数场景已过入场 delay、接近稳态 */
+    internal const val DEFAULT_LOOK_T = 3f
+
+    /** 渲染帧时刻（秒）：缺省/解析失败=3s；钳 0..300（动画 period/delay 上限） */
+    internal fun lookTimeOf(args: JSONObject): Float {
+        val t = args.optDouble("t", Double.NaN)
+        if (t.isNaN()) return DEFAULT_LOOK_T
+        return t.coerceIn(0.0, 300.0).toFloat()
+    }
+
+    private fun fmtT(t: Float): String = if (t % 1f == 0f) t.toInt().toString() else t.toString()
 
     // ── try / apply ──────────────────────────────────────────────
 
@@ -258,7 +421,7 @@ v2 参数化与表达式（一套积木组合出效果，不再逐个加 type）
         // P1-2：场景绑定了 gps/steps/music ⇒ 采集器常开（预览卡与眼镜同源取数）
         HudDataHub.setCollectorDemand(json)
         // 对话里同步放一张实时预览卡（用户在手机上也能看到推了什么）
-        postPreviewToChat(json)
+        postPreviewToChat(context, json)
         return when (val r = sendToGlasses(context, action, json)) {
             GlassesPush.OK -> {
                 // try/apply 都会顶掉眼镜上常驻的主题（try 60s 后自动收起，原主题也不会回来）
@@ -312,9 +475,11 @@ v2 参数化与表达式（一套积木组合出效果，不再逐个加 type）
         val name = args.optString("name").trim()
         if (name.isEmpty()) return "缺 name 字段（主题名）"
         // scene 缺省 = 沿用上一次设计（2026-10-25：用户实测「保存跟设计有出入」的根因是
-        // 模型每次重新生成 scene；不传即零出入沿用）
-        val dsl = pickSceneJson(args, lastSceneJson(context))
-        if (dsl.isNullOrBlank()) return "缺 scene 字段（要保存的场景 DSL）。想保存上一次的设计就直接不传 scene"
+        // 模型每次重新生成 scene；不传即零出入沿用）。
+        // v3：走 resolveAndParseScene 统一链路——部件场景先物化再入库，主题 DSL 自包含
+        // （.hudtheme 无需携带部件条目）。
+        val dsl = resolveAndParseScene(context, args)?.second
+            ?: return lastParseError ?: "缺 scene 字段（要保存的场景 DSL）。想保存上一次的设计就直接不传 scene"
         val drift = driftWarnIfExplicit(args, lastSceneJson(context), dsl)
         return try {
             val images = imagesForTheme(dsl)
@@ -347,7 +512,7 @@ v2 参数化与表达式（一套积木组合出效果，不再逐个加 type）
         rememberScene(context, theme.dsl)
         // P1-2：主题绑定 gps/steps/music ⇒ 采集器常开
         HudDataHub.setCollectorDemand(theme.dsl)
-        postPreviewToChat(theme.dsl)
+        postPreviewToChat(context, theme.dsl)
         return when (sendToGlasses(context, "apply", theme.dsl)) {
             GlassesPush.OK -> {
                 HudThemeStore.setActiveId(context, theme.id)
@@ -360,13 +525,258 @@ v2 参数化与表达式（一套积木组合出效果，不再逐个加 type）
         }
     }
 
-    /** 读取主题 DSL 原文给模型（对话微调已存主题：load → 改字段 → save 同名覆盖） */
+    /**
+     * 读取主题 DSL 原文给模型（2026-10-30 起兼任编辑底稿：load → edit 微调 → save 同名覆盖）。
+     * load 即 [rememberScene]——后续不传 scene 的 edit/save 直接以该主题为底稿/保存对象，
+     * 模型不必整段重抄主题原文（大主题重抄正是「输出被截断」的根因）。
+     */
     private fun loadTheme(context: Context, args: JSONObject): String {
         val name = args.optString("name").trim()
         if (name.isEmpty()) return "缺 name 字段（主题名）。先用 action=list 查看已有主题。"
         val theme = HudThemeStore.find(context, name)
             ?: return "没有叫「$name」的主题。用 action=list 查看已有主题，或先 action=save 保存。"
-        return "主题「${theme.name}」的 scene DSL 原文（修改后用 action=save + 同名 name 覆盖保存，或 action=use 直接应用）：\n${theme.dsl}"
+        rememberScene(context, theme.dsl)
+        return "主题「${theme.name}」的 scene DSL 原文（已记为当前编辑底稿）：\n${theme.dsl}\n" +
+            "元素索引（定位用；eid 优先，没有 eid 就用下标 index）：\n${sceneOutline(theme.dsl)}\n" +
+            "微调：action=edit + ops（只输出改动，不要整段重传）；满意后 action=save + 同名 name 覆盖保存" +
+            "（不传 scene 即保存底稿），或 action=use 直接应用。"
+    }
+
+    /**
+     * 元素索引表（`load` 附带）：一行一个元素 `下标 type 关键参数 [eid]`。
+     *
+     * 存在的理由：edit 要按下标定位，但让模型在 36 个以上元素的 JSON 里自己数「第 12 个
+     * 是谁」既费 token 又容易数错（数错=静默改错元素）。索引表把「选目标」变成一次扫读。
+     * 只提取定位/判断必需的信息，不复述整段 DSL。
+     */
+    internal fun sceneOutline(dsl: String): String {
+        val root = runCatching { JSONObject(dsl) }.getOrNull() ?: return "（DSL 无法解析）"
+        val scene = root.optJSONArray("scene") ?: return "（无 scene 数组）"
+        if (scene.length() == 0) return "（场景为空）"
+        return (0 until scene.length()).joinToString("\n") { i ->
+            val o = scene.optJSONObject(i) ?: return@joinToString "$i ?（不是对象）"
+            val sb = StringBuilder()
+            sb.append(i).append(' ').append(o.optString("type"))
+            // 关键参数：按类型取最影响「这是哪个元素」的那几个
+            when (o.optString("type")) {
+                "text" -> {
+                    val c = o.optString("content").ifBlank {
+                        (o.optJSONObject("bind") ?: JSONObject()).optString("key").let { if (it.isEmpty()) "?" else "bind:$it" }
+                    }
+                    sb.append(" \"").append(c.take(12)).append('"')
+                    if (o.has("size")) sb.append(" size").append(o.optInt("size"))
+                    if (o.has("arcR")) sb.append(" arcR").append(o.optInt("arcR"))
+                }
+                "circle", "dot", "arc" -> if (o.has("r")) sb.append(" r").append(o.optInt("r"))
+                "rect", "image", "brackets", "ruler" -> {
+                    if (o.has("w")) sb.append(" ").append(o.optInt("w")).append('x').append(o.optInt("h"))
+                }
+                "line" -> sb.append(" (").append(o.optInt("x")).append(',').append(o.optInt("y")).append(")-(")
+                    .append(o.optInt("x2")).append(',').append(o.optInt("y2")).append(')')
+                "use" -> sb.append(' ').append(o.optString("use"))
+                "polygon" -> sb.append(" sides").append(o.optInt("sides"))
+                "path" -> sb.append(" path")
+            }
+            // 位置（除 line 已在参数里给了两端点）
+            if (o.optString("type") != "line") {
+                sb.append(" @").append(o.optInt("x")).append(',').append(o.optInt("y"))
+            }
+            if (o.has("eid")) sb.append(" eid=").append(o.optString("eid"))
+            if (o.has("bind")) {
+                val k = (o.optJSONObject("bind") ?: JSONObject()).optString("key")
+                if (k.isNotEmpty() && o.optString("type") != "text") sb.append(" bind:").append(k)
+            }
+            if (o.has("anim")) sb.append(" [anim]")
+            sb.toString()
+        }
+    }
+
+    // ── edit：局部更新协议（2026-10-30「修改主题输出被截断」的修复）──────────
+
+    /** 单次 edit 的操作数上限（防失控循环；正常一批改动远小于此） */
+    internal const val MAX_EDIT_OPS = 32
+
+    /**
+     * 应用编辑操作到场景底稿（纯函数：返回编辑后的新串，不改入参；单测钉行为）。
+     *
+     * 存在的理由：glass_hud 修改设计的唯一途径曾经是「整段重传 scene」——护栏放开到
+     * 32000 字符/256 元素后，大主题重传逼近模型单轮输出上限，JSON 写到一半被截断
+     * （用户实测「修改主题时说输出被截断」）。edit 让模型只输出**改动本身**：
+     *
+     *   {"op":"set","id":"moon","fields":{"opacity":0.6}}   按 eid 定位，fields 合并进元素
+     *   {"op":"set","index":3,"fields":{"r":80}}            按下标定位（scene 数组序，0 起）
+     *   {"op":"remove","id":"leaf3"}                        删除元素
+     *   {"op":"insert","element":{...},"index":0}           插入（index 缺省=追加到末尾）
+     *   {"op":"move","id":"seal","to":0}                    调 z 序（移动到下标 to）
+     *   {"op":"bg","fields":{"grid":48}}                    合并进顶层 bg
+     *
+     * 错误一律 IllegalArgumentException（调用方把 message 原文回给模型自我修正）；
+     * 任一 op 失败即整体失败，底稿不被半改。
+     */
+    internal fun applyEditOps(base: String, ops: JSONArray): String {
+        if (ops.length() == 0) throw IllegalArgumentException("ops 是空数组：至少要有一个编辑操作")
+        if (ops.length() > MAX_EDIT_OPS) {
+            throw IllegalArgumentException("ops 过多（${ops.length()} > $MAX_EDIT_OPS）：一批聚焦相关改动，其余分下一轮 edit")
+        }
+        val root = runCatching { JSONObject(base) }
+            .getOrElse { throw IllegalArgumentException("编辑底稿不是合法 JSON：${it.message?.take(120)}") }
+        var scene = root.optJSONArray("scene")
+            ?: throw IllegalArgumentException("编辑底稿没有 scene 数组（底稿应是完整场景 DSL）")
+        for (i in 0 until ops.length()) {
+            val op = ops.optJSONObject(i)
+                ?: throw IllegalArgumentException("ops[$i] 不是对象")
+            when (op.optString("op").trim()) {
+                "set" -> {
+                    val fields = op.optJSONObject("fields")
+                    if (fields == null || fields.length() == 0) {
+                        throw IllegalArgumentException("ops[$i] set 缺 fields（要合并进元素的字段对象，如 {\"opacity\":0.6}）")
+                    }
+                    val el = scene.getJSONObject(targetIndex(scene, op, i))
+                    for (k in fields.keys()) el.put(k, fields.opt(k))
+                }
+                "remove" -> scene.remove(targetIndex(scene, op, i))
+                "insert" -> {
+                    val el = op.optJSONObject("element")
+                        ?: throw IllegalArgumentException("ops[$i] insert 缺 element（要插入的元素对象）")
+                    val idx = if (op.has("index")) {
+                        val n = op.optInt("index", -1)
+                        if (n < 0 || n > scene.length()) {
+                            throw IllegalArgumentException("ops[$i] insert.index=$n 越界（当前 ${scene.length()} 个元素，允许 0..${scene.length()}）")
+                        }
+                        n
+                    } else {
+                        scene.length()
+                    }
+                    // ⚠️ JSONArray.put(int,..) 是「替换该下标」不是插入（Android 与单测同语义，
+                    //   单测抓出过）——插入必须快照重排后整体重建
+                    val list = scene.elementsSnapshot()
+                    list.add(idx, el)
+                    scene = rebuild(list)
+                }
+                "move" -> {
+                    val from = targetIndex(scene, op, i)
+                    val to = op.optInt("to", -1)
+                    if (to < 0 || to >= scene.length()) {
+                        throw IllegalArgumentException("ops[$i] move.to=$to 越界（当前 ${scene.length()} 个元素，允许 0..${scene.length() - 1}）")
+                    }
+                    val list = scene.elementsSnapshot()
+                    list.add(to, list.removeAt(from))
+                    scene = rebuild(list)
+                }
+                "bg" -> {
+                    val fields = op.optJSONObject("fields")
+                        ?: throw IllegalArgumentException("ops[$i] bg 缺 fields（要合并进 bg 的字段对象，如 {\"grid\":48}）")
+                    val bg = root.optJSONObject("bg") ?: JSONObject()
+                    for (k in fields.keys()) bg.put(k, fields.opt(k))
+                    root.put("bg", bg)
+                }
+                else -> throw IllegalArgumentException(
+                    "ops[$i].op 未知：'${op.optString("op")}'（可用 set/remove/insert/move/bg）",
+                )
+            }
+        }
+        // ⚠️ insert/move 走快照重排会产出新 JSONArray：必须挂回 root 再输出，
+        //   否则 root.toString() 仍是旧数组（单测抓出过——insert 后元素数不变）
+        root.put("scene", scene)
+        return root.toString()
+    }
+
+    /** 编辑目标定位（ops 内 target 公共逻辑）：id（元素 "eid" 字段）优先，index 兜底；都缺=拒绝 */
+    private fun targetIndex(scene: JSONArray, op: JSONObject, opIdx: Int): Int {
+        if (op.has("id")) {
+            val id = op.optString("id").trim()
+            if (id.isNotEmpty()) {
+                for (i in 0 until scene.length()) {
+                    if (scene.optJSONObject(i)?.optString("eid") == id) return i
+                }
+                throw IllegalArgumentException(
+                    "ops[$opIdx] 找不到 eid=\"$id\" 的元素（元素须带 \"eid\":\"$id\" 才能按 id 定位；或改用 index）",
+                )
+            }
+        }
+        if (op.has("index")) {
+            val n = op.optInt("index", -1)
+            if (n < 0 || n >= scene.length()) {
+                throw IllegalArgumentException("ops[$opIdx] index=$n 越界（当前 ${scene.length()} 个元素，0..${scene.length() - 1}）")
+            }
+            return n
+        }
+        throw IllegalArgumentException("ops[$opIdx] 缺定位（id 或 index）")
+    }
+
+    /** JSONArray → 可变快照（重排用；元素引用原样保留） */
+    private fun JSONArray.elementsSnapshot(): MutableList<Any?> =
+        (0 until length()).map { opt(it) }.toMutableList()
+
+    /** 快照 → JSONArray（put(Object) 尾插） */
+    private fun rebuild(list: List<Any?>): JSONArray = JSONArray().apply { list.forEach { put(it) } }
+
+    /**
+     * action=edit 执行链：底稿（显式 scene 或上一次设计）→ [applyEditOps] → 统一解析校验
+     * （含部件物化）→ 记为新当前设计 → 刷新预览卡 + 附渲染帧给模型自查。
+     * 与 preview 同一出口：edit 后 try/apply/save 不传 scene 即零出入沿用。
+     */
+    private fun editScene(context: Context, args: JSONObject): String {
+        val ops = args.optJSONArray("ops")
+        if (ops == null || ops.length() == 0) {
+            return "缺 ops 字段（编辑操作数组）。示例：{\"action\":\"edit\",\"ops\":[{\"op\":\"set\",\"id\":\"moon\",\"fields\":{\"opacity\":0.6}}]}"
+        }
+        val base = pickSceneJson(args, lastSceneJson(context))
+            ?: return "没有可编辑的设计：先 action=preview 设计一个，或显式传 scene 作为编辑底稿（如 load 回来的主题原文）。"
+        val edited = try {
+            applyEditOps(base, ops)
+        } catch (e: IllegalArgumentException) {
+            return "编辑未生效（原设计保持不变）：${e.message}"
+        }
+        // 复用统一解析链（校验 + 部件物化）：编辑产物不合法同样会被拒，错误原文回给模型
+        val holder = JSONObject().put("scene", edited)
+        val (scene, sendable) = resolveAndParseScene(context, holder)
+            ?: return lastParseError ?: "编辑后的场景不合法"
+        // 记忆物化产物（自包含）：edit 的 eid/index 定位空间与模型写的一致——materializeParts
+        // 只把 use:"part:x" 改写成 "__part_x" 并追加宏体，**不动 scene 数组的长度与顺序**，
+        // 故「模型数的第 n 个元素」= 「底稿的第 n 个元素」（HudSceneEditTest 钉住该不变式）
+        rememberScene(context, sendable)
+        HudDataHub.setCollectorDemand(sendable)
+        postPreviewToChat(context, sendable)
+        val lookNote = attachFrame(context, scene, lookTimeOf(args))
+        return "已按 ${ops.length()} 个操作更新场景，预览卡已刷新。" + lookNote +
+            "要试戴用 action=try，满意后 action=apply 常驻（都无需重传 scene）。"
+    }
+
+    // ── part_save / part_list（v3 部件积累机制，docs/hud-dsl-framework.md 决策 1）──
+
+    /**
+     * 抽取部件：把场景里值得复用的一组元素存为带参部件（同名覆盖）。
+     * 完整校验在部件被场景引用时发生（parse 期展开）；这里做定义级校验（名字/非空/p.* 规则）。
+     */
+    private fun savePart(context: Context, args: JSONObject): String {
+        val name = args.optString("part").trim()
+        val elements = args.optJSONArray("elements")
+        if (name.isEmpty()) return "缺 part 字段（部件名，[a-z] 开头小写字母/数字/下划线 ≤16，如 rain、eye_core）"
+        if (elements == null) {
+            return "缺 elements 字段（部件元素数组）：从当前设计里抽取值得复用的一组元素，" +
+                "字段值可写 \"p.名字|缺省\" 做参数化（与宏参数机制通用），如 " +
+                "[{\"type\":\"text\",\"content\":\"7\",\"x\":\"p.x\",\"y\":\"expr:(t*p.v)%h\",\"size\":14}]"
+        }
+        return try {
+            val p = HudParts.save(context, name, elements)
+            "部件「part:${p.name}」已保存（${p.elements.length()} 个元素）。" +
+                "后续场景用 {\"type\":\"use\",\"use\":\"part:${p.name}\",\"p\":{...}} 引用（未提供的参数用定义里的缺省）；" +
+                "action=part_list 可查看已有部件。"
+        } catch (e: IllegalArgumentException) {
+            "部件保存失败：${e.message}"
+        }
+    }
+
+    private fun listParts(context: Context): String {
+        val parts = HudParts.list(context)
+        if (parts.isEmpty()) {
+            return "部件库为空。设计中发现值得复用的元素组合时，用 action=part_save（part + elements）" +
+                "抽取为带参部件，后续场景以 part:名字 复用。"
+        }
+        return "已有 ${parts.size} 个部件：\n" + parts.joinToString("\n") { p ->
+            "- part:${p.name}（${p.elements.length()} 个元素；{\"type\":\"use\",\"use\":\"part:${p.name}\",\"p\":{...}} 引用）"
+        }
     }
 
     // ── hide ─────────────────────────────────────────────────────
@@ -776,15 +1186,25 @@ v2 参数化与表达式（一套积木组合出效果，不再逐个加 type）
             lastParseError = "缺 scene 字段（HUD 场景 DSL）。想沿用上一次的设计就直接不传 scene"
             return null
         }
-        val scene = parseSceneJson(json) ?: return null
-        return scene to json
+        // v3 部件（docs/hud-dsl-framework.md 决策 1）：解析期从部件库展开 part: 引用做全量校验
+        val parts = HudParts.loadAll(context)
+        val scene = parseSceneJson(json, parts) ?: return null
+        // 部件物化（「手机端展开、眼镜端零感知」）：生效原文 = 物化后的自包含 DSL——
+        // lastScene 记忆 / 预览卡 / 主题库 / 眼镜下发全部只认普通宏，部件库只在解析期参与。
+        val sendable = try {
+            HudDsl.materializeParts(json, parts)
+        } catch (e: IllegalArgumentException) {
+            lastParseError = "场景 DSL 不合法：${e.message}。请修正后原样重试（不要改 action）。"
+            return null
+        }
+        return scene to sendable
     }
 
     /** 解析 scene 原文（错误暂存 [lastParseError]，把 [HudDsl] 的报错原文回给模型自我修正） */
-    private fun parseSceneJson(json: String): HudDsl.Scene? {
+    private fun parseSceneJson(json: String, parts: Map<String, JSONArray>): HudDsl.Scene? {
         lastParseError = null
         return try {
-            HudDsl.parse(json, registeredImages = registeredImageIds())
+            HudDsl.parse(json, registeredImages = registeredImageIds(), parts = parts)
         } catch (e: IllegalArgumentException) {
             lastParseError = "场景 DSL 不合法：${e.message}。请修正后原样重试（不要改 action）。"
             null
@@ -796,13 +1216,13 @@ v2 参数化与表达式（一套积木组合出效果，不再逐个加 type）
      * `hud://<URL编码的 DSL>` 协议 —— [ChatImageCard] 分流到 [HudPreviewRoute] 实时
      * 渲染动画卡（与眼镜同源绘制）。复用图片消息的持久化/挂气泡/放大链路，模型零改动。
      */
-    private fun postPreviewToChat(dslJson: String) {
+    private fun postPreviewToChat(context: Context, dslJson: String) {
         val url = "hud://" + java.net.URLEncoder.encode(dslJson, "UTF-8")
         Handler(Looper.getMainLooper()).post {
             ChatStateHolder.addImage(
                 isUser = false,
                 imageUrl = url,
-                caption = HUD_PREVIEW_CAPTION,
+                caption = previewCaption(context),
             )
         }
     }

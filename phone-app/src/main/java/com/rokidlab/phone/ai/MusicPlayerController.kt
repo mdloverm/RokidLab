@@ -11,6 +11,7 @@ import android.os.Handler
 import android.os.Looper
 import android.util.Log
 import com.rokidlab.phone.platform.AvrcpLyricBridge
+import com.rokidlab.phone.platform.CxrLyricBridge
 import com.rokidlab.phone.util.decodeSampledBitmap
 import com.rokidlab.phone.util.namedThread
 import java.io.File
@@ -538,6 +539,13 @@ object MusicPlayerController {
         // 眼镜端靠这一次下发才会拉起/刷新歌词页；只回「已经在显示了」会出现"说了也不显示"。
         if (isLyricsMode) {
             if (force) {
+                // 强制重推时连 CXR 整首歌词一起重发：眼镜端播放器可能被其它 App 抢走、
+                // 歌词列表被清空过，只重推 AVRCP 单行救不回来（下一句仍然不显示）。
+                CxrLyricBridge.pushFullLyrics(
+                    lines = currentLyrics,
+                    startMs = 0L,
+                    totalMs = runCatching { mp.duration.toLong() }.getOrDefault(0L),
+                )
                 updateLyricLine(mp, force = true)
                 Log.i(TAG, "lyrics force re-push (already in lyrics mode)")
             }
@@ -557,6 +565,16 @@ object MusicPlayerController {
             album = currentAlbum,
         )
         AvrcpLyricBridge.activate()
+        // ★ 整首歌词走 CXR 私有通道（2026-10-28 实测）：AVRCP 只能给"历史窗口 + 当前行"，
+        //   结构上没有未来行（眼镜端 saveMusicInfo 是容量 6 的滑动窗口，只追加当前行）。
+        //   要显示"下一句"必须把整首 LRC 送进去，眼镜端 parseLrc 后用 renderQqLyric 渲染。
+        //   代价：眼镜进 QQ 音乐形态（标签变「QQ音乐」、桌面小卡变整首列表）——已与用户确认接受。
+        //   ⚠️ AVRCP 那条不能停：滚动靠它推 PlaybackState.position 推进。
+        CxrLyricBridge.pushFullLyrics(
+            lines = lines,
+            startMs = 0L,
+            totalMs = runCatching { player?.duration?.toLong() }.getOrDefault(0L) ?: 0L,
+        )
         updateLyricLine(mp)
         val h = Handler(Looper.getMainLooper())
         lyricHandler = h
@@ -593,6 +611,8 @@ object MusicPlayerController {
         isLyricsMode = false
         currentLyrics = emptyList()
         currentLineText = ""
+        // 复位 CXR 门禁 → 眼镜退回「蓝牙音乐」单行形态（不做就会一直停在「QQ音乐」标签）
+        CxrLyricBridge.closeGate()
         Log.i(TAG, "lyrics mode stopped (session kept)")
     }
 

@@ -166,6 +166,15 @@ internal object ToolIntentRouter {
             tools = setOf("control_music", "get_now_playing"),
         ),
         Rule(
+            "hud",
+            // 2026-10-29 t10 路由缺口：HUD 三件套不在 Tier0（眼镜域刻意不收）也没有规则——
+            // 「放歌时把歌词逐字弄到 HUD 上」这类混合意图命中 music 规则只带音乐工具，
+            // 模型没用 [NEED_TOOLS] 逃生舱而是直接答"做不到"。HUD/贾维斯是高置信领域词
+            // （不会出现在无关闲聊里），收进路由后与 music 等规则取并集即可带上 HUD 工具。
+            keywords = setOf("hud", "贾维斯"),
+            tools = setOf("glass_hud", "hud_display", "hud_image"),
+        ),
+        Rule(
             "timer",
             // 「叫我」保留但加**否定前瞻防护**（2026-10-18 审计修）：它是「7点叫我起床」
             // 这类核心说法的载体，不能像裸「歌」一样删掉；但「别叫我/不用叫我」也是合法句子，

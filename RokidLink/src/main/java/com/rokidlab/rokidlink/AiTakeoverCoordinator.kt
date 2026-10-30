@@ -372,8 +372,20 @@ internal class AiTakeoverCoordinator(
         }.apply { name = "am-broadcast-dblclick"; isDaemon = true; start() }
     }
 
-    /** 打开 AI 对话界面：KeyDown_Client(privacy_level=2) → open（手机端已验证该序列可打开 ai_assist 场景） */
-    private fun openAiSession() {
+    /**
+     * 打开 AI 对话界面：KeyDown_Client(privacy_level=2) → open（手机端已验证该序列可打开 ai_assist 场景）。
+     *
+     * ⚠️ 内部有两次 sleep（1200 + 800ms），**必须在后台线程调用**
+     * （本类既有调用点走 `core.takeoverExecutor`；抬头唤醒走 `KeyButtonService.openAiAssistantScene`）。
+     * 在传感器回调 / 主线程直接调会卡住 UI 与按键分发。
+     *
+     * internal 而非 private：抬头唤醒（[HeadUpController] 的 assistant 动作）复用它 ——
+     * 这是"打开官方 AI 助手"的唯一正确路径。**不可**用 startActivity 打开
+     * `com.rokid.os.sprite.launcher/.main.SpriteMainActivity`：那是桌面（launcher 默认入口，
+     * `resolve-activity --brief` 实证 isDefault=true），2026-10-28 真机实测「抬头后毫无反应」
+     * 就是因为拿它当助手页。
+     */
+    internal fun openAiSession() {
         val r1 = core.sendAi("KeyDown_Client", "{\"privacy_level\":2}")
         Log.i(TAG, "openAiSession KeyDown_Client -> $r1")
         Thread.sleep(1200)

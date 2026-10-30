@@ -59,6 +59,18 @@ internal class AsrBridgeCoordinator(
      */
     private val onContinueDialog: () -> Unit = {},
     /**
+     * 收到「打开 AI 助手」标记（[LinkProtocol.MARKER_OPEN_AI]）：
+     * 抬头唤醒命中（action=assistant）时由眼镜端推送，请手机端下发**入站** `KeyDown_Client`，
+     * 让官方 `AIPhoneOpenHandler` 自行打开 `ai_assist` 场景。
+     *
+     * 为什么必须由手机端代发：该帧只有入站（手机→眼镜）才进官方分发器，
+     * 眼镜端本机 `sendAi` 是出站帧、官方收不到 —— 与 [onContinueDialog] 同一个坑
+     * （真机实测教训见 `AiTakeoverCoordinator.requestOfficialContinueListening`）。
+     * 也不能改成 `startActivity(SpriteMainActivity)`：那是 launcher 桌面（isDefault=true 实证），
+     * 拉过去只是把桌面放回前台，用户视角「毫无反应」（2026-10-28 实测）。
+     */
+    private val onOpenAi: () -> Unit = {},
+    /**
      * 收到「环境音转写」帧（[LinkProtocol.MARKER_AMBIENT_TEXT] 前缀 + JSON 载荷）：
      * 眼镜端订阅官方字幕频道拿到远场环境音 ASR 结果，活跃会话期间经推送通道上行。
      * 由 AmbientListenCoordinator.onAmbientFrame 消费（收集句子/触发尾窗停止）。
@@ -128,6 +140,8 @@ internal class AsrBridgeCoordinator(
          * [LinkProtocol.MARKER_CONTINUE_DIALOG] 与 [onContinueDialog]）。
          */
         private val CONTINUE_DIALOG_MARKER = LinkProtocol.MARKER_CONTINUE_DIALOG
+        /** 抬头唤醒「打开 AI 助手」标记（眼镜端 → 手机端，见 [onOpenAi]） */
+        private val OPEN_AI_MARKER = LinkProtocol.MARKER_OPEN_AI
         /**
          * 环境音转写上行（眼镜端 → 手机端）：前缀 + JSON 载荷 {content, final, number}。
          * 与 TOOL_CALL 一样是【前缀】而非整条相等。
@@ -419,6 +433,20 @@ internal class AsrBridgeCoordinator(
                             Log.e(TAG, "onContinueDialog failed", e)
                         }
                     }.apply { name = "continue-dialog"; isDaemon = true }.start()
+                    return@AsrPushClient
+                }
+                // 抬头唤醒「打开 AI 助手」标记：眼镜端只负责检测，实际开界面由手机端下发入站帧完成
+                // （出站帧进不了官方分发器，见常量注释）。切后台线程，避免 sendCustomCmd
+                // 在链路半开时阻塞住 RFCOMM 读线程、把后续 ASR 文字全丢掉。
+                if (text == OPEN_AI_MARKER) {
+                    Log.i(TAG, "open-ai marker received via RFCOMM push (head-up wake)")
+                    Thread {
+                        try {
+                            onOpenAi()
+                        } catch (e: Throwable) {
+                            Log.e(TAG, "onOpenAi failed", e)
+                        }
+                    }.apply { name = "headup-open-ai"; isDaemon = true }.start()
                     return@AsrPushClient
                 }
                 // 环境音回复播完标记：眼镜端 Lab 回复 TTS 真正播完时上行，

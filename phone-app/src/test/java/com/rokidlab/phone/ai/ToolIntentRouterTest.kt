@@ -69,6 +69,17 @@ class ToolIntentRouterTest {
         assertTrue(ToolIntentRouter.route("我今天日程有什么")!!.contains("manage_calendar"))
     }
 
+    @Test
+    fun `hud intent routes hud trio and unions with music`() {
+        // 2026-10-29 t10 路由缺口：HUD 工具此前无规则可命中——
+        // 「放歌时把歌词逐字弄到 HUD」只带音乐工具，模型答"做不到"
+        val hud = ToolIntentRouter.route("贾维斯界面")!!
+        assertTrue(hud.contains("glass_hud") && hud.contains("hud_display") && hud.contains("hud_image"))
+        // 混合意图取并集：music ∪ hud
+        val mixed = ToolIntentRouter.route("播放晴天并且在HUD上显示歌词逐字")!!
+        assertTrue(mixed.contains("control_music") && mixed.contains("glass_hud"))
+    }
+
     // ── 短关键词消噪（2026-10-18 审计修）─────────────────────────────────
     //
     // music 的裸「歌」与 timer 的「叫我」是两张最短关键词：中文子串匹配对否定句

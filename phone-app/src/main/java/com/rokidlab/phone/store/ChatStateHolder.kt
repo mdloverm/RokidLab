@@ -897,14 +897,14 @@ internal object ChatStateHolder {
         val m = messages[idx]
         if (m.imageUrl?.startsWith("hud://") != true) return@runOnMain
         val previewOnly = !m.isUser && m.trace.isEmpty() &&
-            (m.content.isBlank() || m.content == GlassHudToolProvider.HUD_PREVIEW_CAPTION)
+            GlassHudToolProvider.isPreviewCaption(appContext, m.content)
         if (previewOnly) {
             // 整条就是预览卡：移除（锚点检查同 deleteMessage，防悬空锚点）
             if (m.id == traceAnchorId) forgetTraceAnchor()
             messages.removeAt(idx)
         } else {
             // 合并进回复气泡：只摘图（caption 是占位文案，一并清）
-            val content = if (m.content == GlassHudToolProvider.HUD_PREVIEW_CAPTION) "" else m.content
+            val content = if (GlassHudToolProvider.isPreviewCaption(appContext, m.content)) "" else m.content
             val stripped = m.copy(imageUrl = null, content = content)
             messages[idx] = stripped
             persist(stripped)

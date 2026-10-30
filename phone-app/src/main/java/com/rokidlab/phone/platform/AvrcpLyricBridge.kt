@@ -28,7 +28,14 @@ import android.view.KeyEvent
  *    后续行写进 `DISPLAY_SUBTITLE` / `DISPLAY_DESCRIPTION`。
  *  - `dumpsys media_session` 里那行 `description=歌词行1, 歌词行2, 歌词行3` 实际是 `MediaDescription`
  *    的 `title, subtitle, description` 三段（不是单个 description 字段）——正是 TITLE/SUBTITLE/DESCRIPTION
- *    各放一行歌词。眼镜读的就是这三个字段来渲染逐行歌词。
+ *    各放一行歌词。
+ *  - 🚨 **2026-10-28 反编译订正**：本段原先结论「眼镜读的就是这三个字段来渲染逐行歌词」**是错的**。
+ *    穷举眼镜端 `com.rokid.os.sprite.launcher` 与 AssistServer 后确认，其读取的
+ *    `android.media.metadata.*` 只有 `TITLE` / `ARTIST` / `ALBUM` / `DURATION` 四个，
+ *    **没有任何 SUBTITLE / DISPLAY_SUBTITLE / DISPLAY_DESCRIPTION 引用**。
+ *    眼镜端可见的多行歌词来自**播放队列**（`setLyricsQueue` → 眼镜端自组 `lyric` 数组），
+ *    且那是容量 6 的历史窗口（`[当前行-5 … 当前行]`），**不含未来行**。
+ *    要显示"下一句"请用 [CxrLyricBridge] 的整首 LRC 通道。
  *  - 因此歌词 MUST 走 TITLE（及 SUBTITLE/DESCRIPTION），**绝不能**把歌名塞进 TITLE、歌词塞进
  *    DISPLAY_DESCRIPTION（那样眼镜只读 TITLE=歌名，歌词体整段消失 → 只剩歌名+歌手）。
  *  - 单行歌词文本要短（当前行+少量后续行纯文本即可），不要塞整首 LRC。
@@ -315,7 +322,13 @@ object AvrcpLyricBridge {
             //   `MediaMetadata.getDescription()` 会用它们顶掉 subtitle/description（进而顶掉 artist/album），
             //   而 AVRCP 的 MediaPlayerWrapper 正是按 MediaDescription 的 title+artist+album 与队列项比对，
             //   写了歌词行就会让 artist/album 变成歌词 → 又判 out of sync（与队列项永远对不上）。
-            //   眼镜歌词只需 TITLE（v3.2 基线实测有效），多行上下文不做。
+            //
+            //   ⚠️ 2026-10-28 反编译纠正：这三字段眼镜端**压根不读**——全眼镜端（Launcher+AssistServer）
+            //   的 `android.media.metadata.*` 引用全集只有 TITLE / ARTIST / ALBUM / DURATION。
+            //   所以"多行上下文"本来就不可能经 AVRCP 实现，与写不写 SUBTITLE 无关。
+            //   眼镜端的多行歌词来自**播放队列**（setLyricsQueue → 眼镜端组 lyric 数组），
+            //   但那是容量 6 的**历史窗口**，只含已播放行 + 当前行，不含未来行。
+            //   "下一句"必须走 CXR 整首 LRC → 见 [CxrLyricBridge]。
             // 专辑封面 → ART（手机端通知栏/媒体卡片封面；见 SEND_ART_IN_METADATA 说明）
             if (SEND_ART_IN_METADATA) artBitmap?.let { b.putBitmap(MediaMetadata.METADATA_KEY_ART, it) }
             ms.setMetadata(b.build())

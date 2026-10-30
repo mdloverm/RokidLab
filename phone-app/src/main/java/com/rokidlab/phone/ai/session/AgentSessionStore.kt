@@ -357,7 +357,10 @@ internal companion object {
     }
 
     fun appendToolResult(turn: Int, callId: String, name: String, content: String) {
-        val (clipped, truncated) = SessionLog.clip(content)
+        // ⚠️ 用 TOOL_RESULT_MAX_CHARS 而不是默认 MAX_FIELD_CHARS（2026-10-29）：
+        // 工具结果会原样回灌进模型历史，是"上下文几句话就满"的最大单一来源，
+        // 入史上限必须比事件流其他字段更紧（见 SessionLog.TOOL_RESULT_MAX_CHARS）。
+        val (clipped, truncated) = SessionLog.clip(content, SessionLog.TOOL_RESULT_MAX_CHARS)
         append(ToolResult(turn, callId = callId, name = name, content = clipped, truncated = truncated))
     }
 

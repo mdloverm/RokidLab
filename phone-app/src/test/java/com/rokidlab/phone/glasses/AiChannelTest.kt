@@ -412,4 +412,116 @@ class AiChannelTest {
         assertEquals("quiz_enabled", AiChannel.CMD_QUIZ_ENABLED)
         assertTrue(AiChannel.decodeAiConfig(AiChannel.encodeAiConfig("u", "k", "m", "custom")) != null)
     }
+
+    // ── 抬头唤醒配置（headup_cfg）──
+    //
+    // 这一组守的是「静默错行为」而不是崩溃：载荷错位/护栏放过时，眼镜端不会报错，
+    // 只会做错动作（比如用户选了应用却打不开、或未知 action 被当 wake 处理），
+    // 现场极难定位。故护栏必须在这里被钉死。
+
+    @Test
+    fun `encodeHeadUpConfig 格式为 cmd 版本 enabled action pkg angle command`() {
+        val list = AiChannel.encodeHeadUpConfig(
+            enabled = true,
+            action = AiChannel.HEADUP_ACTION_APP,
+            targetPkg = "com.example.app",
+            angle = 22f,
+        )
+        assertEquals(
+            listOf(
+                AiChannel.CMD_HEADUP_CFG,
+                AiChannel.SCHEMA_VERSION.toString(),
+                "true",
+                AiChannel.HEADUP_ACTION_APP,
+                "com.example.app",
+                "22.0",
+                "",
+            ),
+            list,
+        )
+    }
+
+    @Test
+    fun `headup roundtrip 无损（三种动作）`() {
+        for (action in listOf(
+            AiChannel.HEADUP_ACTION_WAKE,
+            AiChannel.HEADUP_ACTION_ASSISTANT,
+            AiChannel.HEADUP_ACTION_APP,
+        )) {
+            val pkg = if (action == AiChannel.HEADUP_ACTION_APP) "com.example.app" else ""
+            val cfg = AiChannel.decodeHeadUpConfig(
+                AiChannel.encodeHeadUpConfig(true, action, pkg, 30f, AiChannel.CMD_HEADUP_CAL)
+            )
+            assertTrue("action=$action 应可解码", cfg != null)
+            assertEquals(true, cfg!!.enabled)
+            assertEquals(action, cfg.action)
+            assertEquals(pkg, cfg.targetPkg)
+            assertEquals(30f, cfg.angle, 0.001f)
+            assertEquals(AiChannel.CMD_HEADUP_CAL, cfg.command)
+        }
+    }
+
+    @Test
+    fun `headup 未知 action 必须整体拒绝`() {
+        // 不能落到「默认当 wake 处理」——那会让用户的配置静默失效
+        val fields = listOf(
+            AiChannel.CMD_HEADUP_CFG,
+            AiChannel.SCHEMA_VERSION.toString(),
+            "true",
+            "teleport", // 非法 action
+            "",
+            "20.0",
+            "",
+        )
+        assertNull(AiChannel.decodeHeadUpConfig(fields))
+    }
+
+    @Test
+    fun `headup action=app 但包名为空必须拒绝`() {
+        // 放过的后果：用户选了「打开应用」，但眼镜端 launchApp("") 只唤醒屏幕，永不打开
+        val fields = AiChannel.encodeHeadUpConfig(
+            enabled = true,
+            action = AiChannel.HEADUP_ACTION_APP,
+            targetPkg = "",
+            angle = 20f,
+        )
+        assertNull(AiChannel.decodeHeadUpConfig(fields))
+    }
+
+    @Test
+    fun `headup 角度越界必须拒绝`() {
+        for (bad in listOf(
+            AiChannel.HEADUP_ANGLE_MIN - 1f,
+            AiChannel.HEADUP_ANGLE_MAX + 1f,
+        )) {
+            val fields = AiChannel.encodeHeadUpConfig(true, AiChannel.HEADUP_ACTION_WAKE, "", bad)
+            assertNull("angle=$bad 应被拒", AiChannel.decodeHeadUpConfig(fields))
+        }
+        // 边界值本身合法
+        assertTrue(
+            AiChannel.decodeHeadUpConfig(
+                AiChannel.encodeHeadUpConfig(true, AiChannel.HEADUP_ACTION_WAKE, "", AiChannel.HEADUP_ANGLE_MIN)
+            ) != null
+        )
+        assertTrue(
+            AiChannel.decodeHeadUpConfig(
+                AiChannel.encodeHeadUpConfig(true, AiChannel.HEADUP_ACTION_WAKE, "", AiChannel.HEADUP_ANGLE_MAX)
+            ) != null
+        )
+    }
+
+    @Test
+    fun `headup 字段不足或 cmd 不符返回 null`() {
+        val full = AiChannel.encodeHeadUpConfig(true, AiChannel.HEADUP_ACTION_WAKE, "", 20f)
+        assertNull(AiChannel.decodeHeadUpConfig(full.take(5)))
+        assertNull(AiChannel.decodeHeadUpConfig(listOf(AiChannel.CMD_AI_CONFIG) + full.drop(1)))
+        assertNull(AiChannel.decodeHeadUpConfig(emptyList()))
+    }
+
+    @Test
+    fun `headup 角度非数值必须拒绝`() {
+        val fields = AiChannel.encodeHeadUpConfig(true, AiChannel.HEADUP_ACTION_WAKE, "", 20f)
+            .toMutableList().also { it[5] = "abc" }
+        assertNull(AiChannel.decodeHeadUpConfig(fields))
+    }
 }

@@ -104,8 +104,8 @@ android {
         applicationId = "com.rokidlab.phone"
         minSdk = 29
         targetSdk = 34
-        versionCode = 38
-        versionName = "5.2"
+        versionCode = 39
+        versionName = "5.3"
         manifestPlaceholders["cleartextTrafficPermitted"] = "false"
 
         // 本地 OCR（onnxruntime + opencv）体积较大，只保留主流真机 ABI
@@ -343,6 +343,57 @@ val checkProtocolSynced by tasks.registering {
             )
         }
         logger.lifecycle("checkProtocolSynced: HUD 求值器 EXPR-SYNC 区间同源校验通过（${regionPhone.size} 行）")
+
+        // HUD 解析/渲染同源段守护（PARSE-SYNC 标记区间，2026-10-30）：
+        // v2.1-v2.4 新增的 tpl/path/pts（解析）与 buildpath/svgarc（渲染）同源函数，此前只靠
+        // 注释互指「手动同源」，现纳入构建门禁。与 EXPR-SYNC 的差异：双端嵌套深度不同（缩进
+        // 不同）、交叉注释措辞不同，因此比对前做归一化——去空行、trim、去 // 注释（整行与
+        // 行尾；不处理 /* */ 块注释，字符串字面量行不剥注释）。逻辑行（含错误消息文案）必须
+        // 逐行一致：改逻辑/文案只改一端即构建失败。
+        val parseSyncSpecs = listOf(
+            "tpl" to "src/main/java/com/rokidlab/phone/glasses/HudDsl.kt",
+            "path" to "src/main/java/com/rokidlab/phone/glasses/HudDsl.kt",
+            "pts" to "src/main/java/com/rokidlab/phone/glasses/HudDsl.kt",
+            "buildpath" to "src/main/java/com/rokidlab/phone/glasses/HudRenderer.kt",
+            "svgarc" to "src/main/java/com/rokidlab/phone/glasses/HudRenderer.kt",
+            "ease" to "src/main/java/com/rokidlab/phone/glasses/HudRenderer.kt",
+            "arctext" to "src/main/java/com/rokidlab/phone/glasses/HudRenderer.kt",
+        )
+        fun codeNorm(lines: List<String>): List<String> = lines.mapNotNull { raw ->
+            val t = raw.trim()
+            if (t.isEmpty()) return@mapNotNull null
+            val cIdx = t.indexOf("//")
+            val code = if (cIdx >= 0 && t.indexOf('"') !in 0 until cIdx) t.substring(0, cIdx).trim() else t
+            if (code.isEmpty()) null else code
+        }
+        fun parseSyncRegion(f: File, name: String): List<String> {
+            val lines = f.readLines()
+            val b = lines.indexOfFirst { it.trim() == "// ══PARSE-SYNC($name)-BEGIN══" }
+            val e = lines.indexOfFirst { it.trim() == "// ══PARSE-SYNC($name)-END══" }
+            if (b < 0 || e <= b) error("PARSE-SYNC($name) 标记缺失或错序（BEGIN 必须在 END 之前）：$f")
+            return lines.subList(b + 1, e)
+        }
+        for ((name, phoneRel) in parseSyncSpecs) {
+            val phone = file(phoneRel)
+            val glass = rokidLinkProject.projectDir.resolve(
+                "src/main/java/com/rokidlab/rokidlink/HudOverlayController.kt",
+            )
+            val a = codeNorm(parseSyncRegion(phone, name))
+            val g = codeNorm(parseSyncRegion(glass, name))
+            if (a != g) {
+                val diffAt = (0 until minOf(a.size, g.size)).firstOrNull { a[it] != g[it] }
+                error(
+                    "HUD 同源段 PARSE-SYNC($name) 双端不一致！\n" +
+                        "  phone-app: $phone（归一化后 ${a.size} 行）\n" +
+                        "  RokidLink: $glass（归一化后 ${g.size} 行）\n" +
+                        (diffAt?.let {
+                            "  首个差异（归一化后第 ${it + 1} 行）：\n    phone:   ${a[it]}\n    glasses: ${g[it]}\n"
+                        } ?: "") +
+                        "修改该函数必须同步修改两端（PARSE-SYNC($name) 区间逻辑行逐行一致）。",
+                )
+            }
+            logger.lifecycle("checkProtocolSynced: PARSE-SYNC($name) 同源校验通过（${a.size} 行）")
+        }
 
         // 裸协议字面量扫描：禁止在协议文件之外直接写 CXR 频道名 / __LAB_* 标记
         val forbiddenChannels = setOf("Ai", "Sys", "Wifi", "Jsai", "Ai_RenderPayload")

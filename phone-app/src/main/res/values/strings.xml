@@ -458,6 +458,8 @@
     <string name="chat_run_card_done">已结束</string>
     <string name="chat_send">发送</string>
     <string name="chat_stop">停止</string>
+    <!-- 生成中发送/重试被门禁拦下时的反馈（此前静默 return，用户以为卡死） -->
+    <string name="chat_generating_gate_hint">正在生成回复，请先点停止再发送</string>
     <string name="chat_think_on">思考开</string>
     <string name="chat_think_off">思考关</string>
     <!-- 思考深度（输入栏思考图标弹出面板；同键写 mode 串与旧布尔，默认自动） -->
@@ -1308,6 +1310,15 @@
     <string name="chat_settings_aiui_hint">管理对话生成或上传的智能体应用</string>
     <string name="chat_settings_hud_theme">HUD 主题管理</string>
     <string name="chat_settings_hud_theme_hint">管理已保存的眼镜 HUD 主题，可应用、分享、导入</string>
+    <string name="hud_preview_title">HUD 预览</string>
+    <string name="hud_preview_title_live">HUD 预览 · 实时</string>
+    <string name="hud_preview_corrupt">场景数据损坏</string>
+    <string name="hud_preview_invalid">场景 DSL 不合法</string>
+    <string name="hud_preview_toggle_color">切换彩色预览</string>
+    <string name="hud_preview_expand">放大预览</string>
+    <string name="hud_preview_close_card">关闭预览</string>
+    <string name="hud_preview_play">播放预览</string>
+    <string name="hud_preview_pause">暂停预览</string>
     <string name="hud_theme_title">HUD 主题管理</string>
     <string name="hud_theme_import_btn">导入主题包（.hudtheme）</string>
     <string name="hud_theme_stop">停止</string>
@@ -2196,4 +2207,29 @@
     <!-- 创建定时任务后缺精确闹钟权限时的结果提示（任务已建成，只是提醒可能不精确） -->
     <string name="timer_exact_alarm_requested">为保证到点准时，请允许「精确提醒」。</string>
     <string name="timer_exact_alarm_notify">请点通知开启「精确提醒」，确保准时提醒。</string>
+
+    <!-- ── 抬头唤醒（抬头显，2026-10-28）── -->
+    <string name="headup_title">抬头唤醒</string>
+    <string name="headup_subtitle">戴上眼镜抬头，自动亮屏或打开应用</string>
+    <string name="headup_enable">启用抬头唤醒</string>
+    <string name="headup_enable_desc">仅在息屏时检测，以低频姿态传感器工作</string>
+    <string name="headup_action">抬头后</string>
+    <string name="headup_action_wake">只点亮屏幕</string>
+    <string name="headup_action_assistant">打开 AI 助手</string>
+    <string name="headup_action_app">打开指定应用</string>
+    <string name="headup_action_app_named">打开应用：%1$s</string>
+    <string name="headup_angle">触发角度</string>
+    <string name="headup_angle_value">%1$d°</string>
+    <string name="headup_angle_desc">抬头超过该角度并保持约 0.4 秒才触发；角度越小越灵敏，也越容易误触</string>
+    <string name="headup_calibrate">校准</string>
+    <string name="headup_calibrate_desc">点下面的按钮后，请把手机放下、戴好眼镜自然平视前方。眼镜检测到姿态稳定后会自动完成校准（约 2 秒），不需要盯着屏幕。</string>
+    <string name="headup_calibrate_now">开始校准</string>
+    <string name="headup_calibrate_sent">校准已开始：请放下手机、自然平视前方，约 2 秒自动完成</string>
+    <string name="headup_saved">已保存并同步到眼镜</string>
+    <string name="headup_send_failed">同步失败（错误码 %1$d），稍后会自动重试</string>
+    <string name="headup_not_connected">眼镜未连接，设置已保存在手机，连接后自动同步</string>
+    <string name="headup_pick_app">选择眼镜上的应用</string>
+    <string name="headup_pick_app_loading">正在读取眼镜应用列表…</string>
+    <string name="headup_pick_app_empty">读不到应用列表：请确认手机已连上眼镜（需要 ADB 通道）</string>
+    <string name="headup_power_note">提示：抬头唤醒只在息屏时占用传感器，亮屏期间不检测，因此不会影响日常使用续航。</string>
 </resources>

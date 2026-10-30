@@ -25,17 +25,23 @@ import com.rokidlab.phone.ai.TokenUsage
  *  - 一个 3 轮但每轮都往死里写的任务，token 预算会拦，轮次预算不会。
  * 所以两个都在，任一触顶都进收尾（[exhausted]）。
  *
- * ## 记账口径：服务端 usage 优先，本地估算兜底
+ * ## 记账口径：**增量**（输出 + 新增输入），prompt 重发不计（2026-10-29 修订）
  * `ChatTurn.usage` 是服务端的真实数字，但**并非所有端点都给**
  * （部分实现忽略 `stream_options.include_usage`，见 [TokenUsage] KDoc）。
- * 所以每轮取 `usage?.totalTokens`，拿不到就用 [TokenMeter] 估算本轮新增内容。
  *
- * ⚠️ **两种口径不能混着加**：一轮里如果 prompt 用量算了几次、输出又算了几次，
- * 累计会虚高到提前触顶。这里严格取"每轮一个数"，并在 [charged] 里记来源，
- * 便于排查时判断数字可信度。
+ * ⚠️ 初版 usage 路径取 `usage.totalTokens`（prompt+completion 全额），那是**账单口径**
+ * 而不是**工作量口径**：工具循环里 prompt（人设+记忆+工具 schema，固定 10~33k）每轮
+ * 原样重发，全额累加会让累计被固定开销烧光 —— deepseek 131k 窗口下每次调用计 4 万，
+ * 约 10 次就烧满总预算，用户看到"没聊几句复杂任务就断"。
+ * 所以无论哪条路径，每轮只计**新增**：输出 + 本轮新增输入（工具结果回灌）。
+ * prompt 重发不计 —— 它代表"窗口被占用了多少"（归 `CompactionPolicy` 管），
+ * 不是"这轮干了多少活"（归本类管）。
+ *
+ * ⚠️ **两条路径必须同一增量语义**：估算路径本来就只计新增，usage 路径却计全额 ——
+ * 同样的任务，报 usage 的端点会提前几倍触顶。现在统一为增量。
  */
 internal class TokenBudget(
-    /** 本次回答的 token 总预算（输入+输出合计） */
+    /** 本次回答的 token 总预算（增量口径：输出+新增输入的累计，见类 KDoc） */
     private val totalLimit: Int,
     /**
      * 单轮 token 上限。
@@ -71,20 +77,22 @@ internal class TokenBudget(
     val perRoundCap: Int get() = perRoundLimit
 
     /**
-     * 记一轮的消耗。
+     * 记一轮的消耗（**增量口径**：只计本轮新增内容，prompt 重发不计，见类 KDoc）。
      *
-     * @param usage 服务端真实用量；null = 端点没给
-     * @param estimatedFallback 本地估算值（usage 为 null 时才用）
+     * @param usage 服务端真实用量；null = 端点没给。非空时取
+     *   `completionTokens + [estNewInput]` —— **不能用** `totalTokens`：
+     *   它把每轮原样重发的 prompt 全额计入，是账单口径不是工作量口径
+     * @param estNewInput 本轮新增输入的估算（工具结果回灌给模型的部分）
+     * @param estOutput 本轮输出的估算（正文等；usage 非空时被忽略，以服务端为准）
      * @return 本轮实际计入的 token
      */
-    fun chargeRound(usage: TokenUsage?, estimatedFallback: Int): Int {
+    fun chargeRound(usage: TokenUsage?, estNewInput: Int, estOutput: Int): Int {
         val charged = when {
             usage != null -> {
                 sawServerUsage = true
-                usage.totalTokens
+                usage.completionTokens + estNewInput
             }
-            estimatedFallback > 0 -> estimatedFallback
-            else -> 0
+            else -> estOutput + estNewInput
         }
         total += charged
         if (charged > peakRound) peakRound = charged
@@ -124,19 +132,21 @@ internal class TokenBudget(
          * 按模型窗口推导默认预算。
          *
          * ## 总预算 = 窗口 × 4
-         * 工具循环里 prompt 每轮都要重发全部历史，所以"一轮的成本"本身随轮数增长
-         * （20 轮的累计 prompt 可能是窗口的十几倍）。按 1 个窗口算会**第 2 轮就触顶**，
-         * 等于把工具循环关掉。
+         * 增量口径下（2026-10-29）累计的是"输出 + 新增输入"，但长任务的累计工作量
+         * 仍会远超单个窗口（20 轮、每轮 2k 新增就是 40k）。按 1 个窗口算，复杂任务
+         * 中途就被掐断收尾 —— 等于把工具循环关掉；4 倍给长任务留足空间，
+         * 超大窗口另有 [MAX_TOTAL] 天花板兜住。
          *
          * ## 单轮上限 = max(窗口 / 2, 4000)，**不是** 窗口 / 4
          * ⚠️ 这里踩过一次：初版取 `窗口/4`，在 8k 窗口下算出 2k/轮，而
          * **系统提示词 + 105 个工具的 schema 本身就要 8~10k token** ——
-         * 也就是"第一轮的输入"就超过 2k，于是每轮都触发单轮触顶，
+         * 在旧全额口径下"第一轮的输入"就超过 2k，于是每轮都触发单轮触顶，
          * 多步任务被砍到只剩 1 轮。
          *
-         * 取窗口/2 的理由：单轮里真正需要管的是**输出**（模型自己写多少），
-         * 而输入部分由 `CompactionPolicy` 按窗口 15% 独立管着（历史压缩），
-         * 两套机制各管一段。4000 的下限保证小窗口模型也允许一次正常规模的输出。
+         * 取窗口/2 的理由：增量口径下单轮计入的是**新增内容**（输出 + 工具结果回灌），
+         * 正常一轮远到不了这个数；触顶意味着单轮真的失控（超长输出 + 一堆并行工具的大结果）。
+         * 历史占用量由 `CompactionPolicy` 按窗口份额独立管着，两套机制各管一段。
+         * 4000 的下限保证小窗口模型也允许一次正常规模的输出。
          *
          * ## 窗口未知（0）时返回 0 = 不限
          * 本项目大量用户用国产端点（不报 contextWindow），拿"猜一个数"当上限

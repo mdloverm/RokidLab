@@ -56,6 +56,8 @@ class KeyButtonService : Service() {
     private lateinit var cxrBridge: CxrBridgeCoordinator
     /** IMU 头动采集（v1 查询层数据源；internal：CxrBridgeCoordinator 收到控制指令后直达） */
     internal lateinit var headImu: HeadImuService
+    /** 抬头唤醒（2026-10-28）：息屏低帧率姿态检测 → 亮屏/开助手/开应用 */
+    internal lateinit var headUp: HeadUpController
 
     override fun onCreate() {
         super.onCreate()
@@ -73,6 +75,8 @@ class KeyButtonService : Service() {
         aiuiHost = AiuiHostController(this, core)
         configHandlers = ConfigHandlers(this, core)
         headImu = HeadImuService(this, core)
+        // 抬头唤醒：构造即按「开关 + 当前屏幕态」自行决定是否挂传感器（见 HeadUpController 类注释）
+        headUp = HeadUpController(this, core)
         cxrBridge = CxrBridgeCoordinator(this, core, aiTakeover, keyRoutes, toolConfirm, overlays, chartViewer, ipReporter, aiuiHost, configHandlers, processTimeline, hud)
         // HUD 与图片/图表层互斥（2026-10-20）：图片层挂在 top-center 与 HUD 重叠、图表查看器
         // 全屏不透明 —— 这两类层显示时挂起 HUD，收起时恢复。回调源都在主线程，挂起/恢复内部再 post。
@@ -99,6 +103,14 @@ class KeyButtonService : Service() {
         // Service 自己不能弹运行时权限框；只在本进程存活期内未提示过时尝试一次，避免反复跳页。
         keepAlive.ensureBluetoothPermissionOrPrompt()
         keepAlive.registerScreenStateReceiver()
+        // ⚠️ 必须在 registerScreenStateReceiver 之后显式重放一次：ScreenStateHub.initState 是
+        // **静默**写入（刻意不触发回调，避免组件半初始化时被通知），而 headUp 在上面就已构造、
+        // 构造时读到的还是默认的「屏幕亮」。若服务恰好在息屏中被拉起（watchdog / 手机端
+        // ensureGlassesLinkRunning 是常态路径），不补这一下，抬头唤醒会一直不激活，
+        // 直到下一次真实的灭屏广播 —— 表现为「刚被拉起来时怎么抬头都没反应」。
+        if (::headUp.isInitialized) {
+            headUp.applyConfig()
+        }
         keepAlive.acquireWakeLock()
         keepAlive.startHeartbeat()
         // 常驻服务周期心跳（Alarm，5min）：进程被 LMK 回收 / app idle 停服务后自我恢复。
@@ -137,6 +149,46 @@ class KeyButtonService : Service() {
         hud.debugApply(dsl, act)
     }
 
+    // ── 抬头唤醒（HeadUpController 装配顺序兜底）──
+    // 手机端配置可能早于 headUp 初始化到达（onCreate 里 configHandlers 先于 headUp 构造），
+    // 故对外只暴露这三个带 isInitialized 守卫的入口，调用方不直接碰 lateinit 字段。
+
+    /** headUp 是否已装配完成 */
+    internal fun isHeadUpReady(): Boolean = ::headUp.isInitialized
+
+    /** 配置落盘后重放（按当前屏幕态决定传感器注册与否） */
+    internal fun applyHeadUpConfig() {
+        if (!::headUp.isInitialized) return
+        headUp.applyConfig()
+    }
+
+    /** 触发一次零点校准（眼镜端自己采样，手机端只下指令） */
+    internal fun calibrateHeadUp() {
+        if (!::headUp.isInitialized) return
+        headUp.calibrate()
+    }
+
+    /**
+     * 请求打开官方 AI 助手对话界面（抬头唤醒 action=assistant 的实际执行体）。
+     *
+     * ⚠️ **不能在本机发 `Ai` 频道的 `KeyDown_Client`/`open`**：那是**出站**帧，
+     * 官方 AssistServer 的分发器只吃**入站**帧（真机实测 21:07:32 本机发毫无反应，
+     * 见 [AiTakeoverCoordinator.requestOfficialContinueListening] 的注释）。
+     * 故此处推 RFCOMM 控制标记 [LinkProtocol.MARKER_OPEN_AI] 上行，由手机端下发
+     * 入站 `KeyDown_Client` → 官方 `AIPhoneOpenHandler` 自开 `ai_assist` 场景。
+     *
+     * 推送失败（手机不在场 / 通道未建）时如实记日志：此时只点亮了屏幕，
+     * 用户需要知道"助手没开"的根因是没连手机，而不是功能坏了。
+     */
+    internal fun requestOpenAiAssistant() {
+        val ok = AsrPushServer.pushControl(LinkProtocol.MARKER_OPEN_AI)
+        if (ok) {
+            Log.i(TAG, "assistant open requested -> phone will send inbound KeyDown_Client")
+        } else {
+            Log.w(TAG, "assistant open FAILED: RFCOMM push unavailable (phone not connected?) — only screen was woken")
+        }
+    }
+
     override fun onDestroy() {
         Log.i(TAG, "Service destroying")
         instance = null
@@ -159,6 +211,7 @@ class KeyButtonService : Service() {
         hud.release()
         ipReporter.unregister()
         headImu.onDestroy()
+        headUp.release()
         cxrBridge.onDestroy()
         // 崩溃/异常销毁自愈：经 AlarmManager 排一次补拉（**不是** Handler.postDelayed）。
         // START_STICKY 在 startRequested=false（服务被 stop）时不生效，需要主动重启；
@@ -248,6 +301,25 @@ class KeyButtonService : Service() {
         internal const val KEY_QUIZ_ENABLED = "key_quiz_enabled"
         /** 「连续对话（多轮免唤醒）」开关存储 key：true = 每轮 Lab 回复的本地 TTS 播完后自动重开官方 AI 会话 */
         internal const val KEY_CONTINUE_DIALOG = "chat_continue_dialog"
+
+        /** 抬头唤醒配置下发通道（手机端 → 眼镜端）：见 [HeadUpController]。topic 字面量归协议层单源 */
+        internal const val HEADUP_TOPIC = AiChannel.TOPIC_HEADUP_CFG
+        /** 抬头唤醒开关 */
+        internal const val KEY_HEADUP_ENABLED = "headup_enabled"
+        /** 抬头命中后的动作：wake / assistant / app（取值见 HeadUpController.ACTION_*） */
+        internal const val KEY_HEADUP_ACTION = "headup_action"
+        /** action=app 时的目标包名（眼镜端已安装应用） */
+        internal const val KEY_HEADUP_PKG = "headup_pkg"
+        /** 触发角度阈值（度） */
+        internal const val KEY_HEADUP_ANGLE = "headup_angle"
+        /** 校准零点 pitch（度）：抬头角 = offset - 当前 pitch，见 HeadUpController */
+        internal const val KEY_HEADUP_OFFSET = "headup_offset"
+        /**
+         * 零点是否已确立（隐含零点或用户校准都算）。
+         * 单独用布尔而不用「offset != 0」判断：校准值恰为 0.0° 是完全合法的，
+         * 拿 0 当哨兵会让那次校准被下一次采样当成「未校准」重新覆盖。
+         */
+        internal const val KEY_HEADUP_ZERO_SET = "headup_zero_set"
         /** 外部（如手机端 ADB am startservice）触发拍照答题时通知 Service 的 action */
         internal const val ACTION_QUIZ_PHOTO_ASK = "rokidlab.action.QUIZ_PHOTO_ASK"
         /** 断线重连后下行路由 stale 的自愈：Alarm 拉活广播 action（SelfRestartReceiver 处理） */

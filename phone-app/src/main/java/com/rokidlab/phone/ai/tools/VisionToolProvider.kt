@@ -84,8 +84,42 @@ internal object VisionToolProvider : ToolProvider {
      *
      * 新增出图工具**必须**登记在这里：漏了的话图片会滞留在 ThreadLocal 里，
      * 表现是"工具说好了给图，模型却什么都没看到"。
+     *
+     * glass_hud（2026-10-30 视觉闭环 P0）：HUD 场景渲染帧投递给模型自查——
+     * agent 生成后不再是盲画（见 docs/hud-dsl-framework.md 决策 3）。
      */
-    internal val pendingImageTools: Set<String> = setOf(TOOL_LOOK, ScreenCaptureTools.TOOL_CAPTURE)
+    internal val pendingImageTools: Set<String> = setOf(TOOL_LOOK, ScreenCaptureTools.TOOL_CAPTURE, "glass_hud")
+
+    /**
+     * 视觉路径可用判定 —— 出图的**唯一**判据（[deliverImage] 与 [offerRenderFrame] 共用）：
+     * 用户开了「图像理解」且当前模型确认支持看图。
+     */
+    internal fun visionPathAvailable(context: Context): Boolean {
+        val app = context.applicationContext as? LabApplication
+        val cfg = runCatching { app?.cxrL?.getAiConfig() }.getOrNull()
+        val caps = cfg?.let { c -> runCatching { LlmRegistry.capabilities(c, context) }.getOrNull() }
+        return app?.chatImageInputEnabled == true && caps?.supportsImage == true
+    }
+
+    /**
+     * 把一张**确定性渲染帧**（如 HUD 场景截图）挂到 ThreadLocal，待对话主循环紧随其后
+     * 注入带图 user 消息 —— 与 [deliverImage] 的视觉路径共用同一条投递链
+     * （[pendingImageTools] 名单 + [takePendingImage]）。
+     *
+     * 与 [deliverImage] 的差异：渲染帧是我们自己画的东西，OCR 转文字没有意义 ——
+     * 视觉路径不可用时就直接不挂，由调用方如实措辞（**不许空头承诺**，否则模型会
+     * 幻觉描述它根本没看到的画面）。
+     *
+     * @return true = 已挂（调用方才可承诺「图片会随本条消息一起交给你」）
+     */
+    internal fun offerRenderFrame(context: Context, jpeg: ByteArray): Boolean {
+        if (!visionPathAvailable(context)) return false
+        val b64 = runCatching { Base64.encodeToString(jpeg, Base64.NO_WRAP) }.getOrNull()
+        if (b64.isNullOrBlank()) return false
+        pendingImage.set(b64)
+        Log.i(TAG, "offerRenderFrame: attached, jpeg=${jpeg.size}B")
+        return true
+    }
 
     /**
      * 一张 JPEG 的**唯一**出图判定：能看图就直接交给模型，否则本地 OCR 转文字。
@@ -116,11 +150,7 @@ internal object VisionToolProvider : ToolProvider {
         } else ""
 
         // 出图路径判定 —— 与 PhotoQuizFlow 共用同一个决策入口，避免两套口径漂移
-        val app = context.applicationContext as? LabApplication
-        val cfg = runCatching { app?.cxrL?.getAiConfig() }.getOrNull()
-        val caps = cfg?.let { c -> runCatching { LlmRegistry.capabilities(c, context) }.getOrNull() }
-        val userEnabled = app?.chatImageInputEnabled == true
-        if (userEnabled && caps?.supportsImage == true) {
+        if (visionPathAvailable(context)) {
             val b64 = runCatching { Base64.encodeToString(jpeg, Base64.NO_WRAP) }.getOrNull()
             if (!b64.isNullOrBlank()) {
                 pendingImage.set(b64)
@@ -141,6 +171,11 @@ internal object VisionToolProvider : ToolProvider {
             }
         }.getOrDefault("").trim()
 
+        // 未走视觉路径的原因措辞需要细分，重新取一次判定因子（与 visionPathAvailable 同口径）
+        val app = context.applicationContext as? LabApplication
+        val cfg = runCatching { app?.cxrL?.getAiConfig() }.getOrNull()
+        val caps = cfg?.let { c -> runCatching { LlmRegistry.capabilities(c, context) }.getOrNull() }
+        val userEnabled = app?.chatImageInputEnabled == true
         val why = when {
             !userEnabled -> "（当前未开启「图像理解」，只把画面里的文字读了出来）"
             caps == null -> "（无法确认当前模型能否看图，只把画面里的文字读了出来）"

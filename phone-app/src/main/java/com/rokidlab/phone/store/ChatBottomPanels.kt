@@ -241,6 +241,12 @@ internal fun ProviderPickPanel(
                                                     quizInstruction = activeCfg?.quizInstruction.orEmpty(),
                                                 ),
                                             )
+                                            // ⚠️ 钥匙串必须同步（2026-10-29 用户报「外部选模型后 AI 设置里不变」）：
+                                            // 供应商管理页折叠行显示的是 ProviderStore 记住的模型（不是在线槽位），
+                                            // 这里只写槽位不写钥匙串 ⇒ 同一家换模型后，AI 设置里看到的还是旧模型名。
+                                            // 与 ProviderManagePage.saveAndUse（两边都写）保持对称；
+                                            // 「每家记住最近使用的模型」也符合钥匙串「切换零输入」的语义。
+                                            ProviderStore.save(ctx, cfg.copy(model = m))
                                             activeCfg = session.getOnlineAiConfig()
                                             onSwitched(preset.name, m)
                                         }

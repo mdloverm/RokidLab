@@ -23,6 +23,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.OpenInFull
+import androidx.compose.material.icons.outlined.Palette
 import androidx.compose.material.icons.outlined.Pause
 import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material3.Icon
@@ -43,10 +44,12 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import com.rokidlab.phone.R
 import com.rokidlab.phone.ai.tools.GlassHudToolProvider
 import com.rokidlab.phone.design.BrewBg
 import com.rokidlab.phone.design.BrewBorder
@@ -80,8 +83,8 @@ internal fun HudPreviewRoute(url: String, onClose: (() -> Unit)? = null) {
         }.getOrNull()
     }
     if (dsl == null) {
-        HudPreviewShell(title = "HUD 预览", onClose = onClose) {
-            Text("场景数据损坏", color = BrewMuted, fontSize = 12.sp)
+        HudPreviewShell(title = stringResource(R.string.hud_preview_title), onClose = onClose) {
+            Text(stringResource(R.string.hud_preview_corrupt), color = BrewMuted, fontSize = 12.sp)
         }
         return
     }
@@ -89,13 +92,17 @@ internal fun HudPreviewRoute(url: String, onClose: (() -> Unit)? = null) {
         runCatching { HudDsl.parse(dsl) }.getOrNull()
     }
     if (scene == null) {
-        HudPreviewShell(title = "HUD 预览", onClose = onClose) {
-            Text("场景 DSL 不合法", color = BrewMuted, fontSize = 12.sp)
+        HudPreviewShell(title = stringResource(R.string.hud_preview_title), onClose = onClose) {
+            Text(stringResource(R.string.hud_preview_invalid), color = BrewMuted, fontSize = 12.sp)
         }
         return
     }
     var fullscreen by remember { mutableStateOf(false) }
-    HudPreviewShell(title = "HUD 预览 · 实时", onExpand = { fullscreen = true }, onClose = onClose) {
+    HudPreviewShell(
+        title = stringResource(R.string.hud_preview_title_live),
+        onExpand = { fullscreen = true },
+        onClose = onClose,
+    ) {
         HudSceneCanvas(scene, Modifier.fillMaxWidth())
     }
     if (fullscreen) {
@@ -141,6 +148,26 @@ private fun HudPreviewShell(
                 letterSpacing = 0.8.sp,
             )
             Spacer(Modifier.weight(1f))
+            // 彩色预览切换（2026-10-30 方案 A）：单绿模拟（默认，=眼镜所见）↔ token 原色；会话内生效
+            var colorOn by remember { mutableStateOf(HudRenderer.colorPreview) }
+            Box(
+                modifier = Modifier
+                    .padding(start = 2.dp)
+                    .size(30.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .clickable {
+                        colorOn = !colorOn
+                        HudRenderer.colorPreview = colorOn
+                    },
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.Palette,
+                    contentDescription = stringResource(R.string.hud_preview_toggle_color),
+                    tint = if (colorOn) BrewChat else BrewMuted,
+                    modifier = Modifier.size(16.dp),
+                )
+            }
             if (onExpand != null) {
                 Box(
                     modifier = Modifier
@@ -152,7 +179,7 @@ private fun HudPreviewShell(
                 ) {
                     Icon(
                         imageVector = Icons.Outlined.OpenInFull,
-                        contentDescription = "放大预览",
+                        contentDescription = stringResource(R.string.hud_preview_expand),
                         tint = BrewMuted,
                         modifier = Modifier.size(16.dp),
                     )
@@ -170,7 +197,7 @@ private fun HudPreviewShell(
                 ) {
                     Icon(
                         imageVector = Icons.Outlined.Close,
-                        contentDescription = "关闭预览",
+                        contentDescription = stringResource(R.string.hud_preview_close_card),
                         tint = BrewMuted,
                         modifier = Modifier.size(16.dp),
                     )
@@ -201,7 +228,12 @@ private fun HudPreviewShell(
 internal fun HudSceneCanvas(scene: HudDsl.Scene, modifier: Modifier = Modifier) {
     // playing 时连续时钟推进（跨暂停不跳变：增量累加，effect 重启不清 t）；
     // 暂停时 tMs 只由滑块把持。remember(scene) 换场景归零（与旧行为一致）。
-    var tMs by remember(scene) { mutableFloatStateOf(0f) }
+    //
+    // 2026-10-30（用户报「手机预览跟实际不一致」）：起点从 0 改成 [PREVIEW_START_MS]。
+    // 0 时刻带 delay 的入场元素还没出来（opacity/位置都在起始态），用户打开预览看到的
+    // 是「少几个元素」的中间态，而眼镜端是戴上去看稳态——两边观感天然对不上。
+    // 起点取 3s 与 glass_hud action=look 的 DEFAULT_LOOK_T 同源：自查帧与预览首帧是同一时刻。
+    var tMs by remember(scene) { mutableFloatStateOf(PREVIEW_START_MS) }
     var playing by remember(scene) { mutableStateOf(true) }
     LaunchedEffect(scene, playing) {
         if (!playing) return@LaunchedEffect
@@ -220,16 +252,28 @@ internal fun HudSceneCanvas(scene: HudDsl.Scene, modifier: Modifier = Modifier) 
             //     场景被锚在卡片左上角一小块里（眼镜端是 480x640 物理屏才恰好 1:1）；
             //  ② drawColor 会无视组合件边界填满整个绘制表面，把标题栏/放大键整个盖黑——
             //     必须先 clipRect 把绘制约束在本画布内。
-            // bind 数据：预览直接取 HudDataHub 实时值（预览=眼镜所见）；timer 按锚点本地走秒。
+            // 2026-10-30（用户报「手机预览跟实际不一致」）：眼镜端 HUD 是 TRANSLUCENT 叠加层，
+            // 从不铺底色（真实环境透出）；旧预览恒铺 #050805 不透明黑底 ⇒ 墨线对比度虚高，
+            // 用户按黑底调好的灰阶戴上去就糊。现在预览结构上对齐真机：先画一层"环境模拟"，
+            // 再让渲染器透明叠加（opaqueBg=false），对比度判断与真机一致。
             val nc = drawContext.canvas.nativeCanvas
             nc.save()
+            nc.clipRect(0f, 0f, size.width, size.height)
+            // 环境模拟底：与模型自查帧共用 HudRenderer 的同一实现（单一真相源）
+            nc.save()
+            nc.scale(size.width / HudDsl.SCREEN_W, size.height / HudDsl.SCREEN_H)
+            HudRenderer.drawEnvironmentBackdrop(nc)
+            nc.restore()
             nc.scale(size.width / HudDsl.SCREEN_W, size.height / HudDsl.SCREEN_H)
             nc.clipRect(0f, 0f, HudDsl.SCREEN_W.toFloat(), HudDsl.SCREEN_H.toFloat())
             // hud_image 登记图：预览=眼镜所见（登记表 miss 时 renderFrame 画占位虚线框，与眼镜端同语义）
             val images = scene.elements.mapNotNull { el ->
                 el.imageId?.let { id -> GlassHudToolProvider.imageFor(id)?.let { id to it } }
             }.toMap()
-            HudRenderer.renderFrame(scene, tMs, nc, HudDataHub.current(), HudDataHub.currentAnchors(), images)
+            HudRenderer.renderFrame(
+                scene, tMs, nc, HudDataHub.current(), HudDataHub.currentAnchors(), images,
+                opaqueBg = false,
+            )
             nc.restore()
         }
         HudTimelineRow(
@@ -246,6 +290,16 @@ internal fun HudSceneCanvas(scene: HudDsl.Scene, modifier: Modifier = Modifier) 
 
 /** P1-4 时间轴滑块量程（秒）：覆盖默认 period 10s 的三轮循环，足够核对中间帧 */
 private const val TIMELINE_MAX_SEC = 30f
+
+/**
+ * 预览画布起点时刻（ms）：3s = 入场动画基本走完的稳态。
+ *
+ * 与 `GlassHudToolProvider.DEFAULT_LOOK_T` 同值同语义（模型自查帧也是 3s）——
+ * 预览首帧 = 模型看图自查的那一帧 = 用户戴上眼镜后稳定看到的画面，三方对齐。
+ * 旧行为从 0 起播：带 delay 的入场元素还没出现，看起来「预览比真机少东西」。
+ */
+internal const val PREVIEW_START_MS = 3_000f
+
 
 /**
  * P1-4 时间轴读数：播放时刻 tMs → 滑块秒值（钳 0..[TIMELINE_MAX_SEC]）。
@@ -281,7 +335,9 @@ private fun HudTimelineRow(
         ) {
             Icon(
                 imageVector = if (playing) Icons.Outlined.Pause else Icons.Outlined.PlayArrow,
-                contentDescription = if (playing) "暂停预览" else "播放预览",
+                contentDescription = stringResource(
+                    if (playing) R.string.hud_preview_pause else R.string.hud_preview_play,
+                ),
                 tint = BrewMuted,
                 modifier = Modifier.size(14.dp),
             )
@@ -326,7 +382,7 @@ private fun HudFullscreenDialog(scene: HudDsl.Scene, onDismiss: () -> Unit) {
             )
             Icon(
                 imageVector = Icons.Outlined.Close,
-                contentDescription = "关闭",
+                contentDescription = stringResource(R.string.close),
                 tint = BrewTextBright,
                 modifier = Modifier
                     .align(Alignment.TopEnd)

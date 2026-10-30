@@ -163,4 +163,99 @@ class InternalMarkerGuardTest {
     fun `C4 null 安全`() {
         assertEquals(null, InternalMarkerGuard.neutralizeMenuInstruction(null, 10))
     }
+
+    // ═══════════ StreamMarkerHoldback：流式增量的标记扣留（2026-10-29）═══════════
+
+    private fun holdbackOf(vararg deltas: String): String {
+        val sb = StringBuilder()
+        val hb = InternalMarkerGuard.StreamMarkerHoldback { sb.append(it) }
+        deltas.forEach { hb.push(it) }
+        hb.flush()
+        return sb.toString()
+    }
+
+    /** 被消费轮时序：只 push 不 flush（点名/升级分支直接 continue，走不到放行点） */
+    private fun heldOf(vararg deltas: String): String {
+        val sb = StringBuilder()
+        val hb = InternalMarkerGuard.StreamMarkerHoldback { sb.append(it) }
+        deltas.forEach { hb.push(it) }
+        return sb.toString()
+    }
+
+    /** 核心场景（真机反馈"气泡里显示正在调用的工具"）：菜单轮模型回点名标记 → 整段不上屏 */
+    @Test
+    fun `D1 被消费轮标记连同载荷都不上屏`() {
+        // 被点名/升级分支消费的轮不会调 flush —— 只丢标记会把 " glass_hud" 载荷漏出去，
+        // 必须整段扣留。这里模拟"轮结束但不 flush"的真实时序。
+        assertEquals("", heldOf("[TOOLS] glass_hud,hud_display"))
+        assertEquals("", heldOf("[NEED_TOOLS]"))
+        // 标记**之前**的前缀正文照常上屏（D6 的设计），标记与其后载荷全扣
+        assertEquals("我看看…\n", heldOf("我看看…\n[NEED_TOOLS] 工具不够"))
+    }
+
+    /** 变形分隔符（真机出现过空格/连字符/小写形态）同样要扣住 */
+    @Test
+    fun `D2 标记变形同样扣留`() {
+        assertEquals("", heldOf("[NEED TOOLS]"))
+        assertEquals("", heldOf("[need-tools]"))
+        assertEquals("", heldOf("[TOOLS]"))
+    }
+
+    /** 标记跨增量切分（SSE 帧边界任意）也要接得住 */
+    @Test
+    fun `D3 标记跨增量切分`() {
+        assertEquals("", heldOf("[NE", "ED_T", "OOLS]"))
+        assertEquals("", heldOf("[TO", "OLS] ", "glass_hud"))
+    }
+
+    /** 被消费轮（点名/升级）不 flush：标记与载荷永久丢弃 */
+    @Test
+    fun `D4 不 flush 时扣留内容全丢`() {
+        val sb = StringBuilder()
+        val hb = InternalMarkerGuard.StreamMarkerHoldback { sb.append(it) }
+        hb.push("[TOOLS] glass_hud")
+        assertEquals("未 flush 不应有输出", "", sb.toString())
+    }
+
+    /** 正常 final 回复里的合法 "[" 绝不能吞：flush 放行全部剩余 */
+    @Test
+    fun `D5 正常文本原样放行`() {
+        assertEquals("好的，马上来", holdbackOf("好的", "，马上来"))
+        assertEquals("参考 [Kotlin 文档](https://kotlinlang.org) 说明", holdbackOf("参考 [Kotlin 文档](https://kotlinlang.org) 说明"))
+        assertEquals("数组写法 a[i] 表示下标", holdbackOf("数组写法 a[i] 表示下标"))
+        // 未闭合的 "[" 也要在 flush 时放行（宁多吐不吞正文）
+        assertEquals("见附录 [注", holdbackOf("见附录 [注"))
+    }
+
+    /** 前缀正文先吐、标记扣留：流式不卡住标记之前的正常内容 */
+    @Test
+    fun `D6 标记前正文照常上屏`() {
+        val sb = StringBuilder()
+        val seen = mutableListOf<String>()
+        val hb = InternalMarkerGuard.StreamMarkerHoldback { seen.add(it); sb.append(it) }
+        hb.push("我来查一下")
+        assertEquals("标记前内容应即时吐出", "我来查一下", sb.toString())
+        hb.push("[NEED_TOOLS]")
+        hb.flush()
+        assertEquals("标记本身不上屏", "我来查一下", sb.toString())
+    }
+
+    /** 落地的轮（带标记但走到 flush）：标记本身剥掉，其后的正文扣留段完整放行 */
+    @Test
+    fun `D7 flush 放行标记后扣留段`() {
+        assertEquals(
+            "这行讲标记： 是内部标记，不用关心。",
+            holdbackOf("这行讲标记：", "[TOOLS]", " 是内部标记，不用关心。"),
+        )
+    }
+
+    /** 分类器直测：三种判定结果 */
+    @Test
+    fun `D8 classifyAt 三态`() {
+        val hb = InternalMarkerGuard.StreamMarkerHoldback {}
+        assertEquals(-1, hb.classifyAt("[x", 0))
+        assertEquals(0, hb.classifyAt("[NE", 0))
+        assertEquals("[TOOLS]".length, hb.classifyAt("[TOOLS] x", 0))
+        assertEquals("[NEED_TOOLS]".length, hb.classifyAt("[NEED_TOOLS]", 0))
+    }
 }

@@ -64,6 +64,17 @@ internal class SessionLog(
          */
         const val MAX_FIELD_CHARS = 4000
 
+        /**
+         * 工具结果**入史**的单条上限（字符；2026-10-29 从 4000 收紧，独立于 [MAX_FIELD_CHARS]）。
+         *
+         * 为什么单独设一档：工具结果会**原样回灌进模型历史**，一次复杂任务的工具结果
+         * （read_file / research / list 类）动辄数千字符，按 4000 放行时一轮就能吃掉大半
+         * 历史 token 预算（默认档 12000），正是用户反馈"没聊几句上下文就满"的主要推手之一。
+         * 1500 字符 ≈ 1~1.5k token，足够模型理解结果要点；确实需要全文的场景
+         * （读代码文件）应由模型分段/按需读取，而不是一次全量入史。
+         */
+        const val TOOL_RESULT_MAX_CHARS = 1500
+
         /** 按会话 id 定位事件流文件（落盘位置的唯一产地） */
         fun fileFor(dir: File, sessionId: String): File =
             File(File(dir, DIR_NAME), "$sessionId.jsonl")

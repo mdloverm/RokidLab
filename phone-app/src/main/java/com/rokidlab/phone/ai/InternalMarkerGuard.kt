@@ -164,4 +164,136 @@ object InternalMarkerGuard {
             ToolIntentRouter.TOOLS_PICK_MARKER + " 的约定即刻作废** —— " +
             "不要再输出任何方括号标记，直接从工具表里选择并调用你需要的工具。"
     }
+
+    /**
+     * 流式增量里的内部标记**扣留器**（2026-10-29）。
+     *
+     * ## 解决什么
+     *
+     * 三层降载里只有快路/菜单探测轮关流式；**菜单模式后续轮与路由子集轮是流式的**，
+     * 而菜单贯穿本轮（模型随时可追加点名）。于是模型在这些轮按约定回
+     * `[TOOLS] 名字` / `[NEED_TOOLS]`（含变形）时，增量会**实时闪进聊天气泡** ——
+     * 用户看到的就是"气泡里显示正在调用的工具"（真机反馈 2026-10-29）。
+     * [stripMarkers] 的终态清洗只管"最终回复"，管不了已经流出去的字；
+     * 且 [com.rokidlab.phone.store.ChatStateHolder] 收尾对已有正文是**追加**而非覆盖
+     * （preserveOnReplace），部分路径（如代码生成的状态句收尾）下泄漏会**持久残留**。
+     *
+     * ## 策略
+     *
+     * 增量先过这里再推 UI：从最后一个 `[` 起的尾巴若可能构成内部标记就**扣住不发**，
+     * 直到能判定 ——
+     *  - 构成完整标记（含变形分隔符，判据与 [MARKER_RE] 归一化口径一致）→ **丢弃**，
+     *    且**其后整段内容转为扣留**（标记后的载荷 —— 点名的工具名、逃生舱说明 ——
+     *    同属内部协议，同样不该上屏；"[TOOLS] glass_hud" 若只丢标记，
+     *    " glass_hud" 照样漏出去）。被点名/升级分支消费的轮走不到 [flush]，
+     *    这段就永远不给用户；轮正常落地时 [flush] 完整放行，不吞正文。
+     *  - 判定不是标记（偏离标记形态）→ 连同后续增量照常吐出，final 回复里合法的
+     *    `[`（markdown 链接、引用标注）不受影响；
+     *  - 轮结束调 [flush] → 剩余扣留全部放行（宁多吐不吞正文）。
+     *
+     * ⚠️ 调用方必须让"推给 UI 的字"与"落事件流的字"都从这里的 emit 出
+     * （两处消费同一份增量），否则打断续做时模型记录与用户所见对不上。
+     */
+    class StreamMarkerHoldback(private val emit: (String) -> Unit) {
+
+        /** 仍扣留、尚未判定的尾巴（从某个 `[` 起；之前的文本已吐出） */
+        private val held = StringBuilder()
+
+        /**
+         * 流中已出现过完整标记：其后内容一律扣留到 [flush]（见类 doc ——
+         * 标记后的载荷同属内部协议）。被消费的轮走不到 flush ⇒ 永不上屏。
+         */
+        private var suppressRest = false
+
+        /** 单次 push 交给判定器的最多字符数：超过即按"不是标记"放行，防病态长串挂住 */
+        private companion object {
+            /** 归一化后最长标记 `[NEEDTOOLS]` = 11 字符；留一倍余量给变形分隔符 */
+            private const val MAX_PENDING_CHARS = 24
+
+            /** 归一化后的标记词干（判据与 [normalize] 一致，但扣留器要增量比对，自带常量） */
+            private const val NEED_TOOLS_WORD = "NEEDTOOLS"
+            private const val PICK_TOOLS_WORD = "TOOLS"
+        }
+
+        /** 流式增量入口：可能触发 0~N 次 [emit] */
+        fun push(delta: String) {
+            if (delta.isEmpty()) return
+            held.append(delta)
+            if (!suppressRest) drain()
+        }
+
+        /** 轮结束放行：剩余扣留全部吐出（不吞任何正文） */
+        fun flush() {
+            if (held.isEmpty()) return
+            val rest = held.toString()
+            held.setLength(0)
+            emit(rest)
+        }
+
+        private fun drain() {
+            var from = 0
+            while (true) {
+                val bracket = held.indexOf('[', from)
+                if (bracket < 0) {
+                    emitRest(from)
+                    return
+                }
+                if (bracket > from) emit(held.substring(from, bracket))
+                when (val end = classifyAt(held, bracket)) {
+                    // 还判定不了：扣留从 bracket 起的尾巴，等下一个增量
+                    0 -> {
+                        held.delete(0, bracket)
+                        return
+                    }
+                    // 不是标记：吐到下一个 '['（若有）否则全吐
+                    -1 -> {
+                        val next = held.indexOf('[', bracket + 1)
+                        if (next < 0) {
+                            emitRest(bracket)
+                            return
+                        }
+                        emit(held.substring(bracket, next))
+                        from = next
+                    }
+                    // 完整标记：丢弃，其后整段转扣留（flush 才放行）
+                    else -> {
+                        suppressRest = true
+                        held.delete(0, end)
+                        return
+                    }
+                }
+            }
+        }
+
+        private fun emitRest(from: Int) {
+            if (from < held.length) emit(held.substring(from))
+            held.setLength(0)
+        }
+
+        /**
+         * [text] 从 [start]（应为 `'['`）起是否为/会成为内部标记。
+         * @return `-1` = 确定不是；`0` = 需要更多数据；`>0` = 完整标记的结束下标（不含）
+         */
+        internal fun classifyAt(text: CharSequence, start: Int): Int {
+            var mNeed = 0 // 已连续匹配 "NEEDTOOLS" 的长度（-1 = 已偏离）
+            var mPick = 0 // 已连续匹配 "TOOLS" 的长度
+            var i = start + 1
+            while (i < text.length) {
+                val ch = text[i]
+                if (ch == ']') {
+                    return if (mNeed == NEED_TOOLS_WORD.length || mPick == PICK_TOOLS_WORD.length) i + 1 else -1
+                }
+                // 与 InternalMarkerGuard.normalize 同口径：空白/下划线/连字符不参与比对
+                if (!ch.isWhitespace() && ch != '_' && ch != '-') {
+                    val up = ch.uppercaseChar()
+                    mNeed = if (mNeed in 0 until NEED_TOOLS_WORD.length && NEED_TOOLS_WORD[mNeed] == up) mNeed + 1 else -1
+                    mPick = if (mPick in 0 until PICK_TOOLS_WORD.length && PICK_TOOLS_WORD[mPick] == up) mPick + 1 else -1
+                    if (mNeed < 0 && mPick < 0) return -1
+                }
+                i++
+                if (i - start > MAX_PENDING_CHARS) return -1
+            }
+            return 0
+        }
+    }
 }

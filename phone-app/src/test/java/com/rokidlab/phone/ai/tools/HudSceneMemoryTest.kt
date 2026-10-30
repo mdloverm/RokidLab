@@ -121,4 +121,31 @@ class HudSceneMemoryTest {
         assertNull(GlassHudToolProvider.sceneDriftWarn(inkScene, "{不是JSON"))
         assertNull(GlassHudToolProvider.sceneDriftWarn("{坏", clicheScene))
     }
+
+    // ── lookTimeOf：视觉闭环渲染帧时刻（2026-10-30 P0）─────────
+
+    private fun lookArgs(t: Any?): JSONObject = JSONObject().apply {
+        put("action", "look")
+        if (t != null) put("t", t)
+    }
+
+    @Test
+    fun `look 时刻缺省回 3s 稳态帧`() {
+        assertEquals(GlassHudToolProvider.DEFAULT_LOOK_T, GlassHudToolProvider.lookTimeOf(lookArgs(null)), 0f)
+        // 3s 的理由：多数场景已过入场 delay、循环动画至少走完一小段，自查代表性最高
+        assertEquals(3f, GlassHudToolProvider.DEFAULT_LOOK_T, 0f)
+    }
+
+    @Test
+    fun `look 时刻支持指定与钳位`() {
+        assertEquals(0f, GlassHudToolProvider.lookTimeOf(lookArgs(0)), 0f) // 查首帧
+        assertEquals(30f, GlassHudToolProvider.lookTimeOf(lookArgs(30)), 0f) // 查 once 入场终态
+        assertEquals(0f, GlassHudToolProvider.lookTimeOf(lookArgs(-5)), 0f) // 负值钳 0
+        assertEquals(300f, GlassHudToolProvider.lookTimeOf(lookArgs(999)), 0f) // 超上钳 300
+    }
+
+    @Test
+    fun `look 时刻解析失败回默认`() {
+        assertEquals(3f, GlassHudToolProvider.lookTimeOf(lookArgs("不是数字")), 0f)
+    }
 }

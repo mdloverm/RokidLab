@@ -552,6 +552,8 @@ class LabApplication : Application() {
         com.rokidlab.phone.glasses.HudDataHub.attach(this)
         // HUD 主题定时/情景联动（2026-10-25 P0-3；默认关闭，用户在设计页开启后才自动切主题）
         com.rokidlab.phone.glasses.HudThemeScheduler.attach(this)
+        // 歌词逐字数据流（2026-10-29）：放歌时把滚动窗口 8 个字推进 ext.lc0~7（歌词逐字特效数据面）
+        com.rokidlab.phone.glasses.LyricHudFeed.attach()
         // calendar_next 首刷（内部走后台线程查询日历；后续随 30 分钟自检链刷新）
         runCatching {
             com.rokidlab.phone.proactive.CalendarBriefing.get(this).refreshHud()

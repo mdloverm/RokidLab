@@ -18,8 +18,10 @@ import org.junit.Test
  * 1. **窗口未知时不限**（`forWindow(0)` → 0/0）。本项目大量用户用国产端点不报窗口，
  *    拿猜的数当上限会让预算变成**随机截断** —— 用户看到的现象是"有时候能做有时候不能"，
  *    比多花点钱糟糕得多。
- * 2. **两种口径不混加**。一轮里若 prompt 计一次、输出又计一次，累计会虚高到第 2 轮误触顶。
- *    [TokenBudget.chargeRound] 一轮只取一个数。
+ * 2. **增量口径**（2026-10-29 修订）。prompt（人设+记忆+工具 schema，固定 10~33k）每轮
+ *    原样重发，`usage.totalTokens` 的全额累计会让预算被固定开销烧光 —— deepseek 131k
+ *    下每次计 4 万、约 10 次烧满总预算，正是用户反馈"没聊几句复杂任务就断"的根因。
+ *    [TokenBudget.chargeRound] 只计**输出 + 本轮新增输入**，usage 与估算两路径同语义。
  */
 class TokenBudgetTest {
 
@@ -32,7 +34,7 @@ class TokenBudgetTest {
         assertEquals(0, b.totalLimitForTest())
         assertEquals(0, b.perRoundLimitForTest())
         // 不限 ⇒ 记多少都不停
-        repeat(50) { b.chargeRound(TokenUsage(100_000, 100_000), 0) }
+        repeat(50) { b.chargeRound(TokenUsage(100_000, 100_000), 0, 0) }
         assertFalse(b.shouldStop(100_000))
     }
 
@@ -60,22 +62,20 @@ class TokenBudgetTest {
     }
 
     @Test
-    fun `总预算取窗口4倍 - prompt每轮重发历史 - 按1个窗口算会第2轮就触顶`() {
-        // 20 轮的工具循环，累计 prompt 可能是窗口的十几倍。
-        // 若总预算 = 1 个窗口，第 2 轮就 break —— 等于把工具循环关掉。
+    fun `总预算取窗口4倍 - 长任务累计新增远超单窗口 - 按1个窗口算会中途掐断`() {
+        // 增量口径下累计的是"输出 + 新增输入"，但 20 轮、每轮 1.5k 新增就是 30k，
+        // 仍会超过 1 个窗口。若总预算 = 1 个窗口（8k），第 6 轮就 break ——
+        // 等于把工具循环关掉；4 倍窗口（32k）应能撑满 20 轮。
+        // ⚠️ 判断顺序照主循环：**先记账，再问是否该停**。
         val b = TokenBudget.forWindow(8_000)
         var round = 0
         var stopped = false
-        // 每轮 1.5k：贴近**估算口径**下的真实量（输出 + 工具结果）。
-        // ⚠️ 别用 4k 那种"含全部 prompt"的数 —— 那是 usage 口径，而主循环的
-        // 估算口径**不重复计 prompt**（历史每轮重发，计全额会虚高到第 2 轮误触顶）。
-        // ⚠️ 判断顺序照主循环：**先记账，再问是否该停**。
         while (round < 20 && !stopped) {
-            val charged = b.chargeRound(null, 1_500)
+            val charged = b.chargeRound(null, 1_500, 0)
             stopped = b.shouldStop(charged)
             round++
         }
-        assertTrue("4 倍窗口（32k）按 1.5k/轮应能撑满 20 轮，实际 $round 轮", round >= 20)
+        assertTrue("4 倍窗口（32k）按 1.5k 新增/轮应能撑满 20 轮，实际 $round 轮", round >= 20)
     }
 
     @Test
@@ -93,16 +93,19 @@ class TokenBudgetTest {
             b.perRoundLimitForTest() >= 4_000)
     }
 
-    // ── 记账口径 ────────────────────────────────────────────────
+    // ── 记账口径（增量） ────────────────────────────────────────
 
     @Test
-    fun `服务端usage - 优先采用 - 并标记数字可信`() {
+    fun `服务端usage - 只计输出加新增输入 - prompt重发不计`() {
         val b = TokenBudget.forWindow(8_000)
 
-        val charged = b.chargeRound(TokenUsage(promptTokens = 3_000, completionTokens = 1_000), 999)
+        // usage.totalTokens=4000，但 prompt 3000 是每轮原样重发的固定开销 ——
+        // 若按全额计，deepseek 131k 下每次调用计 4 万、约 10 次就烧满总预算。
+        // 只计 completion(1000) + 本轮新增输入(500) ⇒ 1500
+        val charged = b.chargeRound(TokenUsage(promptTokens = 3_000, completionTokens = 1_000), 500, 0)
 
-        assertEquals(4_000, charged)
-        assertEquals(4_000, b.total)
+        assertEquals(1_500, charged)
+        assertEquals(1_500, b.total)
         assertTrue("拿到过服务端 usage，数字应当被标记为可信", b.sawServerUsage)
     }
 
@@ -110,28 +113,29 @@ class TokenBudgetTest {
     fun `端点不给usage - 用本地估算兜底 - 且不标记为可信`() {
         val b = TokenBudget.forWindow(8_000)
 
-        val charged = b.chargeRound(null, 1_500)
+        val charged = b.chargeRound(null, 500, 1_000)
 
         assertEquals(1_500, charged)
         assertFalse("估算值不能冒充真实用量", b.sawServerUsage)
     }
 
     @Test
-    fun `两种口径不混加 - 一轮只取一个数`() {
-        // ⚠️ 这是最容易被"优化"坏的不变式：若 prompt/输出/工具结果各计一次，
-        // 累计会翻两三倍，第 2 轮就误触顶。
+    fun `usage存在时 - 估算输出被忽略 - 只补新增输入`() {
+        // ⚠️ 增量口径下最容易被"优化"坏的不变式：若误用 totalTokens（20_000）或
+        // 把 estOutput 也加上，累计会翻几倍，复杂任务中途误触顶。
         val b = TokenBudget.forWindow(8_000)
 
-        b.chargeRound(TokenUsage(10_000, 10_000), 5_000)   // usage 存在 ⇒ 估算值必须被忽略
+        b.chargeRound(TokenUsage(10_000, 10_000), 5_000, 7_000)   // estOutput 必须被忽略
 
-        assertEquals(20_000, b.total)
+        // completion(10_000) + estNewInput(5_000)；prompt 10_000 不计
+        assertEquals(15_000, b.total)
     }
 
     @Test
     fun `两者都拿不到 - 记0而不是瞎猜`() {
         val b = TokenBudget.forWindow(8_000)
 
-        assertEquals(0, b.chargeRound(null, 0))
+        assertEquals(0, b.chargeRound(null, 0, 0))
         assertEquals(0, b.total)
     }
 
@@ -139,11 +143,11 @@ class TokenBudgetTest {
     fun `peakRound - 记录单轮最高消耗 - 用于定位哪一轮突然烧起来`() {
         val b = TokenBudget.forWindow(64_000)
 
-        b.chargeRound(TokenUsage(1_000, 500), 0)
-        b.chargeRound(TokenUsage(9_000, 3_000), 0)
-        b.chargeRound(TokenUsage(2_000, 800), 0)
+        b.chargeRound(TokenUsage(1_000, 500), 0, 0)        // 500
+        b.chargeRound(TokenUsage(9_000, 2_000), 1_000, 0)  // 2000 + 1000 = 3000
+        b.chargeRound(TokenUsage(2_000, 800), 0, 0)        // 800
 
-        assertEquals(12_000, b.peakRound)
+        assertEquals(3_000, b.peakRound)
     }
 
     // ── 触顶判定 ────────────────────────────────────────────────
@@ -153,7 +157,7 @@ class TokenBudgetTest {
         val b = TokenBudget.forWindow(8_000)   // 总 32000
 
         var n = 0
-        repeat(7) { b.chargeRound(TokenUsage(5_000, 0), 0); n++ }   // 7*5000 = 35000
+        repeat(7) { b.chargeRound(TokenUsage(5_000, 5_000), 0, 0); n++ }   // 每轮计 5000，7 轮 35000
         assertTrue("累计超总预算应停", b.shouldStop(0))
         assertEquals(7, n)
     }
@@ -162,9 +166,9 @@ class TokenBudgetTest {
     fun `单轮超限 - 立刻停 - 不等总预算耗尽`() {
         val b = TokenBudget.forWindow(64_000)   // 单轮 32000
 
-        b.chargeRound(TokenUsage(1_000, 0), 0)
+        val charged = b.chargeRound(null, 40_000, 0)
 
-        assertTrue("单轮 40k 已超 32k 上限，应立刻停", b.shouldStop(40_000))
+        assertTrue("单轮新增 40k 已超 32k 上限，应立刻停", b.shouldStop(charged))
         assertFalse("总预算还很空，不该是总预算触顶", b.totalExhausted())
     }
 
@@ -172,16 +176,16 @@ class TokenBudgetTest {
     fun `未触顶 - 继续`() {
         val b = TokenBudget.forWindow(64_000)
 
-        b.chargeRound(TokenUsage(2_000, 1_000), 0)
+        val charged = b.chargeRound(null, 1_000, 2_000)
 
-        assertFalse(b.shouldStop(3_000))
+        assertFalse(b.shouldStop(charged))
         assertFalse(b.totalExhausted())
     }
 
     @Test
     fun `summary - 区分真实用量与估算值 - 便于排查时判断数字可信度`() {
-        val real = TokenBudget.forWindow(8_000).apply { chargeRound(TokenUsage(1_000, 500), 0) }
-        val est = TokenBudget.forWindow(8_000).apply { chargeRound(null, 1_500) }
+        val real = TokenBudget.forWindow(8_000).apply { chargeRound(TokenUsage(1_000, 500), 0, 0) }
+        val est = TokenBudget.forWindow(8_000).apply { chargeRound(null, 500, 1_000) }
 
         assertTrue("真实口径应标 server=real：${real.summary()}", real.summary().contains("server=real"))
         assertTrue("估算口径应标 server=estimated：${est.summary()}", est.summary().contains("server=estimated"))

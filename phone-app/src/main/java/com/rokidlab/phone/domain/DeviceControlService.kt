@@ -391,6 +391,53 @@ class DeviceControlService(private val session: com.rokidlab.phone.glasses.CxrLH
     }
 
     /**
+     * 下发抬头唤醒配置到眼镜端（[AiChannel.TOPIC_HEADUP_CFG]）。
+     *
+     * 与 [sendImuControl] 同一轻量信令模式：链路就绪时复用现有连接直发，
+     * **不走全链路重建**（重建期间 ASR 推送 + ADB 隧道均不可用，改个开关不值得）。
+     *
+     * 校准零点 offset 刻意不在本接口出现：零点由眼镜端自己的传感器采样得出，
+     * 手机端只负责下 [AiChannel.CMD_HEADUP_CAL] 指令。若把手机端记的值发过去，
+     * 一次「保存设置」就会把用户刚做的校准抹掉。
+     *
+     * @param command 空串 = 仅保存配置；[AiChannel.CMD_HEADUP_CAL] = 保存后立即校准
+     * @return 0=成功；-1=载荷被当地护栏拒绝（不会发出去）；-2=链路未就绪；-3/其他=SDK 发送失败
+     */
+    fun sendHeadUpConfig(
+        enabled: Boolean,
+        action: String,
+        targetPkg: String,
+        angle: Float,
+        command: String = "",
+    ): Int {
+        // 本地先过一遍与眼镜端同源的护栏：非法载荷不占带宽，也便于 UI 立刻报错
+        val fields = AiChannel.encodeHeadUpConfig(enabled, action, targetPkg, angle, command)
+        val selfCheck = AiChannel.decodeHeadUpConfig(fields)
+            ?: run {
+                Log.w(TAG, "sendHeadUpConfig: payload rejected by local guard (action=$action pkg='$targetPkg' angle=$angle)")
+                return -1
+            }
+        val link = session.cxrLink ?: return -2
+        if (!session.cxrlConnected || !session.glassBtConnected) return -2
+        return try {
+            val caps = Caps()
+            fields.forEach { caps.write(it) }
+            val r = synchronized(session.aiCmdLock) {
+                link.sendCustomCmd(AiChannel.TOPIC_HEADUP_CFG, caps)
+            } ?: -3
+            Log.i(
+                TAG,
+                "sendHeadUpConfig(enabled=${selfCheck.enabled} action=${selfCheck.action} " +
+                    "pkg='${selfCheck.targetPkg}' angle=${selfCheck.angle} cmd='${selfCheck.command}') -> $r",
+            )
+            r
+        } catch (e: Exception) {
+            Log.e(TAG, "sendHeadUpConfig failed", e)
+            -3
+        }
+    }
+
+    /**
      * 下发「按键答题」开关到眼镜端。
      * 开关打开后：短按镜腿按键 = 拍照问AI（覆盖原自定义按键短按），长按不受影响。
      */

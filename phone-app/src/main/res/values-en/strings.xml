@@ -457,6 +457,7 @@
     <string name="chat_run_card_done">Finished</string>
     <string name="chat_send">Send</string>
     <string name="chat_stop">Stop</string>
+    <string name="chat_generating_gate_hint">Still generating — tap stop first, then send</string>
     <string name="chat_think_on">Think On</string>
     <string name="chat_think_off">Think Off</string>
     <!-- Thinking depth (input bar popover; writes mode string + legacy boolean, default auto) -->
@@ -1301,6 +1302,15 @@
     <string name="chat_settings_aiui_hint">Manage chat-created or uploaded agent apps</string>
     <string name="chat_settings_hud_theme">HUD Theme Manager</string>
     <string name="chat_settings_hud_theme_hint">Manage saved glasses HUD themes: apply, share, import</string>
+    <string name="hud_preview_title">HUD Preview</string>
+    <string name="hud_preview_title_live">HUD Preview · Live</string>
+    <string name="hud_preview_corrupt">Scene data corrupted</string>
+    <string name="hud_preview_invalid">Invalid scene DSL</string>
+    <string name="hud_preview_toggle_color">Toggle color preview</string>
+    <string name="hud_preview_expand">Expand preview</string>
+    <string name="hud_preview_close_card">Close preview</string>
+    <string name="hud_preview_play">Play preview</string>
+    <string name="hud_preview_pause">Pause preview</string>
     <string name="hud_theme_title">HUD Theme Manager</string>
     <string name="hud_theme_import_btn">Import theme pack (.hudtheme)</string>
     <string name="hud_theme_stop">Stop</string>
@@ -2183,4 +2193,29 @@
     <!-- Shown after a timer/agent task is created but exact-alarm is missing (task still exists) -->
     <string name="timer_exact_alarm_requested">Allow \"Exact alarms\" so it fires on time.</string>
     <string name="timer_exact_alarm_notify">Tap the notification to enable exact alarms.</string>
+
+    <!-- ── Head-up wake (2026-10-28) ── -->
+    <string name="headup_title">Head-up wake</string>
+    <string name="headup_subtitle">Look up while wearing the glasses to wake the screen or open an app</string>
+    <string name="headup_enable">Enable head-up wake</string>
+    <string name="headup_enable_desc">Detected only while the screen is off, using a low-rate motion sensor</string>
+    <string name="headup_action">When you look up</string>
+    <string name="headup_action_wake">Wake the screen only</string>
+    <string name="headup_action_assistant">Open AI assistant</string>
+    <string name="headup_action_app">Open a specific app</string>
+    <string name="headup_action_app_named">Open app: %1$s</string>
+    <string name="headup_angle">Trigger angle</string>
+    <string name="headup_angle_value">%1$d°</string>
+    <string name="headup_angle_desc">Triggers after looking up beyond this angle for about 0.4s. Smaller is more sensitive and easier to trigger by accident.</string>
+    <string name="headup_calibrate">Calibrate</string>
+    <string name="headup_calibrate_desc">After tapping the button below, put the phone down and look straight ahead naturally. The glasses finish calibration automatically once your posture settles (about 2 seconds). No need to watch the screen.</string>
+    <string name="headup_calibrate_now">Start calibration</string>
+    <string name="headup_calibrate_sent">Calibration started. Put the phone down and look straight ahead; it finishes in about 2 seconds.</string>
+    <string name="headup_saved">Saved and synced to glasses</string>
+    <string name="headup_send_failed">Sync failed (code %1$d). It will retry automatically.</string>
+    <string name="headup_not_connected">Glasses not connected. Saved on the phone and will sync when connected.</string>
+    <string name="headup_pick_app">Choose an app on the glasses</string>
+    <string name="headup_pick_app_loading">Reading app list from glasses…</string>
+    <string name="headup_pick_app_empty">Cannot read the app list. Make sure the phone is connected to the glasses (ADB channel required).</string>
+    <string name="headup_power_note">Note: head-up wake only uses the sensor while the screen is off, so it does not affect daily battery life.</string>
 </resources>

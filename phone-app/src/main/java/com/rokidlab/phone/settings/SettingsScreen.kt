@@ -62,8 +62,10 @@ internal fun SettingsScreen(
     // ── 二级页入口 ──
     var showDeveloperMode by remember { mutableStateOf(false) }
     var showLocalExec by remember { mutableStateOf(false) }
+    var showHeadUp by remember { mutableStateOf(false) }
 
     when {
+        showHeadUp -> HeadUpScreen(onBack = { showHeadUp = false })
         showLocalExec -> LocalExecScreen(onBack = { showLocalExec = false })
         showDeveloperMode -> DeveloperModeScreen(onBack = { showDeveloperMode = false }, actions = actions)
         else -> Column(
@@ -224,6 +226,15 @@ internal fun SettingsScreen(
             content = ctx.getString(R.string.contributors_desc),
             color = BrewSuccess,
             onClick = { showContributorsDialog = true },
+        )
+        Spacer(modifier = Modifier.height(12.dp))
+
+        // 抬头唤醒（抬头显）：息屏低头态检测 → 亮屏 / 开 AI 助手 / 开指定应用
+        SettingsCard(
+            title = ctx.getString(R.string.headup_title),
+            content = ctx.getString(R.string.headup_subtitle),
+            color = BrewAmber,
+            onClick = { showHeadUp = true },
         )
         Spacer(modifier = Modifier.height(12.dp))
 

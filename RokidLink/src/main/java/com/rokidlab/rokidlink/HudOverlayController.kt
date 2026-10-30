@@ -6,10 +6,13 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.DashPathEffect
+import android.graphics.LinearGradient
+import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.PixelFormat
 import android.graphics.RectF
+import android.graphics.Shader
 import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
@@ -100,6 +103,8 @@ internal class HudOverlayController(    private val service: KeyButtonService,
         val speed: Float = 30f,
         val delay: Float = 0f,
         val once: Boolean = false,
+        /** 缓动（2026-10-30；与手机端 HudDsl.Anim.ease 同步）：linear=默认；约束见 parseAnims */
+        val ease: String = "linear",
     )
 
     private class El {
@@ -119,6 +124,8 @@ internal class HudOverlayController(    private val service: KeyButtonService,
         var start = 0f
         var sweep = 0f
         var sides = 0
+        /** v2.1 polygon 任意顶点（2026-10-30）：pts 局部顶点对（相对 x,y）；null=正多边形模式。与手机端 HudDsl.El 同步 */
+        var pts: FloatArray? = null
         var pathData: String? = null
         var pathDx = 0f
         var pathDy = 0f
@@ -155,6 +162,47 @@ internal class HudOverlayController(    private val service: KeyButtonService,
          * 渲染端替换后超 20 字符再截一刀。
          */
         var bindFormat: String? = null
+        /**
+         * bind.fadeMs 淡出（2026-10-29 歌词逐字数据流配套；与手机端 HudDsl.El 同步）：
+         * >0 时元素自「键值变化锚点」起线性淡出，alpha = 1 - (now-锚点)/fadeMs
+         * （锚点 = 数据到达时刻，handleData 记 anchorMap）。0 = 不淡出；解析期钳 100..10000ms。
+         */
+        var bindFadeMs = 0f
+        /**
+         * color（2026-10-30 方案 A 彩色预留，与手机端 HudDsl.El.color 同步）：
+         * HudSceneParser.colorParse 结果（token 名或 #RRGGBB → ARGB）；-1 = 未设（用墨量档）。
+         * 当前单绿硬件按亮度降级映射墨档（inkFor），彩屏硬件到位后直用原色——主题零改动。
+         */
+        var color = -1
+        /**
+         * grad 线性渐变（2026-10-30，与手机端 HudDsl.El 同步）：解析期定型的 from/to ARGB
+         * （-1 = 未设）+ 角度。grad 存在即启用填充（覆盖 fillInk 平涂，描边不变）；
+         * 仅 rect/circle/dot/polygon/path。angle = 屏幕数学角度（y 向下）：90=上→下（缺省）。
+         */
+        var gradFrom = -1
+        var gradTo = -1
+        var gradAngle = 90f
+        /** text 专属：空心字（描边填充；描边宽 = size/14，随字号缩放） */
+        var hollow = false
+        /**
+         * text 专属字体样式（2026-10-30 v2.4；与手机端 HudDsl.El.font 同步）：
+         * null = 系统默认；"mono" / "bold" / "italic" / "bolditalic"。只做样式不做字体族
+         * （绿屏仅一套可用中文字体，指定族名会回退导致预览/真机不一致）。
+         */
+        var font: String? = null
+        /**
+         * text 专属：marquee 裁剪窗口宽 px（2026-10-30 v2.3；仅 marquee 动画消费；与手机端 HudDsl.El.mw 同步）。
+         * 0 = 缺省滚到有效区域右缘（zoneCx + zoneW/2，含 use 偏移）；>0 时窗口 = [x, x+mw)。
+         * 解析期钳 [40, 480]——窗口太窄字都出不来，钳下限防模型写 1px 静默吞字。
+         */
+        var mw = 0f
+        /**
+         * content 插值（2026-10-30 v2.4 字符串域 expr；与手机端 HudDsl.El 同步）：
+         * "FPS {expr:floor(t*10)%60}" → lits（n+1 段字面量）+ tplNodes（n 个表达式），渲染端每帧拼接。
+         * null = 无插值。与 bind as=text 互斥（bind 优先）。
+         */
+        var tplLits: List<String>? = null
+        var tplNodes: List<HudExpr.Node?>? = null
         // as=offset 数据位移（2026-10-26 IMU 眼动/视差；与其余映射共用同一个 bind 对象；与手机端同步）：
         //  key → 主轴（按 axis，默认 x）、key2 → 另一轴（可选，须与 key 不同的数值键）；
         //  amp = 满量程最大位移 px（|amp| 1..160，负值=反向）；max = 数值满量程（与比例映射同规则）。
@@ -191,6 +239,15 @@ internal class HudOverlayController(    private val service: KeyButtonService,
         var zoneCy = 0f
         /** text dir:"down"：逐字符纵向排列 */
         var dirDown = false
+        // ── v3 表达力扩展（2026-10-30 三批；与手机端 HudDsl.El 同步）──
+        /** image 专属：绕框中心自转角度（度，-360..360，默认 0；mask/blend 随转） */
+        var imgRot = 0f
+        /** text 专属：弧排半径 px（>0 顶弧外凸、<0 底弧内凹，0=普通横排；|arcR| 钳 [24,400]） */
+        var arcR = 0f
+        /** image 专属：帧序列（2–4 个已登记 hud_image id；非空时忽略 imageId，按 frameMs 循环换帧） */
+        var frames: List<String>? = null
+        /** 帧序列每帧时长 ms（钳 [60,5000]，默认 250） */
+        var frameMs = 250f
         /** 属性表达式 AST（attr → 编译结果；空 = 无表达式。运行时每帧求值覆盖静态值） */
         var exprs: Map<String, HudExpr.Node> = emptyMap()
     }
@@ -203,11 +260,16 @@ internal class HudOverlayController(    private val service: KeyButtonService,
     ) {
         /** 是否存在逐帧动画（决定要不要跑 ticker；expr 元素也随 t 变化） */
         val hasAnim: Boolean
-            get() = elements.any { it.anims.isNotEmpty() || it.type == "ping" || it.exprs.isNotEmpty() }
+            get() = elements.any {
+                it.anims.isNotEmpty() || it.type == "ping" || it.exprs.isNotEmpty() || it.bindFadeMs > 0f
+            }
 
         /** 存在走秒绑定（无逐帧动画也需 ticker 按秒重绘：timer/calendar_next 本地走秒） */
         val hasTickingBind: Boolean
-            get() = elements.any { it.bindKey == "timer" || it.bindKey == "calendar_next" }
+            get() = elements.any {
+                it.bindKey == "timer" || it.bindKey == "calendar_next" ||
+                    it.bindKey in HudSceneParser.LOCAL_CLOCK_KEYS
+            }
 
         /** 绑定 head IMU 键（as=offset 眼动/视差；决定要不要挂 SensorManager，见 HeadTracker） */
         val needsHead: Boolean
@@ -228,11 +290,30 @@ internal class HudOverlayController(    private val service: KeyButtonService,
             "circle", "arc", "line", "rect", "dot", "polygon", "path",
             "use", "brackets", "ruler", "ping", "text", "image",
         )
-        private val KNOWN_ANIMS = setOf("spin", "orbit", "pulse", "fade", "scale", "glow", "dashFlow", "fall")
+        private val KNOWN_ANIMS = setOf("spin", "orbit", "pulse", "fade", "scale", "glow", "dashFlow", "fall", "marquee")
+        /** anim.ease 合法值（2026-10-30；与手机端 HudDsl.KNOWN_EASE 同步） */
+        private val KNOWN_EASE = setOf("linear", "in", "out", "inout", "back")
+        /** 连续流动动画：加缓动必在循环点产生速度断裂 → 一律拒绝（与手机端同步） */
+        private val FLOW_ANIMS = setOf("marquee", "fall", "dashFlow")
+        /** content 插值（2026-10-30 v2.4；与手机端 HudDsl 同源）：`{expr:算式}` 占位符 */
+        private const val TPL_OPEN = "{expr:"
+        /** content 插值段上限（≤4 个） */
+        private const val MAX_TPL_SEGMENTS = 4
+        /** content 含插值时的源文本长度上限（算式段源码另受 MAX_EXPR_CHARS 约束） */
+        private const val MAX_TPL_CHARS = 40
+        /** text.font 可选样式（不做字体族；与手机端 FONT_STYLES 同源） */
+        private val FONT_STYLES = setOf("mono", "bold", "italic", "bolditalic")
+        /** 自定义字体引用前缀（2026-10-30；与手机端 HudDsl.FONT_CUSTOM_PREFIX 同源）：font:"font:名字" */
+        const val FONT_CUSTOM_PREFIX = "font:"
         // scale 适用元素 / dashFlow 不适用元素（与手机端 HudDsl 同步）
         private val SCALE_TYPES = setOf("circle", "rect", "dot", "polygon")
         private val NO_DASHFLOW_TYPES = setOf("dot", "text", "ping", "image")
-        private val ALLOWED_PATH_CMDS = "MLHVQCZ"
+        /** path 支持的指令集（v2.1 加 A=SVG 椭圆弧端点式；小写相对指令不支持。与手机端 HudDsl 同步） */
+        private val ALLOWED_PATH_CMDS = "MLHVQCZA"
+        /** polygon.pts 顶点上限（2026-10-30 v2.1；与手机端 HudDsl.MAX_PTS 同步） */
+        private const val MAX_PTS = 16
+        /** grad 渐变适用元素（2026-10-30 线性渐变，与手机端 HudDsl.GRAD_TYPES 同步）：可填充类型 */
+        private val GRAD_TYPES = setOf("rect", "circle", "dot", "polygon", "path")
         // ── v2 宏实例参数（docs/hud-dsl-framework.md §1；与手机端 HudDsl 同步）──
         /** 单宏定义 p.* 引用处上限 */
         private const val MAX_MACRO_PARAM_REFS = 12
@@ -246,8 +327,13 @@ internal class HudOverlayController(    private val service: KeyButtonService,
         private val P_SUBST_KEYS = setOf(
             "x", "y", "x2", "y2", "r", "rx", "ry", "w", "h", "opacity", "size", "start", "sweep",
             "stroke", "sides", "width", "radius", "step", "major", "interval", "dx", "dy", "rot",
-            "orbitR", "amp", "speed", "period", "phase", "delay", "dash", "anim",
+            "orbitR", "amp", "speed", "period", "phase", "delay", "dash", "anim", "mw",
+            // 2026-10-30 v2.4 字符串域参数（与手机端 P_SUBST_KEYS 同源）：颜色/字体/蒙版/混合是
+            // 枚举或 token 字符串，p 值可为字符串；grad.from/to 经 substParams 递归进入；ease 缓动枚举
+            "color", "font", "mask", "blend", "from", "to", "ease",
         )
+        /** P_SUBST_KEYS 中按数字替换的字段（其余为枚举/颜色字符串；expr 只能落在数值字段） */
+        private val NUMERIC_SUBST_KEYS = P_SUBST_KEYS - setOf("color", "font", "mask", "blend", "from", "to", "ease")
         // bind 白名单（docs/hud-dsl.md「数据绑定」同表；与手机端 HudDsl 同步。
         // 非 private：companion 渲染端的 bind 取值解释要读）
         val BIND_PERCENT_KEYS = setOf("battery_glass", "battery_phone")
@@ -255,12 +341,20 @@ internal class HudOverlayController(    private val service: KeyButtonService,
         val BIND_ENUM_KEYS = setOf("link", "ai_state", "music")
         // number 键：timer/calendar_next = 秒数（锚点本地走秒），unread = 条数（不走秒）；
         // gps_speed = km/h、gps_bearing = 度（0–359）、steps = 今日步数（2026-10-25 P1-2）
-        val BIND_NUMBER_KEYS = setOf("timer", "calendar_next", "unread", "gps_speed", "gps_bearing", "steps")
+        val BIND_NUMBER_KEYS = setOf(
+            "timer", "calendar_next", "unread", "gps_speed", "gps_bearing", "steps",
+            "clock_h", "clock_m", "clock_s", "music_pos",
+        )
         // head 键：眼镜端 IMU（2026-10-26 as=offset 用例；数据由本端 SensorManager 注入 dataMap，
         // 不走手机回环；head_yaw 右转=正 ±90°、head_pitch 抬头=正 ±90°；与手机端同步）
         val BIND_HEAD_KEYS = setOf("head_yaw", "head_pitch")
         // text 键：自由短文本（仅 as=text；值由手机端 hud_display 工具写入，≤20 字符）
-        val BIND_TEXT_KEYS = setOf("tool_result")
+        val BIND_TEXT_KEYS = setOf("tool_result", "clock_hm", "date_short", "weekday")
+        /**
+         * 本地时钟键（2026-10-30，⚠️ 与手机端 HudDsl.LOCAL_CLOCK_KEYS 同源同步）：不走数据通道、
+         * 不占 ext 名额，渲染端按设备时钟现取——零流量零延迟、双端一致。绑定时按走秒键重绘。
+         */
+        val LOCAL_CLOCK_KEYS = setOf("clock_h", "clock_m", "clock_s", "clock_hm", "date_short", "weekday")
         // ext.* 动态数据键（2026-10-27 P1-2 插件数据生态入口；与手机端 HudDsl.isExtKey 逐字节同源）：
         // "ext." + [a-z][a-z0-9_]{0,15}，值由手机端 hud_display 的 data 参数写入，经 TOPIC_HUD_DATA
         // 下行（dataMap 通用存储自动承接）。语义归 number 类（比例映射须显式 bind.max）；
@@ -321,6 +415,15 @@ internal class HudOverlayController(    private val service: KeyButtonService,
             }
             val imgCount = out.count { it.type == "image" }
             if (imgCount > MAX_IMAGES) throw IllegalArgumentException("image 元素过多（>$MAX_IMAGES，先 hud_image 登记再引用）")
+            // 不同资源 id 数上限（2026-10-30 帧序列配套；与手机端同步）：imageCache 仅 4 槽（LRU），
+            // 引用超 4 个不同 id 会反复换入换出（每帧 miss = 重新解码）
+            val distinctIds = out.flatMap { el -> el.frames ?: el.imageId?.let { listOf(it) } ?: emptyList<String>() }
+                .distinct()
+            if (distinctIds.size > MAX_IMAGES) {
+                throw IllegalArgumentException(
+                    "image 引用的不同资源 id 过多（${distinctIds.size} > $MAX_IMAGES）：帧序列与多图共享缓存，请减少帧数或复用图片",
+                )
+            }
             return Scene(scanline, grid, gridOpacity, out)
         }
 
@@ -339,7 +442,7 @@ internal class HudOverlayController(    private val service: KeyButtonService,
             gPivX: Float = 0f,
             gPivY: Float = 0f,
             inGroup: Boolean = false,
-            pScope: Map<String, Double> = emptyMap(),
+            pScope: Map<String, String> = emptyMap(),
         ) {
             val type = o.optString("type")
             if (type.isEmpty()) throw IllegalArgumentException("元素缺 type")
@@ -362,8 +465,8 @@ internal class HudOverlayController(    private val service: KeyButtonService,
                 val useZone = ZONES[zoneName] ?: throw IllegalArgumentException("未知区域 $zoneName")
                 val pivX = useZone[0] + useZone[2] / 2f + ndx
                 val pivY = useZone[1] + useZone[3] / 2f + ndy
-                // 宏参数作用域：外层继承、本层 p 同名覆盖（内层优先）；p 值必须为数字
-                // （docs/hud-dsl-framework.md §1：替换统一发生在最外层展开时；与手机端同步）
+                // 宏参数作用域：外层继承、本层 p 同名覆盖（内层优先）；p 值可为数字或字符串
+                // （2026-10-30 v2.4；与手机端 HudDsl.expand 同步）
                 val merged = HashMap(pScope)
                 o.optJSONObject("p")?.let { pj ->
                     val keys = pj.keys().asSequence().toList()
@@ -374,9 +477,14 @@ internal class HudOverlayController(    private val service: KeyButtonService,
                         if (!k.matches(PARAM_NAME)) {
                             throw IllegalArgumentException("宏参数名非法：$k（[a-z] 开头，字母数字 ≤12 字符）")
                         }
-                        val dv = pj.optDouble(k, Double.NaN)
-                        if (dv.isNaN()) throw IllegalArgumentException("宏参数 p.$k 的值必须是数字")
-                        merged[k] = dv
+                        val sv = when (val pv = pj.opt(k)) {
+                            is Number -> fmtParamNum(pv.toDouble())
+                            is String -> pv
+                            else -> throw IllegalArgumentException(
+                                "宏参数 p.$k 的值必须是数字或字符串（给了 ${pv?.javaClass?.simpleName ?: "null"}）",
+                            )
+                        }
+                        merged[k] = sv
                     }
                 }
                 for (i in 0 until arr.length()) {
@@ -451,9 +559,9 @@ internal class HudOverlayController(    private val service: KeyButtonService,
             val hasY = o.has("y")
             el.zoneCx = zone[0] + zone[2] / 2f + dx
             el.zoneCy = zone[1] + zone[3] / 2f + dy
-            el.x = clampCoord(el.zoneCx + (if (hasX) optF(o, "x", 0f) else 0f))
+            el.x = clampX(el.zoneCx + (if (hasX) optF(o, "x", 0f) else 0f))
             el.y = clampCoord(el.zoneCy + (if (hasY) optF(o, "y", 0f) else 0f))
-            el.x2 = clampCoord(el.zoneCx + optF(o, "x2", 0f))
+            el.x2 = clampX(el.zoneCx + optF(o, "x2", 0f))
             el.y2 = clampCoord(el.zoneCy + optF(o, "y2", 0f))
             el.r = clampCoord(optF(o, "r", 0f))
             el.rx = clampCoord(optF(o, "rx", 0f))
@@ -466,6 +574,28 @@ internal class HudOverlayController(    private val service: KeyButtonService,
             el.sides = o.optInt("sides", 0)
             el.stroke = o.optInt("stroke", 3).coerceIn(0, 3)
             el.fillInk = if (o.has("fillInk")) o.optInt("fillInk", -1).coerceIn(0, 3) else -1
+            // color（2026-10-30 方案 A）：token 名（ok/warn/danger/info/accent1..4）或 #RRGGBB；非法值解析期拒绝（与手机端同步）
+            if (o.has("color")) {
+                el.color = colorParse(o.optString("color").trim())
+                    ?: throw IllegalArgumentException(
+                        "color 不合法：'${o.optString("color")}'（可用 ok/warn/danger/info/accent1..4 或 #RRGGBB；单绿眼镜上按亮度自动降级为明暗档）",
+                    )
+            }
+            // grad（2026-10-30 线性渐变，与手机端 HudDsl 同步）：解析期经 gradInk 定型 ARGB 对
+            // （渲染端零解析）。存在即启用填充（覆盖 fillInk 平涂，描边不变）；仅可填充类型。
+            if (o.has("grad")) {
+                val g = o.optJSONObject("grad")
+                    ?: throw IllegalArgumentException("grad 必须是对象 {\"from\":端点色,\"to\":端点色,\"angle\":度}")
+                if (type !in GRAD_TYPES) {
+                    throw IllegalArgumentException(
+                        "grad 仅支持可填充类型 ${GRAD_TYPES.joinToString("/")}（$type 不支持；渐变只做填充不作用于描边）",
+                    )
+                }
+                el.gradFrom = gradInk(g, "from")
+                el.gradTo = gradInk(g, "to")
+                // angle 归一化 0..360（540≡180 语义相同，静默归一比拒绝友好；与手机端同步）
+                el.gradAngle = optF(g.optDouble("angle", 90.0), 90f).let { ((it % 360f) + 360f) % 360f }
+            }
             el.width = optF(o, "width", 1f).coerceIn(0.3f, 6f)
             el.opacity = optF(o, "opacity", 1f).coerceIn(0.05f, 1f)
             val dash = o.optJSONArray("dash")
@@ -481,7 +611,16 @@ internal class HudOverlayController(    private val service: KeyButtonService,
                 "arc" -> if (el.sweep == 0f && !o.has("bind") && !exprs.containsKey("sweep")) {
                     throw IllegalArgumentException("arc 需要 sweep")
                 }
-                "polygon" -> if (el.sides < 3) throw IllegalArgumentException("polygon 需要 sides>=3")
+                "polygon" ->
+                    // v2.1（2026-10-30，与手机端 HudDsl 同步）：pts（任意顶点串）与 sides（正多边形）二选一
+                    if (o.has("pts")) {
+                        if (o.has("sides")) {
+                            throw IllegalArgumentException("polygon 的 pts 与 sides 二选一（pts=\"x,y x,y ...\" 任意顶点，sides=正多边形）")
+                        }
+                        el.pts = parsePts(o.optString("pts"))
+                    } else if (el.sides < 3) {
+                        throw IllegalArgumentException("polygon 需要 sides>=3 或 pts（\"x,y x,y ...\" ≥3 个顶点）")
+                    }
                 "path" -> {
                     val d = o.optString("d").trim()
                     if (d.isEmpty()) throw IllegalArgumentException("path 需要 d")
@@ -512,27 +651,122 @@ internal class HudOverlayController(    private val service: KeyButtonService,
                         throw IllegalArgumentException("dir 只支持 right/down（down = 逐字符纵排）")
                     }
                     el.dirDown = dir == "down"
+                    // 弧排（2026-10-30；与手机端 HudDsl.parseEl 同步）：arcR≠0 沿圆弧逐字符排布；
+                    // 与纵排/滚动/落雨互斥（滚动与循环位移会破坏弧形）
+                    if (o.has("arcR")) {
+                        val ar = optF(o, "arcR", 0f)
+                        if (ar != 0f) {
+                            if (kotlin.math.abs(ar) < 24f) {
+                                throw IllegalArgumentException("arcR 弧排半径太小（|arcR|≥24，当前 $ar；0 = 普通横排）")
+                            }
+                            if (el.dirDown) {
+                                throw IllegalArgumentException("arcR 弧排与 dir:\"down\" 纵排互斥")
+                            }
+                            if (hasAnimType(o, "marquee") || hasAnimType(o, "fall")) {
+                                throw IllegalArgumentException("arcR 弧排不支持 marquee/fall 动画（滚动/循环位移会破坏弧形）")
+                            }
+                        }
+                        el.arcR = ar.coerceIn(-400f, 400f)
+                    }
+                    // 空心字（2026-10-30）：描边填充，描边宽随字号（size/14；与手机端同步）
+                    el.hollow = o.optBoolean("hollow", false)
+                    // 字体样式（2026-10-30 v2.4；与手机端同步）；自定义字体引用 2026-10-30 起支持
+                    if (o.has("font")) {
+                        val f = o.optString("font").trim()
+                        if (f.startsWith(FONT_CUSTOM_PREFIX)) {
+                            val name = f.removePrefix(FONT_CUSTOM_PREFIX)
+                            if (!name.matches(Regex("[a-z][a-z0-9_]{0,31}"))) {
+                                throw IllegalArgumentException("自定义字体名需 [a-z][a-z0-9_]{0,31}（给了 $name；字体文件放到双端 hud_fonts/名字.ttf）")
+                            }
+                        } else if (f !in FONT_STYLES) {
+                            throw IllegalArgumentException(
+                                "font 只支持 ${FONT_STYLES.joinToString("/")} 或自定义字体引用 \"font:名字\"（给了 $f）",
+                            )
+                        }
+                        el.font = f
+                    }
+                    // content 插值（2026-10-30 v2.4 字符串域 expr）：{expr:算式} 每帧求值拼接
+                    val hasTpl = c.contains(TPL_OPEN)
+                    if (hasTpl) {
+                        if (o.has("bind") && o.optJSONObject("bind")?.optString("as") == "text") {
+                            throw IllegalArgumentException("content 插值不支持 bind as=text（数据文本用 bind.format 的 {v} 占位）")
+                        }
+                        if (hasAnimType(o, "marquee")) {
+                            throw IllegalArgumentException("content 插值不支持 marquee（文本宽每帧变化会让滚动抖；滚动静态长文本用 content）")
+                        }
+                        parseTpl(c, el)
+                    }
+                    // marquee（2026-10-30 v2.3）：hasAnimType 先行判定（与手机端 HudDsl 同步）——
+                    // anim 正式校验在 parseAnims（晚于本分支），多行互斥 / 字符上限放宽必须先知道有没有 marquee
+                    val mq = hasAnimType(o, "marquee")
+                    if (mq && el.dirDown) {
+                        throw IllegalArgumentException("marquee 不支持 dir:down（水平滚动与逐字符纵排冲突；去掉 dir）")
+                    }
+                    // mw 裁剪窗口宽：仅 marquee 消费；非 marquee 带 mw = 笔误，解析期拒绝
+                    if (o.has("mw")) {
+                        if (!mq) throw IllegalArgumentException("mw 仅 marquee 动画消费（text 裁剪窗口宽；需 anim:{type:marquee}）")
+                        el.mw = optF(o, "mw", 0f).coerceIn(40f, SCREEN_W.toFloat())
+                    }
                     // P1-1 多行：content 支持 \n 显式换行（≤4 行，每行 ≤20 字符；中文可用）
                     if (c.isNotEmpty()) {
-                        val lines = c.split('\n')
-                        if (lines.size > MAX_TEXT_LINES) {
-                            throw IllegalArgumentException("text.content 行数过多（${lines.size} > $MAX_TEXT_LINES）")
-                        }
-                        if (el.dirDown && lines.size > 1) {
-                            throw IllegalArgumentException("dir:down 纵排不支持 \\n 多行")
-                        }
-                        lines.forEachIndexed { i, ln ->
-                            if (ln.length > MAX_TEXT_CHARS) {
-                                throw IllegalArgumentException("text.content 第 ${i + 1} 行过长（$MAX_TEXT_CHARS 上限）")
+                        if (hasTpl) {
+                            // 插值源按原文计长（求值结果运行期再截 20）；插值单行（与手机端同步）
+                            if (c.length > MAX_TPL_CHARS) {
+                                throw IllegalArgumentException("含插值的 content 过长（${c.length} > $MAX_TPL_CHARS）")
+                            }
+                            if (c.contains('\n')) throw IllegalArgumentException("content 插值不支持 \\n 换行（插值文本单行）")
+                        } else {
+                            val lines = c.split('\n')
+                            if (lines.size > MAX_TEXT_LINES) {
+                                throw IllegalArgumentException("text.content 行数过多（${lines.size} > $MAX_TEXT_LINES）")
+                            }
+                            if (el.dirDown && lines.size > 1) {
+                                throw IllegalArgumentException("dir:down 纵排不支持 \\n 多行")
+                            }
+                            if (mq && lines.size > 1) {
+                                throw IllegalArgumentException("marquee 不支持 \\n 多行（窗口单行滚动；多行拆成多个 text 元素）")
+                            }
+                            // marquee 单行上限放宽到 60（非 marquee 仍 20；与手机端同步）
+                            val cap = if (mq) MAX_MARQUEE_CHARS else MAX_TEXT_CHARS
+                            lines.forEachIndexed { i, ln ->
+                                if (ln.length > cap) {
+                                    throw IllegalArgumentException("text.content 第 ${i + 1} 行过长（$cap 上限）")
+                                }
                             }
                         }
                     }
                 }
                 "image" -> {
                     // hud_image 登记的图片资源：w/h = 显示目标框（必填，contain 等比适配居中）
+                    // frames 帧序列（2026-10-30；与手机端 HudDsl.parseEl 同步）：2–4 个 id 循环换帧
                     val id = o.optString("id").trim()
-                    if (id.isEmpty()) throw IllegalArgumentException("image 需要 id（先调 hud_image 登记拿 id）")
-                    el.imageId = id
+                    // rot 自转（2026-10-30）：绕框中心旋转，mask/blend 随转；数值属性可配 expr
+                    el.imgRot = optF(o, "rot", 0f).coerceIn(-360f, 360f)
+                    if (o.has("frames") && o.opt("frames") !is JSONArray) {
+                        throw IllegalArgumentException("frames 必须是 id 字符串数组（2–4 个）")
+                    }
+                    o.optJSONArray("frames")?.let { arr ->
+                        if (arr.length() < 2 || arr.length() > 4) {
+                            throw IllegalArgumentException("frames 需 2–4 个帧 id（当前 ${arr.length()} 个；单帧请直接用 id）")
+                        }
+                        if (id.isNotEmpty()) {
+                            throw IllegalArgumentException("frames 与 id 二选一（帧序列用 frames，静态图用 id）")
+                        }
+                        val ids = (0 until arr.length()).map { k ->
+                            arr.optString(k).trim().also {
+                                if (it.isEmpty()) throw IllegalArgumentException("frames[$k] 不能为空")
+                            }
+                        }
+                        el.frames = ids
+                        el.frameMs = optF(o, "frameMs", 250f).coerceIn(60f, 5000f)
+                    }
+                    if (o.has("frameMs") && el.frames == null) {
+                        throw IllegalArgumentException("frameMs 仅 frames 帧序列支持（静态图无换帧）")
+                    }
+                    if (id.isEmpty() && el.frames == null) {
+                        throw IllegalArgumentException("image 需要 id（先调 hud_image 登记拿 id）或 frames（2–4 帧序列）")
+                    }
+                    el.imageId = id.ifEmpty { null }
                     el.w = optF(o, "w", 0f)
                     el.h = optF(o, "h", 0f)
                     if ((el.w <= 0f && !exprs.containsKey("w")) || (el.h <= 0f && !exprs.containsKey("h"))) {
@@ -541,12 +775,17 @@ internal class HudOverlayController(    private val service: KeyButtonService,
                     el.w = el.w.coerceIn(8f, SCREEN_W.toFloat())
                     el.h = el.h.coerceIn(8f, SCREEN_H.toFloat())
                     // P1-3 蒙版/混合（仅 image；白名单外值解析期拒绝，与手机端同步）
+                    // 2026-10-30 v2.4：mask 加 round（圆角矩形）；blend 加 add/multiply
                     o.optString("mask").trim().takeIf { it.isNotEmpty() }?.let { m ->
-                        if (m != "circle") throw IllegalArgumentException("mask 仅支持 circle（给了 $m）")
+                        if (m != "circle" && m != "round") {
+                            throw IllegalArgumentException("mask 仅支持 circle/round（圆角矩形；给了 $m）")
+                        }
                         el.mask = m
                     }
                     o.optString("blend").trim().takeIf { it.isNotEmpty() }?.let { b ->
-                        if (b != "screen") throw IllegalArgumentException("blend 仅支持 screen（给了 $b）")
+                        if (b != "screen" && b != "add" && b != "multiply") {
+                            throw IllegalArgumentException("blend 仅支持 screen/add/multiply（给了 $b）")
+                        }
                         el.blend = b
                     }
                 }
@@ -582,15 +821,18 @@ internal class HudOverlayController(    private val service: KeyButtonService,
                         "anchor:topleft 不能配 ${badExpr.joinToString("/")} 表达式（每帧求值会覆盖锚点归一化）",
                     )
                 }
-                el.x = clampCoord(el.x - el.w / 2f)
+                el.x = clampX(el.x - el.w / 2f)
                 el.y = clampCoord(el.y - el.h / 2f)
             }
-            if (type != "text" && (o.has("content") || o.has("size") || o.has("align") || o.has("dir"))) {
-                throw IllegalArgumentException("content/size/align/dir 仅 text 元素支持")
+            if (type != "text" && (o.has("content") || o.has("size") || o.has("align") || o.has("dir") || o.has("hollow") || o.has("mw") || o.has("font"))) {
+                throw IllegalArgumentException("content/size/align/dir/hollow/mw/font 仅 text 元素支持")
             }
             // 专属字段严格性（与手机端 HudDsl 同步）
             if (type != "circle" && (o.has("rx") || o.has("ry"))) {
                 throw IllegalArgumentException("rx/ry 仅 circle 元素支持")
+            }
+            if (type != "polygon" && o.has("pts")) {
+                throw IllegalArgumentException("pts 仅 polygon 元素支持（任意顶点串 \"x,y x,y ...\"；$type 没有）")
             }
             if (type != "rect" && o.has("radius")) {
                 throw IllegalArgumentException("radius 仅 rect 元素支持")
@@ -670,7 +912,7 @@ internal class HudOverlayController(    private val service: KeyButtonService,
                 if (bind.has("max")) {
                     if (!proportional) {
                         throw IllegalArgumentException(
-                            "bind.max 仅比例映射 as=sweep/count/bar/progress 支持" +
+                            "bind.max 仅比例映射 as=sweep/count/bar/progress/offset 支持" +
                                 "（as=$asName " + if (asName == "spark") "窗口内自动 min/max 归一化，不用 max" else "用原值" + "）",
                         )
                     }
@@ -711,6 +953,17 @@ internal class HudOverlayController(    private val service: KeyButtonService,
                         throw IllegalArgumentException("bind.format 除 {v} 外不允许出现花括号（$fmt）")
                     }
                     el.bindFormat = fmt
+                }
+                // fadeMs 淡出（2026-10-29 歌词逐字数据流配套；与手机端 HudDsl.parseEl 同步）：
+                // 键值变化后元素线性淡出。透明度 = 1 - (now - 键值变化锚点)/fadeMs
+                // （锚点 = 数据到达时刻，handleData 记 anchorMap）；缺省 0 = 不淡出。任意 bind 元素可用。
+                if (bind.has("fadeMs")) {
+                    val fade = bind.optString("fadeMs").trim().toFloatOrNull()
+                        ?: throw IllegalArgumentException("bind.fadeMs 必须是数字（毫秒，如 fadeMs:4000）")
+                    if (fade < 100f || fade > 10000f) {
+                        throw IllegalArgumentException("bind.fadeMs 须在 100..10000 毫秒（给了 $fade）")
+                    }
+                    el.bindFadeMs = fade
                 }
                 // offset 位移参数（2026-10-26；仅 as=offset；与手机端 HudDsl.parseEl 同步）：
                 //  axis：主轴（key 绑定的轴），默认 x；key2：另一轴的数值键（可选，须≠key）；
@@ -806,6 +1059,54 @@ internal class HudOverlayController(    private val service: KeyButtonService,
         }
 
         /** anim 解析（与手机端 HudDsl.parseAnims 同源）：单对象或数组 ≤2，数值越界钳制、结构性错误拒绝 */
+        /**
+         * o 的 anim（对象/数组）里是否含指定 type（解析早期判定用；与手机端 HudDsl.hasAnimType 同源同步）。
+         * anim 正式校验在 parseAnims（晚于 text 分支），marquee 的多行互斥 / 字符上限放宽
+         * 必须先行判定——只看 type 不做参数校验，非法参数交给 parseAnims 报。
+         */
+        private fun hasAnimType(o: JSONObject, t: String): Boolean {
+            val raw = o.opt("anim") ?: return false
+            return when (raw) {
+                is JSONObject -> raw.optString("type") == t
+                is JSONArray -> (0 until raw.length()).any { raw.optJSONObject(it)?.optString("type") == t }
+                else -> false
+            }
+        }
+
+        /**
+         * content 插值解析（2026-10-30 v2.4；与手机端 HudDsl.parseTpl 同源逐行一致）：
+         * 拆成字面量段 lits（n+1）+ 表达式段 tplNodes（n），解析期编译、渲染端每帧只拼接。
+         */
+        // ══PARSE-SYNC(tpl)-BEGIN══
+        private fun parseTpl(src: String, el: El) {
+            val lits = ArrayList<String>()
+            val nodes = ArrayList<HudExpr.Node?>()
+            var i = 0
+            val sb = StringBuilder()
+            while (i < src.length) {
+                val st = src.indexOf(TPL_OPEN, i)
+                if (st < 0) {
+                    sb.append(src, i, src.length)
+                    break
+                }
+                sb.append(src, i, st)
+                val end = src.indexOf('}', st)
+                if (end < 0) throw IllegalArgumentException("content 插值缺少右花括号 }：$src")
+                if (nodes.size >= MAX_TPL_SEGMENTS) {
+                    throw IllegalArgumentException("content 插值段过多（> $MAX_TPL_SEGMENTS；用多条 text 元素分担）")
+                }
+                val body = src.substring(st + TPL_OPEN.length, end).trim()
+                lits.add(sb.toString())
+                sb.setLength(0)
+                nodes.add(HudExpr.compile(body))
+                i = end + 1
+            }
+            lits.add(sb.toString())
+            el.tplLits = lits
+            el.tplNodes = nodes
+        }
+        // ══PARSE-SYNC(tpl)-END══
+
         private fun parseAnims(o: JSONObject, type: String, dashOn: Float, dashOff: Float): List<Anim> {
             val raw = o.opt("anim") ?: return emptyList()
             val items: List<JSONObject> = when (raw) {
@@ -828,9 +1129,32 @@ internal class HudOverlayController(    private val service: KeyButtonService,
                     throw IllegalArgumentException("orbit 不适用于 image（orbit 会以圆点替代元素本体）")
                 }
                 if (at == "glow" && type == "ping") throw IllegalArgumentException("ping 不支持 glow")
+                if (at == "marquee" && type != "text") {
+                    throw IllegalArgumentException("marquee 仅适用于 text（水平循环滚动；$type 没有）")
+                }
+                // marquee 与 fall 互斥（与手机端同步）：x 向滚动与 y 向循环并存时裁剪窗随 fall 平移出屏
+                if (at == "marquee" && out.any { it.type == "fall" }) {
+                    throw IllegalArgumentException("marquee 与 fall 不共存（滚动与垂直循环位移冲突）")
+                }
+                if (at == "fall" && out.any { it.type == "marquee" }) {
+                    throw IllegalArgumentException("fall 与 marquee 不共存（垂直循环与水平滚动冲突）")
+                }
                 if (at == "dashFlow") {
                     if (dashOn <= 0f || dashOff <= 0f) throw IllegalArgumentException("dashFlow 需要元素带 dash:[on,off]")
                     if (type in NO_DASHFLOW_TYPES) throw IllegalArgumentException("dashFlow 不适用于 $type")
+                }
+                // ease 缓动（2026-10-30；与手机端 HudDsl.parseAnims 同步）：流动动画拒绝；spin/orbit 须 once
+                val easeVal = a.optString("ease", "linear").ifBlank { "linear" }
+                if (easeVal !in KNOWN_EASE) {
+                    throw IllegalArgumentException("anim 未知缓动 $easeVal（可选：linear/in/out/inout/back）")
+                }
+                if (easeVal != "linear") {
+                    if (at in FLOW_ANIMS) {
+                        throw IllegalArgumentException("ease 不适用于 $at（流动动画加缓动会在循环点产生速度断裂）")
+                    }
+                    if ((at == "spin" || at == "orbit") && !a.optBoolean("once", false)) {
+                        throw IllegalArgumentException("spin/orbit 的 ease 需配合 once:true（无限循环加缓动会在循环点断裂）")
+                    }
                 }
                 out.add(
                     Anim(
@@ -840,13 +1164,14 @@ internal class HudOverlayController(    private val service: KeyButtonService,
                         reverse = a.optBoolean("reverse", false),
                         orbitR = clampCoord(optF(a, "orbitR", 100f)),
                         amp = optF(a, "amp", if (at == "glow") 0.5f else 0.3f).coerceIn(0f, 0.9f),
-                        // fall：y 向匀速循环位移（(t*speed)%zoneH，出底回顶），speed 钳 [10,300]
-                        speed = if (at == "fall") optF(a, "speed", 60f).coerceIn(10f, 300f)
+                        // fall/marquee：匀速循环位移，speed = px/s 钳 [10,300]（与手机端同步）
+                        speed = if (at == "fall" || at == "marquee") optF(a, "speed", 60f).coerceIn(10f, 300f)
                         else optF(a, "speed", 30f).coerceIn(1f, 300f),
                         // 时间编排（2026-10-26，与手机端 HudDsl.parseAnims 同步）：
                         // delay 起始延迟秒；once=true 只播一个周期后冻结在终态
                         delay = optF(a, "delay", 0f).coerceIn(0f, 300f),
                         once = a.optBoolean("once", false),
+                        ease = easeVal,
                     ),
                 )
             }
@@ -861,7 +1186,7 @@ internal class HudOverlayController(    private val service: KeyButtonService,
          * expr 字符串内做 "p.名字" 子串替换（"expr:(t*p.v0)%h" → "expr:(t*60)%h"）；
          * 递归覆盖 anim（对象/数组）与 dash 数组；其余字段出现 p.* 一律拒绝（结构字段不可参数化）。
          */
-        private fun substParams(o: JSONObject, scope: Map<String, Double>): JSONObject {
+        private fun substParams(o: JSONObject, scope: Map<String, String>): JSONObject {
             val out = JSONObject()
             for (key in o.keys()) {
                 val v = o.opt(key)
@@ -869,13 +1194,21 @@ internal class HudOverlayController(    private val service: KeyButtonService,
                     v is String && v.startsWith(PARAM_PREFIX) -> {
                         if (key !in P_SUBST_KEYS) {
                             throw IllegalArgumentException(
-                                "宏参数不支持属性 $key（仅数值字段可参数化；zone/type/content/d 等结构字段不可）",
+                                "宏参数不支持属性 $key（仅数值/颜色/字体等可参数化；zone/type/content/d 等结构字段不可）",
                             )
                         }
-                        out.put(key, resolveParam(v, scope))
+                        val s = resolveParam(v, scope)
+                        // 数值属性仍按数字写入（保持 JSON 类型语义）；枚举/颜色属性保持字符串
+                        if (key in NUMERIC_SUBST_KEYS) {
+                            out.put(key, s.toDoubleOrNull() ?: throw IllegalArgumentException(
+                                "宏参数 $key 需要数字，p 值 '$s' 不是数字（颜色/字体等枚举字段才可传字符串）",
+                            ))
+                        } else {
+                            out.put(key, s)
+                        }
                     }
                     v is String && v.startsWith(HudExpr.PREFIX) -> {
-                        if (key !in P_SUBST_KEYS) {
+                        if (key !in NUMERIC_SUBST_KEYS) {
                             throw IllegalArgumentException("宏参数不支持属性 $key（expr 仅支持数值属性）")
                         }
                         out.put(key, substExprParams(v, scope))
@@ -889,12 +1222,21 @@ internal class HudOverlayController(    private val service: KeyButtonService,
                         }
                         out.put(key, arr)
                     }
+                    key == "grad" && v is JSONObject -> {
+                        // grad.from/to 是端点色字符串，可宏参数化（与手机端同步）
+                        out.put(key, substParams(v, scope))
+                    }
                     key == "dash" && v is JSONArray -> {
                         val arr = JSONArray()
                         for (i in 0 until v.length()) {
                             val item = v.opt(i)
-                            if (item is String && item.startsWith(PARAM_PREFIX)) arr.put(resolveParam(item, scope))
-                            else arr.put(item)
+                            if (item is String && item.startsWith(PARAM_PREFIX)) {
+                                arr.put(resolveParam(item, scope).toDoubleOrNull() ?: throw IllegalArgumentException(
+                                    "dash 元素需要数字，p 值 '$item' 不是数字",
+                                ))
+                            } else {
+                                arr.put(item)
+                            }
                         }
                         out.put(key, arr)
                     }
@@ -904,19 +1246,16 @@ internal class HudOverlayController(    private val service: KeyButtonService,
             return out
         }
 
-        /** 解析 "p.名字" / "p.名字|缺省数字" → 数值；未提供且无缺省 → 报错并列出名字（回模型自修正） */
-        private fun resolveParam(spec: String, scope: Map<String, Double>): Double {
+        /** 解析 "p.名字" / "p.名字|缺省" → 字符串（与手机端 HudDsl.resolveParam 同源） */
+        private fun resolveParam(spec: String, scope: Map<String, String>): String {
             val body = spec.substring(PARAM_PREFIX.length)
             val name = body.substringBefore('|')
             if (!name.matches(PARAM_NAME)) {
                 throw IllegalArgumentException("宏参数名非法：$name（[a-z] 开头，字母数字 ≤12 字符）")
             }
             scope[name]?.let { return it }
-            if (body.contains('|')) {
-                return body.substringAfter('|').toDoubleOrNull()
-                    ?: throw IllegalArgumentException("宏参数缺省值必须是数字：$spec")
-            }
-            throw IllegalArgumentException("宏参数 p.$name 未提供：use 的 p 里给出该参数，或写成 \"$spec|<缺省数字>\"")
+            if (body.contains('|')) return body.substringAfter('|')
+            throw IllegalArgumentException("宏参数 p.$name 未提供：use 的 p 里给出该参数，或写成 \"$spec|<缺省值>\"")
         }
 
         // expr 体内 p.名字 引用：宽松匹配用于校验非法名，严格匹配用于替换（含 |缺省）
@@ -924,7 +1263,7 @@ internal class HudOverlayController(    private val service: KeyButtonService,
         private val P_REF_IN_EXPR = Regex("p\\.([a-z][a-zA-Z0-9]{0,11})(\\|-?\\d+(?:\\.\\d+)?)?")
 
         /** expr 字符串内的宏参数子串替换："expr:(t*p.v0)%h" → "expr:(t*60)%h"；非法名/未提供 → 报错 */
-        private fun substExprParams(src: String, scope: Map<String, Double>): String {
+        private fun substExprParams(src: String, scope: Map<String, String>): String {
             for (m in P_LOOSE.findAll(src)) {
                 val name = m.value.substring(2).substringBefore('|')
                 if (!name.matches(PARAM_NAME)) {
@@ -935,7 +1274,9 @@ internal class HudOverlayController(    private val service: KeyButtonService,
                 val name = m.groupValues[1]
                 val v = scope[name]
                 when {
-                    v != null -> fmtParamNum(v)
+                    v != null -> v.toDoubleOrNull()?.let { fmtParamNum(it) } ?: throw IllegalArgumentException(
+                        "expr 里的宏参数 p.$name 必须是数字（当前值 '$v' 是字符串，仅颜色/字体等枚举字段可传字符串）",
+                    )
                     m.groupValues[2].isNotEmpty() -> m.value.substringAfter('|')
                     else -> throw IllegalArgumentException(
                         "宏参数 p.$name 未提供：use 的 p 里给出该参数，或写成 \"p.$name|<缺省数字>\"",
@@ -1008,11 +1349,14 @@ internal class HudOverlayController(    private val service: KeyButtonService,
             }
         }
 
+        // ══PARSE-SYNC(path)-BEGIN══
         private fun validatePath(d: String) {
             for (ch in d) {
                 if (ch.isWhitespace() || ch == ',' || ch == '.' || ch == '-' || ch.isDigit()) continue
                 if (ch.uppercaseChar() in ALLOWED_PATH_CMDS && !ch.isLowerCase()) continue
-                throw IllegalArgumentException("path.d 含不支持指令 '$ch'")
+                throw IllegalArgumentException(
+                    "path.d 含不支持指令 '$ch'（支持绝对坐标 M/L/H/V/C/Q/A/Z；v2.1 加 A=椭圆弧）",
+                )
             }
             // 审计修 2026-10-26：字符集校验外，按指令模拟 token 化校验参数个数（与 buildPath 消费规则一致）。
             // 参数不全的 d（如 "M 0 0 L 50"）渲染期会数组越界，解析期直接拒绝（与手机端 HudDsl 规则一致）
@@ -1031,17 +1375,58 @@ internal class HudOverlayController(    private val service: KeyButtonService,
                     'H', 'V' -> 1
                     'C' -> 6
                     'Q' -> 4
+                    'A' -> 7
                     else -> throw IllegalArgumentException("path.d 指令 Z 后不应直接跟数值")
                 }
                 if (ti + need > toks.size) {
                     throw IllegalArgumentException("path.d 指令 $cmd 参数不足（需 $need 个）")
                 }
+                // v2.1 A rx ry rot large-arc sweep x y：两个布尔标志严格 0/1（与手机端同步）
+                if (cmd == 'A') {
+                    val laf = toks[ti + 3].toIntOrNull()
+                    val sf = toks[ti + 4].toIntOrNull()
+                    if (laf == null || sf == null || laf !in 0..1 || sf !in 0..1) {
+                        throw IllegalArgumentException("path.d 指令 A 的 large-arc/sweep 标志只能是 0 或 1（A rx ry rot large-arc sweep x y）")
+                    }
+                }
                 ti += need
             }
         }
+        // ══PARSE-SYNC(path)-END══
 
         /** validatePath 参数个数校验的 token 化正则（与渲染期 TOKEN_REGEX 一致；小写指令已被字符集校验拒绝） */
-        private val PATH_ARG_TOKENS = Regex("[MLHVQCZ]|-?\\d+(?:\\.\\d+)?")
+        private val PATH_ARG_TOKENS = Regex("[AMLHVQCZ]|-?\\d+(?:\\.\\d+)?")
+
+        /**
+         * v2.1 polygon.pts 解析（2026-10-30，与手机端 HudDsl.parsePts 逐行同源）：
+         * "x,y x,y ..." → FloatArray（x/y 交替）；≥3 且 ≤MAX_PTS 个顶点，坐标不钳制。
+         */
+        // ══PARSE-SYNC(pts)-BEGIN══
+        private fun parsePts(s: String): FloatArray {
+            val toks = s.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
+            if (toks.size < 3) {
+                throw IllegalArgumentException("polygon.pts 至少 3 个顶点（给了 ${toks.size}，格式 \"x,y x,y ...\" 空格分隔）")
+            }
+            if (toks.size > MAX_PTS) {
+                throw IllegalArgumentException("polygon.pts 顶点过多（${toks.size} > $MAX_PTS；更多边的形状用 path 的 C/Q 曲线）")
+            }
+            val out = FloatArray(toks.size * 2)
+            toks.forEachIndexed { i, t ->
+                val parts = t.split(',')
+                if (parts.size != 2) {
+                    throw IllegalArgumentException("polygon.pts 第 ${i + 1} 个顶点 '$t' 格式错（应为 \"x,y\" 数值对，顶点间空格分隔）")
+                }
+                val x = parts[0].toFloatOrNull()
+                val y = parts[1].toFloatOrNull()
+                if (x == null || y == null || !x.isFinite() || !y.isFinite()) {
+                    throw IllegalArgumentException("polygon.pts 第 ${i + 1} 个顶点 '$t' 不是数字对")
+                }
+                out[i * 2] = x
+                out[i * 2 + 1] = y
+            }
+            return out
+        }
+        // ══PARSE-SYNC(pts)-END══
 
         private fun optF(o: JSONObject, key: String, def: Float): Float =
             o.optDouble(key, def.toDouble()).toFloat()
@@ -1052,6 +1437,14 @@ internal class HudOverlayController(    private val service: KeyButtonService,
         private fun clampF(v: Double, min: Double, max: Double): Float = v.coerceIn(min, max).toFloat()
 
         private fun clampCoord(v: Float): Float = v.coerceIn(-50f, 690f)
+
+        /**
+         * x 轴坐标钳制（2026-10-30 对齐修复：文档护栏表「[-50,530]×[-50,690]」与 expr 求值钳制
+         * （x/x2 ∈ [-50,530]）早已写明 x 上限 530，静态 x 此前却沿用 clampCoord 放宽到 690——
+         * 两处不一致。现统一：x/x2 ∈ [-50,530]（= full 区域中心 ±290 偏移的物理屏界），y/y2/
+         * 半径/宽高仍 [-50,690]。⚠️ 与手机端 HudDsl.clampX 同源双副本，改必须两端同步。
+         */
+        private fun clampX(v: Float): Float = v.coerceIn(-50f, 530f)
     }
 
     // ── 控制器 ──
@@ -1065,6 +1458,12 @@ internal class HudOverlayController(    private val service: KeyButtonService,
      * 只对「本在跑的 ticker」置位 —— 静态场景/无场景灭屏无动作可做。
      */
     private var screenPausedTicker = false
+
+    /** 灭屏暂停的头部 IMU 标记（2026-10-28）：与 [screenPausedTicker] 同套路，亮屏按 needsHead 恢复 */
+    private var screenPausedHead = false
+
+    /** 头部 IMU 当前是否挂着（区分「场景不需要」与「被灭屏暂停」，避免亮屏时误挂） */
+    private var headTracking = false
     private val hideRunnable = Runnable { hide() }
 
     /** bind 数据源（key→原始值，TOPIC_HUD_DATA 载荷格式）与到达锚点（timer 走秒用） */
@@ -1084,6 +1483,14 @@ internal class HudOverlayController(    private val service: KeyButtonService,
     private var suspendPersist = false
 
     init {
+        // 自定义字体 resolver 注入（2026-10-30）：companion 静态作用域拿不到 service，
+        // 在这里挂实现——读 filesDir/hud_fonts/<名字>.ttf；缺失/解码失败回退默认
+        fontResolver = { id ->
+            val f = java.io.File(service.filesDir, "hud_fonts/$id.ttf")
+            val tf = if (f.isFile) runCatching { android.graphics.Typeface.createFromFile(f) }.getOrNull() else null
+            if (tf == null) Log.w(TAG, "custom font missing/invalid: ${f.path}")
+            tf
+        }
         // 灭屏暂停 ticker / 亮屏恢复（2026-10-24 省电实测）：动画场景的帧循环灭屏后没人看，
         // 空转纯耗电。恢复时 tMs 由 elapsedRealtime 重算、相位连续；走秒绑定取 nowMs，不受影响。
         // addListener 立即回放当前屏幕态：灭屏中创建的控制器不会误启 ticker。
@@ -1098,11 +1505,30 @@ internal class HudOverlayController(    private val service: KeyButtonService,
                             startTicker(v)
                         }
                     }
-                } else if (ticker != null) {
-                    screenPausedTicker = true
-                    ticker?.cancel()
-                    ticker = null
-                    Log.i(TAG, "ticker paused: screen off")
+                    // 头部 IMU 同期恢复（2026-10-28 补：此前只恢复了 ticker，head tracker 在
+                    // 息屏后仍以 50Hz 常跑，且每帧两次 String.format 分配 + invalidate）
+                    if (screenPausedHead) {
+                        screenPausedHead = false
+                        val v = hudView
+                        if (v != null && v.scene.needsHead) {
+                            Log.i(TAG, "head tracker resumed: screen on")
+                            startHeadTracker()
+                        }
+                    }
+                } else {
+                    if (ticker != null) {
+                        screenPausedTicker = true
+                        ticker?.cancel()
+                        ticker = null
+                        Log.i(TAG, "ticker paused: screen off")
+                    }
+                    // 灭屏停 IMU：没人看视差，传感器与字符串格式化都是纯浪费。
+                    // 保留 dataMap 里的最后角度（不回中），亮屏时相位连续、不突跳。
+                    if (headTracking) {
+                        screenPausedHead = true
+                        stopHeadTracker(clearData = false)
+                        Log.i(TAG, "head tracker paused: screen off")
+                    }
                 }
             }
         }
@@ -1188,8 +1614,11 @@ internal class HudOverlayController(    private val service: KeyButtonService,
         }
     }
 
-    private fun startHeadTracker() {
-        val sm = sensorManager ?: return
+    // ── 自定义字体解析器注入（2026-10-30）：companion 是静态作用域拿不到 service，
+    // 外层 init 注入 resolver（读 filesDir/hud_fonts/<名字>.ttf，LRU 4 槽在 companion）；
+    // 缺失/解码失败 = 回退默认并 Log.w（不崩、不空字）。投放方式见 docs/hud-dsl.md「自定义字体」
+
+    private fun startHeadTracker() {        val sm = sensorManager ?: return
         val s = sm.getDefaultSensor(Sensor.TYPE_GAME_ROTATION_VECTOR)
         if (s == null) {
             Log.w(TAG, "head tracker: GAME_ROTATION_VECTOR unavailable")
@@ -1198,15 +1627,26 @@ internal class HudOverlayController(    private val service: KeyButtonService,
         runCatching { sm.unregisterListener(headListener) }
         headListener.yawRefDeg = null // 场景应用=新零位：眼芯从居中开始跟
         headListener.resetForNewScene()
-        runCatching { sm.registerListener(headListener, s, SensorManager.SENSOR_DELAY_GAME) }
-        Log.i(TAG, "head tracker started")
+        val ok = runCatching { sm.registerListener(headListener, s, SensorManager.SENSOR_DELAY_GAME) }
+            .getOrDefault(false)
+        headTracking = ok
+        Log.i(TAG, "head tracker started (ok=$ok)")
     }
 
-    private fun stopHeadTracker() {
+    /**
+     * 停头部 IMU。
+     *
+     * @param clearData true = 连 dataMap 里的头姿一起清（场景收起/切换时用，防串场）；
+     *   false = 只反注册、保留最后角度（灭屏暂停用 —— 亮屏恢复时相位连续，眼芯不会突跳回中）
+     */
+    private fun stopHeadTracker(clearData: Boolean = true) {
         sensorManager?.let { sm -> runCatching { sm.unregisterListener(headListener) } }
-        // 清残留：下个不绑 head 的场景不能吃到上个场景的旧头姿
-        dataMap.remove("head_yaw")
-        dataMap.remove("head_pitch")
+        headTracking = false
+        if (clearData) {
+            // 清残留：下个不绑 head 的场景不能吃到上个场景的旧头姿
+            dataMap.remove("head_yaw")
+            dataMap.remove("head_pitch")
+        }
     }
 
     /**
@@ -1252,21 +1692,39 @@ internal class HudOverlayController(    private val service: KeyButtonService,
      * 压测直推入口（HudDebugReceiver → KeyButtonService.debugApplyHud）：与 [handleCtrl] 同路，
      * 但不经 CXR 桥/手机端，供 scripts/hud_stress.py 硬件摸底时用 adb 直接推场景。
      * 测完按数据回填护栏后，本方法与 HudDebugReceiver 可一并删。
+     *
+     * 异步 parse（2026-10-30）：广播回调在主线程，大场景 parse 曾达秒级（1328ms@769 expr 元素，
+     * 2026-10-24 压测实测）⇒ 移单线程后台执行后 post 主线程。世代计数 latest-wins：连发多场景时
+     * 只让最新一代生效，防「先发的大场景后解析完、覆盖后发的小场景」乱序。
+     * 生产路径 [handleCtrl] 在 binder 线程解析，本就不占主线程。
      */
+    private val parseExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+        Thread(r, "hud-parse").apply { isDaemon = true }
+    }
+
+    @Volatile
+    private var parseGeneration = 0L
+
     fun debugApply(dsl: String, action: String) {
         when (action) {
             "hide" -> core.mainHandler.post { hide() }
             "try", "apply" -> {
+                val gen = ++parseGeneration
                 val t0 = SystemClock.elapsedRealtime()
-                val scene = runCatching { HudSceneParser.parse(dsl) }
-                    .onFailure { Log.w(TAG, "debug hud parse failed: ${it.message}") }
-                    .getOrNull() ?: return
-                Log.i(
-                    TAG,
-                    "debug hud parsed in ${SystemClock.elapsedRealtime() - t0}ms: " +
-                        "elements=${scene.elements.size} anim=${scene.hasAnim}",
-                )
-                core.mainHandler.post { show(scene, persist = action == "apply") }
+                parseExecutor.execute {
+                    val result = runCatching { HudSceneParser.parse(dsl) }
+                    core.mainHandler.post {
+                        if (gen != parseGeneration) return@post // 已有更新的场景在途，丢弃本代
+                        result.onSuccess { scene ->
+                            Log.i(
+                                TAG,
+                                "debug hud parsed in ${SystemClock.elapsedRealtime() - t0}ms: " +
+                                    "elements=${scene.elements.size} anim=${scene.hasAnim}",
+                            )
+                            show(scene, persist = action == "apply")
+                        }.onFailure { Log.w(TAG, "debug hud parse failed: ${it.message}") }
+                    }
+                }
             }
             else -> Log.w(TAG, "debug hud unknown action=$action")
         }
@@ -1335,9 +1793,28 @@ internal class HudOverlayController(    private val service: KeyButtonService,
         added.onFailure { Log.e(TAG, "addView(hud) failed", it) }
         if (added.isFailure) return
         hudView = view
+        // 主题切换转场（2026-10-30）：新场景 250ms 淡入，硬切→柔和过渡（单槽位顶掉旧场景后
+        // 新 view 从透明升到全亮；灭屏中 apply 没人看，直接全亮不浪费动画）
+        if (ScreenStateHub.isScreenOn) {
+            view.alpha = 0f
+            view.animate().alpha(1f).setDuration(250L).start()
+        } else {
+            view.alpha = 1f
+        }
         activePersist = persist
         // head IMU（2026-10-26 as=offset）：场景绑 head 键才挂传感器（按需启停，同 P1-2 采集器模式）
-        if (scene.needsHead) startHeadTracker() else stopHeadTracker()
+        // 灭屏中 apply 的场景不挂（没人看视差，且传感器+每帧字符串格式化都是纯耗电），
+        // 置 screenPausedHead 等亮屏由 ScreenStateHub 监听恢复（2026-10-28 补门控）
+        if (!scene.needsHead) {
+            stopHeadTracker()
+            screenPausedHead = false
+        } else if (ScreenStateHub.isScreenOn) {
+            startHeadTracker()
+            screenPausedHead = false
+        } else {
+            screenPausedHead = true
+            Log.i(TAG, "head tracker deferred: screen off (will start on screen on)")
+        }
         // ⚠️ 2026-10-20 修：startTicker 此前从未被调用 ⇒ tMs 恒 0、画面静止（用户实测反馈）。
         //   有动画场景必须启动 ticker 驱动 [HudView.tMs]；无动画场景保持单帧零开销。
         //   灭屏中 apply 的场景不启 ticker（没人看），置 screenPausedTicker 等亮屏重启。
@@ -1365,6 +1842,7 @@ internal class HudOverlayController(    private val service: KeyButtonService,
         ticker = null
         stopHeadTracker() // HUD 收起即停 IMU（head 数据一并清，防串场）
         screenPausedTicker = false // 场景没了，亮屏恢复逻辑失去目标
+        screenPausedHead = false
         hudView?.let { v ->
             runCatching { wm?.removeView(v) }
             hudView = null
@@ -1420,10 +1898,10 @@ internal class HudOverlayController(    private val service: KeyButtonService,
             val anchors = owner.anchorMap
             for ((idx, el) in scene.elements.withIndex()) {
                 // v2 expr：每帧求值覆盖静态几何（无表达式的元素零开销直接画；与手机端同步）
-                val base = if (el.exprs.isEmpty()) el else applyExpr(el, tMs, idx)
+                val base = if (el.exprs.isEmpty()) el else applyExpr(el, tMs, idx, data)
                 // as=offset 数据位移（2026-10-26；expr 之后叠加；head 键由本端 IMU 实时写入 dataMap）
                 val e = applyOffset(base, el, data)
-                drawEl(canvas, paint, tmpPaint, e, tMs, data, anchors, nowMs, sparkBufs)
+                drawEl(canvas, paint, tmpPaint, e, tMs, data, anchors, nowMs, sparkBufs, idx)
             }
         }
 
@@ -1488,28 +1966,86 @@ internal class HudOverlayController(    private val service: KeyButtonService,
             0xFF1E5C36.toInt(), 0xFF2E7A4B.toInt(), 0xFF9FE8B8.toInt(), 0xFF46FF86.toInt(),
         )
 
+        /**
+         * 彩色 token 色板（2026-10-30 方案 A；⚠️ 与手机端 HudDsl.HudInk.TOKENS 同源同步）。
+         * 当前单绿硬件：color 元素经 lumInk 亮度降级映射墨档；彩屏硬件到位后 inkFor 改直用原色。
+         */
+        private val COLOR_TOKENS: Map<String, Int> = mapOf(
+            "ok" to 0xFF46FF86.toInt(),
+            "warn" to 0xFFFFB74D.toInt(),
+            "danger" to 0xFFFF5252.toInt(),
+            "info" to 0xFF4FC3F7.toInt(),
+            "accent1" to 0xFFB388FF.toInt(),
+            "accent2" to 0xFF4DD0E1.toInt(),
+            "accent3" to 0xFFFFF176.toInt(),
+            "accent4" to 0xFFFFFFFF.toInt(),
+        )
+
+        /** token 名或 #RRGGBB → ARGB；不合法 null（与手机端 HudDsl.HudInk.parse 同源） */
+        private fun colorParse(s: String): Int? {
+            COLOR_TOKENS[s.lowercase()]?.let { return it }
+            if (s.length == 7 && s.startsWith("#")) {
+                val n = s.substring(1).toLongOrNull(16) ?: return null
+                return (0xFF000000L or n).toInt()
+            }
+            return null
+        }
+
+        /** Rec.601 亮度 → 单绿墨档 0..3（暗→亮；与手机端 HudDsl.HudInk.lumInk 同源） */
+        private fun lumInk(color: Int): Int {
+            val r = (color shr 16) and 0xFF
+            val g = (color shr 8) and 0xFF
+            val b = color and 0xFF
+            val lum = (0.299f * r + 0.587f * g + 0.114f * b) / 255f
+            return Math.round(lum * 3f).coerceIn(0, 3)
+        }
+
+        /**
+         * grad.from/to 取色（2026-10-30 线性渐变；⚠️ 与手机端 HudDsl.gradInk 同源）：
+         * 墨档 "0"-"3" → INK，其余走 colorParse（token/#RRGGBB）；非法值解析期拒绝。
+         */
+        private fun gradInk(g: JSONObject, key: String): Int {
+            if (!g.has(key)) throw IllegalArgumentException("grad 缺 $key（需要 from/to 两个颜色端点）")
+            val s = g.optString(key).trim()
+            if (s.length == 1 && s[0] in '0'..'3') return INK[s[0] - '0']
+            return colorParse(s)
+                ?: throw IllegalArgumentException(
+                    "grad.$key 不合法：'$s'（可用 0-3 墨档、ok/warn/danger/info/accent1..4 或 #RRGGBB）",
+                )
+        }
+
+        /** 元素墨色（⚠️ 与手机端 HudRenderer.ink 同源；当前恒单绿降级，彩屏硬件改直用 ARGB） */
+        private fun inkFor(el: El, idx: Int): Int {
+            val c = el.color
+            if (c == -1) return INK[idx]
+            return INK[lumInk(c)]
+        }
+
         // ──────────────────────────────────────────────
         // 护栏值（与 HudDsl 同值；解析期强制）。
         // 2026-10-24 硬件摸底（scripts/hud_stress.py，RG-glasses 60Hz 实测）后调档：
         // 原 64/6/16 只吃到 ~23–30% CPU，远低于硬件能力；新值全部落在实测舒适区
         // （128 元素 41% CPU / 48 动画 ≈32% / 48 expr 元素 36%，p95 ≤ 38ms，fps 不塌）。
-        // 真正的约束是 12K→16K JSON 预算（模型输出+传输）与 parse 主线程耗时，非渲染性能。
+        // 2026-10-30 再放开 128→256 / 16K→32K：E512=75% CPU 实测有余量，且 debugApply 已
+        // 异步 parse（1328ms@769 expr 的主线程卡顿不再挡路）——渲染从来不是瓶颈。
         // ──────────────────────────────────────────────
-        private const val MAX_ELEMENTS = 128
+        private const val MAX_ELEMENTS = 256
         private const val MAX_ANIMS = 48
         private const val MAX_MACRO_DEPTH = 2
-        private const val MAX_JSON_CHARS = 16_000
+        private const val MAX_JSON_CHARS = 32_000
         private const val MAX_BIND_ELEMENTS = 8
         private const val MAX_TEXT_CHARS = 20
         /** text 多行上限（2026-10-25 P1-1：content 支持 \n 显式换行；每行仍 ≤MAX_TEXT_CHARS） */
         private const val MAX_TEXT_LINES = 4
+        /** marquee 单行字符上限（2026-10-30 v2.3；与手机端 HudDsl.MAX_MARQUEE_CHARS 同步：跑马灯放宽 20→60） */
+        private const val MAX_MARQUEE_CHARS = 60
         // image 上限（2026-10-26：2→4，与手机端 HudDsl.MAX_IMAGES 同步 —— 2 槽太紧，
         // 主视觉+底图即满；240×240×4 ≈ 230KB/张，4 槽双端 ~1.8MB 付得起）
         private const val MAX_IMAGES = 4
         private const val SCREEN_W = 480
         private const val SCREEN_H = 640
 
-        private val TOKEN_REGEX = Regex("[MLHVQCZmlhvcz]|-?\\d+(?:\\.\\d+)?")
+        private val TOKEN_REGEX = Regex("[AMLHVQCZamlhvcz]|-?\\d+(?:\\.\\d+)?")
 
         // ── HUD 图片资源缓存（hud_image 工具下发的登记图；4 槽 LRU 轮转，2026-10-26 2→4）──
         // 存 companion：companion 的 drawEl 渲染 image 元素时读取；资源先于场景 DSL 到达。
@@ -1530,6 +2066,18 @@ internal class HudOverlayController(    private val service: KeyButtonService,
 
         private fun imageOf(id: String): Bitmap? = synchronized(imageCache) { imageCache[id] }
 
+        // ── 自定义字体（2026-10-30）：LRU 4 槽与手机端 HudRenderer.fontCache 对齐；
+        // resolver 由外层 init 注入（companion 静态拿不到 service），读 filesDir/hud_fonts/<名字>.ttf；
+        // 未注入/文件缺失/解码失败 = 回退默认（不崩、不空字）
+        private val fontCache = object : LinkedHashMap<String, android.graphics.Typeface>(4, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, android.graphics.Typeface>): Boolean = size > 4
+        }
+        private var fontResolver: ((String) -> android.graphics.Typeface?)? = null
+
+        private fun customTypeface(id: String): android.graphics.Typeface? = synchronized(fontCache) {
+            fontCache[id] ?: fontResolver?.invoke(id)?.also { fontCache[id] = it }
+        }
+
         /** 正弦波 0..1；phaseDeg = 周期内相位偏移（0–360，错峰呼吸/旋转；与手机端同步） */
         private fun wave(tMs: Float, periodSec: Float, phaseDeg: Float = 0f): Float {
             val phase = (tMs / 1000f / periodSec + phaseDeg / 360f) * 2.0 * Math.PI
@@ -1548,6 +2096,89 @@ internal class HudOverlayController(    private val service: KeyButtonService,
             return te
         }
 
+        // ══PARSE-SYNC(ease)-BEGIN══
+        /** 缓动曲线（2026-10-30；双端同段同源，改任一行双端同步）：u∈[0,1] → 0..1（back 越过 1 制造回弹） */
+        private fun easeFn(name: String, u: Float): Float {
+            val x = u.coerceIn(0f, 1f)
+            return when (name) {
+                "in" -> x * x
+                "out" -> 1f - (1f - x) * (1f - x)
+                "inout" -> if (x < 0.5f) 2f * x * x else 1f - 2f * (1f - x) * (1f - x)
+                "back" -> {
+                    val c = 1.70158f
+                    val t = x - 1f
+                    1f + (c + 1f) * t * t * t + c * t * t
+                }
+                else -> x
+            }
+        }
+
+        /** 呼吸波形整形（ease≠linear）：三角波折返 + 缓动，循环点速度为零无断裂；linear 走正弦（历史行为） */
+        private fun easeWave(name: String, tMs: Float, periodSec: Float, phaseDeg: Float): Float {
+            if (name == "linear") return wave(tMs, periodSec, phaseDeg)
+            val p = ((tMs / 1000f / periodSec + phaseDeg / 360f) % 1f + 1f) % 1f
+            val u = if (p < 0.5f) p * 2f else (1f - p) * 2f
+            return easeFn(name, u).coerceIn(0f, 1f)
+        }
+
+        /** once 一次性进度整形：linear = 线性分数（历史行为）；其余 = 缓动分数（back 允许越过 1 回弹） */
+        private fun easeOnce(name: String, teMs: Float, periodMs: Float): Float {
+            val q = (teMs / periodMs).coerceIn(0f, 1f)
+            return if (name == "linear") teMs / periodMs else easeFn(name, q)
+        }
+        // ══PARSE-SYNC(ease)-END══
+
+        // ══PARSE-SYNC(arctext)-BEGIN══
+        /**
+         * 弧排文字（2026-10-30；双端同段同源，改任一行双端同步）：
+         * radius>0 顶弧（字随弧外凸，字顶朝外）、<0 底弧（内凹，字顶朝圆心）；
+         * 圆心 (cx,cy)，字符**基线**落在半径 |radius| 的圆上，整串关于正顶/正底居中、左→右阅读，
+         * 逐字符测量 + 切向旋转。调用方保证文本单行（含 \n 回退横排）。
+         */
+        private fun drawArcText(
+            canvas: Canvas,
+            paint: Paint,
+            text: String,
+            cx: Float,
+            cy: Float,
+            radius: Float,
+            charLimit: Int,
+        ) {
+            val top = radius > 0f
+            val r = kotlin.math.abs(radius)
+            val s = if (text.length > charLimit) text.substring(0, charLimit) else text
+            val n = s.length
+            if (n == 0) return
+            val widths = FloatArray(n)
+            var total = 0f
+            for (i in 0 until n) {
+                widths[i] = paint.measureText(s.substring(i, i + 1))
+                total += widths[i]
+            }
+            // 每字符弧角 = 弦宽/半径（弧度近似）；起角让整串关于正顶（top）/正底（!top）居中
+            var ang = if (top) -Math.PI / 2 - total / (2 * r) else Math.PI / 2 + total / (2 * r)
+            for (i in 0 until n) {
+                val half = widths[i] / (2 * r)
+                val mid = if (top) ang + half else ang - half
+                val px = cx + r * Math.cos(mid).toFloat()
+                val py = cy + r * Math.sin(mid).toFloat()
+                val rot = Math.toDegrees(mid) + if (top) 90.0 else -90.0
+                canvas.save()
+                canvas.rotate(rot.toFloat(), px, py)
+                canvas.drawText(s.substring(i, i + 1), px - widths[i] / 2f, py, paint)
+                canvas.restore()
+                ang += if (top) half * 2f else -half * 2f
+            }
+        }
+        // ══PARSE-SYNC(arctext)-END══
+
+        /** anim 波形统一入口（⚠️ 与手机端 HudRenderer.animWave 同步）：linear 兼容正弦；ease 三角整形；once+ease 一次性渐变 */
+        private fun animWave(tMs: Float, a: Anim): Float = when {
+            a.once && a.ease != "linear" -> easeOnce(a.ease, animT(tMs, a), a.period * 1000f)
+            a.ease != "linear" -> easeWave(a.ease, animT(tMs, a), a.period, a.phase)
+            else -> wave(animT(tMs, a), a.period, a.phase)
+        }
+
         // ── v2 expr 求值挂钩（⚠️ 与手机端 HudRenderer 同步）──
 
         /**
@@ -1561,27 +2192,60 @@ internal class HudOverlayController(    private val service: KeyButtonService,
             c.x = el.x; c.y = el.y; c.x2 = el.x2; c.y2 = el.y2
             c.r = el.r; c.rx = el.rx; c.ry = el.ry; c.w = el.w; c.h = el.h
             c.radius = el.radius; c.start = el.start; c.sweep = el.sweep
-            c.sides = el.sides; c.pathData = el.pathData; c.pathDx = el.pathDx; c.pathDy = el.pathDy
+            c.sides = el.sides; c.pts = el.pts; c.pathData = el.pathData; c.pathDx = el.pathDx; c.pathDy = el.pathDy
             c.stroke = el.stroke; c.fillInk = el.fillInk; c.width = el.width
             c.opacity = el.opacity; c.dashOn = el.dashOn; c.dashOff = el.dashOff
             c.step = el.step; c.major = el.major; c.interval = el.interval
             c.anims = el.anims; c.text = el.text; c.size = el.size; c.align = el.align
             c.bindKey = el.bindKey; c.bindAs = el.bindAs; c.maxDots = el.maxDots; c.bindOn = el.bindOn
             c.bindOnKey = el.bindOnKey; c.bindOnOp = el.bindOnOp; c.bindOnVal = el.bindOnVal; c.bindOnCmp = el.bindOnCmp
-            c.barFill = el.barFill; c.bindMax = el.bindMax; c.bindFormat = el.bindFormat
+            c.barFill = el.barFill; c.bindMax = el.bindMax; c.bindFormat = el.bindFormat; c.bindFadeMs = el.bindFadeMs
+            c.color = el.color; c.hollow = el.hollow; c.gradFrom = el.gradFrom; c.gradTo = el.gradTo; c.gradAngle = el.gradAngle
             c.bindAxis = el.bindAxis; c.bindKey2 = el.bindKey2; c.bindAmp = el.bindAmp
             c.imageId = el.imageId; c.useRot = el.useRot; c.useMirror = el.useMirror
             c.mask = el.mask; c.blend = el.blend
+            c.imgRot = el.imgRot; c.arcR = el.arcR; c.frames = el.frames; c.frameMs = el.frameMs
             c.pivX = el.pivX; c.pivY = el.pivY; c.zoneW = el.zoneW; c.zoneH = el.zoneH; c.dirDown = el.dirDown
+            c.mw = el.mw
+            c.font = el.font; c.tplLits = el.tplLits; c.tplNodes = el.tplNodes
             c.zoneCx = el.zoneCx; c.zoneCy = el.zoneCy
             return c
         }
 
-        private fun applyExpr(el: El, tMs: Float, idx: Int): El {
+        /**
+         * content 插值求值（2026-10-30 v2.4；与手机端 HudRenderer.evalTpl 同源逐行一致）：
+         * 字面量段与表达式段交替拼接，env 与 applyExpr 同构（v = 绑定键数值化），
+         * 结果按 20 字截断（运行时长度解析期不可知）。
+         */
+        private fun evalTpl(
+            el: El,
+            nodes: List<HudExpr.Node?>,
+            tMs: Float,
+            idx: Int,
+            data: Map<String, String>,
+        ): String {
+            val lits = el.tplLits ?: return el.text ?: "--"
+            val env = floatArrayOf(
+                tMs / 1000f, idx.toFloat(), el.zoneW, el.zoneH,
+                SCREEN_W.toFloat(), SCREEN_H.toFloat(),
+                el.bindKey?.let { bindNumeric(it, data[it])?.toFloat() } ?: 0f,
+            )
+            val sb = StringBuilder()
+            for (k in nodes.indices) {
+                sb.append(lits[k])
+                nodes[k]?.let { sb.append(HudExpr.fmt(HudExpr.eval(it, env))) }
+            }
+            sb.append(lits.last())
+            return if (sb.length > MAX_TEXT_CHARS) sb.substring(0, MAX_TEXT_CHARS) else sb.toString()
+        }
+
+        private fun applyExpr(el: El, tMs: Float, idx: Int, data: Map<String, String>): El {
             val c = copyEl(el)
             val env = floatArrayOf(
                 tMs / 1000f, idx.toFloat(), el.zoneW, el.zoneH,
                 SCREEN_W.toFloat(), SCREEN_H.toFloat(),
+                // v = 当前元素 bind 键数值化（2026-10-30；本地时钟键现取、无绑定/非数值 = 0；与手机端同步）
+                el.bindKey?.let { bindNumeric(it, data[it])?.toFloat() } ?: 0f,
             )
             for ((k, node) in el.exprs) {
                 val v = clampExprAttr(k, HudExpr.eval(node, env))
@@ -1630,6 +2294,12 @@ internal class HudOverlayController(    private val service: KeyButtonService,
 
         /** percent/number/head/ext 键数值化；enum 键、缺数据、非数值 → null（与手机端 HudBind.numeric 同步） */
         private fun bindNumeric(key: String, value: String?): Double? {
+            // 本地时钟键（2026-10-30）：值不来自数据通道，直接取设备时钟（与手机端同步）
+            when (key) {
+                "clock_h" -> return java.util.Calendar.getInstance().get(java.util.Calendar.HOUR_OF_DAY).toDouble()
+                "clock_m" -> return java.util.Calendar.getInstance().get(java.util.Calendar.MINUTE).toDouble()
+                "clock_s" -> return java.util.Calendar.getInstance().get(java.util.Calendar.SECOND).toDouble()
+            }
             if (value.isNullOrEmpty()) return null
             return when {
                 key in HudSceneParser.BIND_PERCENT_KEYS || key in HudSceneParser.BIND_NUMBER_KEYS ||
@@ -1714,6 +2384,8 @@ internal class HudOverlayController(    private val service: KeyButtonService,
 
         /** as=text 的显示值；无数据/不可解析一律 "--"（timer/calendar_next 按接收锚点本地走秒） */
         private fun bindDisplayText(key: String, value: String?, anchorMs: Long, nowMs: Long): String {
+            // 本地时钟键（2026-10-30）：不走数据通道，渲染端按设备时钟现取（value 恒空，须在空态判定前特判；与手机端同步）
+            if (key in HudSceneParser.LOCAL_CLOCK_KEYS) return clockText(key, java.util.Calendar.getInstance())
             if (value.isNullOrEmpty()) return "--"
             return when {
                 key in HudSceneParser.BIND_PERCENT_KEYS -> {
@@ -1767,6 +2439,23 @@ internal class HudOverlayController(    private val service: KeyButtonService,
             }
         }
 
+        /** 本地时钟键显示值（⚠️ 与手机端 HudDsl.HudBind.clockText 同源同步）：clock_hm/date_short/weekday */
+        private fun clockText(key: String, cal: java.util.Calendar): String = when (key) {
+            "clock_hm" -> String.format(
+                java.util.Locale.US, "%02d:%02d",
+                cal.get(java.util.Calendar.HOUR_OF_DAY), cal.get(java.util.Calendar.MINUTE),
+            )
+            "date_short" -> String.format(
+                java.util.Locale.US, "%02d-%02d",
+                cal.get(java.util.Calendar.MONTH) + 1, cal.get(java.util.Calendar.DAY_OF_MONTH),
+            )
+            "weekday" -> WEEKDAY_CN[cal.get(java.util.Calendar.DAY_OF_WEEK) - 1]
+            else -> "--"
+        }
+
+        /** Calendar.DAY_OF_WEEK（SUNDAY=1..SATURDAY=7）→ 中文短格式（固定中文，双端一致） */
+        private val WEEKDAY_CN = arrayOf("周日", "周一", "周二", "周三", "周四", "周五", "周六")
+
         private fun drawEl(
             canvas: Canvas,
             paint: Paint,
@@ -1777,6 +2466,7 @@ internal class HudOverlayController(    private val service: KeyButtonService,
             anchors: Map<String, Long>,
             nowMs: Long,
             sparkBufs: HashMap<String, SparkBuf>,
+            idx: Int,
         ) {
             val bindKey = el.bindKey
             // bindOn 条件显隐：条件不满足（含无数据）→ 整元素不画
@@ -1788,6 +2478,12 @@ internal class HudOverlayController(    private val service: KeyButtonService,
             val enumOff = el.bindAs == "enum" && bindKey != null &&
                 (bindIsOn(bindKey, data[bindKey]) ?: false).not()
             val dim = if (enumOff) 0.3f else 1f
+            // bind.fadeMs 淡出（2026-10-29 歌词逐字）：键值变化锚点起线性淡出；无锚点（值从未变过）= 全亮
+            // （与手机端 HudRenderer.drawEl 同步）
+            val fadeMul = if (el.bindFadeMs > 0f && bindKey != null) {
+                val a = anchors[bindKey]
+                if (a == null) 1f else (1f - (nowMs - a) / el.bindFadeMs).coerceIn(0f, 1f)
+            } else 1f
             // 效果预扫：glow/scale/dashFlow 不依赖 canvas 变换（与手机端 HudRenderer 同步）
             // 2026-10-26 时间编排：所有 anim 一律用有效时间 animT(tMs,a)（delay/once，双端同步）
             var glowMul = 1f
@@ -1795,8 +2491,8 @@ internal class HudOverlayController(    private val service: KeyButtonService,
             var flowOff = -1f // <0 = 无蚂蚁线
             for (a in el.anims) {
                 when (a.type) {
-                    "glow" -> if (!enumOff) glowMul = 1f - a.amp + 2f * a.amp * wave(animT(tMs, a), a.period, a.phase)
-                    "scale" -> geoScale = 1f + a.amp * (2f * wave(animT(tMs, a), a.period, a.phase) - 1f)
+                    "glow" -> if (!enumOff) glowMul = 1f - a.amp + 2f * a.amp * animWave(tMs, a)
+                    "scale" -> geoScale = 1f + a.amp * (2f * animWave(tMs, a) - 1f)
                     "dashFlow" -> {
                         val dir = if (a.reverse) -1f else 1f
                         val cyc = el.dashOn + el.dashOff
@@ -1811,16 +2507,63 @@ internal class HudOverlayController(    private val service: KeyButtonService,
                 val raw = if (bindKey != null && el.bindAs == "text") {
                     bindDisplayText(bindKey, data[bindKey], anchors[bindKey] ?: nowMs, nowMs)
                 } else {
-                    el.text ?: "--"
+                    // content 插值（2026-10-30 v2.4 字符串域 expr）：每帧求值拼接，结果按 20 字截断
+                    val nodes = el.tplNodes
+                    if (nodes != null) evalTpl(el, nodes, tMs, idx, data) else el.text ?: "--"
                 }
                 // bind.format 模板（2026-10-26，与手机端 HudBind.applyFormat 同源）：
                 // {v} = 显示值（含 "--" 空态也替换）；替换后超 20 字符再截一刀
                 val display = applyFormat(el.bindFormat, raw)
-                paint.style = Paint.Style.FILL
-                paint.color = INK[el.stroke]
+                // 空心字（2026-10-30）：描边填充，描边宽随字号（size/14；与手机端同步）
+                paint.style = if (el.hollow) Paint.Style.STROKE else Paint.Style.FILL
+                if (el.hollow) paint.strokeWidth = (el.size / 14f).coerceAtLeast(1f)
+                // 字体样式（2026-10-30 v2.4）：paint 跨元素复用，无 font 必须显式复位；
+                // 自定义字体（2026-10-30；与手机端同步）：font:"font:名字" → filesDir/hud_fonts/名字.ttf，
+                // LRU 4 槽；文件缺失/解码失败 = 回退默认（不崩、不空字）
+                paint.typeface = when {
+                    el.font == null -> null
+                    el.font!!.startsWith(HudSceneParser.FONT_CUSTOM_PREFIX) ->
+                        customTypeface(el.font!!.removePrefix(HudSceneParser.FONT_CUSTOM_PREFIX))
+                    el.font == "mono" -> android.graphics.Typeface.MONOSPACE
+                    el.font == "bold" -> android.graphics.Typeface.DEFAULT_BOLD
+                    el.font == "italic" -> android.graphics.Typeface.create(
+                        android.graphics.Typeface.DEFAULT, android.graphics.Typeface.ITALIC,
+                    )
+                    else -> android.graphics.Typeface.create(
+                        android.graphics.Typeface.DEFAULT, android.graphics.Typeface.BOLD_ITALIC,
+                    )
+                }
+                paint.color = inkFor(el, el.stroke)
                 paint.pathEffect = null
                 paint.textSize = el.size
-                paint.alpha = (255 * el.opacity * dim * glowMul).toInt().coerceIn(0, 255)
+                paint.alpha = (255 * el.opacity * dim * glowMul * fadeMul).toInt().coerceIn(0, 255)
+                // 弧排文字（2026-10-30；与手机端 HudRenderer 同步）：arcR≠0 沿圆弧排布
+                // （marquee/fall/dirDown 解析期已互斥）；bind/tpl 运行时才可能引入 \n ⇒
+                // 含换行整段回退横排（防御，双端一致）
+                if (el.arcR != 0f && !display.contains('\n')) {
+                    drawArcText(canvas, paint, display, el.x, el.y, el.arcR, 24)
+                    return
+                }
+                // marquee 跑马灯（2026-10-30 v2.3；与手机端 HudRenderer 同源逐行一致）：
+                // 水平循环滚动，裁剪窗口 [x, x+mw)（mw=0 缺省滚到有效区域右缘 zoneCx+zoneW/2，
+                // 含 use 偏移）。循环距离 = 文本宽+窗口宽：循环点处「尾恰出左缘」与「头恰进右缘」
+                // 是同一瞬间（cyc 的几何意义），无缝循环。解析期已拒绝 dir:down/\n 多行/fall 组合。
+                el.anims.firstOrNull { it.type == "marquee" }?.let { mq ->
+                    val tw = paint.measureText(display)
+                    val winL = el.x
+                    val winR = if (el.mw > 0f) el.x + el.mw else el.zoneCx + el.zoneW / 2f
+                    val ww = (winR - winL).coerceAtLeast(el.size) // 防御：x 写出区域右缘时窗口保底一个字号
+                    val cyc = tw + ww
+                    val dx = ((animT(tMs, mq) / 1000f * mq.speed) % cyc + cyc) % cyc
+                    // 默认右→左：头从 winR 滑入（dx=0）滚到尾出 winL（dx=cyc）；reverse 左→右镜像
+                    val tx = if (mq.reverse) winL + dx - tw else winR - dx
+                    canvas.save()
+                    // 裁剪 y：基线上方一个字号、下方半个（中文全高 + hollow 描边裕量）
+                    canvas.clipRect(winL, el.y - el.size, winR, el.y + el.size * 0.5f)
+                    canvas.drawText(display, tx, el.y, paint)
+                    canvas.restore()
+                    return
+                }
                 if (fallDy != 0f) {
                     canvas.save()
                     canvas.translate(0f, fallDy)
@@ -1860,7 +2603,7 @@ internal class HudOverlayController(    private val service: KeyButtonService,
                 val phase = (tMs % period) / period
                 paint.style = Paint.Style.STROKE
                 paint.strokeWidth = 1f
-                paint.color = INK[el.stroke]
+                paint.color = inkFor(el, el.stroke)
                 paint.alpha = ((1f - phase) * el.opacity * 255f).toInt().coerceIn(0, 255)
                 paint.pathEffect = null
                 canvas.drawCircle(el.x, el.y, 2f + (el.r - 2f) * phase, paint)
@@ -1870,7 +2613,7 @@ internal class HudOverlayController(    private val service: KeyButtonService,
                 if (fallDy != 0f) canvas.restore()
                 return
             }
-            var alphaMul = 1f
+            var alphaMul = fadeMul
             canvas.save()
             // use 整组变换（rot/mirror 绕组定位点）：先组后部件（与手机端 HudRenderer 同步）
             if (el.useRot != 0f || el.useMirror) {
@@ -1883,14 +2626,20 @@ internal class HudOverlayController(    private val service: KeyButtonService,
                 when (a.type) {
                     "spin" -> {
                         val dir = if (a.reverse) -1f else 1f
-                        canvas.rotate(animT(tMs, a) / 1000f / a.period * 360f * dir + a.phase, el.x, el.y)
+                        // once+ease：一次性进度整形（back 允许越过 360° 再回弹落位）；线性走历史路径
+                        val frac = if (a.once && a.ease != "linear") easeOnce(a.ease, animT(tMs, a), a.period * 1000f)
+                        else animT(tMs, a) / 1000f / a.period
+                        canvas.rotate(frac * 360f * dir + a.phase, el.x, el.y)
                     }
                     "orbit" -> {
                         val dir = if (a.reverse) -1f else 1f
-                        val theta = (animT(tMs, a) / 1000f / a.period + a.phase / 360f) * 2.0 * Math.PI * dir
+                        // once+ease：整圆进度整形（钳 [0,1]——越过整圆等于回到起点，回弹无视觉意义）
+                        val frac = if (a.once && a.ease != "linear") easeOnce(a.ease, animT(tMs, a), a.period * 1000f).coerceIn(0f, 1f)
+                        else animT(tMs, a) / 1000f / a.period
+                        val theta = (frac + a.phase / 360f) * 2.0 * Math.PI * dir
                         val ox = el.x + a.orbitR * Math.cos(theta).toFloat()
                         val oy = el.y + a.orbitR * Math.sin(theta).toFloat()
-                        paint.color = INK[el.stroke]
+                        paint.color = inkFor(el, el.stroke)
                         paint.style = Paint.Style.FILL
                         paint.alpha = (255 * el.opacity * glowMul).toInt().coerceIn(0, 255)
                         paint.pathEffect = null
@@ -1904,14 +2653,22 @@ internal class HudOverlayController(    private val service: KeyButtonService,
                         canvas.restore()
                         return
                     }
-                    "pulse" -> if (!enumOff) alphaMul = 0.35f + 0.65f * wave(animT(tMs, a), a.period, a.phase)
-                    "fade" -> if (!enumOff) alphaMul = 0.2f + 0.8f * wave(animT(tMs, a), a.period, a.phase)
+                    "pulse" -> if (!enumOff) alphaMul = 0.35f + 0.65f * animWave(tMs, a)
+                    "fade" -> if (!enumOff) alphaMul = 0.2f + 0.8f * animWave(tMs, a)
                 }
             }
             // image：hud_image 登记的主视觉图（contain 适配 w×h 框居中；spin/scale/glow/
             // 组变换经 canvas/geoScale/glowMul 天然生效；缓存 miss 画占位虚线框）
             if (el.type == "image") {
-                val bmp = imageOf(el.imageId ?: "")
+                // rot 自转（2026-10-30；与手机端同步）：绕框中心旋转，mask/blend 随转；
+                // 占位框（miss）同样旋转，与真图行为一致
+                if (el.imgRot != 0f) canvas.rotate(el.imgRot, el.x, el.y)
+                // 帧序列（2026-10-30）：按全局时间换帧（frameMs 每帧）；单帧 id 走原路径
+                val frameId = el.frames?.let { fs ->
+                    val n = ((tMs / el.frameMs).toInt().mod(fs.size) + fs.size) % fs.size
+                    fs[n]
+                } ?: el.imageId
+                val bmp = imageOf(frameId ?: "")
                 paint.color = INK[2]
                 paint.style = Paint.Style.STROKE
                 paint.strokeWidth = 1f
@@ -1934,23 +2691,39 @@ internal class HudOverlayController(    private val service: KeyButtonService,
                 paint.isFilterBitmap = true
                 paint.alpha = (255 * el.opacity * alphaMul * glowMul * dim)
                     .toInt().coerceIn(0, 255)
-                // P1-3 mask=circle：圆形蒙版（直径=min(w,h)，含 geoScale ⇒ 随呼吸缩放；
-                // 与手机端同步）。占位框（bmp==null）仍是矩形虚线框，不做圆形裁剪。
-                val clipCircle = el.mask == "circle"
-                if (clipCircle) {
+                // P1-3 mask=circle/round（2026-10-30 v2.4 加圆角矩形；与手机端同步）：
+                // 裁剪区直径/圆角含 geoScale ⇒ 随呼吸缩放。占位框（bmp==null）仍是矩形虚线框。
+                val needClip = el.mask == "circle" || el.mask == "round"
+                if (needClip) {
                     canvas.save()
-                    canvas.clipPath(
-                        Path().apply {
-                            addCircle(cx, cy, minOf(bw, bh) / 2f, Path.Direction.CW)
-                        },
-                    )
+                    if (el.mask == "circle") {
+                        canvas.clipPath(
+                            Path().apply {
+                                addCircle(cx, cy, minOf(bw, bh) / 2f, Path.Direction.CW)
+                            },
+                        )
+                    } else {
+                        // 圆角矩形蒙版：圆角取元素 radius，缺省 min(w,h)/8（与手机端同步）
+                        val rr = if (el.radius > 0f) el.radius else minOf(bw, bh) / 8f
+                        canvas.clipPath(
+                            Path().apply {
+                                addRoundRect(
+                                    RectF(cx - bw / 2f, cy - bh / 2f, cx + bw / 2f, cy + bh / 2f),
+                                    rr, rr, Path.Direction.CW,
+                                )
+                            },
+                        )
+                    }
                 }
-                // P1-3 blend=screen：位图与已绘内容 Screen 叠印（黑区透出下层墨线、亮区加亮；
-                // xfermode 画完必须复位——paint 跨元素复用，泄漏会污染后续所有元素）
-                if (el.blend == "screen") {
-                    paint.xfermode = android.graphics.PorterDuffXfermode(
-                        android.graphics.PorterDuff.Mode.SCREEN,
-                    )
+                // P1-3 blend：screen / add / multiply（xfermode 画完必须复位，paint 跨元素复用）
+                val blendMode = when (el.blend) {
+                    "screen" -> android.graphics.PorterDuff.Mode.SCREEN
+                    "add" -> android.graphics.PorterDuff.Mode.ADD
+                    "multiply" -> android.graphics.PorterDuff.Mode.MULTIPLY
+                    else -> null
+                }
+                if (blendMode != null) {
+                    paint.xfermode = android.graphics.PorterDuffXfermode(blendMode)
                 }
                 canvas.drawBitmap(
                     bmp, null,
@@ -1958,12 +2731,12 @@ internal class HudOverlayController(    private val service: KeyButtonService,
                     paint,
                 )
                 paint.xfermode = null
-                if (clipCircle) canvas.restore()
+                if (needClip) canvas.restore()
                 canvas.restore()
                 return
             }
             alphaMul *= glowMul * dim
-            paint.color = INK[el.stroke]
+            paint.color = inkFor(el, el.stroke)
             paint.alpha = (255 * el.opacity * alphaMul).toInt().coerceIn(0, 255)
             paint.strokeWidth = el.width
             paint.pathEffect = if (flowOff >= 0f) {
@@ -2049,16 +2822,35 @@ internal class HudOverlayController(    private val service: KeyButtonService,
             } else {
                 null
             }
-            if (el.fillInk >= 0) {
+            // grad 线性渐变（2026-10-30，与手机端 HudRenderer.drawEl 同步）：存在即启用填充
+            // （覆盖 fillInk 平涂，描边不变）。dot 恒填充（drawShape 内强制 FILL），渐变直接
+            // 上主 paint——走 tmpPaint 层会被主 paint 的实心 dot 盖掉
+            val hasGrad = el.gradFrom != -1
+            val dotGrad = hasGrad && el.type == "dot"
+            if (dotGrad) {
+                paint.shader = gradShader(el, geoScale)
+                paint.color = el.gradFrom
+            }
+            if ((hasGrad && !dotGrad) || el.fillInk >= 0) {
                 // Paint.set() 返回 void 不能链式；复用 tmpPaint 免每帧分配
                 tmpPaint.set(paint)
                 tmpPaint.style = Paint.Style.FILL
-                tmpPaint.color = INK[el.fillInk]
-                tmpPaint.alpha = (255 * el.opacity * alphaMul * 0.55f).toInt().coerceIn(0, 255)
+                if (hasGrad && !dotGrad) {
+                    // 渐变填充：shader 定色，不套墨档也不乘 0.55 平涂减淡——from/to 是作者
+                    // 为填充显式选的颜色，与 fillInk 复用墨档体系的减淡逻辑不同源
+                    tmpPaint.shader = gradShader(el, geoScale)
+                    tmpPaint.color = el.gradFrom
+                    tmpPaint.alpha = (255 * el.opacity * alphaMul).toInt().coerceIn(0, 255)
+                } else {
+                    tmpPaint.color = inkFor(el, el.fillInk)
+                    tmpPaint.alpha = (255 * el.opacity * alphaMul * 0.55f).toInt().coerceIn(0, 255)
+                }
                 tmpPaint.pathEffect = null
                 drawShape(canvas, tmpPaint, el, sweepOverride, geoScale)
             }
             drawShape(canvas, paint, el, sweepOverride, geoScale)
+            // 主 paint 跨元素复用：shader 用完即清，泄漏会污染后续所有元素（同 xfermode 惯例）
+            if (dotGrad) paint.shader = null
             // bind as=bar：rect 比例填充条（值/bindMax；clip 到值比例，barFill 墨色；与手机端同步）
             if (el.type == "rect" && el.bindAs == "bar" && bindKey != null) {
                 val v = bindNumeric(bindKey, data[bindKey])
@@ -2073,7 +2865,7 @@ internal class HudOverlayController(    private val service: KeyButtonService,
                     canvas.clipRect(left, top, left + fillW, top + bh)
                     tmpPaint.set(paint)
                     tmpPaint.style = Paint.Style.FILL
-                    tmpPaint.color = INK[el.barFill]
+                    tmpPaint.color = inkFor(el, el.barFill)
                     tmpPaint.alpha = (255 * el.opacity * alphaMul).toInt().coerceIn(0, 255)
                     tmpPaint.pathEffect = null
                     if (el.radius > 0f) {
@@ -2120,15 +2912,27 @@ internal class HudOverlayController(    private val service: KeyButtonService,
                 }
                 "polygon" -> {
                     val path = Path()
-                    val seg = 2.0 * Math.PI / el.sides
-                    val pr = el.r * scale
-                    for (i in 0 until el.sides) {
-                        val a = -Math.PI / 2 + seg * i
-                        val px = el.x + pr * Math.cos(a).toFloat()
-                        val py = el.y + pr * Math.sin(a).toFloat()
-                        if (i == 0) path.moveTo(px, py) else path.lineTo(px, py)
+                    val pts = el.pts
+                    if (pts != null && pts.size >= 6) {
+                        // v2.1 任意顶点（2026-10-30，与手机端 HudRenderer 同步）：pts = 相对定位点
+                        // （x,y）的局部顶点对，scale 呼吸围绕定位点缩放（与正多边形 r 语义一致）
+                        for (i in pts.indices step 2) {
+                            val px = el.x + pts[i] * scale
+                            val py = el.y + pts[i + 1] * scale
+                            if (i == 0) path.moveTo(px, py) else path.lineTo(px, py)
+                        }
+                        path.close()
+                    } else {
+                        val seg = 2.0 * Math.PI / el.sides
+                        val pr = el.r * scale
+                        for (i in 0 until el.sides) {
+                            val a = -Math.PI / 2 + seg * i
+                            val px = el.x + pr * Math.cos(a).toFloat()
+                            val py = el.y + pr * Math.sin(a).toFloat()
+                            if (i == 0) path.moveTo(px, py) else path.lineTo(px, py)
+                        }
+                        path.close()
                     }
-                    path.close()
                     canvas.drawPath(path, paint)
                 }
                 "path" -> canvas.drawPath(buildPath(el.pathData ?: "", el.pathDx, el.pathDy), paint)
@@ -2164,7 +2968,67 @@ internal class HudOverlayController(    private val service: KeyButtonService,
             }
         }
 
-        /** 极简 SVG path → android Path（v1 仅绝对坐标 M/L/H/V/C/Q/Z，非法指令已在解析期拒绝） */
+        /**
+         * grad 线性渐变 shader（2026-10-30；⚠️ 与手机端 HudRenderer.gradShader 同源）：
+         * angle 绕元素包围盒定向——方向向量 = 屏幕数学角 (cos,sin)（y 向下）：90=上→下（缺省）、
+         * 0=左→右、180=下→上。端点 = 包围盒中心 ± 半投影，渐变恰好铺满包围盒（CLAMP 补齐
+         * 端点外区域）；包围盒随 scale 呼吸同步缩放（path 不参与 scale，与 drawShape 一致）。
+         * 解析期已定型 ARGB，渲染期零解析——单绿硬件按亮度直接呈现。
+         */
+        private fun gradShader(el: El, scale: Float): LinearGradient {
+            var left = el.x
+            var top = el.y
+            var right = el.x
+            var bottom = el.y
+            when (el.type) {
+                "rect" -> {
+                    val hw = el.w * scale / 2f
+                    val hh = el.h * scale / 2f
+                    left = el.x - hw; right = el.x + hw; top = el.y - hh; bottom = el.y + hh
+                }
+                "circle", "dot" -> {
+                    // rx/ry 缺一侧回退 r（缺省 2f），与 drawShape 同式
+                    val sr = if (el.r > 0f) el.r else 2f
+                    val rx = (if (el.type == "circle" && el.rx > 0f) el.rx else sr) * scale
+                    val ry = (if (el.type == "circle" && el.ry > 0f) el.ry else sr) * scale
+                    left = el.x - rx; right = el.x + rx; top = el.y - ry; bottom = el.y + ry
+                }
+                "polygon" -> {
+                    val pts = el.pts
+                    if (pts != null && pts.size >= 6) {
+                        // pts 模式：顶点已随定位点缩放，取实际包围盒；正多边形用外接方框（近似即可）
+                        for (i in pts.indices step 2) {
+                            left = minOf(left, el.x + pts[i] * scale)
+                            right = maxOf(right, el.x + pts[i] * scale)
+                            top = minOf(top, el.y + pts[i + 1] * scale)
+                            bottom = maxOf(bottom, el.y + pts[i + 1] * scale)
+                        }
+                    } else {
+                        val pr = el.r * scale
+                        left = el.x - pr; right = el.x + pr; top = el.y - pr; bottom = el.y + pr
+                    }
+                }
+                "path" -> {
+                    val b = RectF()
+                    buildPath(el.pathData ?: "", el.pathDx, el.pathDy).computeBounds(b, true)
+                    left = b.left; top = b.top; right = b.right; bottom = b.bottom
+                }
+            }
+            val rad = Math.toRadians(el.gradAngle.toDouble())
+            val dx = Math.cos(rad).toFloat()
+            val dy = Math.sin(rad).toFloat()
+            // 半投影 = bbox 在方向上的半跨距；钳 ≥0.5 防 r=0 退化（零长度渐变向量无意义）
+            val half = (Math.abs((right - left) / 2f * dx) + Math.abs((bottom - top) / 2f * dy)).coerceAtLeast(0.5f)
+            val cx = (left + right) / 2f
+            val cy = (top + bottom) / 2f
+            return LinearGradient(
+                cx - dx * half, cy - dy * half, cx + dx * half, cy + dy * half,
+                el.gradFrom, el.gradTo, Shader.TileMode.CLAMP,
+            )
+        }
+
+        /** 极简 SVG path → android Path（绝对坐标 M/L/H/V/C/Q/A/Z，非法指令已在解析期拒绝） */
+        // ══PARSE-SYNC(buildpath)-BEGIN══
         private fun buildPath(d: String, dx: Float, dy: Float): Path {
             val path = Path()
             val tokens = TOKEN_REGEX.findAll(d).map { it.value }.toList()
@@ -2202,12 +3066,96 @@ internal class HudOverlayController(    private val service: KeyButtonService,
                         val x = nextF(); val y = nextF()
                         if (!bad) { lastX = x + dx; lastY = y + dy; path.quadTo(x1 + dx, y1 + dy, lastX, lastY) }
                     }
+                    'A' -> {
+                        // v2.1（2026-10-30，与手机端 HudRenderer 同步）：SVG 椭圆弧端点式
+                        // A rx ry rot large-arc sweep x y，全语义（rot 任意角度）
+                        val rx = nextF(); val ry = nextF(); val rot = nextF()
+                        val laf = nextF(); val sf = nextF()
+                        val x = nextF(); val y = nextF()
+                        if (!bad) {
+                            val sx = lastX; val sy = lastY // 弧起点 = 当前点（A 前的位置）
+                            lastX = x + dx; lastY = y + dy
+                            svgArcTo(path, sx, sy, lastX, lastY, rx, ry, rot, laf != 0f, sf != 0f)
+                        }
+                    }
                     else -> return path // 审计修：Z 后跟裸数值（解析期已拒绝，此为渲染期兜底），中止避免原地空转
                 }
                 if (bad) return path
             }
             return path
         }
+        // ══PARSE-SYNC(buildpath)-END══
+
+        /**
+         * v2.1 SVG 椭圆弧（2026-10-30，与手机端 HudRenderer.svgArcTo 逐行同源，改必须双改）：
+         * 端点参数化 → 圆心参数化（W3C F.6.5 标准换算），再用 android arcTo 画轴对齐椭圆弧
+         * + Matrix 旋回（arcTo 原生只支持 rot=0）。
+         * 退化语义（SVG 规范）：rx/ry=0 → 直线；起终点重合 → 空段（什么都不画）。
+         */
+        // ══PARSE-SYNC(svgarc)-BEGIN══
+        private fun svgArcTo(
+            path: Path,
+            x1: Float, y1: Float, x2: Float, y2: Float,
+            rx0: Float, ry0: Float, rotDeg: Float,
+            largeArc: Boolean, sweep: Boolean,
+        ) {
+            var rx = kotlin.math.abs(rx0)
+            var ry = kotlin.math.abs(ry0)
+            if (rx == 0f || ry == 0f || (x1 == x2 && y1 == y2)) {
+                if (x1 != x2 || y1 != y2) path.lineTo(x2, y2)
+                return
+            }
+            val phi = Math.toRadians(rotDeg.toDouble())
+            val cos = Math.cos(phi).toFloat()
+            val sin = Math.sin(phi).toFloat()
+            // 端点差旋到椭圆本地系（rot=0 时 x1p/y1p 即端点差一半）
+            val hx = (x1 - x2) / 2f
+            val hy = (y1 - y2) / 2f
+            val x1p = cos * hx + sin * hy
+            val y1p = -sin * hx + cos * hy
+            // 半径太小放大到恰好可达（SVG F.6.6）
+            val lam = x1p * x1p / (rx * rx) + y1p * y1p / (ry * ry)
+            if (lam > 1f) {
+                val s = kotlin.math.sqrt(lam)
+                rx *= s
+                ry *= s
+            }
+            // 圆心（本地系 → 旋回画布系）；largeArc==sweep 时取负根（F.6.5.2）
+            val num = rx * rx * ry * ry - rx * rx * y1p * y1p - ry * ry * x1p * x1p
+            val den = rx * rx * y1p * y1p + ry * ry * x1p * x1p
+            var co = if (num <= 0f || den == 0f) 0f else kotlin.math.sqrt(num / den)
+            if (largeArc == sweep) co = -co
+            val cxp = co * rx * y1p / ry
+            val cyp = -co * ry * x1p / rx
+            val cx = cos * cxp - sin * cyp + (x1 + x2) / 2f
+            val cy = sin * cxp + cos * cyp + (y1 + y2) / 2f
+            // 起止角（向量夹角，叉积定号；y 向下坐标系里正值 = 顺时针，与 SVG/arcTo 一致）
+            fun ang(ux: Float, uy: Float, vx: Float, vy: Float): Float {
+                val d = (ux * vx + uy * vy) / kotlin.math.sqrt((ux * ux + uy * uy) * (vx * vx + vy * vy))
+                var a = Math.acos(d.toDouble().coerceIn(-1.0, 1.0)).toFloat()
+                if (ux * vy - uy * vx < 0f) a = -a
+                return a
+            }
+            val us = (x1p - cxp) / rx
+            val vs = (y1p - cyp) / ry
+            val th1 = ang(1f, 0f, us, vs)
+            var dth = ang(us, vs, -us, -vs)
+            if (!sweep && dth > 0f) dth -= (2 * Math.PI).toFloat()
+            if (sweep && dth < 0f) dth += (2 * Math.PI).toFloat()
+            // arcTo 只画轴对齐椭圆 ⇒ 在「椭圆本地系」构造弧，再旋转 rot、平移 (cx,cy) 回画布
+            val arc = Path()
+            arc.arcTo(
+                RectF(-rx, -ry, rx, ry),
+                Math.toDegrees(th1.toDouble()).toFloat(),
+                Math.toDegrees(dth.toDouble()).toFloat(),
+            )
+            val m = Matrix()
+            m.postRotate(rotDeg)
+            m.postTranslate(cx, cy)
+            arc.transform(m)
+            path.addPath(arc)
+        }
+        // ══PARSE-SYNC(svgarc)-END══
     }
 }
 
@@ -2251,7 +3199,9 @@ internal object HudExpr {
     private const val V_H = 3
     private const val V_SW = 4
     private const val V_SH = 5
-    private val VARS = mapOf("t" to V_T, "i" to V_I, "w" to V_W, "h" to V_H, "sw" to V_SW, "sh" to V_SH)
+    /** v = 当前元素 bind 键的数值化值（无绑定/非数值 = 0）——数据×时间混合表达（2026-10-30） */
+    private const val V_V = 6
+    private val VARS = mapOf("t" to V_T, "i" to V_I, "w" to V_W, "h" to V_H, "sw" to V_SW, "sh" to V_SH, "v" to V_V)
     // 函数：0=min 1=max 2=floor 3=abs 4=r01 5=sin 6=cos 7=pow
     private val FUNCS = mapOf("min" to 0, "max" to 1, "floor" to 2, "abs" to 3, "r01" to 4, "sin" to 5, "cos" to 6, "pow" to 7)
     private val FUNC_ARITY = intArrayOf(2, 2, 1, 1, 1, 1, 1, 2)
@@ -2278,6 +3228,17 @@ internal object HudExpr {
             throw IllegalArgumentException("表达式有无法识别的内容 '${src[p[0]]}'：$src")
         }
         return n
+    }
+
+    /**
+     * 求值结果 → 文本（字符串域 expr / content 插值用；2026-10-30 v2.4）。
+     * 规则固定为「整数原样、非整数保留 1 位小数」——双端同源，避免 Float.toString
+     * 在 1.0E-4 之类值上产出两侧不一致的文本。NaN/Inf → "0"。
+     */
+    fun fmt(v: Float): String {
+        if (v.isNaN() || v.isInfinite()) return "0"
+        val r = Math.round(v.toDouble() * 10.0) / 10.0
+        return if (r == Math.floor(r) && Math.abs(r) < 1e15) r.toLong().toString() else r.toString()
     }
 
     /**
@@ -2392,7 +3353,7 @@ internal object HudExpr {
             VARS[name]?.let { return Node(K_VAR, id = it) }
             val fid = FUNCS[name]
                 ?: throw IllegalArgumentException(
-                    "表达式含未知标识符 '$name'（变量：t/i/w/h/sw/sh；函数：min/max/floor/abs/sin/cos/pow/r01）：$s",
+                    "表达式含未知标识符 '$name'（变量：t/i/v/w/h/sw/sh，v = bind 键数值；函数：min/max/floor/abs/sin/cos/pow/r01）：$s",
                 )
             skipWs(s, p)
             if (p[0] >= s.length || s[p[0]] != '(') throw IllegalArgumentException("函数 $name 后缺 '('：$s")

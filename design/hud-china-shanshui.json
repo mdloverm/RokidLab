@@ -1,0 +1,68 @@
+{
+  "v": 1,
+  "bg": {"grid": 48, "gridOpacity": 0.05},
+  "macros": {
+    "cloud": [
+      {"type": "path", "d": "M -26 0 Q -12 -16 4 -7 Q 20 -16 32 0", "stroke": 1, "width": 1, "dash": [3, 4], "anim": {"type": "dashFlow", "speed": 10}}
+    ],
+    "bamboo": [
+      {"type": "line", "x": "p.x", "y": "p.y0", "x2": "p.x", "y2": "p.y1", "width": 2, "stroke": 1, "dash": [12, 3]},
+      {"type": "polygon", "pts": "0,0 13,-2 26,0 13,3", "x": "p.lx", "y": "p.ly", "fillInk": 1, "stroke": 1},
+      {"type": "polygon", "pts": "0,0 12,3 24,7 12,4", "x": "expr:p.lx+2", "y": "expr:p.ly+18", "fillInk": 1, "stroke": 1},
+      {"type": "polygon", "pts": "0,0 11,-4 22,-8 12,-2", "x": "expr:p.lx+10", "y": "expr:p.ly-14", "fillInk": 1, "stroke": 1}
+    ],
+    "goose": [
+      {"type": "path", "d": "M -4 0 L 0 -3 L 4 0", "x": "expr:250-((t*12+p.o*30)%560)", "y": "expr:p.y+abs(p.o-2)*8+7*sin(t*0.7+p.o)", "width": 1, "stroke": 1, "opacity": 0.85}
+    ]
+  },
+  "scene": [
+    {"type": "dot", "x": -150, "y": -260, "r": 1, "stroke": 1, "opacity": 0.7},
+    {"type": "dot", "x": -190, "y": -180, "r": 1, "stroke": 1, "opacity": 0.6},
+    {"type": "dot", "x": 10, "y": -272, "r": 1, "stroke": 1, "opacity": 0.7},
+    {"type": "dot", "x": -10, "y": -232, "r": 2, "stroke": 3, "anim": {"type": "pulse", "period": 5, "ease": "inout", "phase": 30}},
+    {"type": "circle", "x": 90, "y": -150, "r": 78, "stroke": 0, "width": 1, "opacity": 0.4},
+    {"type": "circle", "x": 90, "y": -150, "r": 56, "stroke": 0, "grad": {"from": "2", "to": "3", "angle": 135},
+     "anim": {"type": "glow", "amp": 0.22, "period": 9, "ease": "inout"},
+     "bind": {"key": "head_yaw", "as": "offset", "axis": "x", "max": 90, "amp": 5, "key2": "head_pitch"}},
+    {"type": "text", "content": "明月松间照", "x": 90, "y": -150, "arcR": 82, "size": 12, "stroke": 2, "opacity": 0.85},
+    {"type": "use", "use": "cloud", "x": -55, "y": -212},
+    {"type": "use", "use": "cloud", "x": 178, "y": -92, "mirror": true},
+    {"type": "use", "use": "goose", "p": {"y": -190, "o": 0}},
+    {"type": "use", "use": "goose", "p": {"y": -190, "o": 0.5}},
+    {"type": "use", "use": "goose", "p": {"y": -190, "o": 1}},
+    {"type": "use", "use": "goose", "p": {"y": -190, "o": 1.5}},
+    {"type": "use", "use": "goose", "p": {"y": -190, "o": 2}},
+    {"type": "polygon", "pts": "0,-7 4,0 0,7 -4,0", "x": 40, "y": -60, "fillInk": 1, "stroke": 1, "opacity": 0.6,
+     "anim": [{"type": "fall", "speed": 20}, {"type": "spin", "period": 11}]},
+    {"type": "polygon", "pts": "0,-7 4,0 0,7 -4,0", "x": -60, "y": -140, "fillInk": 1, "stroke": 1, "opacity": 0.6,
+     "anim": [{"type": "fall", "speed": 26}, {"type": "spin", "period": 8, "reverse": true, "delay": 3}]},
+    {"type": "polygon", "pts": "-300,10 -220,-30 -150,-12 -70,-44 10,-20 90,-52 170,-26 240,-10 300,-18 300,120 -300,120",
+     "x": 0, "y": 40, "stroke": 0, "grad": {"from": "0", "to": "1", "angle": 90}, "opacity": 0.8,
+     "bind": {"key": "head_yaw", "as": "offset", "axis": "x", "max": 90, "amp": 8}},
+    {"type": "polygon", "pts": "-300,0 -200,-38 -120,-10 -30,-52 60,-14 150,-40 240,-8 300,-20 300,100 -300,100",
+     "x": 20, "y": 110, "stroke": 1, "grad": {"from": "1", "to": "2", "angle": 90}, "opacity": 0.9,
+     "bind": {"key": "head_yaw", "as": "offset", "axis": "x", "max": 90, "amp": 14}},
+    {"type": "polygon", "pts": "-150,0 -60,-24 30,-8 90,-18 90,80 -150,80",
+     "x": -150, "y": 210, "stroke": 1, "grad": {"from": "0", "to": "1", "angle": 90},
+     "bind": {"key": "head_yaw", "as": "offset", "axis": "x", "max": 90, "amp": 22}},
+    {"type": "line", "x": -190, "y": 215, "x2": -40, "y2": 215, "stroke": 0, "width": 1, "dash": [6, 6]},
+    {"type": "line", "x": 30, "y": 240, "x2": 220, "y2": 240, "stroke": 1, "width": 1, "dash": [6, 6]},
+    {"type": "line", "x": 110, "y": 275, "x2": 230, "y2": 275, "stroke": 0, "width": 1},
+    {"type": "circle", "x": 150, "y": 250, "rx": 34, "ry": 6, "stroke": 1, "width": 1, "dash": [4, 4], "opacity": 0.8},
+    {"type": "ping", "x": 150, "y": 250, "r": 40, "interval": 7, "stroke": 1, "width": 1, "opacity": 0.6},
+    {"type": "ping", "x": 40, "y": 285, "r": 30, "interval": 11, "stroke": 0, "width": 1},
+    {"type": "use", "use": "bamboo", "x": -212, "y": 0, "p": {"x": -212, "y0": -40, "y1": 180, "lx": -206, "ly": 10}},
+    {"type": "use", "use": "bamboo", "x": -178, "y": 0, "p": {"x": -178, "y0": 20, "y1": 185, "lx": -172, "ly": 60}},
+    {"type": "path", "d": "M 0 0 C 20 -10 44 -8 66 -22 C 50 -4 30 2 0 8 Z", "x": -85, "y": 168, "fillInk": 1, "stroke": 1},
+    {"type": "line", "x": -70, "y": 170, "x2": -70, "y2": 192, "stroke": 1, "width": 1},
+    {"type": "dot", "x": -120, "y": 150, "r": 1.5, "stroke": 3, "anim": {"type": "pulse", "period": 4, "ease": "inout", "phase": 0}},
+    {"type": "dot", "x": -60, "y": 175, "r": 1.5, "stroke": 3, "anim": {"type": "pulse", "period": 4, "ease": "inout", "phase": 120}},
+    {"type": "dot", "x": -150, "y": 190, "r": 1.5, "stroke": 3, "anim": {"type": "pulse", "period": 4, "ease": "inout", "phase": 240}},
+    {"type": "text", "content": "清泉石上流", "x": -140, "y": -95, "dir": "down", "size": 16, "stroke": 2, "hollow": true, "font": "bold", "opacity": 0.9},
+    {"type": "text", "content": "空山新雨后 · 天气晚来秋 · 竹喧归浣女 · 莲动下渔舟", "x": -190, "y": 292, "size": 13, "stroke": 1, "opacity": 0.75, "mw": 380,
+     "anim": {"type": "marquee", "speed": 16}},
+    {"type": "rect", "x": 205, "y": 238, "w": 26, "h": 50, "radius": 3, "stroke": 1, "color": "#C0392B",
+     "grad": {"from": "#A93226", "to": "#7E241B", "angle": 90}},
+    {"type": "text", "content": "山居", "x": 205, "y": 228, "dir": "down", "size": 10, "font": "bold", "color": "#F2EFE6"}
+  ]
+}

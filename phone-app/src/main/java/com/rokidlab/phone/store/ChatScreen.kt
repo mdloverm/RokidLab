@@ -946,7 +946,11 @@ internal fun ChatModule(app: LabApplication) {
      */
     fun resendEdited(target: ChatMsg, newText: String) {
         // ★ 2026-10-18 复审修：截断/改轮号前先挡住答题期，防止半套变更落盘（同 dispatchAi 门禁）
-        if (sending || ChatStateHolder.isGenerating()) return
+        if (sending || ChatStateHolder.isGenerating()) {
+            // 2026-10-29 同审计修：菜单点「编辑重发」被吞同样零反馈，指路停止按钮
+            Toast.makeText(ctx, R.string.chat_generating_gate_hint, Toast.LENGTH_SHORT).show()
+            return
+        }
         val text = newText.trim()
         if (text.isBlank()) return
         // 轮号同样要在做任何改动**之前**取（它必须反映"派发前的状态"）
@@ -974,7 +978,11 @@ internal fun ChatModule(app: LabApplication) {
      */
     fun sendWithAttachments() {
         // ★ 2026-10-18 复审修：加气泡/清附件状态前先挡住答题期（同 dispatchAi 门禁）
-        if (sending || ChatStateHolder.isGenerating()) return
+        if (sending || ChatStateHolder.isGenerating()) {
+            // 2026-10-29 同审计修：附件发送被吞零反馈，指路停止按钮
+            Toast.makeText(ctx, R.string.chat_generating_gate_hint, Toast.LENGTH_SHORT).show()
+            return
+        }
         val img = pendingImage
         val file = pendingFile
         val quote = quoted
@@ -1118,7 +1126,12 @@ internal fun ChatModule(app: LabApplication) {
             input = ""
             return
         }
-        if (sending || ChatStateHolder.isGenerating()) return
+        if (sending || ChatStateHolder.isGenerating()) {
+            // 2026-10-29 交互审计修：键盘 Send 直达这里，此前静默 return —— 生成中打字
+            // 回车毫无反应，像卡死。给一句 Toast 指路（停止按钮在右下角红钮）。
+            Toast.makeText(ctx, R.string.chat_generating_gate_hint, Toast.LENGTH_SHORT).show()
+            return
+        }
         // ── 「/」快捷指令：输入**精确等于**指令名时直接执行（底部菜单点选的同义路径）──
         // 只认精确匹配：用户真要发以 / 开头的普通消息（如「/usr/bin 是什么」）不会被误拦。
         // ⚠️ 放在 programMode 分流**之后**：程序模式下输入归运行中的程序，斜杠指令不抢。
@@ -1166,7 +1179,11 @@ internal fun ChatModule(app: LabApplication) {
     fun regenerate(msg: ChatMsg) {
         // ★ 2026-10-18 复审修：先挡住答题期 —— 否则 deleteMessage 被门禁静默拦下后，
         //   setMessageTurn 仍会照改轮号并落盘、dispatchAi 又放行，重演 H1（审计遗留缺口）。
-        if (sending || ChatStateHolder.isGenerating()) return
+        if (sending || ChatStateHolder.isGenerating()) {
+            // 2026-10-29 同审计修：「重新生成」被吞零反馈，指路停止按钮
+            Toast.makeText(ctx, R.string.chat_generating_gate_hint, Toast.LENGTH_SHORT).show()
+            return
+        }
         val list = ChatStateHolder.messages
         val idx = list.indexOfFirst { it.id == msg.id }
         if (idx < 0) return

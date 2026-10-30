@@ -3,27 +3,31 @@ package com.rokidlab.phone.glasses
 import com.rokidlab.phone.ai.SkillMarkdown
 import com.rokidlab.phone.ai.tools.GlassHudToolProvider
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
 
 /**
- * HUD 创作规范的防腐烂测试（2026-10-24 反同构改版 → 2026-10-25 skill 化拆分）。
+ * HUD 创作规范的防腐烂测试（2026-10-24 反同构改版 → 2026-10-25 skill 化拆分 →
+ * 2026-10-30 底层框架化重写，docs/hud-dsl-framework.md 决策 2）。
  *
- * 背景：用户实测「不管什么风格，出来的 HUD 都差不多」。根因在提示词层——cheatsheet
- * 注意力 95% 在语法、零视觉锚点、bg 默认值被照抄、无反同构机制。解法是
- * 「创作契约前置 + 正交构图示例 + 默认套路黑名单」。
+ * 2026-10-30 决策 2（技能层=能力手册+防趋同铁律）：删除构图范式轮换清单、动画编排
+ * 建议等**正向套路**（它们是软预设，把产出拉向技能作者的风格先验）；新增「意象→设计
+ * 决策」推理链（构图/配色/动效必须能回溯到用户当轮意象）。本测试同步换岗：
+ *  - 防趋同机制（黑名单/多样性铁律/正交示例/推理纪律）误删即红；
+ *  - **正向套路回流即红**（assertFalse 构图范式/编排——防止将来改技能时把删掉的东西加回来）。
  *
  * 2026-10-25 skill 化（用户定调：DSL 做框架，规范做成可升级 skill，各改各的）后
  * 规范分居两处，本测试按新划界各守一边：
  *  - **hud-design SKILL.md**（assets/skills/hud-design/，经 load_skill 按需加载）：
- *    创作契约 / 黑名单 / 构图范式 / 多样性铁律 / 动画编排 / 参考工作流 / 正交示例；
+ *    推理纪律 / 黑名单 / 多样性铁律 / 正交示例 / 数据能力映射 / 参考工作流 / scene 一致性；
  *  - **GlassHudToolProvider.DSL_CHEATSHEET**（工具描述，与解析器同版本）：
  *    只留最小语法集（版本强耦合，不能进独立仓库——上游 skill 与 App 内解析器
  *    版本错配会写出被拒的 DSL）。
  *
  * 锁定的硬契约：
- *  A. SKILL.md 契约要素在位（将来改技能误删即红）；
+ *  A. SKILL.md 防趋同要素在位、正向套路不回流（将来改技能误删/回流即红）；
  *  B. 三个正交示例 JSON 必须能被 HudDsl.parse 原样接受（示例语法腐烂即红——
  *     模型会照抄示例，示例错了比没有示例更糟）；
  *  C. 技能名与 glass_hud 描述的 load_skill 纪律互相咬合（改名/删纪律即红——
@@ -55,21 +59,23 @@ class HudCheatsheetTest {
             ?: error("hud-design SKILL.md 解析失败（frontmatter 不合法）")
 
     @Test
-    fun `创作契约四要素在位`() {
+    fun `防趋同机制与推理纪律在位`() {
         val cs = skillMd
-        assertTrue("创作契约区块缺失", cs.contains("创作契约"))
+        assertTrue("创作纪律（意象推理链）区块缺失", cs.contains("创作纪律"))
+        assertTrue("意象推导要求缺失（决策2新增：设计必须回溯到用户当轮意象）", cs.contains("意象线索"))
         assertTrue("默认套路黑名单缺失", cs.contains("默认套路黑名单"))
-        assertTrue("构图范式清单缺失", cs.contains("构图范式"))
         assertTrue("多样性铁律缺失", cs.contains("多样性铁律"))
     }
 
     @Test
-    fun `动画编排与参考工作流在位`() {
+    fun `参考工作流与预算在位且正向套路不回流`() {
         val cs = skillMd
-        assertTrue("动画编排段缺失", cs.contains("动画编排"))
-        assertTrue("动画预算明示缺失（模型会自发保守）", cs.contains("48"))
         assertTrue("参考图工作流缺失", cs.contains("参考图工作流"))
         assertTrue("检索链缺失（search_web→fetch_webpage→hud_image）", cs.contains("search_web"))
+        assertTrue("动画预算明示缺失（模型会自发保守）", cs.contains("48"))
+        // 决策2（2026-10-30）：构图范式轮换清单与动画编排建议是正向套路，已删、不得回流
+        assertFalse("构图范式轮换清单是正向套路，不得回流", cs.contains("构图范式"))
+        assertFalse("动画编排建议是正向套路，不得回流", cs.contains("编排"))
     }
 
     @Test
@@ -158,5 +164,16 @@ class HudCheatsheetTest {
         // required 必须不含 text（模型只更新 ext 数据时不能被迫传 text，空串会误清 tool_result）
         val required = hudDisplay.schema.getJSONObject("function").getJSONObject("parameters").optJSONArray("required")
         assertTrue("hud_display required 必须为空（text/data 至少其一在 execute 校验）", required == null || required.length() == 0)
+    }
+
+    @Test
+    fun `歌词逐字 fadeMs 与 lc 预留键在位`() {
+        // 2026-10-29 歌词逐字数据流：bind 侧 fadeMs 参数与 ext.lc0~7 预留键必须在速查里——
+        // 缺了模型就不知道这条「新字进、老字淡出」特效的数据通路
+        val cs = GlassHudToolProvider.DSL_CHEATSHEET
+        assertTrue("fadeMs 参数说明缺失", cs.contains("fadeMs"))
+        assertTrue("lc0 预留键说明缺失", cs.contains("ext.lc0"))
+        assertTrue("lc7 预留键说明缺失", cs.contains("ext.lc7"))
+        assertTrue("fadeMs 范围缺失（100..10000）", cs.contains("100..10000"))
     }
 }

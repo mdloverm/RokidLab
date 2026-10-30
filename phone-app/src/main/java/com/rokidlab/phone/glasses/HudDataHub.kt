@@ -371,6 +371,30 @@ object HudDataHub {
     /** hud_display 工具写入的短文本（≤20 字符，超出截断）；空串 = 清除 */
     fun updateToolResult(text: String) = update("tool_result", text.trim().take(HudDsl.MAX_TEXT_CHARS))
 
+    // ── 歌词逐字数据流（2026-10-29；LyricHudFeed 专用预留槽）────────────────
+
+    /** 歌词逐字槽位数（= HudDsl.MAX_BIND_ELEMENTS：主题滚动窗口正好用满 8 个 bind 元素） */
+    const val LYRIC_SLOTS = 8
+
+    /** 歌词槽键（ext.lc0=最新字 … ext.lc7=最老字）；系统预留，不占 [updateExt] 的模型名额 */
+    val LYRIC_KEYS: Set<String> = (0 until LYRIC_SLOTS).map { "ext.lc$it" }.toSet()
+
+    /**
+     * 写一个歌词逐字槽（[index] 0=最新 … ${LYRIC_SLOTS - 1}=最老；空串=清空）。
+     * 由 LyricHudFeed 250ms tick 高频调用：走 [update]（同值幂等不发），绕开
+     * [updateExt] 的键名格式校验与 MAX_EXT_KEYS 名额闸门（lc* 是系统预留键）。
+     */
+    fun updateLyricSlot(index: Int, ch: String) {
+        require(index in 0 until LYRIC_SLOTS) { "lyric slot index out of range: $index" }
+        update("ext.lc$index", ch.take(HudDsl.MAX_TEXT_CHARS))
+    }
+
+    /**
+     * music_pos（2026-10-30）：播放进度百分比 0-100（LyricHudFeed 2s 节流推送；"" = 清）。
+     * 系统预留键（BIND_NUMBER_KEYS 双端已登记），不占 ext 名额——进度环/条 bind 直接用。
+     */
+    fun updateMusicPos(pct: String) = update("music_pos", pct)
+
     // ── ext.* 动态数据键（2026-10-27 P1-2 插件数据生态入口）────────────────
 
     /** hub 内 ext.* 键存量上限（防 dataMap 膨胀；键是模型起的，必须有总量闸门） */
@@ -386,9 +410,9 @@ object HudDataHub {
             return "ext 键名非法：$key（格式 ext.名字，名字限小写字母开头，小写字母/数字/下划线 ≤16 字符，如 ext.focus_min）"
         }
         val v = value.trim().take(HudDsl.MAX_TEXT_CHARS)
-        // 数量闸门：仅新增键时检查（覆盖已有键的更新不占新名额）
+        // 数量闸门：仅新增键时检查（覆盖已有键的更新不占新名额）；歌词预留槽 lc* 不占模型名额
         // ⚠️ 显式 containsKey：ConcurrentHashMap 的 `in` 走 containsValue 语义（KT-18053）
-        if (!data.containsKey(key) && data.keys.count { HudDsl.isExtKey(it) } >= MAX_EXT_KEYS) {
+        if (!data.containsKey(key) && data.keys.count { HudDsl.isExtKey(it) && it !in LYRIC_KEYS } >= MAX_EXT_KEYS) {
             return "ext 键已达上限（$MAX_EXT_KEYS 个），请先清除不用的键（值传空串）再写入"
         }
         update(key, v)

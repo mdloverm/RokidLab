@@ -27,11 +27,12 @@ import org.junit.Test
 class CompactionPolicyTest {
 
     @Test
-    fun `A1 默认策略与改造前同一历史规模`() {
+    fun `A1 默认策略与最近一次放宽档一致`() {
         val p = CompactionPolicy.DEFAULT
         // 2026-10-06 放宽：4000/12 → 8000/25（约 6 轮 → 约 12 轮）
-        assertEquals(25, p.maxMessages)
-        assertEquals(8000, p.maxTokens)
+        // 2026-10-29 放宽：8000/25 → 12000/37（约 12 轮 → 约 18 轮，用户反馈"没聊几句就满"）
+        assertEquals(37, p.maxMessages)
+        assertEquals(12000, p.maxTokens)
         assertEquals(800, p.digestMaxChars)
         assertEquals(2, p.keepRecentTurns)
         assertFalse("默认策略不算被窗口调整过", p.windowAdjusted)
@@ -85,8 +86,8 @@ class CompactionPolicyTest {
         // 8K 窗口（llama3 / mistral 常见档）同样收紧
         val p8192 = CompactionPolicy.forWindow(8192)
         assertTrue(p8192.tightenedFromDefault)
-        // 8192 × 0.30 = 2457 < 默认档 8000 ⇒ 走收紧分支
-        assertTrue("8K 窗口收紧后应小于默认档，实际 ${p8192.maxTokens}", p8192.maxTokens < 8000)
+        // 8192 × 0.30 = 2457 < 默认档 ⇒ 走收紧分支
+        assertTrue("8K 窗口收紧后应小于默认档，实际 ${p8192.maxTokens}", p8192.maxTokens < CompactionPolicy.DEFAULT_MAX_TOKENS)
         // 收紧档下条数上限不参与（真正的约束是 token 数；25 条在 2457 token 下早被压到更少）
         assertEquals(CompactionPolicy.DEFAULT_MAX_MESSAGES, p8192.maxMessages)
     }
@@ -117,16 +118,16 @@ class CompactionPolicyTest {
 
     @Test
     fun `A6 恰好等于默认额度时原样返回默认（不留下"被调整过"的痕迹）`() {
-        // raw = window × 0.15，取 4000 需要 window = 26667
-        // 8000 / 0.30 = 26666.7 ⇒ 26667 是"推导额度恰好等于默认档"的临界窗口
-        assertEquals(CompactionPolicy.DEFAULT, CompactionPolicy.forWindow(26667))
-        assertFalse(CompactionPolicy.forWindow(26667).windowAdjusted)
+        // raw = window × 0.30。12000 / 0.30 = 40000 ⇒ 40000 是"推导额度恰好等于默认档"的临界窗口
+        //（2026-10-29 默认档 8000→12000，旧临界窗口 26667 同步更新）
+        assertEquals(CompactionPolicy.DEFAULT, CompactionPolicy.forWindow(40_000))
+        assertFalse(CompactionPolicy.forWindow(40_000).windowAdjusted)
     }
 
     @Test
     fun `A7 三个方向标记互斥且与 maxTokens 一致`() {
         val tightened = CompactionPolicy.forWindow(4096)
-        val same = CompactionPolicy.forWindow(26667)
+        val same = CompactionPolicy.forWindow(40_000)
         val widened = CompactionPolicy.forWindow(131072)
         assertTrue(tightened.tightenedFromDefault && !tightened.widenedFromDefault)
         assertFalse(same.tightenedFromDefault || same.widenedFromDefault)
@@ -151,7 +152,7 @@ class CompactionPolicyTest {
     fun `默认档 - token与条数必须自洽 - 不允许只改一个导致另一个拖后腿`() {
         val p = CompactionPolicy.DEFAULT
 
-        // 25 条 × 320 token/条 = 8000，与 maxTokens 恰好自洽
+        // 37 条 × 320 token/条 ≈ 11840，与 maxTokens 12000 整除自洽（12000/320=37）
         assertEquals(
             CompactionPolicy.DEFAULT_MAX_MESSAGES,
             p.maxTokens / 320,

@@ -542,7 +542,7 @@ class HudBindDslTest {
         }
         assertTrue(badMask.message!!.contains("circle"))
         assertThrows(IllegalArgumentException::class.java) {
-            parse("""{"type":"image","id":"img1","x":0,"y":0,"w":60,"h":60,"blend":"multiply"}""")
+            parse("""{"type":"image","id":"img1","x":0,"y":0,"w":60,"h":60,"blend":"overlay"}""")
         }
         // 仅 image 支持：矢量元素写即拒
         assertThrows(IllegalArgumentException::class.java) {

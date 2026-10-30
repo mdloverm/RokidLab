@@ -20,6 +20,15 @@
             </intent-filter>
         </receiver>
 
+        <!-- 眼镜端双行/整首滚动歌词能力的最小验证探针（只发 CXR，不改生产逻辑） -->
+        <receiver
+            android:name="com.rokidlab.phone.debug.LyricProbeReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="com.rokidlab.phone.debug.LYRIC_PROBE" />
+            </intent-filter>
+        </receiver>
+
     </application>
 
 </manifest>

@@ -51,6 +51,21 @@ object LinkProtocol {
     const val MARKER_ASR_READY = "__LAB_ASR_READY__"
 
     /**
+     * 打开官方 AI 助手界面（眼镜端 → 手机端，抬头唤醒 action=assistant）。
+     *
+     * 为什么必须绕到手机端执行：`Ai` 频道里"开界面"的那两帧（`KeyDown_Client` / `open`）
+     * 只有**入站**（手机→眼镜）才会进官方链路；眼镜本机 `sendAi` 是出站帧，
+     * 官方分发器收不到（真机实测 21:07:32 毫无反应，详见
+     * `AiTakeoverCoordinator.requestOfficialContinueListening` 的注释）。
+     * 故眼镜端只负责"检测到抬头"并推本标记，由手机端下发入站 `KeyDown_Client`
+     * → 官方 `AIPhoneOpenHandler` 自开 `ai_assist` 场景。
+     *
+     * ⚠️ 与 [MARKER_CONTINUE_DIALOG] 分开：那个语义是"播完了继续听"（发 `TTS_AudioFinished`
+     * 重开拾音），复用过来会带入不需要的播报结束语义。
+     */
+    const val MARKER_OPEN_AI = "__LAB_OPEN_AI__"
+
+    /**
      * 环境音转写文字上行（眼镜端 → 手机端）：**前缀** + JSON 载荷 `{content, final, number}`。
      * 眼镜端订阅官方字幕频道（[CXR_CHANNEL_ACCESSIBILITY]）拿到识别结果后，
      * 活跃会话期间经 AsrPushServer 推送通道上行；手机端 AmbientListenCoordinator 按前缀分流。

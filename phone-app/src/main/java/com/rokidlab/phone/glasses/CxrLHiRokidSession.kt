@@ -267,6 +267,12 @@ class CxrLHiRokidSession(
     /** 最近一次成功推到眼镜端的「按键答题」开关值 */
     @Volatile
     private var keyQuizSynced: Boolean? = null
+    /**
+     * 最近一次成功推到眼镜端的抬头唤醒配置签名（见 [HeadUpConfig.Config.signature]）。
+     * 抬头配置是四元整体，不能像上面两个开关那样用 Boolean 比对，故比签名字符串。
+     */
+    @Volatile
+    private var headUpSynced: String? = null
     /** 最近一次成功同步时对应的眼镜端进程启动标记（HELLO 第 4 字段；null=旧版眼镜端未上报） */
     @Volatile
     private var syncedServiceStartAt: Long? = null
@@ -371,6 +377,7 @@ class CxrLHiRokidSession(
         // 连续对话续听：眼镜端 Lab 回复 TTS 播完 → 手机端下发 TTS_AudioFinished，
         // 触发官方 AudioFinishedHandler → startNewTalk 重开拾音（必须在手机侧发，见常量注释）。
         onContinueDialog = { requestGlassesContinueDialog() },
+        onOpenAi = { requestGlassesOpenAi() },
         // 环境音转写：眼镜端官方字幕链路结果 → AmbientListenCoordinator 收集
         onAmbientText = { json -> ambientListen.onAmbientFrame(json) },
         // 环境音回复播完：眼镜端 Lab 回复 TTS 真正播完时上行，静默定时对表回 10s
@@ -571,6 +578,57 @@ class CxrLHiRokidSession(
             onResult?.invoke(ok)
         })
     }
+    /**
+     * 下发抬头唤醒配置到眼镜端。
+     *
+     * 本地**先落盘再下发**：眼镜不在线 / 链路未就绪时用户的选择同样要记住，
+     * 下次连上由 [syncBehaviorSwitchesToGlasses] 按世代补推。
+     *
+     * @param command 空串 = 仅保存；[AiChannel.CMD_HEADUP_CAL] = 顺带触发眼镜端零点校准
+     * @param onResult 0=送达；其他为错误码（-1 载荷非法 / -2 链路未就绪 / -3 SDK 失败）
+     */
+    fun sendHeadUpConfig(
+        cfg: HeadUpConfig.Config,
+        command: String = "",
+        onResult: ((Int) -> Unit)? = null,
+    ) {
+        HeadUpConfig.save(appContext, cfg)
+        val r = deviceControl.sendHeadUpConfig(
+            enabled = cfg.enabled,
+            action = cfg.action,
+            targetPkg = cfg.targetPkg,
+            angle = cfg.angle,
+            command = command,
+        )
+        // 同步水位：只有「纯保存」才记签名。带 cal 的那次不记 —— 校准是眼镜端行为，
+        // 记了会让「用户在校准中途改角度」被误判为已同步而不补推。
+        if (r == 0 && command.isEmpty()) {
+            headUpSynced = cfg.signature()
+        } else if (r != 0) {
+            headUpSynced = null
+        }
+        Log.i(TAG, "sendHeadUpConfig(${cfg.signature()} cmd='$command') -> $r")
+        onResult?.invoke(r)
+    }
+
+    /**
+     * 触发眼镜端零点校准（用户平视时点「校准」）。
+     *
+     * 只发指令，不碰本地配置签名：校准只改眼镜端的 offset，与手机端四元配置无关。
+     */
+    fun calibrateHeadUp(onResult: ((Int) -> Unit)? = null) {
+        val cfg = HeadUpConfig.load(appContext)
+        val r = deviceControl.sendHeadUpConfig(
+            enabled = cfg.enabled,
+            action = cfg.action,
+            targetPkg = cfg.targetPkg,
+            angle = cfg.angle,
+            command = AiChannel.CMD_HEADUP_CAL,
+        )
+        Log.i(TAG, "calibrateHeadUp -> $r")
+        onResult?.invoke(r)
+    }
+
     /** 下发「连续对话」开关到眼镜端。手机端本地持久化放在这里（而不是只在 DeviceControlService）：
      *  眼镜不在线 / 前置条件不满足时，用户的选择同样要记住，下次设置页打开能读回。 */
     fun sendContinueDialogConfig(enabled: Boolean, onResult: ((Boolean) -> Unit)? = null) {
@@ -619,7 +677,9 @@ class CxrLHiRokidSession(
         val epochChanged = serviceStartAt != null && syncedServiceStartAt != serviceStartAt
         val contDirty = continueDialogSynced != isContinueDialogEnabled()
         val quizDirty = keyQuizSynced != isKeyQuizEnabled()
-        if (!epochChanged && !contDirty && !quizDirty) return
+        val headUpCfg = HeadUpConfig.load(appContext)
+        val headUpDirty = headUpSynced != headUpCfg.signature()
+        if (!epochChanged && !contDirty && !quizDirty && !headUpDirty) return
         // 审计修 2026-10-26：原 check-then-set 有并发窗口，改 CAS 抢占（协程 finally 释放）
         if (!switchSyncInFlight.compareAndSet(false, true)) return
         appScope.launch(Dispatchers.IO) {
@@ -642,8 +702,23 @@ class CxrLHiRokidSession(
                     if (ok) keyQuizSynced = quiz
                     Log.i(TAG, "switch sync: key quiz -> $quiz (ok=$ok, epochChanged=$epochChangedNow)")
                 }
-                // 两个都送达才认下这个世代；任一失败则留着，下次 HELLO 重推
-                if (epochChangedNow && continueDialogSynced == cont && keyQuizSynced == quiz) {
+                // 抬头唤醒：四元配置走签名比对。眼镜端进程世代变了必然要重推
+                // （眼镜端 prefs 虽持久，但重装/覆盖安装会清空），这里不区分原因，直接按签名推。
+                val cfgNow = HeadUpConfig.load(appContext)
+                if (epochChangedNow || headUpSynced != cfgNow.signature()) {
+                    val r = deviceControl.sendHeadUpConfig(
+                        enabled = cfgNow.enabled,
+                        action = cfgNow.action,
+                        targetPkg = cfgNow.targetPkg,
+                        angle = cfgNow.angle,
+                    )
+                    headUpSynced = if (r == 0) cfgNow.signature() else null
+                    Log.i(TAG, "switch sync: headup -> ${cfgNow.signature()} (r=$r, epochChanged=$epochChangedNow)")
+                }
+                // 全部送达才认下这个世代；任一失败则留着，下次 HELLO 重推
+                if (epochChangedNow && continueDialogSynced == cont && keyQuizSynced == quiz &&
+                    headUpSynced == cfgNow.signature()
+                ) {
                     syncedServiceStartAt = serviceStartAt
                 }
             } finally {
@@ -704,6 +779,14 @@ class CxrLHiRokidSession(
      * 眼镜端本机 `sendAi` 是出站帧、官方收不到（真机 trace 实测）。
      */
     fun requestGlassesContinueDialog(): Boolean = aiConversation.requestGlassesContinueDialog()
+
+    /**
+     * 打开眼镜端官方 AI 助手界面（抬头唤醒 action=assistant）。
+     *
+     * 眼镜端推 [LinkProtocol.MARKER_OPEN_AI] 上来后由本方法下发**入站** `KeyDown_Client`
+     * 让官方自开 `ai_assist` 场景。同样必须是手机侧下发（出站帧官方收不到）。
+     */
+    fun requestGlassesOpenAi(): Boolean = aiConversation.requestGlassesOpenAi()
 
     /** 注册眼镜端语音对话的 UI 回调（乐奇聊天界面进入时调用） */
     fun setGlassesAiUiCallbacks(onText: (String) -> Unit, onReply: (String) -> Unit) =

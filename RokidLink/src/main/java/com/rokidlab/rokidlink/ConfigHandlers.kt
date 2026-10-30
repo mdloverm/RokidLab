@@ -133,6 +133,53 @@ internal class ConfigHandlers(
     /** 连续对话撤销回调（KeyButtonService 装配时注入 AiTakeoverCoordinator 的方法） */
     internal var continueDialogCanceller: (() -> Unit)? = null
 
+    /**
+     * 抬头唤醒配置（[KeyButtonService.HEADUP_TOPIC]）。
+     *
+     * 载荷（AiChannel 版本化编解码，任一项非法整包丢弃）：
+     * `[cmd, version, enabled, action, targetPkg, angle, command]`
+     * - enabled："true"/"false"
+     * - action：wake / assistant / app
+     * - targetPkg：action=app 时的眼镜端应用包名，其他动作可为空
+     * - angle：触发角度（度）
+     * - command：空 = 仅保存；"cal" = 保存后立即校准零点
+     *
+     * ⚠️ 落 prefs 后必须调 [HeadUpController.applyConfig]：控制器只在
+     * 「开关 + 屏幕态」变化时才动传感器，不重放配置的话改完阈值要等下次息屏才生效。
+     */
+    fun handleHeadUpConfig(args: Caps) {
+        try {
+            core.markDownlink()
+            val cfg = AiChannel.decodeHeadUpConfig(capsToStrings(args)) ?: run {
+                Log.w(TAG, "handleHeadUpConfig: rejected invalid payload (size=${args.size()})")
+                return
+            }
+            service.getSharedPreferences(KeyButtonService.PREFS_NAME, 0).edit()
+                .putBoolean(KeyButtonService.KEY_HEADUP_ENABLED, cfg.enabled)
+                .putString(KeyButtonService.KEY_HEADUP_ACTION, cfg.action)
+                .putString(KeyButtonService.KEY_HEADUP_PKG, cfg.targetPkg)
+                .putFloat(KeyButtonService.KEY_HEADUP_ANGLE, cfg.angle)
+                // 校准零点不在本包里携带：由眼镜端自己的传感器算出，手机端只下指令。
+                // 若这里把手机端传来的 0 写进去，一次「保存设置」就会把已校准的零点抹掉。
+                .apply()
+            Log.i(
+                TAG,
+                "headup config saved: enabled=${cfg.enabled} action=${cfg.action} " +
+                    "pkg='${cfg.targetPkg}' angle=${cfg.angle}° cmd='${cfg.command}'",
+            )
+            if (!service.isHeadUpReady()) {
+                Log.w(TAG, "handleHeadUpConfig: headUp not initialized yet (service creating)")
+                return
+            }
+            service.applyHeadUpConfig()
+            if (cfg.command == AiChannel.CMD_HEADUP_CAL) {
+                service.calibrateHeadUp()
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "handleHeadUpConfig error", e)
+        }
+    }
+
     /** 手机端「打开 RokidLink」触发：带 EXTRA_SHOW_UI 显示状态页（含 WiFi IP），供用户查看连接信息 */
     fun showMainActivity() {
         // 防抖：手机端 appStart 后发的指令可能广播式重复到达，500ms 内只响应一次

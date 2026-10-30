@@ -160,6 +160,87 @@ object AiChannel {
         }
     }
 
+    // ── 抬头唤醒配置（手机端 → 眼镜端）──
+    // ⚠️ 本文件在 phone-app / RokidLink 各有一份**逐字节同源**副本（build 门禁
+    //    checkProtocolSynced 强制比对，仅 package 行允许不同）：改任何字段、护栏、
+    //    action 取值都必须两端同步，否则「手机设了、眼镜不认」静默失效。
+    /** 下发通道 topic（眼镜端订阅用；KeyButtonService.HEADUP_TOPIC 引用此值） */
+    const val TOPIC_HEADUP_CFG = "rokidlab_headup_cfg"
+    /** 载荷动作名 */
+    const val CMD_HEADUP_CFG = "headup_cfg"
+    /** 附加指令：立即校准零点（眼镜端自己采样，手机端只下指令） */
+    const val CMD_HEADUP_CAL = "cal"
+    /** 抬头动作取值（与眼镜端 HeadUpController.ACTION_* 一致） */
+    const val HEADUP_ACTION_WAKE = "wake"
+    const val HEADUP_ACTION_ASSISTANT = "assistant"
+    const val HEADUP_ACTION_APP = "app"
+    /** 阈值合法区间（与眼镜端 HeadUpController.ANGLE_MIN/MAX 一致） */
+    const val HEADUP_ANGLE_MIN = 5f
+    const val HEADUP_ANGLE_MAX = 45f
+    const val HEADUP_ANGLE_DEFAULT = 20f
+
+    /** 抬头唤醒配置载荷（解码结果，字段语义见 [decodeHeadUpConfig]） */
+    data class HeadUpPayload(
+        val enabled: Boolean,
+        val action: String,
+        val targetPkg: String,
+        val angle: Float,
+        val command: String,
+    )
+
+    /**
+     * 编码 headup_cfg 载荷：`[cmd, version, enabled, action, targetPkg, angle, command]`。
+     *
+     * targetPkg 允许空串（action 非 app 时）；command 允许空串（表示仅保存）。
+     */
+    fun encodeHeadUpConfig(
+        enabled: Boolean,
+        action: String,
+        targetPkg: String,
+        angle: Float,
+        command: String = "",
+    ): List<String> = listOf(
+        CMD_HEADUP_CFG,
+        SCHEMA_VERSION.toString(),
+        enabled.toString(),
+        action,
+        targetPkg,
+        angle.toString(),
+        command,
+    )
+
+    /**
+     * 解析 headup_cfg 载荷。
+     *
+     * 护栏（任一不满足 ⇒ null，接收端整体丢弃，禁止部分写入）：
+     * - cmd 与版本必须吻合；
+     * - action 必须属白名单（未知动作会被执行端当 wake 处理，等于静默错行为，故此处直接拒）；
+     * - angle 必须可解析并落在 [HEADUP_ANGLE_MIN, HEADUP_ANGLE_MAX]；
+     * - action=app 时 targetPkg 不得为空（否则用户选了应用却永远打不开）。
+     *
+     * @return null = 载荷非法/版本不支持
+     */
+    fun decodeHeadUpConfig(fields: List<String?>): HeadUpPayload? {
+        if (fields.size < 7 || fields[0] != CMD_HEADUP_CFG) return null
+        if (fields[1]?.toIntOrNull() != SCHEMA_VERSION) return null
+        val f = fields.map { it.orEmpty() }
+        val action = f[3]
+        if (action != HEADUP_ACTION_WAKE && action != HEADUP_ACTION_ASSISTANT && action != HEADUP_ACTION_APP) {
+            return null
+        }
+        val angle = f[5].toFloatOrNull() ?: return null
+        if (angle < HEADUP_ANGLE_MIN || angle > HEADUP_ANGLE_MAX) return null
+        val pkg = f[4]
+        if (action == HEADUP_ACTION_APP && pkg.isBlank()) return null
+        return HeadUpPayload(
+            enabled = f[2] == "true",
+            action = action,
+            targetPkg = pkg,
+            angle = angle,
+            command = f[6],
+        )
+    }
+
     // ── 连续对话（多轮免唤醒）开关（手机端 → 眼镜端）──
     // 开启后：眼镜端把 Lab 回复的本地 TTS 播完作为「一轮结束」信号，自动重新开启官方
     // ai_assist 会话（等价于再喊一次唤醒词），用户可直接接着说下一句。
@@ -364,7 +445,7 @@ object AiChannel {
 
     // ── HUD 图片资源（手机端 → 眼镜端）──
     // hud_image 工具登记的 HUD 主视觉图：**先推资源、后推引用它的场景 DSL**
-    // （DSL 里 image 元素只带 id，不内嵌 base64 —— 16000 字符护栏装不下图片）。
+    // （DSL 里 image 元素只带 id，不内嵌 base64 —— 32000 字符护栏也装不下图片）。
     // 能力：随 Cap.HUD（旧眼镜端不订阅本 topic，自然忽略）。
     const val TOPIC_HUD_IMAGE = "rokidlab_hud_image"
     const val CMD_HUD_IMAGE = "hud_image"
