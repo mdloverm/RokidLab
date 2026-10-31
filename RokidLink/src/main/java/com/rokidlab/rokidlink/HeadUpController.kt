@@ -9,6 +9,7 @@ import android.hardware.SensorManager
 import android.os.PowerManager
 import android.os.SystemClock
 import android.util.Log
+import kotlin.math.abs
 import kotlin.math.asin
 
 /**
@@ -97,6 +98,20 @@ internal class HeadUpController(
         const val ANGLE_DEFAULT = 20f
         /** pitchOffset 合法区间（pitch 理论 ±90，留余量） */
         private val OFFSET_RANGE = -80f..80f
+
+        /**
+         * 隐含零点的「可佩戴」区间：|pitch| 超过此值视为**未佩戴**
+         * （眼镜屏幕朝下放桌上 / 塞镜盒时息屏，pitch 被截断到 ±80°），
+         * 不采样零点、继续等。平视/低头看手机等正常佩戴姿态都在 ±40° 内。
+         */
+        private const val IMPLICIT_ZERO_PLAUSIBLE_DEG = 40f
+
+        /**
+         * 存量零点自动作废阈值：超过视为旧版本在未佩戴姿态下采到的极值
+         * （[OFFSET_RANGE] 截断后的 ±80°），开机重采。校准值来自真实佩戴姿态，
+         * 不可能到 75°；门槛留到 75 而不是 40，避免误伤合法的极端低头校准。
+         */
+        private const val IMPLICIT_ZERO_DISCARD_DEG = 75f
 
         /** 读配置（手机端下发落 prefs；本类与 ConfigHandlers 共用同一组键） */
         fun isEnabled(ctx: Context): Boolean =
@@ -269,6 +284,22 @@ internal class HeadUpController(
         // 每次开流前重新对一次零点的「已确立」标记：用户可能在别处清过 prefs
         zeroSettled = service.getSharedPreferences(KeyButtonService.PREFS_NAME, 0)
             .getBoolean(KeyButtonService.KEY_HEADUP_ZERO_SET, false)
+        // 存量坏零点自动作废（2026-10-31 修复）：旧版本在眼镜未佩戴（屏幕朝下放桌上/塞镜盒）
+        // 时息屏，首帧 pitch 被 OFFSET_RANGE 截断成 ±80° 直接落盘为永久零点——此后
+        // up = offset − pitch 平视时约 −79°，永远达不到阈值，抬头唤醒"无声失效"。
+        // |offset| > 75° 不可能来自佩戴中的校准，判为毒值，清掉让 claimImplicitZero 重采。
+        if (zeroSettled) {
+            val stored = service.getSharedPreferences(KeyButtonService.PREFS_NAME, 0)
+                .getFloat(KeyButtonService.KEY_HEADUP_OFFSET, 0f)
+            if (abs(stored) > IMPLICIT_ZERO_DISCARD_DEG) {
+                Log.w(TAG, "headup: implausible stored offset ${"%.1f".format(stored)}° discarded, will re-claim")
+                service.getSharedPreferences(KeyButtonService.PREFS_NAME, 0).edit()
+                    .putBoolean(KeyButtonService.KEY_HEADUP_ZERO_SET, false)
+                    .putFloat(KeyButtonService.KEY_HEADUP_OFFSET, 0f)
+                    .apply()
+                zeroSettled = false
+            }
+        }
         val sm = sensorManager ?: run {
             Log.w(TAG, "headup: no SensorManager")
             return
@@ -364,7 +395,12 @@ internal class HeadUpController(
             armed = false
             overSinceMs = 0L
             lastFireMs = now
-            Log.i(TAG, "headup: TRIGGER up=${"%.1f".format(up)}° >= ${threshold}°")
+            // 日志带上 offset 与零点状态：远程排查「为什么不触发/乱触发」不用再盲猜零点是什么
+            Log.i(
+                TAG,
+                "headup: TRIGGER up=${"%.1f".format(up)}° >= ${threshold}° " +
+                    "(offset=${"%.1f".format(effOffset)}°, zeroSettled=$zeroSettled)",
+            )
             fire()
         } else {
             overSinceMs = 0L
@@ -392,6 +428,18 @@ internal class HeadUpController(
         if (zeroSettled) return offset
         if (!hasPose) return offset
         val v = pitch.coerceIn(OFFSET_RANGE)
+        // 可佩戴性闸门（2026-10-31 修复）：首帧姿态可能是「未佩戴」——眼镜屏幕朝下放桌上/
+        // 塞镜盒时息屏，pitch 被截断到 −80°，旧实现会把它落盘成永久零点，此后抬头永不触发
+        // 且无任何报错。|pitch| > 40° 时基本不可能是佩戴姿态：不落盘、不确立，内存里暂用
+        // 当前 pitch 当零点（up ≡ 0，绝不会误触发），等姿态回到佩戴区间再真正确立零点。
+        if (abs(v) > IMPLICIT_ZERO_PLAUSIBLE_DEG) {
+            Log.i(
+                TAG,
+                "headup: implicit zero deferred (|pitch|=${"%.1f".format(v)}° > " +
+                    "$IMPLICIT_ZERO_PLAUSIBLE_DEG°, glasses likely not worn)",
+            )
+            return pitch
+        }
         service.getSharedPreferences(KeyButtonService.PREFS_NAME, 0).edit()
             .putFloat(KeyButtonService.KEY_HEADUP_OFFSET, v)
             .putBoolean(KeyButtonService.KEY_HEADUP_ZERO_SET, true)

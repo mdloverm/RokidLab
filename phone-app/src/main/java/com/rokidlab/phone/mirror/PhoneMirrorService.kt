@@ -73,6 +73,17 @@ class PhoneMirrorService : Service() {
         /** 截屏旁路出图的 JPEG 质量（画面要够清楚，又不能把 base64 撑爆请求体） */
         private const val SNAPSHOT_JPEG_QUALITY = 85
 
+        /**
+         * 投屏与眼镜**持续失联**多久后自动停止投屏并释放 MediaProjection（2026-10-31 修复）。
+         *
+         * 旧实现「断连不死」：眼镜摘下/离网后服务继续持有 MediaProjection（且可被 AI
+         * 经 screen_mirror 自主开启），用户忘了投屏还开着，官方手机 app 再录屏时
+         * MediaProjection 被抢占/互斥，表现即「录屏不完整」——官方反馈的冲突根因。
+         * 取 5 分钟：远大于重连周期（秒级）与蓝牙降级窗口，正常使用永不触发；
+         * 真失联（眼镜放回盒子/离网忘了关投屏）时自动释放捕获资源。
+         */
+        private const val IDLE_DISCONNECT_RELEASE_MS = 5 * 60_000L
+
         fun startService(context: Context, glassesIp: String, port: Int, resultCode: Int, data: Intent, isBluetooth: Boolean = false) {
             val intent = Intent(context, PhoneMirrorService::class.java).apply {
                 putExtra("glassesIp", glassesIp)
@@ -284,6 +295,13 @@ class PhoneMirrorService : Service() {
     private var isSendingFrame = false
     /** 帧健康检查：记录上次收到帧的时间，超时未收到则重启 VirtualDisplay */
     private var lastImageTime = 0L
+
+    /**
+     * 最近一次「到眼镜的连接确认可用」的时刻（初始建连成功 / 重连成功 / 帧写入成功）。
+     * 看门狗据此执行空闲自动释放（[IDLE_DISCONNECT_RELEASE_MS]，2026-10-31 修复）。
+     */
+    @Volatile
+    private var lastConnectedAt = 0L
     /** 帧健康检查定时器 */
     private var frameWatchdog: Thread? = null
     /** 独立的重连线程池，避免阻塞图像处理线程 */
@@ -424,6 +442,8 @@ class PhoneMirrorService : Service() {
         if (isMirrorRunning) return
         isMirrorRunning = true
         reconnectAttempts = 0
+        // 空闲释放计时起点：从启动时刻起，5 分钟内没连上过眼镜就自动收摊
+        lastConnectedAt = System.currentTimeMillis()
 
         namedThread("mirror-capture") {
             try {
@@ -500,6 +520,7 @@ class PhoneMirrorService : Service() {
                             socket?.setReceiveBufferSize(bufSize)
                         } catch (_: Exception) {}
                         outputStream = socket?.getOutputStream()
+                        lastConnectedAt = System.currentTimeMillis()
                         Log.i(TAG, "Connection successful (buffer=$bufSize)")
                     } catch (e: Exception) {
                         Log.w(TAG, "Initial connect failed, will retry on frame send: ${e.message}")
@@ -834,6 +855,8 @@ class PhoneMirrorService : Service() {
             System.arraycopy(data, 0, sendBuffer, header.size, data.size)
             // 不调用 flush()，让 TCP 自动合并发送，减少网络开销
             outputStream?.write(sendBuffer, 0, totalSize)
+            // 帧写成功 = 连接确实活着（空闲释放的活性信号）
+            lastConnectedAt = System.currentTimeMillis()
             isSendingFrame = false
         } catch (e: Exception) {
             isSendingFrame = false
@@ -870,6 +893,7 @@ class PhoneMirrorService : Service() {
                     outputStream = newSocket.getOutputStream()
                 }
                 reconnectAttempts = 0
+                lastConnectedAt = System.currentTimeMillis()
                 isReconnecting = false
                 Log.i(TAG, "Socket reconnected successfully")
             } catch (e: Exception) {
@@ -1009,6 +1033,24 @@ class PhoneMirrorService : Service() {
                 if (!isMirrorRunning) break
                 // 蓝牙线路上周期性探测 WiFi 是否恢复（回切，带迟滞防抖，见 maybeUpgradeToWifi）
                 maybeUpgradeToWifi()
+                // 空闲自动释放（2026-10-31 修复，别改回去）：**socket 已断开**且超过阈值仍连不上，
+                // 就停投屏、释放 MediaProjection。旧实现断连也一直持有投影，用户忘了投屏还开着时，
+                // 官方手机 app 录屏会被抢占/互斥（"录屏不完整"的官方反馈根因）。
+                // ⚠️ 只判「断开 + 超时」，不能判「没帧」：手机画面静止时虚拟屏可能长时间不出帧，
+                // 帧稀疏≠失联；socket 连着就维持原行为不动。
+                val socketAlive = socket?.isConnected == true
+                val sinceLastConnected = System.currentTimeMillis() - lastConnectedAt
+                if (!socketAlive && sinceLastConnected > IDLE_DISCONNECT_RELEASE_MS) {
+                    Log.w(TAG, "No glasses connection for ${sinceLastConnected / 1000}s, auto-releasing projection")
+                    LogCollector.w(
+                        TAG,
+                        "投屏已超过 5 分钟未连上眼镜，已自动停止并释放屏幕捕获（避免与官方 app 录屏等" +
+                            "其他捕获方冲突）。需要继续投屏请重新开启。",
+                        null,
+                    )
+                    stopMirror()
+                    break
+                }
                 val sinceLastFrame = System.currentTimeMillis() - lastImageTime
                 if (sinceLastFrame > 30000) {
                     Log.w(TAG, "No frames for ${sinceLastFrame}ms, attempting recovery")

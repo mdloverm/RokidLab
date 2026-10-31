@@ -3,7 +3,6 @@ package com.rokidlab.phone.ai
 import android.content.Context
 import android.util.Log
 import com.rokidlab.phone.app.LabApplication
-import com.rokidlab.phone.connection.ConnectionRoute
 import com.rokidlab.phone.util.namedThread
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
@@ -375,23 +374,25 @@ object AiuiProject {
         runCatching { if (localFile.exists()) localFile.delete() }
         localFile.parentFile?.mkdirs()
         val wifiIp = app.glassesIp
-        val route = runBlocking { app.routeManager.resolve(wifiIp, GLASSES_WEB_PORT) }
-        return when (route) {
-            is ConnectionRoute.Wifi -> try {
-                postAixDownload(remotePath, route.ip, route.port, localFile)
+        // 2026-10-31 修复：WiFi 线路走 resolveHttpEndpoint（真实 IP 不在 NSC 明文白名单时
+        // 自动换回环中继）。旧实现直连真实 IP 被 CleartextNotPermitted 拒 → 降级蓝牙，
+        // 而选路探测永远乐观选 WiFi → 每次都白探一遍再降级，「连了 WiFi 也全走蓝牙」。
+        val endpoint = runBlocking { app.routeManager.resolveHttpEndpoint(wifiIp, GLASSES_WEB_PORT) }
+        return when {
+            endpoint != null -> try {
+                postAixDownload(remotePath, endpoint.host, endpoint.port, localFile)
             } catch (e: IOException) {
-                // 同 uploadOnce：WiFi 首选失败（含明文被 NSC 拒、8848 未监听 ECONNREFUSED）一律降级蓝牙隧道重试
+                // WiFi 端点失败（8848 未监听 ECONNREFUSED / 眼镜离网）一律降级蓝牙隧道重试
                 Log.w(
                     TAG,
-                    "download via WiFi ${route.ip}:${route.port} failed " +
+                    "download via ${endpoint.host}:${endpoint.port} failed " +
                         "(${e.javaClass.simpleName}: ${e.message}), 降级蓝牙隧道重试",
                 )
                 app.routeManager.noteWifiFailure()
                 val localPort = app.routeManager.tunnelTo(GLASSES_WEB_PORT) ?: throw e
                 postAixDownload(remotePath, "127.0.0.1", localPort, localFile)
             }
-            is ConnectionRoute.Bluetooth -> postAixDownload(remotePath, route.ip, route.localPort, localFile)
-            is ConnectionRoute.None -> "无法连接到眼镜（WiFi 与蓝牙隧道均不可用），请先确认手机与眼镜已连接"
+            else -> "无法连接到眼镜（WiFi 与蓝牙隧道均不可用），请先确认手机与眼镜已连接"
         }
     }
 
@@ -876,25 +877,24 @@ object AiuiProject {
      */
     private fun deleteOnce(app: LabApplication, path: String): String {
         return try {
-            // 与 uploadOnce 同款线路探测：先试用户配置的眼镜 WiFi IP，失败回落蓝牙隧道
+            // 与 uploadOnce 同款线路解析（resolveHttpEndpoint：WiFi 走明文白名单合规端点），失败回落蓝牙隧道
             val wifiIp = app.glassesIp
-            val route = runBlocking { app.routeManager.resolve(wifiIp, GLASSES_WEB_PORT) }
-            when (route) {
-                is ConnectionRoute.Wifi -> try {
-                    postAixDelete(path, route.ip, route.port)
+            val endpoint = runBlocking { app.routeManager.resolveHttpEndpoint(wifiIp, GLASSES_WEB_PORT) }
+            when {
+                endpoint != null -> try {
+                    postAixDelete(path, endpoint.host, endpoint.port)
                 } catch (e: IOException) {
-                    // 同 uploadOnce：WiFi 首选失败（含明文被 NSC 拒、8848 未监听 ECONNREFUSED）一律降级
+                    // WiFi 端点失败（8848 未监听 / 眼镜离网）一律降级蓝牙隧道重试
                     Log.w(
                         TAG,
-                        "delete via WiFi ${route.ip}:${route.port} failed " +
+                        "delete via ${endpoint.host}:${endpoint.port} failed " +
                             "(${e.javaClass.simpleName}: ${e.message}), 降级蓝牙隧道重试",
                     )
                     app.routeManager.noteWifiFailure()
                     val localPort = app.routeManager.tunnelTo(GLASSES_WEB_PORT) ?: throw e
                     postAixDelete(path, "127.0.0.1", localPort)
                 }
-                is ConnectionRoute.Bluetooth -> postAixDelete(path, route.ip, route.localPort)
-                is ConnectionRoute.None -> return "无法连接到眼镜（WiFi 与蓝牙隧道均不可用）"
+                else -> return "无法连接到眼镜（WiFi 与蓝牙隧道均不可用）"
             }
         } catch (e: Exception) {
             Log.e(TAG, "deleteAixOnGlasses failed: $path", e)
@@ -965,31 +965,30 @@ object AiuiProject {
     /** 单次上传尝试；null = 成功，否则为失败原因 */
     private fun uploadOnce(context: Context, app: LabApplication, file: File): String? {
         return try {
-            // 复用 ADB 同款线路探测：先试用户配置的眼镜 WiFi IP，失败自动回落到蓝牙隧道
+            // 复用 ADB 同款线路探测：先试用户配置的眼镜 WiFi IP，失败自动回落到蓝牙隧道。
+            // 2026-10-31 修复：WiFi 线路走 resolveHttpEndpoint（真实 IP 不在 NSC 明文白名单时
+            // 自动换回环中继）。旧实现直连真实 IP 被 CleartextNotPermitted 拒 → 永远降级蓝牙。
             val wifiIp = app.glassesIp
-            val route = runBlocking { app.routeManager.resolve(wifiIp, GLASSES_WEB_PORT) }
-            when (route) {
-                is ConnectionRoute.Wifi -> try {
-                    postAixUpload(file, route.ip, route.port)
+            val endpoint = runBlocking { app.routeManager.resolveHttpEndpoint(wifiIp, GLASSES_WEB_PORT) }
+            when {
+                endpoint != null -> try {
+                    postAixUpload(file, endpoint.host, endpoint.port)
                 } catch (e: IOException) {
-                    // WiFi 首选但用不了 → 降级蓝牙隧道重试一次。
+                    // WiFi 端点但用不了 → 降级蓝牙隧道重试一次。
                     //
-                    // 降级条件必须是「任何 IOException」，不能只认明文被拒（CLEARTEXT）：
-                    // 修正 WiFi 判据后 resolve 会**乐观**选中 WiFi（adbd 可达即认 WiFi 可用），
-                    // 而 8848 WebServer 是按需启动 / 空闲 90s 自毁的，WiFi 上极可能 ECONNREFUSED；
-                    // 若只认 CLEARTEXT，这类失败会直接抛给用户 —— 表现就是「切了 WiFi 反而装不上」，
-                    // 比不切更糟。故此处一律降级重试，蓝牙隧道是稳定的兜底。
+                    // 降级条件必须是「任何 IOException」，不能只认某类错误：
+                    // 8848 WebServer 按需启动 / 空闲 90s 自毁，WiFi 上极可能 ECONNREFUSED；
+                    // 蓝牙隧道是稳定的兜底。
                     Log.w(
                         TAG,
-                        "upload via WiFi ${route.ip}:${route.port} failed " +
+                        "upload via ${endpoint.host}:${endpoint.port} failed " +
                             "(${e.javaClass.simpleName}: ${e.message}), 降级蓝牙隧道重试",
                     )
                     app.routeManager.noteWifiFailure()
                     val localPort = app.routeManager.tunnelTo(GLASSES_WEB_PORT) ?: throw e
                     postAixUpload(file, "127.0.0.1", localPort)
                 }
-                is ConnectionRoute.Bluetooth -> postAixUpload(file, route.ip, route.localPort)
-                is ConnectionRoute.None ->
+                else ->
                     return "无法连接到眼镜（WiFi 与蓝牙隧道均不可用），请先确认手机与眼镜已连接"
             }
         } catch (e: Exception) {

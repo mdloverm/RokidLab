@@ -55,6 +55,15 @@ sealed class ConnectionRoute {
     abstract val isWifi: Boolean
 }
 
+/**
+ * HTTP 消费方（HttpURLConnection/URL）可用的端点。
+ *
+ * [host] 永远是 NSC 明文白名单内的地址（回环或白名单里的固定眼镜地址）——
+ * 由 [ConnectionRouteManager.resolveHttpEndpoint] 保证；裸 socket 消费方不受明文
+ * 策略管，不必用这个，继续走 [ConnectionRouteManager.resolve]。
+ */
+data class HttpEndpoint(val host: String, val port: Int)
+
 // ════════════════════════════════════════════════════════════════
 //  连接线路管理器
 // ════════════════════════════════════════════════════════════════
@@ -82,6 +91,12 @@ class ConnectionRouteManager(private val context: Context) {
 
         /** 线路缓存有效期：命中缓存直接复用上次线路，避免每轮重复 WiFi 探测（2s 超时） */
         private const val ROUTE_CACHE_TTL_MS = 60_000L
+
+        /**
+         * NSC 明文白名单（`res/xml/network_security_config.xml` 的 domain-config，改白名单须同步）。
+         * [resolveHttpEndpoint] 据此判定 WiFi 直连地址能否被 HttpURLConnection 直用。
+         */
+        private val CLEARTEXT_ALLOWED_HOSTS = setOf("localhost", "127.0.0.1", "::1", "192.168.1.168", "192.168.49.1")
 
         /**
          * 收集本机所有非回环网卡的 IP（字符串形式，便于比较用户输入的 glassesIp）。
@@ -123,6 +138,9 @@ class ConnectionRouteManager(private val context: Context) {
     }
 
     private val tunnel = BtTunnelClient(context)
+
+    /** WiFi 线路 HTTP 回环中继（存在理由见 [WifiHttpRelay] 类注释，2026-10-31 修复） */
+    private val wifiRelay = WifiHttpRelay()
 
     /**
      * 蓝牙通道仲裁器（长连接 / 控制面 / 兜底轮询的优先级让路）。
@@ -219,6 +237,36 @@ class ConnectionRouteManager(private val context: Context) {
 
     /** 清除线路缓存（隧道断线等异常后调用，强制重新探测） */
     fun clearRouteCache() = routeCache.clear()
+
+    /**
+     * **HTTP 消费方专用**线路解析：返回 [HttpEndpoint]，其 host 保证在 NSC 明文白名单内。
+     *
+     * 为什么不直接用 [resolve] ——（2026-10-31 修复，别改回去）：
+     * 眼镜自报的真实 WiFi IP 几乎不可能是明文白名单里的 192.168.1.168，
+     * HttpURLConnection 直连真实 IP 必抛 CleartextNotPermitted；而 resolve 的
+     * WiFi 探测走 raw socket（adbd 5555）不受明文策略管，会**乐观选中 WiFi**，
+     * 于是「选 WiFi → HTTP 被 NSC 拒 → 降级蓝牙 → 记 WiFi 失败 → 再选 WiFi」死循环，
+     * 表现即「眼镜连着 WiFi，流量全走蓝牙」。
+     *
+     * 处理：WiFi 线路若 IP 不在白名单，改为返回回环中继端点
+     * （[WifiHttpRelay]，127.0.0.1:relayPort → 眼镜真实 IP:port）；
+     * 白名单内的地址（含历史固定 IP / 热点网关）直接用真实地址，不绕中继。
+     * 蓝牙隧道线路本来就是 127.0.0.1 本地端口，原样返回。
+     *
+     * 中继端点失败（眼镜离网 / 端口未监听）时调用方拿到的仍是 IOException，
+     * 现有的「降级蓝牙隧道重试一次」兜底语义完全不变。
+     */
+    suspend fun resolveHttpEndpoint(wifiIp: String, wifiPort: Int): HttpEndpoint? =
+        when (val route = resolve(wifiIp, wifiPort)) {
+            is ConnectionRoute.Wifi ->
+                if (route.ip in CLEARTEXT_ALLOWED_HOSTS) {
+                    HttpEndpoint(route.ip, route.port)
+                } else {
+                    HttpEndpoint("127.0.0.1", wifiRelay.endpointFor(route.ip, route.port))
+                }
+            is ConnectionRoute.Bluetooth -> HttpEndpoint(route.ip, route.localPort)
+            is ConnectionRoute.None -> null
+        }
 
     /**
      * 最近一次「WiFi 线路连接失败」的时间戳（WiFi 断线信号）。
@@ -358,8 +406,11 @@ class ConnectionRouteManager(private val context: Context) {
     /** 是否有已配对的眼镜设备（优先当前 A2DP 活跃连接的眼镜） */
     fun findBondedGlasses(): BluetoothDevice? = selectActiveGlasses(context)
 
-    /** 停止蓝牙隧道 */
-    fun stopTunnel() = tunnel.stop()
+    /** 停止蓝牙隧道（连带停掉 WiFi HTTP 回环中继：本管理器的全部本地监听一起收摊） */
+    fun stopTunnel() {
+        wifiRelay.stopAll()
+        tunnel.stop()
+    }
 
     /** 隧道是否运行中 */
     val isTunnelRunning: Boolean get() = tunnel.isRunning
