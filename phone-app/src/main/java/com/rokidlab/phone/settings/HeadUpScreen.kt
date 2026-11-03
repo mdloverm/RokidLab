@@ -1,10 +1,13 @@
 package com.rokidlab.phone.settings
 
+import android.util.Log
 import com.rokidlab.phone.R
 import com.rokidlab.phone.app.LabApplication
+import com.rokidlab.phone.ai.tools.MotionToolProvider
 import com.rokidlab.phone.design.*
 import com.rokidlab.phone.glasses.AiChannel
 import com.rokidlab.phone.glasses.HeadUpConfig
+import com.rokidlab.phone.glasses.ShakeToSleepDetector
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -64,6 +67,9 @@ internal fun HeadUpScreen(onBack: () -> Unit) {
     var appsLoaded by remember { mutableStateOf(false) }
     var showAppPicker by remember { mutableStateOf(false) }
 
+    // 摇头息屏配置（手机端本地驱动，不向眼镜下发配置）
+    var shakeCfg by remember { mutableStateOf(HeadUpConfig.loadShakeSleep(ctx)) }
+
     fun report(r: Int, okMsg: String) {
         statusOk = r == 0
         statusText = if (r == 0) okMsg else ctx.getString(R.string.headup_send_failed, r)
@@ -84,6 +90,24 @@ internal fun HeadUpScreen(onBack: () -> Unit) {
             if (okMsg != null) report(r, okMsg) else report(r, ctx.getString(R.string.headup_saved))
         }
     }
+
+    /**
+     * 保存摇头息屏配置（纯本地，不向眼镜下发任何配置）。
+     * 保存后：① 驱动检测器按最新开关启停；② 重算 IMU 流武装态（开启时检测器需要 yaw 数据）。
+     * 与抬头唤醒不同，本功能检测与熄屏指令都在手机端，故没有 glasses 往返、只报「已保存」。
+     */
+    fun pushShake(next: HeadUpConfig.ShakeSleepConfig) {
+        shakeCfg = next
+        HeadUpConfig.saveShakeSleep(ctx, next)
+        ShakeToSleepDetector.applyConfig(ctx)
+        runCatching { MotionToolProvider.syncImuStreamWithRules(ctx) }
+            .onFailure { Log.w("HeadUpScreen", "sync imu for shake failed: ${it.message}") }
+        statusOk = true
+        statusText = ctx.getString(R.string.shake_sleep_saved)
+    }
+
+    /** 仅切换开关 */
+    fun pushShakeEnabled(on: Boolean) = pushShake(shakeCfg.copy(enabled = on))
 
     Column(
         modifier = Modifier
@@ -258,6 +282,20 @@ internal fun HeadUpScreen(onBack: () -> Unit) {
                 )
             }
         }
+
+        // ── 摇头息屏 ──
+        ModuleHeader(
+            title = ctx.getString(R.string.shake_sleep_title),
+            subtitle = ctx.getString(R.string.shake_sleep_subtitle),
+            color = BrewAmber,
+        )
+        Spacer(modifier = Modifier.height(16.dp))
+        ToggleRow(
+            title = ctx.getString(R.string.shake_sleep_enable),
+            subtitle = ctx.getString(R.string.shake_sleep_enable_desc),
+            checked = shakeCfg.enabled,
+            onCheckedChange = { on -> pushShakeEnabled(on) },
+        )
 
         // ── 状态行 ──
         if (statusText.isNotEmpty()) {

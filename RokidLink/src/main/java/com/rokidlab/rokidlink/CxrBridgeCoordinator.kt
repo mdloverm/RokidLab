@@ -255,6 +255,8 @@ internal class CxrBridgeCoordinator(
             }
 
             val ttsResult = core.bridge?.subscribe(KeyButtonService.TTS_TOPIC, CXRServiceBridge.MsgCallback { _, args, _ ->
+                // 语音回复到达：息屏中先点亮（官方 Ai 通道无 wakeUp，见 ChatWake 注释）
+                ChatWake.wakeIfAsleep(core.service)
                 // 语音助手活动证据：助手正在播报 ⇒ 刷新「自定义图」显示窗口
                 markAssistantActive()
                 aiTakeover.handleTtsPlay(args)
@@ -275,6 +277,8 @@ internal class CxrBridgeCoordinator(
                 LinkProtocol.TOPIC_TOOL_CONFIRM,
                 CXRServiceBridge.MsgCallback { _, args, _ ->
                     core.markDownlink()
+                    // 确认卡需要用户按键应答：息屏中先点亮（否则用户根本看不到卡）
+                    ChatWake.wakeIfAsleep(core.service)
                     toolConfirm.handleRequest(args)
                 }
             )
@@ -405,6 +409,7 @@ internal class CxrBridgeCoordinator(
                 AiChannel.TOPIC_SHOW_IMAGE,
                 CXRServiceBridge.MsgCallback { _, args, _ ->
                     core.markDownlink()
+                    ChatWake.wakeIfAsleep(core.service)
                     overlays.handleShowImage(args)
                 }
             )
@@ -432,6 +437,7 @@ internal class CxrBridgeCoordinator(
                 AiChannel.TOPIC_HUD_CTRL,
                 CXRServiceBridge.MsgCallback { _, args, _ ->
                     core.markDownlink()
+                    ChatWake.wakeIfAsleep(core.service)
                     hud.handleCtrl(args)
                 }
             )
@@ -443,6 +449,7 @@ internal class CxrBridgeCoordinator(
                 AiChannel.TOPIC_HUD_DATA,
                 CXRServiceBridge.MsgCallback { _, args, _ ->
                     core.markDownlink()
+                    // ⚠️ 不 wake：hud_data 是采集器节拍包（放歌时每秒数包），亮屏会立刻被它拉起
                     hud.handleData(args)
                 }
             )
@@ -454,6 +461,7 @@ internal class CxrBridgeCoordinator(
                 AiChannel.TOPIC_HUD_IMAGE,
                 CXRServiceBridge.MsgCallback { _, args, _ ->
                     core.markDownlink()
+                    // ⚠️ 不 wake：图片资源是场景 ctrl 的前置预载，不算内容到达
                     hud.handleImage(args)
                 }
             )
@@ -465,6 +473,7 @@ internal class CxrBridgeCoordinator(
                 AiChannel.TOPIC_CHART_PUSH,
                 CXRServiceBridge.MsgCallback { _, args, _ ->
                     core.markDownlink()
+                    ChatWake.wakeIfAsleep(core.service)
                     chartViewer.handleChartPush(args)
                 }
             )

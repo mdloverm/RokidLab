@@ -17,6 +17,7 @@ import com.rokidlab.phone.util.*
 import com.rokidlab.phone.ai.GlassesRecordChannel
 import com.rokidlab.phone.ai.ToolRegistry
 import com.rokidlab.phone.ai.AiuiProject
+import com.rokidlab.phone.ai.tools.MotionToolProvider
 import com.rokidlab.phone.connection.ChannelPriority
 import com.rokidlab.phone.connection.ConnectionRoute
 import com.rokidlab.phone.R
@@ -781,10 +782,13 @@ class CxrLHiRokidSession(
     fun requestGlassesContinueDialog(): Boolean = aiConversation.requestGlassesContinueDialog()
 
     /**
-     * 打开眼镜端官方 AI 助手界面（抬头唤醒 action=assistant）。
+     * 抬头唤醒「打开 AI 助手 + 完整语音轮次」入口（2026-11-01 14:xx 终版 v3）。
      *
-     * 眼镜端推 [LinkProtocol.MARKER_OPEN_AI] 上来后由本方法下发**入站** `KeyDown_Client`
-     * 让官方自开 `ai_assist` 场景。同样必须是手机侧下发（出站帧官方收不到）。
+     * 手机收到眼镜上行的 [LinkProtocol.MARKER_OPEN_AI] 后下发两帧入站指令：
+     * ① `KeyDown_Client`（官方自开场景+麦克风）② +600ms `TTS_AudioFinished`
+     * （= 连续对话同款帧 → 官方 AudioFinishedHandler → aiWake(1) 发**出站** KeyDown
+     * 给手机 aiapp 武装识别会话）。
+     * 细节与实测依据见 [AiConversationService.requestGlassesOpenAi] 注释。
      */
     fun requestGlassesOpenAi(): Boolean = aiConversation.requestGlassesOpenAi()
 
@@ -1442,14 +1446,10 @@ class CxrLHiRokidSession(
                     // v2：随数据流启动头动规则引擎（无规则时 tick 空转，代价可忽略）
                     MotionRuleEngine.init(appContext)
                     MotionRuleEngine.start()
-                    appScope.launch(Dispatchers.IO) {
-                        if (MotionRuleEngine.rules().isNotEmpty()) {
-                            val r = deviceControl.sendImuControl(true)
-                            Log.i(TAG, "imu_start on session open (rules armed) -> $r")
-                        } else {
-                            Log.i(TAG, "imu_start skipped on session open: no motion rules armed")
-                        }
-                    }
+                    // 摇头息屏 + 头动规则：按最新配置对齐 IMU 流武装态，并（摇头开启时）启动检测器。
+                    // 统一走 syncImuStreamWithRules：它是 IMU 武装中枢，确定会执行；同时附带
+                    // 检测器自启，避免依赖本回调的触发时序（实测本回调在 UI 切换路径前不可靠触发）。
+                    MotionToolProvider.syncImuStreamWithRules(appContext)
                 }
             }
             override fun onStopAppResult(success: Boolean) {}
@@ -1539,6 +1539,15 @@ class CxrLHiRokidSession(
                         // 行为类开关收敛：见到新的进程世代（眼镜端重启/重装过，prefs 可能已丢）
                         // 就把手机端真值补推一遍（详见 syncBehaviorSwitchesToGlasses）
                         syncBehaviorSwitchesToGlasses(serviceStartAt)
+                        // 摇头息屏检测器自启（2026-11-01 真机教训）：检测器的启动路径原本只有
+                        // ①UI 开关 ②onOpenAppResult（appStart 成功）——进程重启+自动重连后
+                        // appStart 不必然走到（13:21 重装后到 13:41 之间 applyConfig 一次都没跑，
+                        // 用户摇头无人检测）。hello 是每条链路必经的锚点，在此幂等拉起。
+                        // 仅在摇头开关开启时同步 IMU 武装态：否则「无规则+无摇头」态会与
+                        // 查询侧的 stale 懒重启打乒乓（每分钟 hello 先 stop、查询又 start）。
+                        if (HeadUpConfig.loadShakeSleep(appContext).enabled) {
+                            MotionToolProvider.syncImuStreamWithRules(appContext)
+                        }
                     }
                     AI_ASR_POLL_CMD -> {
                         val text = parseAiAsrPollText(data)

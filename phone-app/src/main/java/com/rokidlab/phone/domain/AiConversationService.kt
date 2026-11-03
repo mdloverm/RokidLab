@@ -28,6 +28,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.runInterruptible
@@ -1050,22 +1051,29 @@ class AiConversationService(private val session: com.rokidlab.phone.glasses.CxrL
     }
 
     /**
-     * 打开眼镜端官方 AI 助手界面（抬头唤醒 action=assistant）。
+     * 抬头唤醒「打开 AI 助手 + 完整语音轮次」（2026-11-01 14:xx 终版 v3：借道 TTS_AudioFinished）。
      *
-     * 眼镜端检测到抬头后推 [LinkProtocol.MARKER_OPEN_AI] 上来，本方法下发
-     * **入站** `KeyDown_Client`（privacy_level=2）→ 官方 `AIPhoneOpenHandler`
-     * 约 500ms 后自开 `ai_assist` 场景（与官方 App 文字输入时序一致，见下方
-     * [sendAiTextViaLink] 的实测记录）。
+     * 🚨 关键认知修正（12:41 真机双帧实测 + AIAssistUtils/aiWake/AudioFinishedHandler 反编译）：
+     * **武装识别会话的帧是出站的**——眼镜无网络，AIUI 云识别跑在手机官方 aiapp
+     * （com.rokid.sprite.aiapp）上。assistserver 的 `aiWake(N)` 末尾经 CXRServiceManager
+     * sendMessage 把唤醒帧发**给手机**：aiWake(1) 发 `["KeyDown",float,{"type":1}]`
+     * （官方按键/唤醒词路径，实测能出 ASR）；aiWake(2) 发 `["KeyDown_Client",{"count":N},..]`
+     * （手机发起路径，手机 aiapp **不开**识别）。⇒ 上一版从手机发**入站** `KeyDown`
+     * 方向反了：帧进眼镜被 AiMessageDispatcher 丢弃（"Unhandled key: KeyDown"），
+     * 手机 aiapp 永远收不到——12:41 实测：round 开了、麦开了、音频在送、零 ASR。
      *
-     * 为什么必须手机端代发：
-     * ① 眼镜本机 `sendAi("KeyDown_Client")` 是**出站**帧，官方分发器收不到
-     *    （同 [requestGlassesContinueDialog] 的坑，真机实测 21:07:32）；
-     * ② `startActivity(SpriteMainActivity)` 也不行 —— 那是 launcher 桌面
-     *    （`resolve-activity --brief` 实证 isDefault=true），拉过去只是把桌面放回前台。
+     * 终版序列（方向正确的两帧）：
+     * ① 入站 `KeyDown_Client {"privacy_level":2}` → AIPhoneOpenHandler → clientOpenAI
+     *    → openScene(INITIATOR_MOBILE_CONTROL) → AiAssistCut.directOpenScene → openAIFunction(1,3)
+     *    → +100ms aiWake(2)：官方自己开场景+开麦（真机多次实证 openAudioRecord2）；
+     * ② +600ms 入站 `TTS_AudioFinished`（同 [requestGlassesContinueDialog] 的帧格式）
+     *    → AudioFinishedHandler：ai_assist 场景已运行 ✓ 且 version<=0 → **aiWake(1)**
+     *    → assistserver 亲自发出站 `KeyDown`+float(StackingCount)+`{"type":1}` 给手机 aiapp
+     *    → 识别会话武装 → 用户说话 → 云 ASR → ASR_Result/ASR_End 入站回流 → Lab 接管。
+     *    该帧即「连续对话下一轮」的既有机制，真机已验证能重开麦克风+开新轮次。
      *
-     * 只发 `KeyDown_Client` 而**不发** `open`：官方收到 KeyDown 后会自己开场景，
-     * 补发 `open` 会与之竞态导致 startNewTalk 跑两次（双气泡，2026-09-17 实测教训）。
-     * 抬头唤醒只要"界面出现"，不需要写任何文字。
+     * ⚠️ 勿再发改入站 `KeyDown`（方向错误，见上）；勿把 version 发成 >0（会走
+     * aiAudioFinishWake 发 "Audio_Finish_Wake" 而非 "KeyDown"，消费行为未验证）。
      */
     internal fun requestGlassesOpenAi(): Boolean {
         val link = session.cxrLink
@@ -1077,13 +1085,25 @@ class AiConversationService(private val session: com.rokidlab.phone.glasses.CxrL
             val caps = Caps()
             caps.write("KeyDown_Client")
             caps.write("{\"privacy_level\":2}")
-            val r = synchronized(session.aiCmdLock) {
+            val r1 = synchronized(session.aiCmdLock) {
                 // 加锁期间链路可能被 cleanup 替换，复查同一条 link 再发
                 if (session.cxrLink !== link || !session.cxrlConnected) return@synchronized -1
                 link.sendCustomCmd(LinkProtocol.CXR_CHANNEL_AI, caps)
             }
-            Log.i(TAG, "headup open-ai: sendCustomCmd(Ai, KeyDown_Client, privacy_level=2) -> $r")
-            r == 0
+            Log.i(TAG, "headup open-ai: sendCustomCmd(Ai, KeyDown_Client privacy_level=2) -> $r1")
+            if (r1 != 0) return false
+            aiScope.launch {
+                try {
+                    // 600ms：等 aiWake(2)（+100ms）把场景置 running、麦克风开好——
+                    // AudioFinishedHandler 要求 aiIsRunning()，早于场景就绪会被整个吞掉
+                    delay(600)
+                    val r2 = requestGlassesContinueDialog()
+                    Log.i(TAG, "headup open-ai: continue-dialog(TTS_AudioFinished) -> $r2")
+                } catch (e: Exception) {
+                    Log.e(TAG, "headup open-ai: audio-finish frame failed", e)
+                }
+            }
+            true
         } catch (e: Exception) {
             Log.e(TAG, "requestGlassesOpenAi failed", e)
             false

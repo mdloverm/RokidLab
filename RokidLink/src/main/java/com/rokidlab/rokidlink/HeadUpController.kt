@@ -20,9 +20,14 @@ import kotlin.math.asin
  *
  * ## 省电设计（本类的核心约束，改动前先读）
  *
- * 1. **只在息屏时挂传感器**。抬头的唯一意义就是「屏幕灭着、我想让它亮」——
- *    亮屏时用户已经在看屏幕，检测毫无收益。故 [ScreenStateHub] 亮屏即反注册，
- *    息屏才注册。活跃使用时本类零传感器开销。
+ * 1. **传感器常开（2026-11-01 设计变更，用户需求）**：抬头显在**亮屏时也要生效**
+ *    （亮屏中抬头 → 照样执行配置动作），因此只要功能开着就保持 10Hz GRV 挂载，
+ *    不再随屏幕亮灭反注册。10Hz 单传感器的功耗远低于眼镜端其他常驻（20Hz 三轴
+ *    IMU 上行流、HUD 50Hz 眼动），实测可接受。原「只在息屏挂传感器」的设计作废
+ *    —— 它导致亮屏时抬头显失效（真机 2026-11-01 用户反馈）。
+ *    ⚠️ 与本变更配套：灭屏静默期（[SCREEN_OFF_SETTLE_MS]）从「传感器重开」改挂
+ *    「灭屏事件」——传感器不再重开后，静默期必须在灭屏时手动续期，否则摇头息屏
+ *    的残余动作又会立刻把屏点亮（2026-11-01 真机实锤过的原始 bug）。
  * 2. **10Hz 而非 50Hz**。抬头是一个秒级的宏观动作，10Hz 完全够（判决还要求
  *    持续 [HOLD_MS]）。项目里 HUD 眼动视差用 `SENSOR_DELAY_GAME`（~50Hz）是因为
  *    那个要跟手；这里不同。
@@ -77,6 +82,18 @@ internal class HeadUpController(
         private const val HYSTERESIS_DEG = 6f
         /** 两次触发最小间隔 */
         private const val COOLDOWN_MS = 6_000L
+        /**
+         * 灭屏静默期：每次**灭屏事件**后的头 [SCREEN_OFF_SETTLE_MS] 毫秒内只采样、不判决。
+         *
+         * 2026-11-01 真机实锤（摇头息屏 bug）：摇头息屏走官方 control_screen=off，
+         * 灭屏瞬间用户头部残余晃动会让 GRV 的 pitch 估计短暂越过阈值并保持过
+         * [HOLD_MS] → 850ms 后 HeadUpWake 把屏又点亮（PowerManagerService 日志：
+         * `Powering on ... details=RokidLink::HeadUpWake`），表现为「摇头息屏没用」。
+         * 真抬头是秒级主动动作，晚 1.5s 响应无感。
+         * ⚠️ 2026-11-01 设计变更：传感器改为常开后不再有「重开」时刻，静默期改由
+         * ScreenStateHub 的灭屏回调续期（见 init 注释），不再依赖 startSensor。
+         */
+        private const val SCREEN_OFF_SETTLE_MS = 1_500L
         /** 亮屏锁持有时长（只为点亮，不长期保亮；用户不操作会按系统超时再灭） */
         private const val WAKE_LOCK_MS = 8_000L
 
@@ -172,6 +189,10 @@ internal class HeadUpController(
     @Volatile
     private var lastFireMs = 0L
 
+    /** 息屏静默期截止时刻（0 = 无抑制）；见 [SCREEN_OFF_SETTLE_MS] */
+    @Volatile
+    private var suppressUntilMs = 0L
+
     /** 校准中：期间只采样，不判决、不触发 */
     @Volatile
     private var calibPhase = CalibPhase.IDLE
@@ -226,7 +247,9 @@ internal class HeadUpController(
     }
 
     init {
-        // 亮屏立即反注册、息屏才注册（见类注释「省电设计」第 1 条）。
+        // 传感器常开（2026-11-01 设计变更）：亮屏不再反注册——亮屏中抬头也要触发抬头显。
+        // 屏幕事件只剩两件事：灭屏时①进入静默期（压制摇头息屏残余动作，见
+        // SCREEN_OFF_SETTLE_MS 注释）②确认传感器就位（幂等）。
         // addListener 会立即回放当前屏幕态：息屏中被创建时直接就位，不会先漏一轮。
         ScreenStateHub.addListener { on ->
             // ⚠️ 校准进行中不许动传感器：用户点「校准」→ 放下手机 → 眼镜屏幕按超时熄灭，
@@ -236,9 +259,9 @@ internal class HeadUpController(
                 Log.i(TAG, "headup: screen ${if (on) "on" else "off"} during calibration — sensor kept as is")
                 return@addListener
             }
-            if (on) {
-                stopSensor()
-            } else {
+            if (!on) {
+                // 静默期挂灭屏事件而非传感器重开：传感器常开后灭屏不再触发重开
+                suppressUntilMs = SystemClock.elapsedRealtime() + SCREEN_OFF_SETTLE_MS
                 applyConfig()
             }
         }
@@ -271,11 +294,7 @@ internal class HeadUpController(
             Log.i(TAG, "headup: disabled, sensor released")
             return
         }
-        if (ScreenStateHub.isScreenOn) {
-            // 亮屏不检测（见类注释）：不注册，省电
-            stopSensor()
-            return
-        }
+        // 传感器常开：不管屏幕亮灭，只要开关开着就保持挂载（2026-11-01 设计变更）
         startSensor()
     }
 
@@ -317,6 +336,10 @@ internal class HeadUpController(
             .getOrDefault(false)
         registered = ok
         if (ok) {
+            // 传感器每次（重）开都进入静默期：摇头息屏/超时灭屏后残余动作不立刻判决。
+            // ⚠️ 放在 registered 成功后而非 applyConfig：applyConfig 幂等重入（已注册即 return）
+            // 不会刷新静默期，只有真正的传感器重启才会。
+            suppressUntilMs = SystemClock.elapsedRealtime() + SCREEN_OFF_SETTLE_MS
             Log.i(
                 TAG,
                 "headup: sensor on (10Hz, action=${actionOf(service)}, " +
@@ -380,13 +403,19 @@ internal class HeadUpController(
     // ──────────────────────────────────────────────
 
     private fun evaluate(pitch: Float) {
+        val now = SystemClock.elapsedRealtime()
+        // 息屏静默期：只采样、不判决，也**不做隐含零点claim**——
+        // 摇头残余动作的 pitch 不可信，把它采成零点会毁掉后续所有判决
+        if (now < suppressUntilMs) {
+            overSinceMs = 0L
+            return
+        }
         val offset = offsetOf(service)
         // 未校准（offset=0）时用户可能本来就抬着头：以一个「首帧置零」的隐含基准兜底，
         // 否则一次校准都没做的情况下会持续超阈值连续触发。见 claimImplicitZero。
         val effOffset = claimImplicitZero(offset, pitch)
         val up = upDegreeOf(pitch, effOffset)
         val threshold = angleOf(service)
-        val now = SystemClock.elapsedRealtime()
 
         if (up >= threshold) {
             if (overSinceMs == 0L) overSinceMs = now
@@ -558,8 +587,8 @@ internal class HeadUpController(
                     "trigger when up >= ${"%.0f".format(angleOf(service))}°",
             )
         }
-        // 校准完按当前屏幕态收尾：亮屏则反注销（临时挂的传感器要还回去）
-        if (ScreenStateHub.isScreenOn) stopSensor()
+        // 校准收尾：传感器常开后无需按屏幕态反注册（2026-11-01 设计变更），
+        // 校准前临时挂上的传感器就让它继续挂着（applyConfig 幂等，无害）
     }
 
     // ──────────────────────────────────────────────

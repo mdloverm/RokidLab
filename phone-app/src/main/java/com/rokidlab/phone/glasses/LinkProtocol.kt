@@ -20,6 +20,14 @@ object LinkProtocol {
     const val CXR_CHANNEL_AI_RENDER = "Ai_RenderPayload"
 
     /**
+     * 屏幕控制频道：手机端经此向眼镜 `cxr-service` 下发 `Settings_Update`
+     * （息屏 / 屏显时间 / 常亮），绕过 CXR-L SDK 的保留 cmd 黑名单。
+     * 逆向自官方 APP（com.rokid.sprite.aiapp）屏控实现，真机实证：
+     * `cmd:Settings` / `Settings_Update` / 载荷 `[{"key":"settings_screen_offTimeout","value":"<秒>"}]`。
+     */
+    const val CXR_CHANNEL_SETTINGS = "Settings"
+
+    /**
      * 官方字幕（远场环境音 ASR）频道：官方 AssistServer 用它向 cxr-service 下发
      * 开/关指令（caps = `Accessibility_start` / `Accessibility_end`），cxr-service 收到
      * start 后打开远场麦（denoise → opus → 云端 ASR），识别结果再从同一频道广播回来

@@ -60,14 +60,9 @@ internal class AsrBridgeCoordinator(
     private val onContinueDialog: () -> Unit = {},
     /**
      * 收到「打开 AI 助手」标记（[LinkProtocol.MARKER_OPEN_AI]）：
-     * 抬头唤醒命中（action=assistant）时由眼镜端推送，请手机端下发**入站** `KeyDown_Client`，
-     * 让官方 `AIPhoneOpenHandler` 自行打开 `ai_assist` 场景。
-     *
-     * 为什么必须由手机端代发：该帧只有入站（手机→眼镜）才进官方分发器，
-     * 眼镜端本机 `sendAi` 是出站帧、官方收不到 —— 与 [onContinueDialog] 同一个坑
-     * （真机实测教训见 `AiTakeoverCoordinator.requestOfficialContinueListening`）。
-     * 也不能改成 `startActivity(SpriteMainActivity)`：那是 launcher 桌面（isDefault=true 实证），
-     * 拉过去只是把桌面放回前台，用户视角「毫无反应」（2026-10-28 实测）。
+     * 抬头唤醒命中（action=assistant）时由眼镜端推送。2026-11-01 12:xx 终版＝双帧下发：
+     * ① `KeyDown_Client`（官方自开场景+麦克风）② +400ms `KeyDown`（武装 AIUI 识别器）。
+     * 详见 [AiConversationService.requestGlassesOpenAi] 注释（含两类残缺方案的实测失败模式）。
      */
     private val onOpenAi: () -> Unit = {},
     /**

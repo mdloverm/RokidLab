@@ -1,5 +1,6 @@
 package com.rokidlab.rokidlink
 
+import android.os.SystemClock
 import android.util.Log
 import com.rokid.cxr.Caps
 import java.io.File
@@ -50,6 +51,15 @@ internal class AiTakeoverCoordinator(
         /** 环境音 TTS 硬闸播完后的尾音窗：覆盖扬声器余音 + 云端 ASR 已起流那半句的收尾 */
         private const val TTS_SHIELD_TAIL_MS = 1_500L
         /**
+         * tts_play 同帧双投递去重窗口（2026-11-01 真机实锤）：
+         * cxr-service→flora 链路对 `tts_play` 存在**同毫秒双投递**——同一订阅同一线程
+         * 连收两条 `onFloraInstantCallback: tts_play`（对照：官方 `tts_stop`/`tts_pcm_ctrl`
+         * 均单条）。不去重则 [TtsPlaybackHelper.play] 起两遍 ⇒ 用户听到两遍回复语音。
+         * 上游是官方 cxr-service，无法在发送侧修；在此按「同文本 + 窗口内」幂等丢弃。
+         * 窗口取 1.5s：真实重复提问的轮次间隔（ASR→LLM→TTS 全链路）远大于此，不会误伤。
+         */
+        private const val TTS_PLAY_DEDUPE_WINDOW_MS = 1_500L
+        /**
          * 官方 startNewTalk 生效延时：眼镜端推续听标记后，要经
          * 手机端（RFCOMM 上行 → CXR 下行）再交官方 `AudioFinishedHandler →
          * aiAudioFinishWake → startNewTalk` 才真正重开拾音，期间 `showAudioFinishUI`
@@ -77,6 +87,12 @@ internal class AiTakeoverCoordinator(
      */
     @Volatile
     private var lastLabReply: String? = null
+
+    /** 上一条真正接受的 tts_play 文本与到达时刻（同帧双投递去重用，见 TTS_PLAY_DEDUPE_WINDOW_MS） */
+    @Volatile
+    private var lastPlayText: String? = null
+    @Volatile
+    private var lastPlayAtMs = 0L
 
     /** 待执行的「自动续听」延时任务；null = 当前没有排队中的续听 */
     @Volatile
@@ -444,8 +460,18 @@ internal class AiTakeoverCoordinator(
                 Log.w(TAG, "handleTtsPlay: rejected invalid/unsupported payload (size=${args.size()})")
                 return
             }
+            // 🚨 同帧双投递去重（见 TTS_PLAY_DEDUPE_WINDOW_MS 注释）：
+            // 必须在一切副作用（撤续听任务、TTS 硬闸、play）之前丢弃，否则第二帧会把
+            // 刚起的播报再起一遍。lastPlay* 只在真正接受播报时更新。
+            val now = SystemClock.elapsedRealtime()
+            if (text.isNotBlank() && text == lastPlayText && now - lastPlayAtMs < TTS_PLAY_DEDUPE_WINDOW_MS) {
+                Log.w(TAG, "handleTtsPlay: duplicate frame dropped (${now - lastPlayAtMs}ms since identical text)")
+                return
+            }
             Log.i(TAG, "Received tts_play: ${text.take(40)}...")
             if (text.isNotBlank()) {
+                lastPlayText = text
+                lastPlayAtMs = now
                 // 新一轮播报覆盖上一轮：先撤掉上一轮遗留的续听任务（本轮播完会重新调度）
                 cancelPendingContinueDialog()
                 lastLabReply = text

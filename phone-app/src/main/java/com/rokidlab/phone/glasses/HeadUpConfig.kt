@@ -83,4 +83,45 @@ object HeadUpConfig {
         val client = ToolRegistry.adbClient(ctx) ?: return emptyList()
         return runCatching { client.listPackages(false) }.getOrDefault(emptyList())
     }
+
+    // ──────────────────────────────────────────────
+    //  摇头息屏（手机端检测 + 官方熄屏指令，2026-11 新增）
+    // ──────────────────────────────────────────────
+    // 摇头息屏的「检测」在手机端；熄屏指令走官方 Ai 频道 `Ai_OnLineInstruct`
+    // {"command":"control_screen","params":{"action":"off"}} → 眼镜端
+    // PowerManager.goToSleep(reason=6,flags=1)，纯灭屏、不碰 screen_offTimeout、
+    // 不写驱动文件，唤醒路径（抬头/按键/语音/文字）全部不受影响。
+    // 🚨 禁止用 Settings_Update(0) 熄屏：assistserver 走 screenAlwaysOff()，在驱动层
+    //    把显示钉死（FILE_SCREEN_TURN_OFF="0"+prop），抬头/按键/语音全失效，
+    //    且重启无效，只能再发一次非 0 Settings_Update 解锁（2026-10-31 实证）。
+    private const val KEY_SHAKE_SLEEP_ENABLED = "shake_sleep_enabled"
+
+    /** 一次性迁移标记：旧版本曾发过 Settings_Update(0) 会使眼镜滞留驱动级常灭态，首次启用新版时发 30 解锁 */
+    private const val KEY_SHAKE_SLEEP_UNSTICK_DONE = "shake_sleep_unstick_done"
+
+    /**
+     * 摇头息屏配置。
+     * @param enabled 是否开启（开启时手机保持 IMU 流并在屏幕亮时检测摇头）
+     */
+    data class ShakeSleepConfig(
+        val enabled: Boolean = false,
+    )
+
+    fun loadShakeSleep(ctx: Context): ShakeSleepConfig {
+        val p = prefs(ctx)
+        return ShakeSleepConfig(enabled = p.getBoolean(KEY_SHAKE_SLEEP_ENABLED, false))
+    }
+
+    fun saveShakeSleep(ctx: Context, cfg: ShakeSleepConfig) {
+        prefs(ctx).edit()
+            .putBoolean(KEY_SHAKE_SLEEP_ENABLED, cfg.enabled)
+            .apply()
+    }
+
+    fun isShakeUnstickDone(ctx: Context): Boolean =
+        prefs(ctx).getBoolean(KEY_SHAKE_SLEEP_UNSTICK_DONE, false)
+
+    fun markShakeUnstickDone(ctx: Context) {
+        prefs(ctx).edit().putBoolean(KEY_SHAKE_SLEEP_UNSTICK_DONE, true).apply()
+    }
 }

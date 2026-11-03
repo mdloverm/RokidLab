@@ -18,6 +18,8 @@ import com.rokidlab.phone.glasses.LinkProtocol
 import java.io.File
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import org.json.JSONArray
+import org.json.JSONObject
 
 /**
  * L3 domain/DeviceControlService —— Phase 3 拆 `CxrLHiRokidSession` 的设备控制域服务。
@@ -433,6 +435,86 @@ class DeviceControlService(private val session: com.rokidlab.phone.glasses.CxrLH
             r
         } catch (e: Exception) {
             Log.e(TAG, "sendHeadUpConfig failed", e)
+            -3
+        }
+    }
+
+    /**
+     * 下发屏幕控制指令到眼镜端（摇头息屏核心通道）。
+     *
+     * 走 [LinkProtocol.CXR_CHANNEL_SETTINGS]（`Settings` 频道），绕过 CXR-L SDK 的保留 cmd
+     * 黑名单（`Settings` 在黑名单内，`ExternalAppClient.sendCustomCmd` 会直接返回 -1），
+     * 故用 `session.rawSendCustomCmd` 经反射取 `IMediaStreamService` 直发。
+     *
+     * 载荷与官方 APP（com.rokid.sprite.aiapp）屏控**逐字段一致**（真机 logcat 逆向所得），
+     * 眼镜端 `cxr-service` → `assistserver` → `RKSettingsManager.setScreenOffTimeout` →
+     * `PowerManagerUtils.goToSleep` 完成**真硬件熄屏**（只有系统 uid 1000 的 assistserver
+     * 有权，RokidLink 自身无权限，故必须手机下发、眼镜执行）：
+     *   caps[0] = "Settings_Update"
+     *   caps[1] = JSON 数组字符串 `[{"key":"settings_screen_offTimeout","value":"<秒>"}]`
+     *   其中 value 必须是**字符串**（官方实现如此，改成数字眼镜端解析不到）。
+     *
+     * 取值含义（官方约定，逆向印证）：0=常关（强制熄屏）/ 5·10·20=秒 / 864000=常亮。
+     *
+     * ⚠️ 本方法现仅用于「常灭态解锁」一次性迁移（见 ShakeToSleepDetector）：sec=0 会使
+     * assistserver 走 screenAlwaysOff() 在驱动层钉死显示，摇头息屏改用 [sendControlScreenOff]。
+     * @param sec 目标屏保超时（秒）；发非 0 值可解除 0 带来的常灭态（jbdPowerOn→false+唤醒）
+     * @return 0=成功；-1=链路未就绪；-3/其他=SDK 发送失败
+     */
+    fun sendScreenOffTimeout(sec: Int): Int {
+        val link = session.cxrLink ?: return -1
+        if (!session.cxrlConnected || !session.glassBtConnected) return -1
+        val payload = JSONArray()
+            .put(JSONObject().put("key", "settings_screen_offTimeout").put("value", sec.toString()))
+            .toString()
+        return try {
+            val caps = Caps()
+            caps.write("Settings_Update")
+            caps.write(payload)
+            val r = synchronized(session.aiCmdLock) {
+                session.rawSendCustomCmd(link, LinkProtocol.CXR_CHANNEL_SETTINGS, caps)
+            }
+            Log.i(TAG, "sendScreenOffTimeout(sec=$sec) -> $r")
+            r
+        } catch (e: Exception) {
+            Log.e(TAG, "sendScreenOffTimeout(sec=$sec) failed", e)
+            -3
+        }
+    }
+
+    /**
+     * 官方熄屏指令（**摇头息屏的正确姿势，2026-10-31 逆向 assistserver 实锤**）。
+     *
+     * 载荷与官方手机 APP「控制屏幕」逐字段一致：
+     *   Ai 频道 caps[0] = "Ai_OnLineInstruct"（KEY_BLUETOOTH_AI_ONLINE_FUNCTION）
+     *   caps[1] = `{"command":"control_screen","params":{"action":"off"}}`
+     * 眼镜端 OnlineFunctionHandler → InstructService → ControlScreenAction：
+     * 先 `exitAI()`，200ms 后 `PowerUtils.screenSleep()` =
+     * `PowerManager.goToSleep(now, reason=GO_TO_SLEEP_REASON_SLEEP_BUTTON(6), flags=NO_DOZE(1))`。
+     * **纯灭屏：不写 screen_offTimeout、不写驱动文件，所有唤醒路径（抬头/按键/语音/文字）
+     * 完全不受影响**——与 [sendScreenOffTimeout(0)] 的「驱动级常灭」有本质区别。
+     * 副作用：会顺带退出当前 AI 会话（官方如此设计，熄屏语义合理）。
+     *
+     * @return 0=成功；-1=链路未就绪；-3=SDK 发送失败
+     */
+    fun sendControlScreenOff(): Int {
+        val link = session.cxrLink ?: return -1
+        if (!session.cxrlConnected || !session.glassBtConnected) return -1
+        val payload = JSONObject()
+            .put("command", "control_screen")
+            .put("params", JSONObject().put("action", "off"))
+            .toString()
+        return try {
+            val caps = Caps()
+            caps.write("Ai_OnLineInstruct")
+            caps.write(payload)
+            val r = synchronized(session.aiCmdLock) {
+                session.rawSendCustomCmd(link, LinkProtocol.CXR_CHANNEL_AI, caps)
+            }
+            Log.i(TAG, "sendControlScreenOff -> $r")
+            r
+        } catch (e: Exception) {
+            Log.e(TAG, "sendControlScreenOff failed", e)
             -3
         }
     }

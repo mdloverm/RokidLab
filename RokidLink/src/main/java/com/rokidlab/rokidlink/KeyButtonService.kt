@@ -169,21 +169,25 @@ class KeyButtonService : Service() {
     }
 
     /**
-     * 请求打开官方 AI 助手对话界面（抬头唤醒 action=assistant 的实际执行体）。
+     * 请求打开官方 AI 助手（抬头唤醒 action=assistant 的实际执行体）。
      *
-     * ⚠️ **不能在本机发 `Ai` 频道的 `KeyDown_Client`/`open`**：那是**出站**帧，
-     * 官方 AssistServer 的分发器只吃**入站**帧（真机实测 21:07:32 本机发毫无反应，
-     * 见 [AiTakeoverCoordinator.requestOfficialContinueListening] 的注释）。
-     * 故此处推 RFCOMM 控制标记 [LinkProtocol.MARKER_OPEN_AI] 上行，由手机端下发
-     * 入站 `KeyDown_Client` → 官方 `AIPhoneOpenHandler` 自开 `ai_assist` 场景。
+     * ⚠️ 2026-11-01 终版认知（12:41 双帧实测证伪「入站 KeyDown 可武装」）：武装识别会话
+     * 的 `KeyDown` 帧是**出站**帧——assistserver `aiWake(1)` 经 CXRServiceManager 发给
+     * **手机官方 aiapp**（眼镜无网络，AIUI 云识别在手机上跑）。从手机发**入站** `KeyDown`
+     * 会被 AssistServer 的 AiMessageDispatcher 丢弃（"Unhandled key: KeyDown"），aiapp
+     * 永远收不到 ⇒ 那版实测 round 开了、麦开了、零 ASR。
      *
-     * 推送失败（手机不在场 / 通道未建）时如实记日志：此时只点亮了屏幕，
-     * 用户需要知道"助手没开"的根因是没连手机，而不是功能坏了。
+     * 终版：推 [LinkProtocol.MARKER_OPEN_AI] 上行，手机端下发两帧：
+     * ① 入站 `KeyDown_Client` → AIPhoneOpenHandler → openAIFunction(1,3) → aiWake(2)
+     *    （官方自己开麦 + 开场景，真机多次实证 openAudioRecord2 出现）；
+     * ② +600ms 入站 `TTS_AudioFinished`（= 连续对话同款帧）→ AudioFinishedHandler →
+     *    aiWake(1) → assistserver **自己**发出站 `KeyDown` 给手机 aiapp ⇒ 武装识别。
+     * 本端只负责推送标记，不做本地唤醒。
      */
     internal fun requestOpenAiAssistant() {
         val ok = AsrPushServer.pushControl(LinkProtocol.MARKER_OPEN_AI)
         if (ok) {
-            Log.i(TAG, "assistant open requested -> phone will send inbound KeyDown_Client")
+            Log.i(TAG, "assistant open requested -> phone will send KeyDown_Client + TTS_AudioFinished(arm)")
         } else {
             Log.w(TAG, "assistant open FAILED: RFCOMM push unavailable (phone not connected?) — only screen was woken")
         }

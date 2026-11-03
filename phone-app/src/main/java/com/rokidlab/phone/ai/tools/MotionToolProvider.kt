@@ -7,11 +7,13 @@ import com.rokidlab.phone.ai.ToolRegistry
 import com.rokidlab.phone.ai.ToolRisk
 import com.rokidlab.phone.app.LabApplication
 import com.rokidlab.phone.glasses.AiChannel
+import com.rokidlab.phone.glasses.HeadUpConfig
 import com.rokidlab.phone.glasses.MotionBuffer
 import com.rokidlab.phone.glasses.MotionPatternDetector
 import com.rokidlab.phone.glasses.MotionPatterns
 import com.rokidlab.phone.glasses.MotionRule
 import com.rokidlab.phone.glasses.MotionRuleEngine
+import com.rokidlab.phone.glasses.ShakeToSleepDetector
 import org.json.JSONObject
 import java.util.Locale
 import kotlin.math.sqrt
@@ -240,13 +242,24 @@ internal object MotionToolProvider : ToolProvider {
      * （[ensureStream] / GlassToolConfirmChannel），不依赖常开；主动式功能的移动检测有
      * 手机加速度计兜底（MobileMotionTracker）。断链/无会话时静默跳过：会话就绪路径
      * （CxrLHiRokidSession.onOpenAppResult）会按规则状态补开。
+     *
+     * armed 条件额外纳入「摇头息屏」开关：开启时检测器需要在屏幕亮时收到 yaw 数据，
+     * 故即便没有任何头动规则也必须保持开流（2026-11 新增）。
      */
-    private fun syncImuStreamWithRules(context: Context) {
+    internal fun syncImuStreamWithRules(context: Context) {
         val app = context.applicationContext as? LabApplication ?: return
         val session = runCatching { app.cxrL }.getOrNull() ?: return
-        val armed = MotionRuleEngine.rules().isNotEmpty()
+        val rulesArmed = MotionRuleEngine.rules().isNotEmpty()
+        val shakeArmed = HeadUpConfig.loadShakeSleep(context).enabled
+        val armed = rulesArmed || shakeArmed
         runCatching { session.deviceControl.sendImuControl(armed) }
-            .onFailure { Log.w(TAG, "imu ctrl sync (armed=$armed) failed: ${it.message}") }
+            .onFailure { Log.w(TAG, "imu ctrl sync (rulesArmed=$rulesArmed shakeArmed=$shakeArmed) failed: ${it.message}") }
+        // 摇头息屏开启时：确保检测器随 IMU 一起启动（2026-11）。检测器 tick 自包含幂等，
+        // 即便此刻会话/IMU 尚未就绪也只会空转，待就绪后自动生效 —— 不依赖会话就绪回调的时序。
+        if (shakeArmed) {
+            runCatching { ShakeToSleepDetector.applyConfig(context) }
+                .onFailure { Log.w(TAG, "shake detector start via imu-sync failed: ${it.message}") }
+        }
     }
 
     /** 规则的人类可读描述（工具返回文本用；规则名之外的参数细节） */

@@ -2218,4 +2218,11 @@
     <string name="headup_pick_app_loading">Reading app list from glasses…</string>
     <string name="headup_pick_app_empty">Cannot read the app list. Make sure the phone is connected to the glasses (ADB channel required).</string>
     <string name="headup_power_note">Note: head-up wake only uses the sensor while the screen is off, so it does not affect daily battery life.</string>
+
+    <!-- ── Shake to sleep (2026-11) ── -->
+    <string name="shake_sleep_title">Shake to sleep</string>
+    <string name="shake_sleep_subtitle">Shake your head while wearing the glasses to turn the screen off</string>
+    <string name="shake_sleep_enable">Enable shake to sleep</string>
+    <string name="shake_sleep_enable_desc">Detects head shakes only while the screen is on; wake it again with head-up</string>
+    <string name="shake_sleep_saved">Saved (on phone)</string>
 </resources>

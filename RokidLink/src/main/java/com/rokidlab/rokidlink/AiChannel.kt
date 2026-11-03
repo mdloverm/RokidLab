@@ -241,6 +241,31 @@ object AiChannel {
         )
     }
 
+    // ── 屏幕状态上行（眼镜端 → 手机端）──
+    // 眼镜端 [ScreenStateHub] 屏幕亮灭变化时经 CXR 自定义频道上行，通知手机端。
+    // 用途：配合「摇头息屏」—— 手机下发 Settings_Update(0) 熄屏后，眼镜端抬头唤醒
+    // （或戴上）点亮屏幕，此时上行 "on"，手机据此把 settings_screen_offTimeout 还原为正常值，
+    // 否则设 0＝永久常关，唤醒后会立刻再睡。手机端仅在「自己下发了 0」的会话里还原，
+    // 不影响系统正常的自动息屏行为。
+    const val TOPIC_SCREEN_STATE = "rokidlab_screen_state"
+    const val CMD_SCREEN_STATE = "screen_state"
+
+    /** 编码 screen_state：[cmd, version, "on"/"off"] */
+    fun encodeScreenState(on: Boolean): List<String> =
+        listOf(CMD_SCREEN_STATE, SCHEMA_VERSION.toString(), if (on) "on" else "off")
+
+    /**
+     * 解析 screen_state 载荷。
+     * @return true=亮屏 / false=灭屏；null = 载荷非法/版本不支持（整体丢弃）
+     */
+    fun decodeScreenState(fields: List<String?>): Boolean? {
+        if (fields.size < 2 || fields[0] != CMD_SCREEN_STATE) return null
+        return when (fields[1]?.toIntOrNull()) {
+            SCHEMA_VERSION -> if (fields.size >= 3) fields[2] == "on" else null
+            else -> null
+        }
+    }
+
     // ── 连续对话（多轮免唤醒）开关（手机端 → 眼镜端）──
     // 开启后：眼镜端把 Lab 回复的本地 TTS 播完作为「一轮结束」信号，自动重新开启官方
     // ai_assist 会话（等价于再喊一次唤醒词），用户可直接接着说下一句。

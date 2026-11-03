@@ -2232,4 +2232,11 @@
     <string name="headup_pick_app_loading">正在读取眼镜应用列表…</string>
     <string name="headup_pick_app_empty">读不到应用列表：请确认手机已连上眼镜（需要 ADB 通道）</string>
     <string name="headup_power_note">提示：抬头唤醒只在息屏时占用传感器，亮屏期间不检测，因此不会影响日常使用续航。</string>
+
+    <!-- ── 摇头息屏（2026-11 新增）── -->
+    <string name="shake_sleep_title">摇头息屏</string>
+    <string name="shake_sleep_subtitle">戴着眼镜摇头，立即关闭眼镜屏幕</string>
+    <string name="shake_sleep_enable">启用摇头息屏</string>
+    <string name="shake_sleep_enable_desc">仅在屏幕亮着时检测摇头；熄屏后由抬头唤醒重新点亮</string>
+    <string name="shake_sleep_saved">已保存（手机本地）</string>
 </resources>
