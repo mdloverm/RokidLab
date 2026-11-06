@@ -903,6 +903,16 @@ class CxrLHiRokidSession(
      * 这里用反射取 ExternalAppClient 私有字段 b（IMediaStreamService）绕过黑名单直发。
      */
     internal fun rawSendCustomCmd(link: CXRLink, cmd: String, caps: Caps): Int {
+        // ── LabLink 下行改道（任务 #4，docs/lablink-protocol-design.md §13）──
+        // 本方法是全部下行大流量（图片/HUD/图表/过程/歌词/工具确认/配置/HELLO_REQ）
+        // 的下层单点。accepts() 是纯字符串判定：未命中时零额外开销（不触发
+        // caps.serialize() 这个 native 调用）；route 失败一律回落原 sendCustomCmd ——
+        // 队列满、会话刚断、序列化异常都不会让关键帧静默丢失。
+        // 官方 Ai 频道帧与自举/保活 topic 永不改道（ALWAYS_CXR + 对端通告双重护栏）。
+        if (LabDownlinkRouter.accepts(cmd)) {
+            val bytes = runCatching { caps.serialize() }.getOrNull()
+            if (bytes != null && LabDownlinkRouter.route(cmd, bytes)) return 0
+        }
         return when (val r = CapabilityProbe.sdkBridge.rawSendCustomCmd(link, cmd, caps)) {
             is Capability.Available -> r.value
             is Capability.Unavailable -> {

@@ -5,6 +5,7 @@ import android.bluetooth.BluetoothServerSocket
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
+import com.rokidlab.protocol.Channels
 import java.io.Closeable
 import java.io.InputStream
 import java.io.OutputStream
@@ -86,14 +87,16 @@ object AsrPushServer {
     private var clientConn: Closeable? = null
 
     /**
-     * 是否有手机连着（RFCOMM 或 WiFi 直连）。
+     * 是否有手机连着（LabLink 会话、RFCOMM 或 WiFi 直连任一）。
      *
      * 这是**不经过 cxr-service** 的「手机在场」证据 —— 关键用途是给下行自愈当判据：
      * 实测（2026-09-24）cxr-service 分发路由 stale 时，**CXR 侧回调链会一起废掉**
      * （`onDisconnected` 不回调），于是 `core.bridgeConnected` 会**永远停在 true**，
-     * 拿它判"手机在不在"必然误判。本地 accept 到的这条连接才是可信的在场信号。
+     * 拿它判"手机在不在"必然误判。本地 accept 到的连接与 LabLink 会话（自带
+     * 双向心跳判死）才是可信的在场信号。
      */
-    val hasClient: Boolean get() = clientConn != null
+    val hasClient: Boolean
+        get() = clientConn != null || (LabLinkServer.active?.hasActiveSession == true)
 
     private var rfcommServerSocket: BluetoothServerSocket? = null
     private var tcpServerSocket: ServerSocket? = null
@@ -368,6 +371,14 @@ object AsrPushServer {
 
     /** 带原因版 [pushControl]（新代码优先用这个；Boolean 版为既有调用方保留） */
     fun pushControlDetailed(cmd: String): PushOutcome {
+        // ── LabLink 迁移缝（v3.1）：会话活跃时上行走 asr 流，无会话回落旧通道 ──
+        // 行为保持：迁移期手机端未接 LabLink 时本分支不触发（hasActiveSession 恒 false），
+        // 接入后同载荷原样迁移（同 UTF-8 文本 + 标记协议，见 StreamFramer 注释）。
+        LabLinkServer.active?.takeIf { it.hasActiveSession }?.let { lab ->
+            val ok = lab.sendUp(Channels.ASR, cmd.toByteArray(Charsets.UTF_8))
+            if (ok) return PushOutcome.SENT
+            // LabLink 忙/流未开：继续走旧通道兜底（不做静默吞掉）
+        }
         val outcome = pushDetailed(cmd)
         Log.i(TAG, "pushControl(${cmd.take(40)}...) -> $outcome")
         return outcome
@@ -381,6 +392,11 @@ object AsrPushServer {
 
     /** 带原因版 [push]（原因语义见 [PushOutcome]） */
     fun pushDetailed(text: String): PushOutcome {
+        // ── LabLink 迁移缝（v3.1）：同 [pushControlDetailed] ──
+        LabLinkServer.active?.takeIf { it.hasActiveSession }?.let { lab ->
+            val ok = lab.sendUp(Channels.ASR, text.toByteArray(Charsets.UTF_8))
+            if (ok) return PushOutcome.SENT
+        }
         val out = clientOut ?: return PushOutcome.NO_CLIENT
         if (text.isEmpty()) return PushOutcome.EMPTY
         val bytes = text.toByteArray(Charsets.UTF_8)

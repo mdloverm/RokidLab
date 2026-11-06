@@ -163,6 +163,18 @@ internal class CxrBridgeCoordinator(
     @Volatile
     private var lastSelfHealMs = 0L
 
+    /**
+     * 下行订阅统一包装（任务 #4）：把同一个 [CXRServiceBridge.MsgCallback] 对象
+     * 同时登记到 [LabDownlinkDispatcher]，让 LabLink 入站消息可以**原样复用**回调。
+     *
+     * 除了多一次登记，行为与 `core.bridge?.subscribe(topic, cb)` 完全一致
+     * （返回值仍为 Int?，日志语义不变）。重连时 init() 重新注册按 topic 覆盖。
+     */
+    private fun subscribeTopic(topic: String, callback: CXRServiceBridge.MsgCallback): Int? {
+        LabDownlinkDispatcher.register(topic, callback)
+        return core.bridge?.subscribe(topic, callback)
+    }
+
     fun init() {
         try {
             core.bridge = CXRServiceBridge()
@@ -240,7 +252,7 @@ internal class CxrBridgeCoordinator(
                 }
             })
 
-            val result = core.bridge?.subscribe(KeyButtonService.TOPIC, CXRServiceBridge.MsgCallback { _, args, _ ->
+            val result = subscribeTopic(KeyButtonService.TOPIC, CXRServiceBridge.MsgCallback { _, args, _ ->
                 configHandlers.handleKeyConfig(args)
             })
             Log.i(TAG, "subscribe(${KeyButtonService.TOPIC}) -> $result")
@@ -248,13 +260,13 @@ internal class CxrBridgeCoordinator(
             // 历史兜底订阅（wifi_config 已废弃，仅保留兼容旧版手机端；WiFi 配置主通道为官方 Wifi 频道）
             @Suppress("DEPRECATION")
             run {
-                val wifiResult = core.bridge?.subscribe(KeyButtonService.WIFI_TOPIC, CXRServiceBridge.MsgCallback { _, args, _ ->
+                val wifiResult = subscribeTopic(KeyButtonService.WIFI_TOPIC, CXRServiceBridge.MsgCallback { _, args, _ ->
                     configHandlers.handleWifiConfig(args)
                 })
                 Log.i(TAG, "subscribe(${KeyButtonService.WIFI_TOPIC}) -> $wifiResult")
             }
 
-            val ttsResult = core.bridge?.subscribe(KeyButtonService.TTS_TOPIC, CXRServiceBridge.MsgCallback { _, args, _ ->
+            val ttsResult = subscribeTopic(KeyButtonService.TTS_TOPIC, CXRServiceBridge.MsgCallback { _, args, _ ->
                 // 语音回复到达：息屏中先点亮（官方 Ai 通道无 wakeUp，见 ChatWake 注释）
                 ChatWake.wakeIfAsleep(core.service)
                 // 语音助手活动证据：助手正在播报 ⇒ 刷新「自定义图」显示窗口
@@ -263,7 +275,7 @@ internal class CxrBridgeCoordinator(
             })
             Log.i(TAG, "subscribe(${KeyButtonService.TTS_TOPIC}) -> $ttsResult")
 
-            val ttsStopResult = core.bridge?.subscribe(KeyButtonService.TTS_STOP_TOPIC, CXRServiceBridge.MsgCallback { _, _, _ ->
+            val ttsStopResult = subscribeTopic(KeyButtonService.TTS_STOP_TOPIC, CXRServiceBridge.MsgCallback { _, _, _ ->
                 core.markDownlink()
                 Log.i(TAG, "Received tts_stop, stopping local TTS")
                 TtsPlaybackHelper.stop()
@@ -273,7 +285,7 @@ internal class CxrBridgeCoordinator(
             Log.i(TAG, "subscribe(${KeyButtonService.TTS_STOP_TOPIC}) -> $ttsStopResult")
 
             // 工具确认请求（手机端 → 眼镜端）：call_phone 等副作用工具执行前的用户确认
-            val toolConfirmResult = core.bridge?.subscribe(
+            val toolConfirmResult = subscribeTopic(
                 LinkProtocol.TOPIC_TOOL_CONFIRM,
                 CXRServiceBridge.MsgCallback { _, args, _ ->
                     core.markDownlink()
@@ -286,7 +298,7 @@ internal class CxrBridgeCoordinator(
 
             // 确认窗口关闭（手机端 → 眼镜端）：点头/摇头手势在手机端应答，眼镜端按键路径收不到
             // respond()，悬浮窗需由手机端通知关闭（旧版手机端不发此消息 → 悬浮窗仍由 30s 超时兜底）。
-            val toolConfirmCloseResult = core.bridge?.subscribe(
+            val toolConfirmCloseResult = subscribeTopic(
                 LinkProtocol.TOPIC_TOOL_CONFIRM_CLOSE,
                 CXRServiceBridge.MsgCallback { _, _, _ ->
                     core.markDownlink()
@@ -295,14 +307,14 @@ internal class CxrBridgeCoordinator(
             )
             Log.i(TAG, "subscribe(${LinkProtocol.TOPIC_TOOL_CONFIRM_CLOSE}) -> $toolConfirmCloseResult")
 
-            val quizResult = core.bridge?.subscribe(KeyButtonService.QUIZ_TOPIC, CXRServiceBridge.MsgCallback { _, args, _ ->
+            val quizResult = subscribeTopic(KeyButtonService.QUIZ_TOPIC, CXRServiceBridge.MsgCallback { _, args, _ ->
                 configHandlers.handleQuizConfig(args)
             })
             Log.i(TAG, "subscribe(${KeyButtonService.QUIZ_TOPIC}) -> $quizResult")
 
             // 连续对话（多轮免唤醒）开关：手机端设置页切换时下发，落 prefs 后立即改变
             // isContinueDialogEnabled() 的返回值（无需重连/重启服务）。
-            val continueResult = core.bridge?.subscribe(KeyButtonService.CONTINUE_TOPIC, CXRServiceBridge.MsgCallback { _, args, _ ->
+            val continueResult = subscribeTopic(KeyButtonService.CONTINUE_TOPIC, CXRServiceBridge.MsgCallback { _, args, _ ->
                 core.markDownlink()
                 configHandlers.handleContinueDialogConfig(args)
             })
@@ -310,7 +322,7 @@ internal class CxrBridgeCoordinator(
 
             // 推送通道远程踢活：手机端检测到 RFCOMM 推送监听连续秒断（监听假死）时经 CXR
             // 频道下发（CXR 由系统 cxr-service 托管，推送死了它仍可达），收到后重建 AsrPushServer。
-            val pushRestartResult = core.bridge?.subscribe(AiChannel.TOPIC_PUSH_RESTART, CXRServiceBridge.MsgCallback { _, _, _ ->
+            val pushRestartResult = subscribeTopic(AiChannel.TOPIC_PUSH_RESTART, CXRServiceBridge.MsgCallback { _, _, _ ->
                 core.markDownlink()
                 Log.w(TAG, "push restart requested by phone, recreating AsrPushServer")
                 AsrPushServer.restart()
@@ -318,20 +330,20 @@ internal class CxrBridgeCoordinator(
             Log.i(TAG, "subscribe(${AiChannel.TOPIC_PUSH_RESTART}) -> $pushRestartResult")
 
             // 接收 Lab 下发的 AI 配置（baseUrl/apiKey/model），供眼镜端直接调用模型
-            val aiCfgResult = core.bridge?.subscribe(KeyButtonService.AI_CONFIG_TOPIC, CXRServiceBridge.MsgCallback { _, args, _ ->
+            val aiCfgResult = subscribeTopic(KeyButtonService.AI_CONFIG_TOPIC, CXRServiceBridge.MsgCallback { _, args, _ ->
                 configHandlers.handleAiConfig(args)
             })
             Log.i(TAG, "subscribe(${KeyButtonService.AI_CONFIG_TOPIC}) -> $aiCfgResult")
 
             // 抬头唤醒配置（开关/动作/目标应用/角度阈值）+ 校准指令
-            val headUpResult = core.bridge?.subscribe(KeyButtonService.HEADUP_TOPIC, CXRServiceBridge.MsgCallback { _, args, _ ->
+            val headUpResult = subscribeTopic(KeyButtonService.HEADUP_TOPIC, CXRServiceBridge.MsgCallback { _, args, _ ->
                 configHandlers.handleHeadUpConfig(args)
             })
             Log.i(TAG, "subscribe(${KeyButtonService.HEADUP_TOPIC}) -> $headUpResult")
 
             // 订阅 "Ai" 频道：拦截官方 AI 链路的 ASR 文字，改用 Lab 模型回复。
             // 广播式路由，与 AssistServer 的订阅不冲突（已真机验证）。
-            val aiResult = core.bridge?.subscribe(KeyButtonService.AI_TOPIC, CXRServiceBridge.MsgCallback { _, args, _ ->
+            val aiResult = subscribeTopic(KeyButtonService.AI_TOPIC, CXRServiceBridge.MsgCallback { _, args, _ ->
                 // 语音助手活动证据：用户开口（ASR）才刷新「自定义图」显示窗口；
                 // 手机端远程指令帧不算，否则任意界面遥控眼镜都会把图呼出来
                 markAssistantActiveIfSpeaking(args)
@@ -339,14 +351,14 @@ internal class CxrBridgeCoordinator(
             })
             Log.i(TAG, "subscribe(${KeyButtonService.AI_TOPIC}) -> $aiResult")
             // 订阅显示状态页指令：手机端「打开 RokidLink」时带 EXTRA_SHOW_UI 显示 IP 状态页
-            val showMainResult = core.bridge?.subscribe(KeyButtonService.SHOW_MAIN_TOPIC, CXRServiceBridge.MsgCallback { _, _, _ ->
+            val showMainResult = subscribeTopic(KeyButtonService.SHOW_MAIN_TOPIC, CXRServiceBridge.MsgCallback { _, _, _ ->
                 core.markDownlink()
                 configHandlers.showMainActivity()
             })
             Log.i(TAG, "subscribe(${KeyButtonService.SHOW_MAIN_TOPIC}) -> $showMainResult")
 
             // AIUI 自托管宿主控制：open / close / msg（onMessage 伪交互通道）
-            val aiuiHostResult = core.bridge?.subscribe(KeyButtonService.AIUI_HOST_TOPIC, CXRServiceBridge.MsgCallback { _, args, _ ->
+            val aiuiHostResult = subscribeTopic(KeyButtonService.AIUI_HOST_TOPIC, CXRServiceBridge.MsgCallback { _, args, _ ->
                 core.markDownlink()
                 aiuiHost.handleAiuiHost(args)
             })
@@ -356,7 +368,7 @@ internal class CxrBridgeCoordinator(
             // 断线重连后 cxr-service 分发路由可能 stale（订阅返回 0 但实际不投递，
             // 实测 ai_config/tts/show_main 全部静默丢失，仅进程重启可恢复）。
             // ping 一旦到达即证明路由健康；观察窗口到期仍收不到则 Alarm 重启进程自愈。
-            val pingResult = core.bridge?.subscribe(AiChannel.TOPIC_PING, CXRServiceBridge.MsgCallback { _, _, _ ->
+            val pingResult = subscribeTopic(AiChannel.TOPIC_PING, CXRServiceBridge.MsgCallback { _, _, _ ->
                 core.markDownlink()
                 // 空闲常开保活：聆听中时刷新 15min 失联看门狗（手机崩溃/失联后 ping 停止，自然到期关麦）
                 ambient.onPhoneAlive()
@@ -368,15 +380,41 @@ internal class CxrBridgeCoordinator(
 
             // 协议握手（插播 B · LinkProtocol v2）：手机端主动询问时回报版本与能力，
             // 覆盖「眼镜端后启动 / 手机端重连」场景。
-            val helloResult = core.bridge?.subscribe(LinkProtocol.TOPIC_HELLO_REQ, CXRServiceBridge.MsgCallback { _, _, _ ->
+            val helloResult = subscribeTopic(LinkProtocol.TOPIC_HELLO_REQ, CXRServiceBridge.MsgCallback { _, _, _ ->
                 core.markDownlink()
                 announceHello()
             })
             Log.i(TAG, "subscribe(${LinkProtocol.TOPIC_HELLO_REQ}) -> $helloResult")
 
+            // LabLink 会话令牌引导（v3.1 重构，docs/lablink-protocol-design.md §5）：
+            // 手机生成 16B 令牌经官方配对链路下发，LabLinkServer 的 AUTH 只接受携带
+            // 该令牌的连接 —— 同网段任意主机拿不到令牌 ⇒ 无法挤占/窃听 LabLink 数据面。
+            val labDiscoverResult = subscribeTopic(
+                AiChannel.TOPIC_LAB_DISCOVER,
+                CXRServiceBridge.MsgCallback { _, args, _ ->
+                    core.markDownlink()
+                    val decoded = AiChannel.decodeLabDiscover(capsToStrings(args))
+                    val token = decoded?.let { (tokenB64, _) ->
+                        runCatching { java.util.Base64.getDecoder().decode(tokenB64) }.getOrNull()
+                    }
+                    val lab = LabLinkServer.active
+                    when {
+                        decoded == null -> Log.w(TAG, "lab_discover payload invalid")
+                        token == null || token.size != 16 ->
+                            Log.w(TAG, "lab_discover token invalid (size=${token?.size ?: -1})")
+                        lab == null -> Log.w(TAG, "lab_discover received but LabLinkServer not running")
+                        else -> {
+                            lab.provisionToken(token)
+                            Log.i(TAG, "lab_discover: token provisioned for LabLink :${decoded.second}")
+                        }
+                    }
+                },
+            )
+            Log.i(TAG, "subscribe(${AiChannel.TOPIC_LAB_DISCOVER}) -> $labDiscoverResult")
+
             // IMU 头动采集控制（v1 查询层）：手机端 CUSTOMAPP 会话就绪后下发 imu_start 开流，
             // 断连/销毁时停。默认关 —— 眼镜端不连接就不采样，零常驻开销。
-            val imuCtrlResult = core.bridge?.subscribe(AiChannel.TOPIC_IMU_CTRL, CXRServiceBridge.MsgCallback { _, args, _ ->
+            val imuCtrlResult = subscribeTopic(AiChannel.TOPIC_IMU_CTRL, CXRServiceBridge.MsgCallback { _, args, _ ->
                 core.markDownlink()
                 service.headImu.handleControl(args)
             })
@@ -386,7 +424,7 @@ internal class CxrBridgeCoordinator(
             // PhoneMirrorActivity 设计为 socket 断开后保持前台等重连（避免重连后画面更新在
             // 后台不可见），因此必须显式关闭，否则最后一帧画面会残留在眼镜上。
             // 复用页面既有的 ACTION_FINISH_MIRROR 广播（与 ScreenMirrorIntentActivity 同一通道）。
-            val stopMirrorResult = core.bridge?.subscribe(
+            val stopMirrorResult = subscribeTopic(
                 AiChannel.TOPIC_STOP_PHONE_MIRROR,
                 CXRServiceBridge.MsgCallback { _, _, _ ->
                     core.markDownlink()
@@ -405,7 +443,7 @@ internal class CxrBridgeCoordinator(
 
             // 图片下发：把手机端对话气泡里的图片显示到眼镜端（悬浮图片层，persist 跟随助手 / 否则 12s 自动隐藏）。
             // 与歌词/工具确认复用同一套悬浮层授权（SYSTEM_ALERT_WINDOW）。
-            val showImageResult = core.bridge?.subscribe(
+            val showImageResult = subscribeTopic(
                 AiChannel.TOPIC_SHOW_IMAGE,
                 CXRServiceBridge.MsgCallback { _, args, _ ->
                     core.markDownlink()
@@ -418,7 +456,7 @@ internal class CxrBridgeCoordinator(
             // 自定义图开关被关掉：手机端主动下发收起指令。
             // ⚠️ 常驻图没有超时兜底（用户明确不要 60s 闪没），所以这条指令是「关开关立刻生效」
             // 的唯一路径；缺了它用户会以为没生效。
-            val imageHideResult = core.bridge?.subscribe(
+            val imageHideResult = subscribeTopic(
                 AiChannel.TOPIC_IMAGE_HIDE,
                 CXRServiceBridge.MsgCallback { _, args, _ ->
                     core.markDownlink()
@@ -433,7 +471,7 @@ internal class CxrBridgeCoordinator(
 
             // 生成式 HUD 控制（Cap.HUD）：手机端 glass_hud 工具下发场景 DSL，
             // try=60s 试戴 / apply=常驻 / hide=收起，解释渲染见 HudOverlayController。
-            val hudCtrlResult = core.bridge?.subscribe(
+            val hudCtrlResult = subscribeTopic(
                 AiChannel.TOPIC_HUD_CTRL,
                 CXRServiceBridge.MsgCallback { _, args, _ ->
                     core.markDownlink()
@@ -445,7 +483,7 @@ internal class CxrBridgeCoordinator(
 
             // 生成式 HUD 数据下行（Cap.HUD）：bind 元素的实时数据源（docs/hud-dsl.md「数据绑定」），
             // 手机端 HudDataHub 事件驱动小包，更新即重绘。
-            val hudDataResult = core.bridge?.subscribe(
+            val hudDataResult = subscribeTopic(
                 AiChannel.TOPIC_HUD_DATA,
                 CXRServiceBridge.MsgCallback { _, args, _ ->
                     core.markDownlink()
@@ -457,7 +495,7 @@ internal class CxrBridgeCoordinator(
 
             // 生成式 HUD 图片资源（Cap.HUD）：hud_image 工具登记的主视觉图，
             // 先推资源、后推引用它的场景 DSL（资源缓存见 HudOverlayController）。
-            val hudImageResult = core.bridge?.subscribe(
+            val hudImageResult = subscribeTopic(
                 AiChannel.TOPIC_HUD_IMAGE,
                 CXRServiceBridge.MsgCallback { _, args, _ ->
                     core.markDownlink()
@@ -469,7 +507,7 @@ internal class CxrBridgeCoordinator(
 
             // 图表全屏查看器：手机端把 ECharts 图表渲染成图片下发（Cap.CHART_VIEW），
             // 查看器全屏常驻显示，滑动切换/单击重发/双击退出，见 ChartViewerController。
-            val chartPushResult = core.bridge?.subscribe(
+            val chartPushResult = subscribeTopic(
                 AiChannel.TOPIC_CHART_PUSH,
                 CXRServiceBridge.MsgCallback { _, args, _ ->
                     core.markDownlink()
@@ -483,7 +521,7 @@ internal class CxrBridgeCoordinator(
             // 紧凑帧下行，眼镜端渲染成底部时间线 overlay（步骤流式流出 / 同 key 覆盖 /
             // 确认态高亮）。与 Ai 频道单行进度帧互斥由手机侧门禁保证（带本 Cap 位的
             // 眼镜端不再发单行帧），眼镜端只渲染本通道 ⇒ 不会出现两套过程显示。
-            val processStepResult = core.bridge?.subscribe(
+            val processStepResult = subscribeTopic(
                 AiChannel.TOPIC_PROCESS_STEP,
                 CXRServiceBridge.MsgCallback { _, args, _ ->
                     core.markDownlink()
@@ -493,7 +531,7 @@ internal class CxrBridgeCoordinator(
             Log.i(TAG, "subscribe(${AiChannel.TOPIC_PROCESS_STEP}) -> $processStepResult")
 
             // 轮次结束：时间线标终态并延迟收起（无失败/失败两种终态）。
-            val processDoneResult = core.bridge?.subscribe(
+            val processDoneResult = subscribeTopic(
                 AiChannel.TOPIC_PROCESS_DONE,
                 CXRServiceBridge.MsgCallback { _, args, _ ->
                     core.markDownlink()
@@ -503,7 +541,7 @@ internal class CxrBridgeCoordinator(
             Log.i(TAG, "subscribe(${AiChannel.TOPIC_PROCESS_DONE}) -> $processDoneResult")
 
             // 打开页面：手机端要求把某个眼镜端 Activity 拉到前台（如说「显示歌词」→ 系统音乐页）。
-            val openAppResult = core.bridge?.subscribe(
+            val openAppResult = subscribeTopic(
                 AiChannel.TOPIC_OPEN_APP,
                 CXRServiceBridge.MsgCallback { _, args, _ ->
                     core.markDownlink()
@@ -513,7 +551,7 @@ internal class CxrBridgeCoordinator(
             Log.i(TAG, "subscribe(${AiChannel.TOPIC_OPEN_APP}) -> $openAppResult")
 
             // 环境音监听控制（手机端 → 眼镜端）：start/stop 官方字幕链路（远场麦），见 AmbientListenController
-            val ambientCtrlResult = core.bridge?.subscribe(
+            val ambientCtrlResult = subscribeTopic(
                 LinkProtocol.TOPIC_AMBIENT_CTRL,
                 CXRServiceBridge.MsgCallback { _, args, _ ->
                     core.markDownlink()
@@ -524,7 +562,7 @@ internal class CxrBridgeCoordinator(
 
             // 眼镜摄像头录像控制（Cap.RECORD）：start/stop/status 下行，结果经
             // TOPIC_RECORD_RESULT 上行，文件拉回与产物登记在手机端 GlassesRecordToolProvider。
-            val recordCtrlResult = core.bridge?.subscribe(
+            val recordCtrlResult = subscribeTopic(
                 LinkProtocol.TOPIC_RECORD_CTRL,
                 CXRServiceBridge.MsgCallback { _, args, _ ->
                     core.markDownlink()
@@ -535,7 +573,7 @@ internal class CxrBridgeCoordinator(
 
             // 离线 TTS PCM 流（B 方案）：手机端合成 → CXR 下发 → 本地 AudioTrack 播放。
             // ctrl 通道管生命周期，PCM 通道喂流，见 PcmStreamPlayer。
-            val pcmCtrlResult = core.bridge?.subscribe(
+            val pcmCtrlResult = subscribeTopic(
                 LinkProtocol.TOPIC_TTS_PCM_CTRL,
                 CXRServiceBridge.MsgCallback { _, args, _ ->
                     core.markDownlink()
@@ -553,7 +591,7 @@ internal class CxrBridgeCoordinator(
             )
             Log.i(TAG, "subscribe(${LinkProtocol.TOPIC_TTS_PCM_CTRL}) -> $pcmCtrlResult")
 
-            val pcmResult = core.bridge?.subscribe(
+            val pcmResult = subscribeTopic(
                 LinkProtocol.TOPIC_TTS_PCM,
                 CXRServiceBridge.MsgCallback { _, args, value ->
                     core.markDownlink()
@@ -568,7 +606,7 @@ internal class CxrBridgeCoordinator(
             Log.i(TAG, "subscribe(${LinkProtocol.TOPIC_TTS_PCM}) -> $pcmResult")
 
             // 官方字幕频道广播：活跃会话期间把字幕 ASR JSON 经推送通道上行手机端
-            val ambientAsrResult = core.bridge?.subscribe(
+            val ambientAsrResult = subscribeTopic(
                 LinkProtocol.CXR_CHANNEL_ACCESSIBILITY,
                 CXRServiceBridge.MsgCallback { _, args, value ->
                     ambient.handleAccessibility(args, value)

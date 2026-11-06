@@ -814,6 +814,10 @@ dependencies {
     implementation("org.bouncycastle:bcprov-jdk18on:1.78.1")
     // OkHttp：连接池复用 + HTTP/2，替代 HttpURLConnection 每请求重握手
     implementation(libs.okhttp)
+
+    // LabLink 协议共享模块（v3.1 重构）：帧层/复用层/AUTH/keepalive 单源实现，
+    // 双端同一份代码同一套一致性测试（根治 LinkProtocol/AiChannel 双份副本问题）
+    implementation(project(":protocol"))
     
     // CXR-L SDK 1.1.2 (Maven)
     // 1.1.1 起 client-l 改为瘦 aar：CXRServiceBridge/Caps/CXRSocketProtocol/RLog 拆到独立

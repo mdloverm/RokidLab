@@ -37,5 +37,6 @@ dependencyResolutionManagement {
 }
 
 rootProject.name = "RokidLab"
+include(":protocol")
 include(":phone-app")
 include(":RokidLink")

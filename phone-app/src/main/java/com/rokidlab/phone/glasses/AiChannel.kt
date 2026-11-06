@@ -313,6 +313,34 @@ object AiChannel {
         }
     }
 
+    // ── LabLink 会话引导（手机端 → 眼镜端，v3.1 重构）──
+    // 手机生成 16B 会话令牌，经官方配对链路（CXR）下发到眼镜端 LabLinkServer，
+    // 之后 LabLink 连接的 AUTH 必须携带该令牌（docs/lablink-protocol-design.md §5）。
+    // 令牌随 CXR 配对链路分发 ⇒ 同网段任意主机拿不到 ⇒ 无法挤占/窃听 LabLink 数据面。
+    // 载荷：[cmd, version, tokenB64, port]；token = Base64(16B)，port = LabLink 监听端口。
+    const val TOPIC_LAB_DISCOVER = "rokidlab_lab_discover"
+    const val CMD_LAB_DISCOVER = "lab_discover"
+
+    /** 编码 lab_discover 载荷：[cmd, version, tokenB64, port] */
+    fun encodeLabDiscover(tokenB64: String, port: Int): List<String> =
+        listOf(CMD_LAB_DISCOVER, SCHEMA_VERSION.toString(), tokenB64, port.toString())
+
+    /**
+     * 解析 lab_discover 载荷。
+     * @return null = 载荷非法/版本不支持；否则 (tokenB64, labLinkPort)。
+     */
+    fun decodeLabDiscover(fields: List<String?>): Pair<String, Int>? {
+        if (fields.size < 4 || fields[0] != CMD_LAB_DISCOVER) return null
+        return when (fields[1]?.toIntOrNull()) {
+            SCHEMA_VERSION -> {
+                val token = fields[2]
+                val port = fields[3]?.toIntOrNull()
+                if (!token.isNullOrBlank() && port != null && port in 1..65535) token to port else null
+            }
+            else -> null
+        }
+    }
+
     // ── 停止手机投屏指令（手机端 → 眼镜端）──
     // 手机端按「停止投屏」时下发，眼镜端据此关闭 PhoneMirrorActivity：
     // 该页面设计为 socket 断开后保持前台等待重连（避免重连后画面更新在后台不可见），

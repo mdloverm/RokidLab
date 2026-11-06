@@ -167,6 +167,10 @@ dependencies {
     //    1.1.1 起官方把 bridge 拆成独立 artifact，正是修复了这个打包缺陷。
     implementation("com.rokid.cxr:cxr-service-bridge:1.0")
 
+    // LabLink 协议共享模块（v3.1 重构）：帧层/复用层/AUTH/keepalive 单源实现，
+    // 双端同一份代码同一套一致性测试（根治 LinkProtocol/AiChannel 双份副本问题）
+    implementation(project(":protocol"))
+
     // ── JVM 单元测试 ──
     testImplementation("junit:junit:4.13.2")
     // org.json 的 JVM 替身：Android SDK 自带的 org.json 在纯 JVM 测试里是 stub（抛"not mocked"）。

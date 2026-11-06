@@ -12,6 +12,8 @@ import com.rokidlab.phone.ai.MusicPlayerController
 import com.rokidlab.phone.app.LabApplication
 import com.rokidlab.phone.util.LogCollector
 import com.rokidlab.phone.util.namedThread
+import com.rokidlab.protocol.Channels
+import com.rokidlab.protocol.ControlMessage
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -184,6 +186,14 @@ internal class AsrBridgeCoordinator(
 
     private var pollJob: Job? = null
     private var pushClient: AsrPushClient? = null
+
+    /**
+     * LabLink 客户端（v3.1 重构旁路）：与旧推送通道并行新建、旧路不删。
+     * 会话活跃时眼镜端把上行消息改走 asr 流（AsrPushServer 内的分流缝），
+     * 本类经同一 [handlePushText] 分发 —— 上层无感知、无重复投递。
+     */
+    private var labLinkClient: LabLinkClient? = null
+
     private var pingJob: Job? = null
     private var lastAsrText = ""
     private var lastAsrTextAt = 0L
@@ -363,124 +373,8 @@ internal class AsrBridgeCoordinator(
         // onConnected 在每次建链/重连成功时回调：置 catchUpRequested 让兜底轮询立刻补读
         // 断连期间积压的文件文字（替代旧实现「推送恢复就放心不再读文件」导致的丢字）。
         pushClient?.stop()
-        pushClient = AsrPushClient(appContext, { text ->
-            try {
-                // AIUI 页面工具调用（前缀 + JSON 载荷）：不是 ASR 文字，必须最先分流，
-                // 否则会被当成用户提问送进对话链路。
-                if (text.startsWith(TOOL_CALL_PREFIX)) {
-                    val payload = text.substring(TOOL_CALL_PREFIX.length)
-                    Log.i(TAG, "AIUI tool call via push channel: ${payload.take(160)}")
-                    // 工具可能走外网耗时数秒，切后台线程，避免阻塞 RFCOMM 读线程
-                    namedThread("asr-tool-call", daemon = true, start = true) { onToolCall(payload) }
-                    return@AsrPushClient
-                }
-                // 用户关闭助手标记（眼镜端双击退出对话窗口时推送，新版）：
-                // 停止音乐 + 停眼镜端播报 + 取消运行中的 Lab 模型请求
-                if (text == ABORT_AI_MARKER) {
-                    Log.i(TAG, "Abort-AI marker received from glasses (assistant closed by user)")
-                    MusicPlayerController.stop()
-                    onAbortAi()
-                    return@AsrPushClient
-                }
-                // 音乐停止标记：眼镜端双击退出对话窗口时推送，收到后停止手机端音乐播放
-                if (text == MUSIC_STOP_MARKER) {
-                    Log.i(TAG, "Music stop marker received from glasses (conversation exited)")
-                    MusicPlayerController.stop()
-                    return@AsrPushClient
-                }
-                // 拍照答题标记：眼镜端镜腿按键时经 RFCOMM 通道推送（可靠区分按键意图，
-                // 不依赖 AI App 网关，也不会被真实 resume 事件误触发）
-                if (text == PHOTO_ASK_MARKER) {
-                    Log.i(TAG, "Photo-ask marker received via RFCOMM push channel")
-                    // 拍照+OCR+AI 全流程耗时数秒，切后台线程执行，避免阻塞 RFCOMM 读线程。
-                    // 该线程是未捕获异常的终点：外层 catch 只覆盖 RFCOMM 读线程，捕不到这里抛出的
-                    // 异常（子线程异常走默认 UncaughtExceptionHandler → 直接崩进程），必须自己兜住；
-                    // 同时设为 daemon，避免拍照流程阻塞时拖住进程退出。
-                    Thread {
-                        try {
-                            onPhotoAsk()
-                        } catch (e: Throwable) {
-                            Log.e(TAG, "onPhotoAsk failed", e)
-                            LogCollector.e(TAG, "拍照答题流程异常", e)
-                        }
-                    }.apply { name = "photo-ask"; isDaemon = true }.start()
-                    return@AsrPushClient
-                }
-                // ASR 识别完成信号：眼镜端收到官方 ASR_End 后推送，此刻官方识别已完成。
-                // 眼镜端 KeyButtonService 已同步本地接管（interruptOfficialLocally + openAiSession +
-                // showAiUserText 显示提问），此处只记录不再重复打断——若再发 Ai/open（startNewTalk）
-                // 会与眼镜端本地 open 竞态，重置官方会话导致后续 TTS_Result 回复文字不显示
-                // （语音正常但文字丢失，实测 12:03 双 open 竞态）。
-                if (text == ASR_READY_MARKER) {
-                    Log.i(TAG, "ASR_READY received via RFCOMM push (glasses already took over, skip interrupt)")
-                    return@AsrPushClient
-                }
-                // 连续对话续听标记：眼镜端 Lab 回复 TTS 播完 → 由手机端下发 TTS_AudioFinished，
-                // 让官方 AudioFinishedHandler 重开拾音（眼镜本机发这帧官方收不到，见常量注释）。
-                // 必须切后台线程：sendCustomCmd 在链路半开时可能阻塞到超时，
-                // 同步执行会卡死 RFCOMM 读线程导致后续 ASR 文字全部丢失。
-                if (text == CONTINUE_DIALOG_MARKER) {
-                    Log.i(TAG, "continue-dialog marker received via RFCOMM push (TTS playback finished)")
-                    Thread {
-                        try {
-                            onContinueDialog()
-                        } catch (e: Throwable) {
-                            Log.e(TAG, "onContinueDialog failed", e)
-                        }
-                    }.apply { name = "continue-dialog"; isDaemon = true }.start()
-                    return@AsrPushClient
-                }
-                // 抬头唤醒「打开 AI 助手」标记：眼镜端只负责检测，实际开界面由手机端下发入站帧完成
-                // （出站帧进不了官方分发器，见常量注释）。切后台线程，避免 sendCustomCmd
-                // 在链路半开时阻塞住 RFCOMM 读线程、把后续 ASR 文字全丢掉。
-                if (text == OPEN_AI_MARKER) {
-                    Log.i(TAG, "open-ai marker received via RFCOMM push (head-up wake)")
-                    Thread {
-                        try {
-                            onOpenAi()
-                        } catch (e: Throwable) {
-                            Log.e(TAG, "onOpenAi failed", e)
-                        }
-                    }.apply { name = "headup-open-ai"; isDaemon = true }.start()
-                    return@AsrPushClient
-                }
-                // 环境音回复播完标记：眼镜端 Lab 回复 TTS 真正播完时上行，
-                // 手机端把聆听模式静默定时对表回 10s（切后台线程，不阻塞 RFCOMM 读线程）。
-                if (text == AMBIENT_TTS_DONE_MARKER) {
-                    Log.i(TAG, "ambient tts-done marker received via RFCOMM push (re-arm silence timer)")
-                    Thread {
-                        try {
-                            onAmbientTtsDone()
-                        } catch (e: Throwable) {
-                            Log.e(TAG, "onAmbientTtsDone failed", e)
-                        }
-                    }.apply { name = "ambient-tts-done"; isDaemon = true }.start()
-                    return@AsrPushClient
-                }
-                // 环境音转写帧：眼镜端官方字幕链路的结果（前缀 + JSON）。切后台线程：
-                // onAmbientFrame 做 JSON 解析，且不能阻塞 RFCOMM 读线程。
-                if (text.startsWith(AMBIENT_TEXT_PREFIX)) {
-                    val payload = text.substring(AMBIENT_TEXT_PREFIX.length)
-                    Thread {
-                        try {
-                            onAmbientText(payload)
-                        } catch (e: Throwable) {
-                            Log.e(TAG, "onAmbientText failed", e)
-                        }
-                    }.apply { name = "ambient-text"; isDaemon = true }.start()
-                    return@AsrPushClient
-                }
-                // 更新去重游标：推送文字无真实时间戳，用接收时刻作为游标，
-                // 防止轮询兜底读到同一条文字重复处理（眼镜端推送失败写文件的场景）。
-                val prefs = appContext.getSharedPreferences("adb_prefs", 0)
-                prefs.edit().putLong(KEY_LAST_ASR_TS, System.currentTimeMillis()).apply()
-                Log.i(TAG, "ASR via push channel: $text")
-                onAsrText(text)
-            } catch (e: Exception) {
-                Log.e(TAG, "asr push handle error", e)
-                LogCollector.e(TAG, "ASR 推送通道消息处理异常", e)
-            }
-        },
+        // 推送文本分发逻辑抽成方法 dispatchPushText：旧 AsrPushClient 与 LabLink asr 流共用同一入口
+        pushClient = AsrPushClient(appContext, { text -> dispatchPushText(text) },
         // WiFi 直连所需的眼镜 IP：每次重连都重新取（眼镜 IP 是上线后才上报的）。
         // 取不到（空串）时 AsrPushClient 直接走 RFCOMM，行为与旧版一致。
         wifiIpProvider = { (appContext as? LabApplication)?.glassesIp.orEmpty() },
@@ -491,7 +385,55 @@ internal class AsrBridgeCoordinator(
         catchUpRequested = true
     }
         pushClient?.start()
-        Log.i(TAG, "start: started (push + file fallback)")
+        // ── LabLink 客户端（v3.1 数据面）──
+        // 令牌先经 CXR ll_discover 引导（sendLabDiscover），再 WiFi 直连/蓝牙隧道兜底建连。
+        // 上行：眼镜端 AsrPushServer 检测到会话后把 ASR/标记改走 asr 流，回到本类
+        //       dispatchPushText —— 上层零改动。
+        // 下行：建连后在 ctl 流请求眼镜端通告「可迁移 topic」，LabDownlinkRouter 只对
+        //       这些 topic 把 rawSendCustomCmd 改道；会话死亡即清空白名单自动回落 CXR。
+        labLinkClient?.let { old ->
+            old.stop()
+            LabDownlinkRouter.unbind(old)
+        }
+        val newClient = LabLinkClient(
+            wifiIpProvider = { (appContext as? LabApplication)?.glassesIp.orEmpty() },
+            rfcommLocalPortProvider = {
+                (appContext as? LabApplication)?.routeManager?.tunnelTo(LabLinkClient.GLASSES_PORT)
+            },
+            provisionSession = { sendLabDiscover() },
+            onMessage = { streamId, payload ->
+                when (streamId) {
+                    com.rokidlab.protocol.Channels.ASR -> {
+                        val text = String(payload, Charsets.UTF_8)
+                        Log.i(TAG, "ASR via LabLink: $text")
+                        dispatchPushText(text)
+                    }
+                    Channels.CTL -> {
+                        // 能力通告：眼镜端订阅表是下行路由白名单的唯一真值来源
+                        ControlMessage.parseTopics(payload)?.let { LabDownlinkRouter.onTopics(it) }
+                    }
+                }
+            },
+            onSessionUp = {
+                // 断连期间眼镜端可能积压（推送失败写文件）：与旧推送通道同款补读语义
+                catchUpRequested = true
+                // 每次建连都重新请求白名单（重连后绝不继承上一轮，防陈旧路由）
+                val ok = labLinkClient?.send(
+                    Channels.CTL,
+                    ControlMessage.topicsRequest(),
+                ) == true
+                Log.i(TAG, "LabLink topics request sent: $ok")
+            },
+            onSessionDown = { reason ->
+                LabDownlinkRouter.clearTopics()
+                Log.i(TAG, "LabLink session down ($reason) — downlink falls back to CXR")
+            },
+            logFn = { Log.i(TAG, it) },
+        )
+        labLinkClient = newClient
+        LabDownlinkRouter.bind(newClient)
+        newClient.start()
+        Log.i(TAG, "start: started (push + file fallback + lablink)")
         // 连接期启动下行存活探测（链接断开/清理时随 stop() 一起停止）
         startDownlinkPing()
     }
@@ -502,11 +444,168 @@ internal class AsrBridgeCoordinator(
         pollJob = null
         pushClient?.stop()
         pushClient = null
+        labLinkClient?.stop()
+        labLinkClient?.let { LabDownlinkRouter.unbind(it) }
+        labLinkClient = null
+        LabDownlinkRouter.clearTopics() // 双保险：stop 路径也必须让下行立刻回落 CXR
         pushWasDown = false
         catchUpRequested = false
         asrHandling = false
         lastStartAtMs = 0L
         stopDownlinkPing()
+    }
+
+    /**
+     * 经 CXR `ll_discover` 下发 LabLink 会话令牌（幂等；随官方配对链路分发 ⇒
+     * 同网段任意主机拿不到 ⇒ 无法挤占 LabLink 数据面，docs §5）。
+     * 返回 false = 链路不可用/发送失败，LabLinkClient 本轮跳过建连
+     * （避免对着未引导令牌的端点白吃 AUTH 失败拉黑）。
+     */
+    private fun sendLabDiscover(): Boolean {
+        val link = linkProvider() ?: return false
+        if (!linkAlive()) return false
+        val client = labLinkClient ?: return false
+        val fields = AiChannel.encodeLabDiscover(client.sessionTokenB64, LabLinkClient.GLASSES_PORT)
+        val caps = Caps().also { c -> fields.forEach { c.write(it) } }
+        return try {
+            // 按条加锁与下行主链路（KeyDown/open/ASR/TTS/ping）串行，避免插进指令序列中间
+            val r = synchronized(cmdLock) { link.sendCustomCmd(AiChannel.TOPIC_LAB_DISCOVER, caps) }
+            if (r == 0) {
+                Log.d(TAG, "ll_discover sent (token=${client.sessionTokenB64.take(8)}…, port=${LabLinkClient.GLASSES_PORT})")
+                true
+            } else {
+                Log.w(TAG, "ll_discover sendCustomCmd -> $r")
+                false
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "ll_discover send failed: ${e.message}")
+            false
+        }
+    }
+
+    /**
+     * 推送文本分发（旧 AsrPushClient 与 LabLink asr 流共用同一入口）。
+     * 方法体由 start() 中的内联 lambda 迁出：分发体较长且含标记分流，方法形态下
+     * `return` 合法（lambda 赋值上下文禁止带标签 return，编译实证）。
+     * 运行线程：旧推送读线程 / LabLink 读线程 —— 耗时分支自行切后台线程（保持原纪律）。
+     */
+    private fun dispatchPushText(text: String) {
+        try {
+            // AIUI 页面工具调用（前缀 + JSON 载荷）：不是 ASR 文字，必须最先分流，
+            // 否则会被当成用户提问送进对话链路。
+            if (text.startsWith(TOOL_CALL_PREFIX)) {
+                val payload = text.substring(TOOL_CALL_PREFIX.length)
+                Log.i(TAG, "AIUI tool call via push channel: ${payload.take(160)}")
+                // 工具可能走外网耗时数秒，切后台线程，避免阻塞 RFCOMM 读线程
+                namedThread("asr-tool-call", daemon = true, start = true) { onToolCall(payload) }
+                return
+            }
+            // 用户关闭助手标记（眼镜端双击退出对话窗口时推送，新版）：
+            // 停止音乐 + 停眼镜端播报 + 取消运行中的 Lab 模型请求
+            if (text == ABORT_AI_MARKER) {
+                Log.i(TAG, "Abort-AI marker received from glasses (assistant closed by user)")
+                MusicPlayerController.stop()
+                onAbortAi()
+                return
+            }
+            // 音乐停止标记：眼镜端双击退出对话窗口时推送，收到后停止手机端音乐播放
+            if (text == MUSIC_STOP_MARKER) {
+                Log.i(TAG, "Music stop marker received from glasses (conversation exited)")
+                MusicPlayerController.stop()
+                return
+            }
+            // 拍照答题标记：眼镜端镜腿按键时经 RFCOMM 通道推送（可靠区分按键意图，
+            // 不依赖 AI App 网关，也不会被真实 resume 事件误触发）
+            if (text == PHOTO_ASK_MARKER) {
+                Log.i(TAG, "Photo-ask marker received via RFCOMM push channel")
+                // 拍照+OCR+AI 全流程耗时数秒，切后台线程执行，避免阻塞 RFCOMM 读线程。
+                // 该线程是未捕获异常的终点：外层 catch 只覆盖 RFCOMM 读线程，捕不到这里抛出的
+                // 异常（子线程异常走默认 UncaughtExceptionHandler → 直接崩进程），必须自己兜住；
+                // 同时设为 daemon，避免拍照流程阻塞时拖住进程退出。
+                Thread {
+                    try {
+                        onPhotoAsk()
+                    } catch (e: Throwable) {
+                        Log.e(TAG, "onPhotoAsk failed", e)
+                        LogCollector.e(TAG, "拍照答题流程异常", e)
+                    }
+                }.apply { name = "photo-ask"; isDaemon = true }.start()
+                return
+            }
+            // ASR 识别完成信号：眼镜端收到官方 ASR_End 后推送，此刻官方识别已完成。
+            // 眼镜端 KeyButtonService 已同步本地接管（interruptOfficialLocally + openAiSession +
+            // showAiUserText 显示提问），此处只记录不再重复打断——若再发 Ai/open（startNewTalk）
+            // 会与眼镜端本地 open 竞态，重置官方会话导致后续 TTS_Result 回复文字不显示
+            // （语音正常但文字丢失，实测 12:03 双 open 竞态）。
+            if (text == ASR_READY_MARKER) {
+                Log.i(TAG, "ASR_READY received via RFCOMM push (glasses already took over, skip interrupt)")
+                return
+            }
+            // 连续对话续听标记：眼镜端 Lab 回复 TTS 播完 → 由手机端下发 TTS_AudioFinished，
+            // 让官方 AudioFinishedHandler 重开拾音（眼镜本机发这帧官方收不到，见常量注释）。
+            // 必须切后台线程：sendCustomCmd 在链路半开时可能阻塞到超时，
+            // 同步执行会卡死 RFCOMM 读线程导致后续 ASR 文字全部丢失。
+            if (text == CONTINUE_DIALOG_MARKER) {
+                Log.i(TAG, "continue-dialog marker received via RFCOMM push (TTS playback finished)")
+                Thread {
+                    try {
+                        onContinueDialog()
+                    } catch (e: Throwable) {
+                        Log.e(TAG, "onContinueDialog failed", e)
+                    }
+                }.apply { name = "continue-dialog"; isDaemon = true }.start()
+                return
+            }
+            // 抬头唤醒「打开 AI 助手」标记：眼镜端只负责检测，实际开界面由手机端下发入站帧完成
+            // （出站帧进不了官方分发器，见常量注释）。切后台线程，避免 sendCustomCmd
+            // 在链路半开时阻塞住 RFCOMM 读线程、把后续 ASR 文字全丢掉。
+            if (text == OPEN_AI_MARKER) {
+                Log.i(TAG, "open-ai marker received via RFCOMM push (head-up wake)")
+                Thread {
+                    try {
+                        onOpenAi()
+                    } catch (e: Throwable) {
+                        Log.e(TAG, "onOpenAi failed", e)
+                    }
+                }.apply { name = "headup-open-ai"; isDaemon = true }.start()
+                return
+            }
+            // 环境音回复播完标记：眼镜端 Lab 回复 TTS 真正播完时上行，
+            // 手机端把聆听模式静默定时对表回 10s（切后台线程，不阻塞 RFCOMM 读线程）。
+            if (text == AMBIENT_TTS_DONE_MARKER) {
+                Log.i(TAG, "ambient tts-done marker received via RFCOMM push (re-arm silence timer)")
+                Thread {
+                    try {
+                        onAmbientTtsDone()
+                    } catch (e: Throwable) {
+                        Log.e(TAG, "onAmbientTtsDone failed", e)
+                    }
+                }.apply { name = "ambient-tts-done"; isDaemon = true }.start()
+                return
+            }
+            // 环境音转写帧：眼镜端官方字幕链路的结果（前缀 + JSON）。切后台线程：
+            // onAmbientFrame 做 JSON 解析，且不能阻塞 RFCOMM 读线程。
+            if (text.startsWith(AMBIENT_TEXT_PREFIX)) {
+                val payload = text.substring(AMBIENT_TEXT_PREFIX.length)
+                Thread {
+                    try {
+                        onAmbientText(payload)
+                    } catch (e: Throwable) {
+                        Log.e(TAG, "onAmbientText failed", e)
+                    }
+                }.apply { name = "ambient-text"; isDaemon = true }.start()
+                return
+            }
+            // 更新去重游标：推送文字无真实时间戳，用接收时刻作为游标，
+            // 防止轮询兜底读到同一条文字重复处理（眼镜端推送失败写文件的场景）。
+            val prefs = appContext.getSharedPreferences("adb_prefs", 0)
+            prefs.edit().putLong(KEY_LAST_ASR_TS, System.currentTimeMillis()).apply()
+            Log.i(TAG, "ASR via push channel: $text")
+            onAsrText(text)
+        } catch (e: Exception) {
+            Log.e(TAG, "asr push handle error", e)
+            LogCollector.e(TAG, "ASR 推送通道消息处理异常", e)
+        }
     }
 
     // ──────────────────────────────────────────────

@@ -1,0 +1,323 @@
+package com.rokidlab.protocol
+
+import java.io.IOException
+import java.io.InputStream
+import java.io.OutputStream
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
+
+/**
+ * 复用会话引擎（yamux 兼容）：SYN/ACK/FIN/RST 流生命周期 + 逐流窗口流控 + DRR 发送调度。
+ *
+ * 可靠性声明（docs §4）：L0 传输（TCP/RFCOMM 字节流）保证可靠有序，本层不重传；
+ * 唯一丢帧点是发送队列的 LATEST 合并丢弃，计数见 [latestCoalesced]。
+ *
+ * 线程模型：写线程独占 [output]（encode+flush）；读线程独占 [input]；
+ * 业务线程经 [write]/[openStream]/[closeStream] 入队。所有状态迁移通过队列与流锁同步。
+ */
+class MuxSession(
+    private val input: InputStream,
+    private val output: OutputStream,
+    private val isClient: Boolean,
+    private val listener: Listener,
+    /** 任意入站帧到达时回调（keepalive lastRx 对表用），读线程上下文 */
+    private val activityHook: Runnable? = null,
+) {
+
+    interface Listener {
+        fun onStreamOpened(stream: MuxStream) {}
+        fun onStreamClosed(streamId: Int, reason: String) {}
+        fun onGoAway(code: Long) {}
+        fun onFatal(message: String) {}
+    }
+
+    private val queue = SendQueue()
+    private val streams = ConcurrentHashMap<Int, MuxStream>()
+    private val sendWindows = ConcurrentHashMap<Int, Int>()
+
+    /** 接收侧未消费总量（会话级缓冲上限守护） */
+    private val recvOutstanding = AtomicLong(0)
+
+    private val writeLock = Any()
+    private val parser = FrameParser()
+    private val writerThread = AtomicReference<Thread?>()
+    private val readerThread = AtomicReference<Thread?>()
+
+    private var autoIdCursor = if (isClient) 1 else 2
+
+    @Volatile
+    var closed = false
+        private set
+
+    var framesSent = AtomicLong(0)
+        private set
+    var framesReceived = AtomicLong(0)
+        private set
+    var latestCoalesced = AtomicLong(0)
+        private set
+
+    val resyncCount: Int get() = parser.resyncCount
+    val pendingBytes: Int get() = queue.totalPendingBytes()
+
+    init {
+        queue.host = object : SendQueue.Host {
+            override fun canSend(streamId: Int): Boolean = (sendWindows[streamId] ?: 0) > 0
+            override fun onLatestCoalesced(streamId: Int, dropped: Int) {
+                latestCoalesced.addAndGet(dropped.toLong())
+            }
+        }
+    }
+
+    fun start() {
+        val w = Thread({ writerLoop() }, "lablink-writer")
+        val r = Thread({ readerLoop() }, "lablink-reader")
+        writerThread.set(w)
+        readerThread.set(r)
+        w.isDaemon = true
+        r.isDaemon = true
+        w.start()
+        r.start()
+    }
+
+    // ── 业务 API ──
+
+    /**
+     * 开流。显式 id 用于静态通道（ctl=1/asr=3/confirm=5/media=7/bulk=9）；
+     * 不传 id 自动分配（客户端奇数/服务端偶数，0 保留会话级）。
+     * 本地开的流经返回值交付；[Listener.onStreamOpened] 只通知对端发来的入站流。
+     */
+    fun openStream(id: Int = nextAutoId()): MuxStream {
+        check(!closed) { "session closed" }
+        check(id > 0) { "stream id 0 reserved for session" }
+        val expectEven = !isClient
+        check(id % 2 == if (expectEven) 0 else 1) { "stream id parity violation for role" }
+        check(!streams.containsKey(id)) { "stream $id already open" }
+        val stream = MuxStream(id, Channels.priorityOf(id), this)
+        streams[id] = stream
+        sendWindows[id] = LinkTiming.STREAM_WINDOW
+        queue.registerStream(id, stream.priority)
+        queue.enqueueControl(Frame(FrameType.DATA, FrameFlags.SYN, id, 0))
+        return stream
+    }
+
+    fun stream(id: Int): MuxStream? = streams[id]
+
+    /** 分块写入（>32KB 自动分片），走 DRR 队列；fin=true 时末帧带 FIN。 */
+    fun write(streamId: Int, data: ByteArray, latest: Boolean = false, fin: Boolean = false) {
+        val stream = streams[streamId] ?: throw IOException("stream $streamId-not-open")
+        var offset = 0
+        var remaining = data.size
+        var last: Frame? = null
+        do {
+            val n = minOf(remaining, LinkTiming.MAX_FRAME_PAYLOAD)
+            val chunk = if (n == data.size && n < LinkTiming.MAX_FRAME_PAYLOAD) data else data.copyOfRange(offset, offset + n)
+            val isLast = remaining == n
+            val frame = Frame.data(streamId, chunk, latest, fin = isLast && fin)
+            queue.enqueueData(frame, streamId, stream.priority)
+            last = frame
+            offset += n
+            remaining -= n
+        } while (remaining > 0)
+        last // 末帧已带 FIN
+    }
+
+    /** 半关闭：FIN 经流队列尾部发送（保证先于 FIN 的数据先发）。 */
+    fun closeStream(streamId: Int) {
+        queue.closeStream(streamId)
+        val fin = Frame(FrameType.DATA, FrameFlags.FIN, streamId, 0)
+        val stream = streams[streamId]
+        if (stream != null) {
+            queue.enqueueData(fin, streamId, stream.priority)
+        }
+        maybeFree(streamId)
+    }
+
+    /** 异常复位：RST 走控制优先通道，双向立即终结。 */
+    fun resetStream(streamId: Int) {
+        val stream = streams.remove(streamId)
+        stream?.deliverReset()
+        queue.removeStream(streamId)
+        queue.enqueueControl(Frame(FrameType.DATA, FrameFlags.RST, streamId, 0))
+        listener.onStreamClosed(streamId, "reset")
+    }
+
+    /** 会话级 PING（streamId=0），对端回显。 */
+    fun ping(opaque: Int) {
+        if (!closed) queue.enqueueControl(Frame.ping(opaque))
+    }
+
+    /** 优雅关闭：GoAway 优先出队写完，随后写线程退出。 */
+    fun close(code: Long = GoAwayCode.NORMAL) {
+        if (closed) return
+        closed = true
+        queue.enqueueControl(Frame.goAway(code))
+        queue.wake()
+        // 读线程由传输层关闭解除阻塞（宿主 close 传输流）；此处等待写线程排空
+        val w = writerThread.get()
+        w?.join(2_000)
+        for ((id, stream) in streams) {
+            stream.deliverReset()
+            listener.onStreamClosed(id, "session-closed")
+        }
+        streams.clear()
+    }
+
+    // ── 内部 ──
+
+    internal fun onConsumed(streamId: Int, bytes: Int) {
+        recvOutstanding.addAndGet(-bytes.toLong())
+        if (!closed) queue.enqueueControl(Frame.windowUpdate(streamId, bytes))
+    }
+
+    private fun nextAutoId(): Int {
+        var id = autoIdCursor
+        while (streams.containsKey(id) || id == 0) {
+            id += 2
+        }
+        autoIdCursor = id + 2
+        return id
+    }
+
+    private fun writerLoop() {
+        while (true) {
+            val frame = try {
+                queue.takeNext()
+            } catch (e: InterruptedException) {
+                return
+            }
+            try {
+                synchronized(writeLock) {
+                    FrameCodec.encode(frame, output)
+                    output.flush()
+                }
+                framesSent.incrementAndGet()
+                // 发送窗口扣减（yamux 语义）：允许短暂透支（帧 ≤ 32KB，窗口 > 0 即可发）
+                if (frame.type == FrameType.DATA && frame.length > 0) {
+                    val cur = sendWindows[frame.streamId]
+                    if (cur != null) sendWindows[frame.streamId] = cur - frame.length
+                }
+            } catch (e: IOException) {
+                return // 传输层死亡；读线程会感知并收尾
+            }
+            if (closed && queue.isEmpty()) return
+        }
+    }
+
+    private fun readerLoop() {
+        val buf = ByteArray(16 * 1024)
+        try {
+            while (!closed && parser.fatal == null) {
+                val n = input.read(buf)
+                if (n == -1) break
+                activityHook?.run()
+                parser.feed(buf, 0, n)
+                val frames = parser.drain()
+                for (f in frames) {
+                    framesReceived.incrementAndGet()
+                    dispatch(f)
+                    if (closed || parser.fatal != null) break
+                }
+            }
+        } catch (e: IOException) {
+            // 传输层 EOF/复位：正常关闭路径也走这里
+        }
+        if (parser.fatal != null) {
+            listener.onFatal(parser.fatal!!)
+            teardownLocal()
+        }
+    }
+
+    private fun dispatch(f: Frame) {
+        when (f.type) {
+            FrameType.PING -> if (!closed) queue.enqueueControl(Frame.ping(f.length))
+            FrameType.GO_AWAY -> {
+                closed = true
+                listener.onGoAway(f.value)
+                releaseAll("go-away")
+            }
+            FrameType.WINDOW_UPDATE -> {
+                val cur = sendWindows[f.streamId] ?: return
+                sendWindows[f.streamId] = cur + f.length
+                queue.wake()
+            }
+            FrameType.DATA -> dispatchData(f)
+            FrameType.EXT -> {
+                // 未协商启用：按未知帧忽略并计数（resync 不适用，帧本身合法）
+            }
+        }
+    }
+
+    private fun dispatchData(f: Frame) {
+        val flags = f.flags
+        var stream = streams[f.streamId]
+        if (flags and FrameFlags.SYN != 0) {
+            if (stream == null) {
+                if (!validInboundId(f.streamId)) {
+                    // 对端角色/奇偶违规：协议错误
+                    close(GoAwayCode.PROTOCOL_ERROR)
+                    return
+                }
+                stream = MuxStream(f.streamId, Channels.priorityOf(f.streamId), this)
+                streams[f.streamId] = stream
+                sendWindows[f.streamId] = LinkTiming.STREAM_WINDOW
+                queue.registerStream(f.streamId, stream.priority)
+                listener.onStreamOpened(stream)
+            }
+        }
+        if (f.length > 0) {
+            if (stream == null) {
+                // 未知名流数据：RST 让对端释放
+                queue.enqueueControl(Frame(FrameType.DATA, FrameFlags.RST, f.streamId, 0))
+                return
+            }
+            stream.deliver(f.payload)
+            val total = recvOutstanding.addAndGet(f.length.toLong())
+            if (total > LinkTiming.SESSION_RECV_BUFFER) {
+                parser.fail("session recv buffer exceeded")
+            }
+        }
+        if (stream != null) {
+            if (flags and FrameFlags.FIN != 0) stream.deliverRemoteFin()
+            if (flags and FrameFlags.RST != 0) {
+                streams.remove(f.streamId)
+                recvOutstanding.addAndGet(-stream.bufferedBytes().toLong())
+                stream.deliverReset()
+                queue.removeStream(f.streamId)
+                listener.onStreamClosed(f.streamId, "reset-by-peer")
+            }
+        }
+        maybeFree(f.streamId)
+    }
+
+    private fun validInboundId(id: Int): Boolean {
+        if (id <= 0) return false
+        val expectEven = isClient // 我方客户端 → 对端（服务端）开偶数流
+        return if (expectEven) id % 2 == 0 else id % 2 == 1
+    }
+
+    private fun maybeFree(streamId: Int) {
+        val s = streams[streamId] ?: return
+        if (s.isClosed) {
+            streams.remove(streamId)
+            recvOutstanding.addAndGet(-s.bufferedBytes().toLong())
+            queue.removeStream(streamId)
+            listener.onStreamClosed(streamId, "closed")
+        }
+    }
+
+    private fun releaseAll(reason: String) {
+        for ((id, stream) in streams) {
+            stream.deliverReset()
+            recvOutstanding.addAndGet(-stream.bufferedBytes().toLong())
+            listener.onStreamClosed(id, reason)
+        }
+        streams.clear()
+    }
+
+    private fun teardownLocal() {
+        closed = true
+        releaseAll("fatal")
+        queue.wake()
+    }
+}
