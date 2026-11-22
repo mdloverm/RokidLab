@@ -26,8 +26,6 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.horizontalScroll
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -55,6 +53,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.pointer.pointerInput
@@ -493,32 +492,36 @@ internal fun ChatSidePanel(
                         if (tab !in visibleTabs) tab = visibleTabs.firstOrNull() ?: tab
                     }
                     val activeTab = if (tab in visibleTabs) tab else visibleTabs.first()
-                    // 页签行：固定顺序 chip，选中高亮（大厂分段控件同款：实心药丸 = 当前页）
+                    // 页签行（2026-11-22 二改，对齐主流设计）：iOS/M3 分段控件——
+                    // 单个圆角轨道容器（BrewPanel）均分五段，选中段实心药丸（品牌色）+
+                    // 反白文字，未选中纯文字淡色。无边框无滚动，扫一眼就知道在哪一页。
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState())
-                            .padding(horizontal = 12.dp, vertical = 4.dp),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            .padding(horizontal = 12.dp, vertical = 4.dp)
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(BrewPanel)
+                            .padding(3.dp),
                     ) {
                         visibleTabs.forEach { key ->
                             val selected = key == activeTab
-                            Text(
-                                text = stringResource(SidePanelTabs.labelRes(key)),
-                                color = if (selected) BrewBg else BrewText,
-                                fontSize = 12.sp,
-                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                            Box(
                                 modifier = Modifier
-                                    .clip(RoundedCornerShape(14.dp))
-                                    .background(if (selected) BrewChat else BrewPanelHi)
-                                    .border(
-                                        1.dp,
-                                        if (selected) BrewChat else BrewBorder,
-                                        RoundedCornerShape(14.dp),
-                                    )
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(13.dp))
+                                    .background(if (selected) BrewChat else Color.Transparent)
                                     .clickable { tab = key }
-                                    .padding(horizontal = 14.dp, vertical = 6.dp),
-                            )
+                                    .padding(vertical = 8.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    text = stringResource(SidePanelTabs.labelRes(key)),
+                                    color = if (selected) BrewBg else BrewMuted,
+                                    fontSize = 12.sp,
+                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                    maxLines = 1,
+                                )
+                            }
                         }
                     }
                     val isEmptyTab = when (activeTab) {

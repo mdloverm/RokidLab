@@ -318,7 +318,7 @@
     <!-- Quick panel (sidebar) + pet -->
     <string name="chat_side_panel_title">Quick panel</string>
     <string name="chat_side_panel_close">Close</string>
-    <string name="chat_side_panel_section_skills">Skills (tap to use)</string>
+    <string name="chat_side_panel_section_skills">Skills</string>
     <string name="chat_side_panel_section_plugins">DSH plugins</string>
     <!-- Sidebar tasks/history sections (2026-11-22, dsh console parity) -->
     <string name="chat_side_panel_section_tasks">Tasks</string>

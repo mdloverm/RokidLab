@@ -317,7 +317,7 @@
     <!-- 快捷面板（侧边栏）+ 桌宠 -->
     <string name="chat_side_panel_title">快捷面板</string>
     <string name="chat_side_panel_close">关闭</string>
-    <string name="chat_side_panel_section_skills">技能（点一下即可使用）</string>
+    <string name="chat_side_panel_section_skills">技能</string>
     <string name="chat_side_panel_section_plugins">dsh 插件</string>
     <!-- 侧栏任务/历史区块（2026-11-22 对齐 dsh 控制台） -->
     <string name="chat_side_panel_section_tasks">任务</string>
