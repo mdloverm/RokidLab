@@ -2555,8 +2555,10 @@ internal fun ChatModule(app: LabApplication) {
 
     // 快捷面板（侧边栏）：桌宠点击唤起。技能行点击 = 把使用指引填进输入框（与「/」菜单同款
     // 语义，模型按技能名调 load_skill）；「管理」跳 AI 设置。
-    // 历史对话轮次（侧栏「历史对话」区块）：消息流变化时重抽（纯函数，最近 20 轮在上）
-    val historyTurns = remember(messages) { ChatTurns.userTurns(messages) }
+    // 历史页（2026-11-22 升级）：全部分组会话目录，直传 ChatStateHolder 可观察列表，
+    // 点会话切换（此前只列当前会话内轮次，新建对话后旧对话看不到——用户反馈）。
+    val sessionsForPanel = ChatStateHolder.sessions
+    val groupsForPanel = ChatStateHolder.groups
 
     // 插件宠物覆盖层（2026-11-22）：开关开启且侧栏 store 有可运行插件时，
     // 全屏透明 WebView 跑插件自绘宠物（点击/拖拽/AI 反应全是插件自带），
@@ -2580,10 +2582,12 @@ internal fun ChatModule(app: LabApplication) {
             showSidePanel = false
             showSettings = true
         },
-        turns = historyTurns,
-        onJumpToMessage = { idx ->
+        sessions = sessionsForPanel,
+        groups = groupsForPanel,
+        currentSessionId = ChatStateHolder.currentSessionId,
+        onSwitchSession = { id ->
             showSidePanel = false
-            scope.launch { listState.animateScrollToItem(idx) }
+            ChatStateHolder.switchTo(id)
         },
     )
 

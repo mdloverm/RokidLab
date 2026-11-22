@@ -101,6 +101,9 @@ import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.tween
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -275,10 +278,14 @@ internal fun ChatSidePanel(
     onUseSkill: (String) -> Unit,
     /** 「管理」：关面板并打开 AI 设置 */
     onOpenSettings: () -> Unit,
-    /** 历史对话轮次（最近在上，ChatScreen 侧从消息流抽取） */
-    turns: List<TurnRef> = emptyList(),
-    /** 点历史轮次：关面板并滚动聊天列表到该条消息 */
-    onJumpToMessage: (Int) -> Unit = {},
+    /** 全部会话（含历史）：ChatScreen 侧直传 ChatStateHolder 的可观察列表 */
+    sessions: List<ChatSessionMeta> = emptyList(),
+    /** 用户分组（历史页按它分节展示） */
+    groups: List<ChatGroupMeta> = emptyList(),
+    /** 当前会话 id（历史页高亮） */
+    currentSessionId: String = "",
+    /** 点历史会话：切换到该会话（外层收起面板） */
+    onSwitchSession: (String) -> Unit = {},
 ) {
     val ctx = LocalContext.current
     var entries by remember { mutableStateOf<List<SideEntry>>(emptyList()) }
@@ -468,7 +475,7 @@ internal fun ChatSidePanel(
                             .fillMaxWidth(),
                     )
                 } else if (entries.isEmpty() && sections.isEmpty() && taskCard == null &&
-                    timerTasks.isEmpty() && turns.isEmpty() && petSkins.isEmpty()
+                    timerTasks.isEmpty() && sessions.isEmpty() && petSkins.isEmpty()
                 ) {
                     Text(
                         text = stringResource(R.string.chat_side_panel_empty),
@@ -481,7 +488,7 @@ internal fun ChatSidePanel(
                     // 历史一多就把技能/插件顶走的旧问题是这次改版要消灭的主病灶。
                     val skills = entries.filter { it.title.isNotBlank() }
                     val visibleTabs = listOfNotNull(
-                        if (turns.isNotEmpty()) SidePanelTabs.TAB_HISTORY else null,
+                        if (sessions.isNotEmpty()) SidePanelTabs.TAB_HISTORY else null,
                         if (taskCard != null || timerTasks.isNotEmpty()) SidePanelTabs.TAB_TASKS else null,
                         if (petSkins.isNotEmpty()) SidePanelTabs.TAB_PET else null,
                         SidePanelTabs.TAB_SKILLS,
@@ -525,11 +532,15 @@ internal fun ChatSidePanel(
                         }
                     }
                     val isEmptyTab = when (activeTab) {
-                        SidePanelTabs.TAB_HISTORY -> turns.isEmpty()
+                        SidePanelTabs.TAB_HISTORY -> sessions.isEmpty()
                         SidePanelTabs.TAB_TASKS -> taskCard == null && timerTasks.isEmpty()
                         SidePanelTabs.TAB_PET -> petSkins.isEmpty()
                         SidePanelTabs.TAB_SKILLS -> skills.isEmpty()
                         else -> sections.filter { it.id != pendingRemoval?.id }.isEmpty()
+                    }
+                    // 历史页分组装配（LazyListScope 不是 Composable 上下文，remember 必须提到这）
+                    val groupedSessions = remember(sessions, groups) {
+                        groupSessionsForPanel(sessions, groups)
                     }
                     if (isEmptyTab) {
                         Text(
@@ -548,9 +559,30 @@ internal fun ChatSidePanel(
                         ) {
                             when (activeTab) {
                                 SidePanelTabs.TAB_HISTORY -> {
-                                    // 历史对话轮次（默认首页）：点击跳转到该条消息
-                                    items(turns.size, key = { "turn-${turns[it].index}" }) { i ->
-                                        HistoryTurnRow(turns[i], onClick = { onJumpToMessage(turns[i].index) })
+                                    // 历史页（2026-11-22 升级为会话目录）：按用户的分组分节
+                                    // + 未分组「默认」区，组内按最后更新时间倒序，当前会话
+                                    // 高亮，点击切换会话（此前只列当前会话内的轮次，
+                                    // 新建对话后旧对话"消失"——用户反馈）。
+                                    groupedSessions.forEach { sec ->
+                                        item(key = "hist-g-${sec.id}") {
+                                            Text(
+                                                text = sec.title.ifEmpty {
+                                                    stringResource(R.string.chat_groups_ungrouped)
+                                                },
+                                                color = BrewMuted,
+                                                fontSize = 11.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                modifier = Modifier.padding(start = 4.dp, top = 6.dp),
+                                            )
+                                        }
+                                        items(sec.sessions.size, key = { "hist-${sec.sessions[it].id}" }) { i ->
+                                            val s = sec.sessions[i]
+                                            SessionRow(
+                                                meta = s,
+                                                current = s.id == currentSessionId,
+                                                onClick = { onSwitchSession(s.id) },
+                                            )
+                                        }
                                     }
                                 }
                                 SidePanelTabs.TAB_TASKS -> {
@@ -1036,33 +1068,80 @@ private fun TimerTaskRow(task: TimerTask) {
     }
 }
 
-/** 历史对话轮次行：预览 + 时间，点击跳转到该条消息。 */
+/** 历史页分组节（纯装配）：id 空串 = 未分组（UI 用本地化文案渲染标题）。 */
+internal data class PanelSessionGroup(val id: String, val title: String, val sessions: List<ChatSessionMeta>)
+
+/**
+ * 历史页会话分组（纯 JVM 可测）：分组按存储顺序排列（只保留有会话的），
+ * 组内会话按最后更新时间倒序；groupId 指向已删分组的会话归入未分组。
+ */
+internal fun groupSessionsForPanel(
+    sessions: List<ChatSessionMeta>,
+    groups: List<ChatGroupMeta>,
+): List<PanelSessionGroup> {
+    val byGroup = sessions.groupBy { it.groupId }
+    val known = groups.map { it.id }.toSet()
+    val out = mutableListOf<PanelSessionGroup>()
+    groups.forEach { g ->
+        val list = byGroup[g.id].orEmpty().sortedByDescending { it.updatedAt }
+        if (list.isNotEmpty()) out += PanelSessionGroup(g.id, g.name, list)
+    }
+    val ungrouped = sessions
+        .filter { it.groupId.isEmpty() || it.groupId !in known }
+        .sortedByDescending { it.updatedAt }
+    if (ungrouped.isNotEmpty()) out += PanelSessionGroup("", "", ungrouped)
+    return out
+}
+
+/** 历史页会话行：标题（当前会话高亮）+ 摘要 + 时间，点击切换。 */
 @Composable
-private fun HistoryTurnRow(ref: TurnRef, onClick: () -> Unit) {
-    Column(
+private fun SessionRow(meta: ChatSessionMeta, current: Boolean, onClick: () -> Unit) {
+    Row(
         modifier = Modifier
             .fillMaxWidth()
             .clip(BrewShapeStandard)
             .background(BrewBg.copy(alpha = 0.45f))
-            .border(1.dp, BrewBorder, BrewShapeStandard)
+            .border(
+                1.dp,
+                if (current) BrewChat else BrewBorder,
+                BrewShapeStandard,
+            )
             .clickable(onClick = onClick)
-            .padding(horizontal = 12.dp, vertical = 10.dp),
+            .padding(horizontal = 12.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
     ) {
+        Column(Modifier.weight(1f)) {
+            Text(
+                text = meta.title,
+                color = if (current) BrewChat else BrewTextBright,
+                fontSize = 13.sp,
+                fontWeight = if (current) FontWeight.Bold else FontWeight.Medium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (meta.preview.isNotBlank()) {
+                Text(
+                    text = meta.preview,
+                    color = BrewMuted,
+                    fontSize = 11.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(top = 2.dp),
+                )
+            }
+        }
         Text(
-            text = ref.preview,
-            color = BrewTextBright,
-            fontSize = 13.sp,
-            maxLines = 2,
-            overflow = TextOverflow.Ellipsis,
-        )
-        Text(
-            text = ref.time,
+            text = panelTime(meta.updatedAt),
             color = BrewMuted,
-            fontSize = 11.sp,
-            modifier = Modifier.padding(top = 2.dp),
+            fontSize = 10.sp,
+            modifier = Modifier.padding(start = 8.dp),
         )
     }
 }
+
+/** 历史页时间戳展示：本地格式（日期部分非 UI 文案，随系统 locale）。 */
+private fun panelTime(ts: Long): String =
+    SimpleDateFormat("MM-dd HH:mm", Locale.getDefault()).format(Date(ts))
 
 /**
  * dsh 桌宠设置（desktop-pet 命名空间）的 Lab 侧消费端（2026-11-22 补全）。

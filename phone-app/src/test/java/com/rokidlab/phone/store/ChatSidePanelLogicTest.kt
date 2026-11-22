@@ -95,4 +95,53 @@ class ChatSidePanelLogicTest {
         assertEquals(0, CodexPetAnim.rowIndexOf("nonexistent"))
         assertEquals(6, CodexPetAnim.frameCount("nonexistent"))
     }
+
+    // ── groupSessionsForPanel：历史页会话分组（2026-11-22 会话目录改版）──
+
+    private fun meta(id: String, group: String, at: Long) = ChatSessionMeta(
+        id = id, title = "t-$id", createdAt = 0, updatedAt = at,
+        preview = "", messageCount = 1, groupId = group,
+    )
+
+    @Test
+    fun groupPanel_byGroupsWithUngroupedLast() {
+        val groups = listOf(
+            ChatGroupMeta(id = "g1", name = "工作", createdAt = 1),
+            ChatGroupMeta(id = "g2", name = "生活", createdAt = 2),
+        )
+        val sessions = listOf(
+            meta("a", "g1", at = 10),
+            meta("b", "", at = 20),
+            meta("c", "g2", at = 30),
+        )
+        val out = groupSessionsForPanel(sessions, groups)
+        // 分组按存储顺序，未分组兜底在最后
+        assertEquals(listOf("g1", "g2", ""), out.map { it.id })
+        assertEquals(listOf("a"), out[0].sessions.map { it.id })
+        assertEquals(listOf("c"), out[1].sessions.map { it.id })
+        assertEquals(listOf("b"), out[2].sessions.map { it.id })
+    }
+
+    @Test
+    fun groupPanel_emptyGroupsHidden_withinSortByUpdatedAtDesc() {
+        val groups = listOf(ChatGroupMeta(id = "g1", name = "工作", createdAt = 1))
+        val sessions = listOf(
+            meta("new", "g1", at = 30),
+            meta("old", "g1", at = 10),
+            meta("mid", "g1", at = 20),
+        )
+        val out = groupSessionsForPanel(sessions, groups)
+        // 没会话的分组不出现；组内按 updatedAt 倒序
+        assertEquals(listOf("g1"), out.map { it.id })
+        assertEquals(listOf("new", "mid", "old"), out[0].sessions.map { it.id })
+    }
+
+    @Test
+    fun groupPanel_danglingGroupId_fallsIntoUngrouped() {
+        // 指向已删分组的会话归入未分组（groupId 不在 known 集合里）
+        val sessions = listOf(meta("x", "ghost", at = 5))
+        val out = groupSessionsForPanel(sessions, emptyList())
+        assertEquals(listOf(""), out.map { it.id })
+        assertEquals(listOf("x"), out[0].sessions.map { it.id })
+    }
 }
