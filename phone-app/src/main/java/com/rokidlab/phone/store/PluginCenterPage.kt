@@ -5,8 +5,10 @@ import android.widget.Toast
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -14,7 +16,9 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -43,25 +47,33 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.rokidlab.phone.R
 import com.rokidlab.phone.ai.SkillRegistry
+import com.rokidlab.phone.ai.dsh.DshIndexCache
 import com.rokidlab.phone.ai.dsh.DshIndexSourceStore
 import com.rokidlab.phone.ai.dsh.DshPetSkinImporter
+import com.rokidlab.phone.ai.dsh.DshPluginCenterSupport
 import com.rokidlab.phone.ai.dsh.DshSidePanelImporter
+import com.rokidlab.phone.ai.dsh.McpTarballInstaller
 import com.rokidlab.phone.ai.dsh.SidePanelSectionStore
 import com.rokidlab.phone.ai.dsh.DshPluginIndex
 import com.rokidlab.phone.ai.dsh.PluginClassifier
 import com.rokidlab.phone.ai.dsh.PetSkinStore
-import com.rokidlab.phone.ai.mcp.McpServerConfig
 import com.rokidlab.phone.ai.mcp.McpServerStore
 import com.rokidlab.phone.app.LabApplication
 import com.rokidlab.phone.design.BrewAmber
 import com.rokidlab.phone.design.BrewBg
 import com.rokidlab.phone.design.BrewBorder
 import com.rokidlab.phone.design.BrewChat
+import com.rokidlab.phone.design.BrewInfo
 import com.rokidlab.phone.design.BrewMuted
 import com.rokidlab.phone.design.BrewPanel
 import com.rokidlab.phone.design.BrewPanelHi
+import com.rokidlab.phone.design.BrewSuccess
 import com.rokidlab.phone.design.BrewTextBright
+import com.rokidlab.phone.design.BrewWarning
 import com.rokidlab.phone.util.HttpClient
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -72,7 +84,8 @@ import kotlinx.coroutines.withContext
  * 🚨 定位（见 docs/dsh-plugin-compat-design.md）：
  * - 索引是第三方内容，官方只查格式不查声明真假 ⇒ 来源坐标必须展示给用户确认，不自动下载第三方代码；
  * - 分类只有「线索」级置信度（索引无类型字段）⇒ 低于 HIGH 要用户确认；
- * - 安装落到既有通道：MCP → McpServerStore（预填一条**默认停用、不信任**的配置，命令由用户补全）；
+ * - 安装落到既有通道：MCP → McpTarballInstaller 一键装（下载解包 + 预填 `node <入口>`，
+ *   **默认停用、不信任**，用户到 MCP 页显式启用）；
  *   SKILL → 跳到技能页用真实下载链接导入（dsh 索引给的是 npm/git 坐标，不是可直接下载的 md/zip URL）；
  *   PET_SKIN → 提取包内形象素材为 Lab 桌宠皮肤（不执行包内代码，见 DshPetSkinImporter）；
  *   GUARD/DESKTOP/UNKNOWN → 只展示，不给安装按钮。
@@ -102,9 +115,20 @@ internal fun PluginCenterPage(
     // 桌宠造型提取进行中（同一时刻只允许一个，防止重复下载/覆盖）
     var importingSkin by remember { mutableStateOf(false) }
     var importingSection by remember { mutableStateOf(false) }
+    // MCP tarball 一键装进行中（同一时刻只允许一个）
+    var importingMcp by remember { mutableStateOf(false) }
     var confirm by remember {
         mutableStateOf<Pair<DshPluginIndex.Plugin, PluginClassifier.Route>?>(null)
     }
+    // ① 分类 chips：当前选中的 category key（null = 全部分类）
+    var selectedCategory by remember { mutableStateOf<String?>(null) }
+    // ② 插件详情二级页：当前打开的插件
+    var detail by remember { mutableStateOf<DshPluginIndex.Plugin?>(null) }
+    // ③ 精选榜单（dsh.so top-rank，固定 URL）：null = 还没拉到/拉取失败
+    var topRank by remember { mutableStateOf<DshPluginIndex.Result?>(null) }
+    var topRankAt by remember { mutableStateOf(0L) }
+    // ④ 已装状态快照：安装成功后 reloadTick++ 触发重读（MCP/皮肤/侧栏三个 store）
+    var reloadTick by remember { mutableStateOf(0) }
 
     // 只在「源 URL 集合」变化时重载，避免 lastError 落盘回写 sources 后自触发无限循环。
     val sourceUrls = sources.map { it.url }.toSet()
@@ -115,26 +139,18 @@ internal fun PluginCenterPage(
         }
         busy = true
         val next = HashMap<String, DshPluginIndex.Result>()
+        val errs = HashMap<String, String?>()
+        val loadedAt = HashMap<String, Long>()
         withContext(Dispatchers.IO) {
             sources.forEach { src ->
-                val text = runCatching {
-                    HttpClient.getString(
-                        src.url,
-                        headers = mapOf("User-Agent" to "RokidLab/1.0 (PluginCenter)"),
-                    )
-                }.getOrNull()
-                next[src.url] = if (text == null) {
-                    DshPluginIndex.Result.Invalid("$", "无法获取索引（网络失败或地址不可达）")
-                } else {
-                    DshPluginIndex.parse(text)
-                }
+                val o = loadIndexUrl(ctx, src.url, src.lastLoadedAt)
+                next[src.url] = o.result
+                errs[src.url] = o.err
+                loadedAt[src.url] = o.loadedAt
             }
         }
         val updated = sources.map { src ->
-            val err = (next[src.url] as? DshPluginIndex.Result.Invalid)?.let {
-                "${it.jsonPath}: ${it.reason}"
-            }
-            src.copy(lastError = err, lastLoadedAt = System.currentTimeMillis())
+            src.copy(lastError = errs[src.url], lastLoadedAt = loadedAt[src.url] ?: 0L)
         }
         DshIndexSourceStore.save(ctx, updated)
         sources = updated
@@ -142,18 +158,40 @@ internal fun PluginCenterPage(
         busy = false
     }
 
+    // 精选榜单：固定 URL，与索引源共用同一套缓存/协商/回退策略（loadIndexUrl）。
+    LaunchedEffect(Unit) {
+        val o = loadIndexUrl(ctx, DshPluginCenterSupport.TOP_RANK_URL, topRankAt)
+        topRank = o.result
+        topRankAt = o.loadedAt
+    }
+
+    // ④ 已装通道快照（小数据，安装成功后随 reloadTick 重读一次）：
+    // MCP 配置 id 即 McpTarballInstaller.serverId(包名)；dsh MCP 的已装版本在解包目录 package.json 里。
+    val mcpAll = remember(reloadTick) { McpServerStore.load(ctx) }
+    val mcpIds = remember(mcpAll) { mcpAll.map { it.id }.toSet() }
+    val mcpVersionById = remember(mcpAll) {
+        mcpAll
+            .filter { it.id.startsWith("mcp-dsh-") }
+            .associate { it.id to McpTarballInstaller.installedVersion(ctx, it.id) }
+    }
+    // 桌宠皮肤 / 侧栏区块的落盘 source 都是 `pkg@ver`（DshPetSkinImporter / DshSidePanelImporter）
+    val pkgSources = remember(reloadTick) {
+        (PetSkinStore.list(ctx).map { it.source } + SidePanelSectionStore.list(ctx).mapNotNull { it.source }).toSet()
+    }
+
     // 🚨 内存护栏：索引动辄 1.5 万条。过滤结果只随「结果/查询/源集合/开关」变化重算一次；
     // 列表本体交给下面的 LazyColumn 懒加载——绝不 forEach 全量组合，否则十几万个
     // Compose 节点会瞬间吃光 256MB 堆（真机 OOM 实证）。
-    val filteredBySource = remember(results, query, sourceUrls, showUninstallable) {
+    val filteredBySource = remember(results, query, sourceUrls, showUninstallable, selectedCategory) {
         val q = query.trim().lowercase()
         sources.associate { src ->
             val ok = results[src.url] as? DshPluginIndex.Result.Ok
             val all = ok?.index?.plugins ?: emptyList()
             val matched = all.filter { p ->
-                q.isBlank() || listOfNotNull(
+                (q.isBlank() || listOfNotNull(
                     p.name, p.author, p.title?.display("zh"), p.description?.display("zh"),
-                ).any { it.contains(q, ignoreCase = true) }
+                ).any { it.contains(q, ignoreCase = true) }) &&
+                    (selectedCategory == null || p.category == selectedCategory)
             }
             // 默认只展示能进 MCP/SKILL 通道的插件；其余类型没有安装出口，留着只是噪音。
             // 「显示全部」开关打开时才保留全部——判据与卡片是否给安装按钮共用同一个函数。
@@ -163,15 +201,25 @@ internal fun PluginCenterPage(
     }
 
     // 每个源被隐藏的条数，用于列表头提示「已隐藏 N 个无法安装的插件」。
-    val hiddenCountBySource = remember(results, showUninstallable) {
+    val hiddenCountBySource = remember(results, showUninstallable, selectedCategory) {
         if (showUninstallable) {
             emptyMap()
         } else {
             sources.associate { src ->
                 val ok = results[src.url] as? DshPluginIndex.Result.Ok
-                src.url to (ok?.index?.plugins?.count { !isInstallable(it) } ?: 0)
+                val matched = ok?.index?.plugins
+                    ?.filter { selectedCategory == null || it.category == selectedCategory }
+                    ?: emptyList()
+                src.url to matched.count { !isInstallable(it) }
             }
         }
+    }
+
+    // ① 分类 chips：聚合多份索引里实际被插件使用的分类（条数降序），只在有分类时显示。
+    val categoryChips = remember(results, sourceUrls) {
+        DshPluginCenterSupport.categoryChips(
+            results.values.mapNotNull { (it as? DshPluginIndex.Result.Ok)?.index },
+        )
     }
 
     Dialog(
@@ -244,6 +292,44 @@ internal fun PluginCenterPage(
                     .fillMaxWidth(),
             ) {
                 if (tab == 0) {
+                    // ① 分类 chips（横向一排，点选过滤；再点一次取消）
+                    if (categoryChips.isNotEmpty()) {
+                        item(key = "chips") {
+                            CategoryChipRow(
+                                chips = categoryChips,
+                                selected = selectedCategory,
+                                onSelect = { selectedCategory = if (selectedCategory == it) null else it },
+                            )
+                        }
+                    }
+                    // ③ 精选榜单：横滑精选卡（榜单顺序 = 榜优先级 + 名次），点卡进详情页
+                    val topOk = topRank as? DshPluginIndex.Result.Ok
+                    if (topOk != null) {
+                        item(key = "featured") {
+                            val boards = remember(topOk) {
+                                DshPluginCenterSupport.featured(topOk.index, ::isInstallable)
+                            }
+                            if (boards.isNotEmpty()) {
+                                Column {
+                                    Text(
+                                        stringResource(R.string.plugin_center_featured),
+                                        color = BrewTextBright,
+                                        fontSize = 14.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                    )
+                                    LazyRow(
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        contentPadding = PaddingValues(horizontal = 12.dp),
+                                    ) {
+                                        items(boards, key = { it.plugin.name }) { e ->
+                                            FeaturedCard(e, onClick = { detail = e.plugin })
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     if (sources.isEmpty()) {
                         item(key = "no-source") {
                             Text(
@@ -279,8 +365,19 @@ internal fun PluginCenterPage(
                                 }
                             }
                             items(list, key = { "${src.url}|${it.name}|${it.versions.firstOrNull()?.version.orEmpty()}" }) { p ->
+                                val rec = remember(p) { DshPluginIndex.recommended(p) }
+                                val installed = remember(p, mcpIds, mcpVersionById, pkgSources) {
+                                    DshPluginCenterSupport.installedState(
+                                        p.name, rec?.version, mcpIds, mcpVersionById, pkgSources,
+                                    )
+                                }
                                 Box(Modifier.padding(horizontal = 12.dp)) {
-                                    PluginCard(p, onInstall = { plugin, route -> confirm = plugin to route })
+                                    PluginCard(
+                                        p,
+                                        installed = installed,
+                                        onInstall = { plugin, route -> confirm = plugin to route },
+                                        onOpen = { detail = p },
+                                    )
                                 }
                             }
                         }
@@ -355,34 +452,46 @@ internal fun PluginCenterPage(
                 Log.d("PluginCenter", "confirm install: ${plugin.name} target=${route.target} src=${route.sourceHint}")
                 when (route.target) {
                     PluginClassifier.Target.MCP -> {
-                        // 预填一条配置：命令留空、默认停用、不信任 —— 用户到 MCP 页补全并显式决定。
-                        val id = "mcp-dsh-" + plugin.name.hashCode().toUInt().toString(16).take(10)
-                        if (McpServerStore.load(ctx).none { it.id == id }) {
-                            McpServerStore.upsert(
-                                ctx,
-                                McpServerConfig(
-                                    id = id,
-                                    name = plugin.title?.display("zh") ?: plugin.name,
-                                    url = "",
-                                    stdioCommand = "",
-                                    enabled = false,
-                                    trusted = false,
-                                    addedAt = System.currentTimeMillis(),
-                                ),
-                            )
-                            Toast.makeText(
-                                ctx,
-                                R.string.plugin_center_mcp_added,
-                                Toast.LENGTH_LONG,
-                            ).show()
-                        } else {
-                            Toast.makeText(
-                                ctx,
-                                R.string.plugin_center_already_added,
-                                Toast.LENGTH_SHORT,
-                            ).show()
+                        // tarball 一键装（2026-11-22）：下载 npm 包 → 解包 → package.json 定入口 →
+                        // 预填 stdioCommand = "node <入口>"。默认停用 + 不信任由 installer 保证，
+                        // 确认弹窗已在上面走过（来源坐标展示，不可跳过）——安全不变式不变。
+                        if (!importingMcp) {
+                            importingMcp = true
+                            Toast.makeText(ctx, R.string.plugin_center_mcp_tar_start, Toast.LENGTH_SHORT).show()
+                            scope.launch {
+                                val rec = DshPluginIndex.recommended(plugin)
+                                val result = McpTarballInstaller.install(
+                                    ctx,
+                                    plugin.name,
+                                    rec?.version.orEmpty(),
+                                    rec?.source,
+                                    plugin.title?.display("zh").orEmpty(),
+                                )
+                                importingMcp = false
+                                when (result) {
+                                    is McpTarballInstaller.InstallResult.Ok -> {
+                                        Toast.makeText(
+                                            ctx,
+                                            ctx.getString(
+                                                R.string.plugin_center_mcp_tar_ok,
+                                                result.config.name,
+                                            ),
+                                            Toast.LENGTH_LONG,
+                                        ).show()
+                                        reloadTick++ // 已装状态快照重读
+                                        onNavigateMcp()
+                                    }
+                                    is McpTarballInstaller.InstallResult.Fail -> Toast.makeText(
+                                        ctx,
+                                        ctx.getString(
+                                            R.string.plugin_center_fail_generic,
+                                            localizeFailReason(ctx, result.reason),
+                                        ),
+                                        Toast.LENGTH_LONG,
+                                    ).show()
+                                }
+                            }
                         }
-                        onNavigateMcp()
                     }
                     PluginClassifier.Target.SKILL -> {
                         // dsh 索引给的是 npm/git 坐标，不是可直接下载的 .md/.zip URL；
@@ -418,6 +527,7 @@ internal fun PluginCenterPage(
                                             ctx.getString(R.string.plugin_center_pet_ok, result.skin.name),
                                             Toast.LENGTH_LONG,
                                         ).show()
+                                        reloadTick++ // 已装状态快照重读
                                     }
                                     is PetSkinStore.ImportResult.Fail -> Toast.makeText(
                                         ctx,
@@ -455,7 +565,7 @@ internal fun PluginCenterPage(
                                         ctx,
                                         ctx.getString(R.string.plugin_center_sidebar_ok, result.section.title),
                                         Toast.LENGTH_LONG,
-                                    ).show()
+                                    ).show().also { reloadTick++ } // 已装状态快照重读
                                     is SidePanelSectionStore.ImportResult.Fail -> Toast.makeText(
                                         ctx,
                                         ctx.getString(R.string.plugin_center_sidebar_fail, localizeFailReason(ctx, result.reason)),
@@ -470,6 +580,23 @@ internal fun PluginCenterPage(
             },
         )
     }
+
+    // ② 插件详情二级页：全屏覆盖层，从卡片/精选卡点入
+    val detailPlugin = detail
+    if (detailPlugin != null) {
+        val rec = remember(detailPlugin) { DshPluginIndex.recommended(detailPlugin) }
+        val installed = remember(detailPlugin, mcpIds, mcpVersionById, pkgSources) {
+            DshPluginCenterSupport.installedState(
+                detailPlugin.name, rec?.version, mcpIds, mcpVersionById, pkgSources,
+            )
+        }
+        PluginDetailPage(
+            plugin = detailPlugin,
+            installed = installed,
+            onDismiss = { detail = null },
+            onInstall = { route -> confirm = detailPlugin to route },
+        )
+    }
 }
 
 /**
@@ -481,6 +608,7 @@ private fun localizeFailReason(ctx: android.content.Context, reason: String): St
     reason.contains("no client.js") -> ctx.getString(R.string.plugin_center_side_fail_no_client)
     reason.contains("registers no sidebar slot") -> ctx.getString(R.string.plugin_center_side_fail_no_slot)
     reason.contains("no package.json") -> ctx.getString(R.string.plugin_center_side_fail_no_manifest)
+    reason.contains("entry") -> ctx.getString(R.string.plugin_center_mcp_fail_no_entry)
     reason.contains("404") -> ctx.getString(R.string.plugin_center_fail_not_found)
     reason.contains("too large") -> ctx.getString(R.string.plugin_center_fail_too_large)
     else -> ctx.getString(R.string.plugin_center_fail_generic, reason)
@@ -561,15 +689,18 @@ private fun SourceBlock(
     }
 }
 
-/** 插件卡片：标题/作者/推荐版本/路由建议/来源坐标 + 安装按钮。 */
+/** 插件卡片：标题/作者/推荐版本/路由建议/来源坐标 + 安装按钮；点卡进详情页。 */
 @Composable
 private fun PluginCard(
     plugin: DshPluginIndex.Plugin,
+    installed: DshPluginCenterSupport.InstalledState?,
     onInstall: (DshPluginIndex.Plugin, PluginClassifier.Route) -> Unit,
+    onOpen: (DshPluginIndex.Plugin) -> Unit,
 ) {
     val route = remember(plugin) { PluginClassifier.fromIndex(plugin) }
     val rec = remember(plugin) { DshPluginIndex.recommended(plugin) }
     val installable = isInstallable(plugin)
+    val tier = remember(plugin) { DshPluginCenterSupport.trustTier(plugin) }
 
     Column(
         modifier = Modifier
@@ -578,6 +709,7 @@ private fun PluginCard(
             .clip(RoundedCornerShape(10.dp))
             .background(BrewPanelHi.copy(alpha = 0.5f))
             .border(1.dp, BrewBorder, RoundedCornerShape(10.dp))
+            .clickable { onOpen(plugin) }
             .padding(horizontal = 12.dp, vertical = 10.dp),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -637,37 +769,37 @@ private fun PluginCard(
         plugin.author?.let {
             Text(stringResource(R.string.plugin_center_author, it), color = BrewMuted, fontSize = 11.sp)
         }
-        Text(
-            stringResource(
-                R.string.plugin_center_route,
-                when (route.target) {
-                    PluginClassifier.Target.MCP -> stringResource(R.string.plugin_target_mcp)
-                    PluginClassifier.Target.SKILL -> stringResource(R.string.plugin_target_skill)
-                    PluginClassifier.Target.PET_SKIN -> stringResource(R.string.plugin_target_pet_skin)
-                    PluginClassifier.Target.SIDEBAR -> stringResource(R.string.plugin_target_sidebar)
-                    PluginClassifier.Target.GUARD_MAPPING -> stringResource(R.string.plugin_target_guard)
-                    PluginClassifier.Target.DESKTOP_ONLY -> stringResource(R.string.plugin_target_desktop)
-                    PluginClassifier.Target.UNKNOWN -> stringResource(R.string.plugin_target_unknown)
-                },
-                when (route.confidence) {
-                    PluginClassifier.Confidence.HIGH -> stringResource(R.string.plugin_conf_high)
-                    PluginClassifier.Confidence.MEDIUM -> stringResource(R.string.plugin_conf_medium)
-                    PluginClassifier.Confidence.LOW -> stringResource(R.string.plugin_conf_low)
-                },
-            ),
-            color = if (installable) BrewChat else BrewMuted,
-            fontSize = 11.sp,
+        // ⑤ 信任徽章 + ④ 已装/可更新（同一行，都是线索级提示）
+        val trustText = stringResource(
+            when (tier) {
+                DshPluginCenterSupport.TrustTier.OFFICIAL -> R.string.plugin_center_trust_official
+                DshPluginCenterSupport.TrustTier.COMMUNITY -> R.string.plugin_center_trust_community
+                DshPluginCenterSupport.TrustTier.UNVERIFIED -> R.string.plugin_center_trust_unverified
+            },
         )
-        Text(route.reason, color = BrewMuted, fontSize = 11.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
-        route.sourceHint?.let {
+        val updateText = installed?.takeIf { it.updateAvailable }?.let {
+            rec?.let { r -> stringResource(R.string.plugin_center_update_badge, r.version) }
+        }
+        Text(
+            updateText ?: trustText,
+            color = when {
+                installed?.updateAvailable == true -> BrewWarning
+                tier == DshPluginCenterSupport.TrustTier.OFFICIAL -> BrewInfo
+                tier == DshPluginCenterSupport.TrustTier.UNVERIFIED -> BrewWarning
+                else -> BrewChat
+            },
+            fontSize = 11.sp,
+            fontWeight = if (installed?.updateAvailable == true) FontWeight.Medium else FontWeight.Normal,
+            modifier = Modifier.padding(top = 2.dp),
+        )
+        installed?.takeIf { !it.updateAvailable }?.let {
             Text(
-                stringResource(R.string.plugin_center_source, it),
-                color = BrewMuted,
-                fontSize = 10.sp,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
+                stringResource(R.string.plugin_center_installed_badge, it.version ?: ""),
+                color = BrewSuccess,
+                fontSize = 11.sp,
             )
         }
+        RouteLines(route, installable)
         if (installable) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Spacer(Modifier.weight(1f))
@@ -811,5 +943,359 @@ private fun formatCount(v: Double): String {
             if (k >= 100.0) "${k.toInt()}k" else String.format(java.util.Locale.US, "%.1f", k) + "k"
         }
         else -> v.toInt().toString()
+    }
+}
+
+/** 单次索引取数结果（结果 + 失败原因 + 时间戳），索引源与精选榜单共用。 */
+private class IndexLoad(val result: DshPluginIndex.Result, val err: String?, val loadedAt: Long)
+
+/**
+ * 单个索引 URL 的取数（索引源与精选榜单 dsh.so top-rank 共用）。
+ * 取数三态（dsh market 同款，2026-11-22）：6h 新鲜期内直接用本地副本；有 etag 走
+ * If-None-Match 条件请求（304 续用副本）；网络失败回退上次副本并明确提示——
+ * 没有任何副本才是明确失败（Invalid），绝不把「拉不到」冒充成「空市场」。
+ */
+private suspend fun loadIndexUrl(ctx: android.content.Context, url: String, lastLoadedAt: Long): IndexLoad =
+    withContext(Dispatchers.IO) {
+        val cached = DshIndexCache.readBody(ctx, url)
+        val etag = DshIndexCache.readEtag(ctx, url)
+        when (val d = DshIndexCache.decide(System.currentTimeMillis(), lastLoadedAt, cached, etag)) {
+            is DshIndexCache.Decision.Cache ->
+                // 新鲜期内不刷新时间戳（到期仍会重验）
+                IndexLoad(DshPluginIndex.parse(d.body), null, lastLoadedAt)
+            DshIndexCache.Decision.Network -> {
+                val raw = runCatching {
+                    HttpClient.getStringRaw(
+                        url,
+                        headers = buildMap {
+                            put("User-Agent", "RokidLab/1.0 (PluginCenter)")
+                            etag?.let { put("If-None-Match", it) }
+                        },
+                    )
+                }.getOrNull()
+                when {
+                    // 条件请求 304：服务器确认未变，续用副本并刷新时间戳
+                    raw?.code == 304 && cached != null ->
+                        IndexLoad(DshPluginIndex.parse(cached), null, System.currentTimeMillis())
+                    // 404 = 索引已清空（不是错误）：空市场 + 清掉过期副本
+                    raw?.code == 404 -> {
+                        DshIndexCache.purge(ctx, url)
+                        IndexLoad(DshPluginIndex.Result.Empty, null, System.currentTimeMillis())
+                    }
+                    raw != null && raw.ok -> {
+                        val parsed = DshPluginIndex.parse(raw.body)
+                        DshIndexCache.write(ctx, url, raw.headers["etag"], raw.body)
+                        IndexLoad(
+                            parsed,
+                            (parsed as? DshPluginIndex.Result.Invalid)?.let { "${it.jsonPath}: ${it.reason}" },
+                            System.currentTimeMillis(),
+                        )
+                    }
+                    // 网络层失败 / 5xx：有副本回退副本（明确提示），没副本才是明确失败
+                    cached != null ->
+                        IndexLoad(DshPluginIndex.parse(cached), ctx.getString(R.string.plugin_center_index_cached), lastLoadedAt)
+                    else ->
+                        IndexLoad(
+                            DshPluginIndex.Result.Invalid("$", ctx.getString(R.string.plugin_center_index_unreachable)),
+                            null,
+                            lastLoadedAt,
+                        )
+                }
+            }
+        }
+    }
+
+/** 路由建议三行（目标/置信度 + 判定理由 + 来源坐标），卡片与详情页共用。 */
+@Composable
+private fun RouteLines(route: PluginClassifier.Route, installable: Boolean) {
+    Text(
+        stringResource(
+            R.string.plugin_center_route,
+            when (route.target) {
+                PluginClassifier.Target.MCP -> stringResource(R.string.plugin_target_mcp)
+                PluginClassifier.Target.SKILL -> stringResource(R.string.plugin_target_skill)
+                PluginClassifier.Target.PET_SKIN -> stringResource(R.string.plugin_target_pet_skin)
+                PluginClassifier.Target.SIDEBAR -> stringResource(R.string.plugin_target_sidebar)
+                PluginClassifier.Target.GUARD_MAPPING -> stringResource(R.string.plugin_target_guard)
+                PluginClassifier.Target.DESKTOP_ONLY -> stringResource(R.string.plugin_target_desktop)
+                PluginClassifier.Target.UNKNOWN -> stringResource(R.string.plugin_target_unknown)
+            },
+            when (route.confidence) {
+                PluginClassifier.Confidence.HIGH -> stringResource(R.string.plugin_conf_high)
+                PluginClassifier.Confidence.MEDIUM -> stringResource(R.string.plugin_conf_medium)
+                PluginClassifier.Confidence.LOW -> stringResource(R.string.plugin_conf_low)
+            },
+        ),
+        color = if (installable) BrewChat else BrewMuted,
+        fontSize = 11.sp,
+    )
+    Text(route.reason, color = BrewMuted, fontSize = 11.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+    route.sourceHint?.let {
+        Text(
+            stringResource(R.string.plugin_center_source, it),
+            color = BrewMuted,
+            fontSize = 10.sp,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+/** ① 分类 chips 行：全部 + 各分类（条数），横向滑动；点选过滤，再点一次取消。 */
+@Composable
+private fun CategoryChipRow(
+    chips: List<DshPluginCenterSupport.CategoryChip>,
+    selected: String?,
+    onSelect: (String?) -> Unit,
+) {
+    LazyRow(
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+    ) {
+        item(key = "all") {
+            ChipBox(label = stringResource(R.string.plugin_center_cat_all), selected = selected == null) {
+                onSelect(null)
+            }
+        }
+        items(chips, key = { it.key }) { c ->
+            ChipBox(label = "${c.title} ${c.count}", selected = selected == c.key) { onSelect(c.key) }
+        }
+    }
+}
+
+@Composable
+private fun ChipBox(label: String, selected: Boolean, onClick: () -> Unit) {
+    Box(
+        modifier = Modifier
+            .clip(RoundedCornerShape(14.dp))
+            .background(if (selected) BrewChat.copy(alpha = 0.25f) else BrewPanel)
+            .border(1.dp, if (selected) BrewChat else BrewBorder, RoundedCornerShape(14.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 10.dp, vertical = 5.dp),
+    ) {
+        Text(label, color = if (selected) BrewChat else BrewMuted, fontSize = 12.sp, maxLines = 1)
+    }
+}
+
+/** ③ 精选卡：榜单名 + 插件名 + 热度，点卡进详情页。 */
+@Composable
+private fun FeaturedCard(entry: DshPluginCenterSupport.FeaturedEntry, onClick: () -> Unit) {
+    val p = entry.plugin
+    Column(
+        modifier = Modifier
+            .width(150.dp)
+            .clip(RoundedCornerShape(10.dp))
+            .background(BrewPanelHi.copy(alpha = 0.5f))
+            .border(1.dp, BrewBorder, RoundedCornerShape(10.dp))
+            .clickable(onClick = onClick)
+            .padding(10.dp),
+    ) {
+        if (entry.board.isNotBlank()) {
+            Text(
+                entry.board,
+                color = BrewChat,
+                fontSize = 10.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        Text(
+            p.title?.display("zh") ?: p.name,
+            color = BrewTextBright,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.Medium,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.padding(top = 2.dp),
+        )
+        val meta = buildList {
+            p.sortValues["stars"]?.let { add("★ ${formatCount(it)}") }
+            p.sortValues["downloads"]?.let { add("↓ ${formatCount(it)}") }
+        }
+        if (meta.isNotEmpty()) {
+            Text(
+                meta.joinToString("  ·  "),
+                color = BrewMuted,
+                fontSize = 10.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.padding(top = 2.dp),
+            )
+        }
+    }
+}
+
+/**
+ * ② 插件详情二级页：全屏覆盖层（规则允许的 Dialog 例外）。
+ * 完整描述 + 信任徽章 + 已装/可更新 + 主页/仓库链接 + 路由建议 + 安装入口 + 版本历史。
+ * 主页/仓库只展示不做点击导航（与 SidePanelSection 同一条「纯展示」边界）。
+ */
+@Composable
+private fun PluginDetailPage(
+    plugin: DshPluginIndex.Plugin,
+    installed: DshPluginCenterSupport.InstalledState?,
+    onDismiss: () -> Unit,
+    onInstall: (PluginClassifier.Route) -> Unit,
+) {
+    val route = remember(plugin) { PluginClassifier.fromIndex(plugin) }
+    val rec = remember(plugin) { DshPluginIndex.recommended(plugin) }
+    val installable = isInstallable(plugin)
+    val tier = remember(plugin) { DshPluginCenterSupport.trustTier(plugin) }
+    val dateFormat = remember { SimpleDateFormat("yyyy-MM-dd", Locale.US) }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(BrewBg)
+                .padding(20.dp),
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                TextButton(onClick = onDismiss) {
+                    Text(
+                        stringResource(R.string.plugin_center_detail_back),
+                        color = BrewChat,
+                        fontWeight = FontWeight.Bold,
+                    )
+                }
+                Text(
+                    plugin.title?.display("zh") ?: plugin.name,
+                    color = BrewTextBright,
+                    fontSize = 17.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+            }
+            LazyColumn(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth(),
+            ) {
+                item(key = "head") {
+                    Column {
+                        Text(
+                            stringResource(
+                                when (tier) {
+                                    DshPluginCenterSupport.TrustTier.OFFICIAL -> R.string.plugin_center_trust_official
+                                    DshPluginCenterSupport.TrustTier.COMMUNITY -> R.string.plugin_center_trust_community
+                                    DshPluginCenterSupport.TrustTier.UNVERIFIED -> R.string.plugin_center_trust_unverified
+                                },
+                            ),
+                            color = when (tier) {
+                                DshPluginCenterSupport.TrustTier.OFFICIAL -> BrewInfo
+                                DshPluginCenterSupport.TrustTier.COMMUNITY -> BrewChat
+                                DshPluginCenterSupport.TrustTier.UNVERIFIED -> BrewWarning
+                            },
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                        )
+                        plugin.author?.let {
+                            Text(
+                                stringResource(R.string.plugin_center_author, it),
+                                color = BrewMuted,
+                                fontSize = 12.sp,
+                                modifier = Modifier.padding(top = 4.dp),
+                            )
+                        }
+                        rec?.let {
+                            Text(
+                                stringResource(R.string.plugin_center_rec_version, it.version),
+                                color = BrewMuted,
+                                fontSize = 12.sp,
+                            )
+                        }
+                        installed?.let {
+                            if (it.updateAvailable && rec != null) {
+                                Text(
+                                    stringResource(R.string.plugin_center_update_badge, rec.version),
+                                    color = BrewWarning,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Medium,
+                                )
+                            } else {
+                                Text(
+                                    stringResource(R.string.plugin_center_installed_badge, it.version ?: ""),
+                                    color = BrewSuccess,
+                                    fontSize = 12.sp,
+                                )
+                            }
+                        }
+                    }
+                }
+                plugin.description?.display("zh")?.let { desc ->
+                    item(key = "desc") {
+                        Text(
+                            desc,
+                            color = BrewTextBright,
+                            fontSize = 13.sp,
+                            modifier = Modifier.padding(top = 12.dp),
+                        )
+                    }
+                }
+                plugin.homepage?.let { hp ->
+                    item(key = "homepage") {
+                        Text(
+                            stringResource(R.string.plugin_center_detail_homepage, hp),
+                            color = BrewChat,
+                            fontSize = 12.sp,
+                            modifier = Modifier.padding(top = 10.dp),
+                        )
+                    }
+                }
+                plugin.repository?.let { repo ->
+                    item(key = "repo") {
+                        Text(
+                            stringResource(R.string.plugin_center_detail_repo, repo.url),
+                            color = BrewChat,
+                            fontSize = 12.sp,
+                            modifier = Modifier.padding(top = 4.dp),
+                        )
+                    }
+                }
+                item(key = "route") {
+                    Column(Modifier.padding(top = 10.dp)) {
+                        RouteLines(route, installable)
+                    }
+                }
+                if (installable) {
+                    item(key = "install") {
+                        TextButton(onClick = { onInstall(route) }) {
+                            Text(
+                                stringResource(R.string.plugin_center_install),
+                                color = BrewChat,
+                                fontWeight = FontWeight.Bold,
+                            )
+                        }
+                    }
+                }
+                item(key = "ver-head") {
+                    Text(
+                        stringResource(R.string.plugin_center_detail_versions),
+                        color = BrewTextBright,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.padding(top = 14.dp, bottom = 6.dp),
+                    )
+                }
+                items(plugin.versions, key = { it.version }) { v ->
+                    val srcLabel = when (v.source) {
+                        is DshPluginIndex.Source.Npm -> "npm"
+                        is DshPluginIndex.Source.Git -> "git"
+                    }
+                    Text(
+                        "v${v.version}  ·  ${dateFormat.format(Date(v.publishTimestamp * 1000))}  ·  $srcLabel",
+                        color = BrewMuted,
+                        fontSize = 12.sp,
+                        style = TextStyle(fontFeatureSettings = "tnum"),
+                        modifier = Modifier.padding(vertical = 2.dp),
+                    )
+                }
+            }
+        }
     }
 }

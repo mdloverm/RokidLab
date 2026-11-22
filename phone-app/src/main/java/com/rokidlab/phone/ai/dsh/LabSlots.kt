@@ -101,7 +101,11 @@ object SidePanelSectionStore {
     fun list(ctx: Context): List<SidePanelSection> {
         val persisted = rootDir(ctx).listFiles()
             ?.filter { it.isDirectory }
-            ?.mapNotNull { readSection(ctx, it.name) }
+            ?.mapNotNull { dir ->
+                // 2026-11-22：坏 section.json 不再静默消失——保留一条可见的「损坏」占位，
+                // 用户看得见、删得掉（id 用目录名，删除走同一条 remove 路径）。
+                readSection(ctx, dir.name) ?: corruptedStub(ctx, dir.name)
+            }
             .orEmpty()
         val registered = PluginServiceRegistry.runCatching {
             PluginServiceRegistry.readOnlyMeta(PluginServiceKeys.SIDE_PANEL_SECTION)
@@ -110,6 +114,18 @@ object SidePanelSectionStore {
         val extra = listOfNotNull(registered).filter { seen.add(it.id) }
         return persisted + extra
     }
+
+    /**
+     * 坏 section.json 的可见占位条目：title 用本地化「损坏」文案，lines 为空，
+     * installedAt 给当下时间让删除按钮可用（撤销窗逻辑同样适用，commit 前校验靠 id）。
+     */
+    private fun corruptedStub(ctx: Context, dirName: String) = SidePanelSection(
+        id = dirName,
+        title = ctx.getString(com.rokidlab.phone.R.string.dsh_side_corrupted),
+        lines = emptyList(),
+        source = dirName,
+        installedAt = System.currentTimeMillis(),
+    )
 
     /** 落盘一个区块。id 非法或写失败返回 false（半成品不留目录）。 */
     fun save(ctx: Context, section: SidePanelSection): Boolean {

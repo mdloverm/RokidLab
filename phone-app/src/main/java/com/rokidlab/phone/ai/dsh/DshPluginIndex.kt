@@ -83,6 +83,9 @@ internal object DshPluginIndex {
     sealed interface Result {
         data class Ok(val index: Index) : Result
         data class Invalid(val jsonPath: String, val reason: String) : Result
+
+        /** 索引 404（dsh market 同款语义）：市场清空，不是错误也不是 Invalid——UI 显示空市场。 */
+        data object Empty : Result
     }
 
     /** 内部信号：携带出错的 JSON path，由 [parse] 统一翻译成 [Result.Invalid]。 */

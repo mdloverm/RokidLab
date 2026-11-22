@@ -127,6 +127,26 @@ object HttpClient {
     }
 
     /**
+     * GET 但**状态码不当异常**：状态码 + 响应头 + 正文原样交还（同 [postStringRaw] 口径）。
+     *
+     * 存在的理由：条件请求（`If-None-Match`）用 **304 Not Modified** 表示「资源未变、无正文」
+     * —— [getString] 的 checkResponse 会把它当失败抛掉，缓存协商语义就断了；
+     * 404 也一样（dsh 索引源：404 = 索引清空，不是网络错误）。调用方按 code 分流。
+     */
+    fun getStringRaw(
+        url: String,
+        connectTimeout: Int = 6000,
+        readTimeout: Int = 9000,
+        headers: Map<String, String> = emptyMap(),
+    ): HttpRawResult {
+        val request = buildRequest(url, "GET", headers)
+        clientFor(connectTimeout, readTimeout).newCall(request).execute().use { response ->
+            val text = response.body?.string().orEmpty()
+            return HttpRawResult(response.code, text, response.headers.toHeaderMap())
+        }
+    }
+
+    /**
      * 发送 POST 请求，返回响应文本。
      * 用于调用 AI API（如 DeepSeek）等需要 JSON body 的接口。
      */

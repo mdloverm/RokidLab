@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -39,13 +40,16 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -62,7 +66,10 @@ import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.platform.LocalView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -96,6 +103,7 @@ import com.rokidlab.phone.design.BrewShapeStandard
 import com.rokidlab.phone.design.BrewTextBright
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.tween
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -320,6 +328,41 @@ internal fun ChatSidePanel(
     var petSkins by remember { mutableStateOf<List<PetSkin>>(emptyList()) }
     // 正在运行的插件（非空 = 面板内容切到 WebView 宿主）
     var runningSection by remember { mutableStateOf<SidePanelSection?>(null) }
+    val scope = rememberCoroutineScope()
+    // 撤销式删除（dsh-Go 同款语义，2026-11-22）：点 × 先从列表隐藏 + 底部撤销条 4s 倒计时，
+    // 超时才真正落盘删除；App 离开前台（ON_STOP）立即 commit。一次只挂起一个待删项。
+    var pendingRemoval by remember { mutableStateOf<SidePanelSection?>(null) }
+    val undoProgress = remember { Animatable(1f) }
+    fun commitRemoval(target: SidePanelSection?) {
+        val t = target ?: return
+        pendingRemoval = null
+        scope.launch {
+            withContext(Dispatchers.IO) {
+                // commit 前重读校验：区块仍是落盘可删项（installedAt > 0），防运行期串台
+                if (SidePanelSectionStore.list(ctx).any { it.id == t.id && it.installedAt > 0 }) {
+                    SidePanelSectionStore.remove(ctx, t.id)
+                }
+            }
+            sections = withContext(Dispatchers.IO) { SidePanelSectionStore.list(ctx) }
+        }
+    }
+    // 4s 倒计时：进度条线性走完即 commit
+    LaunchedEffect(pendingRemoval?.id) {
+        val target = pendingRemoval ?: return@LaunchedEffect
+        undoProgress.snapTo(1f)
+        launch { undoProgress.animateTo(0f, tween(4000, easing = LinearEasing)) }
+        delay(4000)
+        commitRemoval(target)
+    }
+    // App 离开前台立即 commit（dsh-Go 同款：撤销窗不跨前台生命周期存活）
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_STOP) commitRemoval(pendingRemoval)
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
     LaunchedEffect(visible) {
         if (visible) {
             entries = buildSideEntries(ctx)
@@ -557,12 +600,17 @@ internal fun ChatSidePanel(
                                     }
                                     SidePanelOrder.BLOCK_PLUGINS -> {
                                         // 插座区块：dsh 侧栏插件卡片（可运行的进 WebView 宿主）
-                                        sections.forEach { sec ->
+                                        // 撤销式删除：pendingRemoval 里的先隐藏，倒计时结束才真删
+                                        sections.filter { it.id != pendingRemoval?.id }.forEach { sec ->
                                             PluginCard(
                                                 section = sec,
                                                 onRemove = {
-                                                    SidePanelSectionStore.remove(ctx, sec.id)
-                                                    sections = SidePanelSectionStore.list(ctx)
+                                                    // 串台保护：一次只挂起一个，换目标先把旧的 commit
+                                                    val cur = pendingRemoval
+                                                    if (cur != null && cur.id != sec.id) {
+                                                        commitRemoval(cur)
+                                                    }
+                                                    pendingRemoval = sec
                                                 },
                                                 onRun = { runningSection = sec },
                                             )
@@ -593,6 +641,40 @@ internal fun ChatSidePanel(
                         },
                         containerColor = BrewPanel,
                     )
+                }
+                // 撤销条（dsh-Go 同款）：待删区块 4s 倒计时，点撤销恢复显示（未真删）
+                pendingRemoval?.let { target ->
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(BrewBg.copy(alpha = 0.55f))
+                            .padding(horizontal = 12.dp, vertical = 4.dp),
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                text = stringResource(R.string.side_section_removed, target.title),
+                                color = BrewText,
+                                fontSize = 12.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
+                            )
+                            TextButton(onClick = { pendingRemoval = null }) {
+                                Text(
+                                    text = stringResource(R.string.side_section_undo),
+                                    color = BrewInfo,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Bold,
+                                )
+                            }
+                        }
+                        LinearProgressIndicator(
+                            progress = { undoProgress.value },
+                            modifier = Modifier.fillMaxWidth().height(2.dp),
+                            color = BrewInfo,
+                            trackColor = BrewBorder,
+                        )
+                    }
                 }
                 // 底部管理入口
                 Row(
