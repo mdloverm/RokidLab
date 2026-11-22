@@ -92,6 +92,7 @@ import com.rokidlab.phone.design.BrewBorder
 import com.rokidlab.phone.design.BrewChat
 import com.rokidlab.phone.design.BrewInfo
 import com.rokidlab.phone.design.BrewSuccess
+import com.rokidlab.phone.design.BrewWarning
 import com.rokidlab.phone.design.BrewText
 import com.rokidlab.phone.design.BrewMuted
 import com.rokidlab.phone.design.BrewPanel
@@ -284,6 +285,8 @@ internal fun ChatSidePanel(
     groups: List<ChatGroupMeta> = emptyList(),
     /** 当前会话 id（历史页高亮） */
     currentSessionId: String = "",
+    /** 当前会话标题（版头副标展示；空串 = 不显示副标） */
+    currentSessionTitle: String = "",
     /** 点历史会话：切换到该会话（外层收起面板） */
     onSwitchSession: (String) -> Unit = {},
 ) {
@@ -390,30 +393,67 @@ internal fun ChatSidePanel(
                     // 面板本体消费点击（无动作）：否则点面板空白处会透传给遮罩把面板关掉
                     .pointerInput(Unit) { detectTapGestures {} },
             ) {
-                // 头部
+                // 版头（2026-11-22 三改，A+C 合体 / 商店配色 / 无 ✕）：宠物头像（右下角
+                // 状态点：空闲绿 / 生成中琥珀，读 DshPetOverlayState.labBusy）+ 品牌名
+                // 粗体 + 副标当前会话名（品牌绿）。关闭走点遮罩/右滑手势，右上角不再放
+                // ✕（用户反馈没用）。配色对齐插件中心版头：主标 BrewTextBright、副标 BrewChat。
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(start = 16.dp, end = 8.dp, top = 16.dp, bottom = 8.dp),
+                        .padding(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text(
-                        text = stringResource(R.string.chat_side_panel_title),
-                        color = BrewTextBright,
-                        fontSize = 16.sp,
-                        fontWeight = FontWeight.Bold,
-                        modifier = Modifier.weight(1f),
-                    )
-                    Icon(
-                        imageVector = Icons.Filled.Close,
-                        contentDescription = stringResource(R.string.chat_side_panel_close),
-                        tint = BrewMuted,
-                        modifier = Modifier
-                            .size(36.dp)
-                            .clip(RoundedCornerShape(8.dp))
-                            .clickable { onDismiss() }
-                            .padding(8.dp),
-                    )
+                    Box(contentAlignment = Alignment.BottomEnd) {
+                        Box(
+                            modifier = Modifier
+                                .size(38.dp)
+                                .clip(RoundedCornerShape(19.dp))
+                                .background(BrewPanelHi)
+                                .border(1.5.dp, BrewChat, RoundedCornerShape(19.dp)),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.SmartToy,
+                                contentDescription = null,
+                                tint = BrewChat,
+                                modifier = Modifier.size(22.dp),
+                            )
+                        }
+                        // 状态点：空闲绿 / 生成中琥珀（与桌宠忙碌态同一数据源）
+                        Spacer(
+                            Modifier
+                                .size(10.dp)
+                                .clip(RoundedCornerShape(5.dp))
+                                .background(
+                                    when (DshPetOverlayState.labBusy) {
+                                        true -> BrewWarning
+                                        false -> BrewSuccess
+                                    },
+                                )
+                                // 点描边用双层：外圈吃面板底色，视觉与头像分离
+                                .border(2.dp, BrewPanel, RoundedCornerShape(5.dp)),
+                        )
+                    }
+                    Spacer(Modifier.width(12.dp))
+                    Column {
+                        Text(
+                            // 品牌名：工作区规则豁免（品牌名不进语言包）
+                            text = "RokidLab",
+                            color = BrewTextBright,
+                            fontSize = 17.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            text = currentSessionTitle,
+                            color = BrewChat,
+                            fontSize = 11.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(top = 2.dp),
+                        )
+                    }
                 }
                 if (runningSection == null) {
                     // 新对话（dsh 控制台侧栏顶部同位入口）：确认后开新会话，当前会话保留在记录里

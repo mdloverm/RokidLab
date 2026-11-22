@@ -2585,6 +2585,8 @@ internal fun ChatModule(app: LabApplication) {
         sessions = sessionsForPanel,
         groups = groupsForPanel,
         currentSessionId = ChatStateHolder.currentSessionId,
+        currentSessionTitle = sessionsForPanel
+            .firstOrNull { it.id == ChatStateHolder.currentSessionId }?.title.orEmpty(),
         onSwitchSession = { id ->
             showSidePanel = false
             ChatStateHolder.switchTo(id)

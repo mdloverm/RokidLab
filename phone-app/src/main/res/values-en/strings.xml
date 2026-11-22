@@ -315,9 +315,7 @@
     <string name="chat_sessions_close">Close</string>
     <string name="chat_sessions_empty">No chats yet</string>
     <string name="chat_sessions_search">Search chats (title or content)</string>
-    <!-- Quick panel (sidebar) + pet -->
-    <string name="chat_side_panel_title">Quick panel</string>
-    <string name="chat_side_panel_close">Close</string>
+    <!-- Quick panel (sidebar) + pet (2026-11-22 header v3: brand name exempt from i18n; title/close retired) -->
     <string name="chat_side_panel_section_skills">Skills</string>
     <string name="chat_side_panel_section_plugins">DSH plugins</string>
     <!-- Sidebar tasks/history sections (2026-11-22, dsh console parity) -->
