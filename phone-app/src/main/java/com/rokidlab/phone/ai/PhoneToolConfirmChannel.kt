@@ -78,6 +78,12 @@ internal object PhoneToolConfirmChannel : ApprovalGate.ConfirmResolver {
         @Volatile var cancelled = false
 
         /**
+         * 用户点的是「总是允许」（2026-11-22 审批卡升级）：允许本次 + 记住该工具，
+         * 之后 [com.rokidlab.phone.ai.approval.RememberedApprovalGuard] 显式放行。
+         */
+        @Volatile var always = false
+
+        /**
          * 等待被**中止**：用户叫停当前任务 / 生成被新消息抢占（[abortAll] 带 aborted=true）。
          * 与"没问到"分开 —— 中止必须拒绝，不得按 PROCEED 静默放行（见 [ApprovalGate.ConfirmOutcome.aborted]）。
          */
@@ -120,6 +126,20 @@ internal object PhoneToolConfirmChannel : ApprovalGate.ConfirmResolver {
         confirmOutcome(toolName, prompt, maxWaitMs).allowed
 
     /**
+     * 闸门唯一调用的入口（带原文块版本，2026-11-22 审批卡升级）。
+     *
+     * [detail] 是待确认动作的原始内容（`run_shell` 完整命令等，[ToolDecision.Ask.detail]），
+     * 非空时随 Intent 送到 [ToolConfirmActivity] 的等宽原文块里渲染。
+     * 空串（绝大多数工具的确认没有原文）走与 [confirmOutcome] 完全相同的路径。
+     */
+    override fun confirmDetail(
+        toolName: String,
+        prompt: String,
+        maxWaitMs: Long,
+        detail: String,
+    ): ApprovalGate.ConfirmOutcome = confirmOutcomeImpl(toolName, prompt, maxWaitMs, detail)
+
+    /**
      * ★ 闸门唯一调用的入口：一次确认的**结果 + 是否被显式取消**打包返回。
      *
      * 取消标志从**本次**的 [Waiter] 上读，而不是通道的实例字段 ——
@@ -129,6 +149,13 @@ internal object PhoneToolConfirmChannel : ApprovalGate.ConfirmResolver {
         toolName: String,
         prompt: String,
         maxWaitMs: Long,
+    ): ApprovalGate.ConfirmOutcome = confirmOutcomeImpl(toolName, prompt, maxWaitMs, detail = "")
+
+    private fun confirmOutcomeImpl(
+        toolName: String,
+        prompt: String,
+        maxWaitMs: Long,
+        detail: String,
     ): ApprovalGate.ConfirmOutcome {
         val ctx = appContext ?: return ApprovalGate.ConfirmOutcome.NOT_ANSWERED
         if (!isAvailable()) return ApprovalGate.ConfirmOutcome.NOT_ANSWERED
@@ -137,7 +164,7 @@ internal object PhoneToolConfirmChannel : ApprovalGate.ConfirmResolver {
         pending[id] = waiter
         val wait = minOf(maxWaitMs, CONFIRM_TIMEOUT_MS)
         return try {
-            ctx.startActivity(ToolConfirmActivity.createIntent(ctx, id, toolName, prompt, wait))
+            ctx.startActivity(ToolConfirmActivity.createIntent(ctx, id, toolName, prompt, wait, detail))
             val answered = waiter.latch.await(wait, TimeUnit.MILLISECONDS)
             when {
                 // 中止优先判定：abortAll(aborted=true) 会 countDown，await 返回 true
@@ -147,7 +174,17 @@ internal object PhoneToolConfirmChannel : ApprovalGate.ConfirmResolver {
                     ApprovalGate.ConfirmOutcome.NOT_ANSWERED
                 }
 
-                else -> ApprovalGate.ConfirmOutcome(waiter.allowed, waiter.cancelled)
+                else -> {
+                    // 「总是允许」（2026-11-22）：回执落定后记入记忆（幂等）。
+                    // canRemember 的 run_shell 排除在界面出按钮前已挡过一次，这里兜底同判一次。
+                    if (waiter.always && waiter.allowed) {
+                        if (com.rokidlab.phone.ai.approval.ApprovedToolMemory.canRemember(toolName)) {
+                            com.rokidlab.phone.ai.approval.ApprovedToolMemory.add(toolName)
+                            Log.i(TAG, "tool '$toolName' added to always-allow memory")
+                        }
+                    }
+                    ApprovalGate.ConfirmOutcome(waiter.allowed, waiter.cancelled)
+                }
             }
         } catch (e: InterruptedException) {
             // ★ 2026-10-13 审计修 H1：中断 = 用户叫停 / 代际被抢占（runInterruptible 把协程取消
@@ -175,16 +212,20 @@ internal object PhoneToolConfirmChannel : ApprovalGate.ConfirmResolver {
      * @param cancelled true = 用户**显式取消**（⇒ 拒绝）；false = 没问到 / 页面被回收
      *   （⇒ 由闸门按工具声明的 `ToolConfirmPolicy` 分流）。
      *   ⚠️ 这个区分必须由界面如实传，不能在这里猜 —— 它决定"用户说不"与"没问到"两条语义。
+     * @param always true = 用户点的是**「总是允许」**（2026-11-22 审批卡升级）：
+     *   本次允许 + 记忆该工具（记忆写入由 [confirmOutcomeImpl] 在回执读取时落定，
+     *   这里只把标志放上 waiter）。
      */
-    fun onUserAnswer(requestId: String, allowed: Boolean, cancelled: Boolean): Boolean {
+    fun onUserAnswer(requestId: String, allowed: Boolean, cancelled: Boolean, always: Boolean = false): Boolean {
         val w = pending.remove(requestId) ?: run {
             Log.w(TAG, "confirm result for unknown/expired id=$requestId")
             return false
         }
         w.allowed = allowed
         w.cancelled = cancelled
+        w.always = always
         w.latch.countDown()
-        Log.i(TAG, "phone confirm result (id=$requestId allowed=$allowed cancelled=$cancelled)")
+        Log.i(TAG, "phone confirm result (id=$requestId allowed=$allowed cancelled=$cancelled always=$always)")
         return true
     }
 

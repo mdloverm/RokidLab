@@ -155,5 +155,13 @@ sealed interface ToolDecision {
         val prompt: String,
         val failClosed: Boolean = false,
         val stageEvidence: List<String> = emptyList(),
+        /**
+         * 手机审批卡的**原文块**（2026-11-22 审批卡升级）：待确认动作的原始内容
+         * （`run_shell` 的完整命令等），由产出 Ask 的 guard 随手携带 —— 它本来就在手上。
+         *
+         * 与 [prompt] 的分工：prompt 是**一句话摘要**（眼镜 TTS 也念它，不能塞原文），
+         * detail 是**等宽原文块**（手机卡上渲染，眼镜通道忽略）。空 = 没有原文可展示。
+         */
+        val detail: String = "",
     ) : ToolDecision
 }

@@ -13,8 +13,8 @@ import com.rokidlab.phone.ai.ToolRisk
  * 4. [GroupScopeGuard] —— 当前聊天分组把该工具收窄了（2026-10-19 二期）
  * 5. [UnattendedScopeGuard] —— 无人值守下的只读∪媒体白名单
  * 6. [SourceRateLimitGuard] —— 限流（**有状态**，放在纯判定之后）
- * 7. [PageElevatedDomainGuard] —— 页面调 shell/screen 域的强制确认（fail-closed）
- * 8. [GlassesDependencyGuard] —— 本机模式下的眼镜依赖
+ * 7. [GlassesDependencyGuard] —— 本机模式下的眼镜依赖
+ * 8. [RememberedApprovalGuard] —— 「总是允许」记忆（显式 Allow，终止链；2026-11-22）
  * 9. [ShellStageGuard] —— run_shell 的分阶段审批（命令碰到真实用户数据才问）
  * 10. [RiskApprovalGuard] —— 外部副作用 → 用户确认
  *
@@ -42,6 +42,7 @@ internal object ToolGuards {
         SourceRateLimitGuard(),
         PageElevatedDomainGuard(),
         GlassesDependencyGuard(),
+        RememberedApprovalGuard(),
         ShellStageGuard(),
         RiskApprovalGuard(),
     )
@@ -302,6 +303,8 @@ internal class PageElevatedDomainGuard : ToolGuard {
             DecisionOrigin.PAGE_ELEVATED,
             ToolRegistry.summarizeToolCall(ctx.name, ctx.args),
             failClosed = true,
+            // shell 域调用带上完整命令（2026-11-22 审批卡升级）；screen 域没有命令可带
+            detail = ctx.args.optString("command").takeIf { it.isNotBlank() } ?: "",
         )
     }
 }
@@ -368,6 +371,9 @@ internal class ShellStageGuard(
             failClosed = true,
             // 审批文案只列要点头的那一步；但审计要能回答"其余阶段各自为什么放行"
             stageEvidence = stages.map { "${it.raw} → ${it.resolution.wire}" },
+            // 手机审批卡的原文块（2026-11-22）：完整命令等宽展示 —— 摘要说"哪一步危险"，
+            // 原文让用户确认"那条命令到底长什么样"（决策依据，对齐 Codex 的命令卡）
+            detail = command,
         )
     }
 
@@ -403,5 +409,42 @@ internal class RiskApprovalGuard : ToolGuard {
             // 共享了同一条静默放行路径。取值链：ToolEntry.confirmPolicy → 缺省按 risk 派生。
             failClosed = ctx.failClosedConfirmation,
         )
+    }
+}
+
+/**
+ * 「总是允许」记忆闸门（2026-11-22 审批卡升级）：用户对某工具点过「总是允许」后，
+ * 后续同工具调用**显式 Allow**（终止 guard 链，直达 [RiskApprovalGuard] 之后的所有确认）。
+ *
+ * ## 位置为什么在 [GlassesDependencyGuard] 之后、[ShellStageGuard] 之前
+ *
+ * 它是当前**唯一返回显式 [ToolDecision.Allow]** 的 guard（Allow 立即终止求值），
+ * 位置即权力边界：
+ *  - **之后**于 1–7 道闸：未知工具/开关关闭/分组收窄/无人值守白名单/限流/页面域/
+ *    本机模式眼镜依赖**一个都不能被记忆绕过** —— 记忆只豁免"问不问用户"，
+ *    不豁免任何准入判定；
+ *  - **之前**于 [ShellStageGuard] / [RiskApprovalGuard]：这两道正是"重复点头"
+ *    的产地，记忆豁免的就是它们。`run_shell` 由 [ApprovedToolMemory.canRemember]
+ *    排除在可记忆名单外（阶段保护不可买断），因此记忆 Allow 永远绕不过阶段审批。
+ *
+ * ## 收窄条件（任一不满足即不表态）
+ *  - 仅对话路径（[ToolSource.CONVERSATION]）：页面域强制确认是**政策**，
+ *    不因记忆打折；头动规则路径同理保守（它没有"用户刚点过头"的语境）。
+ *  - 非无人值守（`unattended`）：自主任务没有人在场，记忆是**在场者**的授权。
+ *  - 非 fail-closed 工具（第三方 MCP）：问不到即拒是工具声明，记忆不代答
+ *    —— `send_sms` 这类 BLOCK 工具即使被误记，本条也兜住。
+ */
+internal class RememberedApprovalGuard : ToolGuard {
+
+    override val id: String = "remembered-approval"
+
+    override val sources: Set<ToolSource> = setOf(ToolSource.CONVERSATION)
+
+    override fun evaluate(ctx: ToolCallContext): ToolDecision? {
+        if (ctx.unattended) return null
+        if (ctx.failClosedConfirmation) return null
+        if (!ApprovedToolMemory.canRemember(ctx.name)) return null
+        if (!ApprovedToolMemory.contains(ctx.name)) return null
+        return ToolDecision.Allow
     }
 }

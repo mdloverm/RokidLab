@@ -204,6 +204,13 @@ class LabApplication : Application() {
         // （闸门会走"问不到用户"分支，按工具声明的 ToolConfirmPolicy 分流）。
         com.rokidlab.phone.ai.PhoneToolConfirmChannel.init(this)
 
+        // 「总是允许」的工具记忆（2026-11-22 审批卡升级）：绑定 prefs 支撑的活集合，
+        // 记录即落盘（重启不丢）。不绑定也能工作（退化为进程内存），但授权会随重启蒸发
+        // —— 用户以为"总是允许"了，重启后又被问一遍。与确认通道同处初始化期接线。
+        com.rokidlab.phone.ai.approval.ApprovedToolMemory.bindPrefs(
+            getSharedPreferences(com.rokidlab.phone.ai.approval.ApprovedToolMemory.PREFS_FILE, MODE_PRIVATE),
+        )
+
         // ask_user 作答通道（2026-10-12）：需要用户拍板时弹选项卡收集作答。
         // 与确认通道同判据：不 init 则 appContext 为 null，ask() 直接返回"没问到"
         // 且**不报错** —— 模型只会看到"等待超时"，排查时很难想到是忘了接线。

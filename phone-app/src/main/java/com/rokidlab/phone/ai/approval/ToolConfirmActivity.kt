@@ -39,6 +39,9 @@ class ToolConfirmActivity : AppCompatActivity() {
         private const val EXTRA_PROMPT = "prompt"
         private const val EXTRA_TIMEOUT = "timeout_ms"
 
+        /** 待确认动作的原文块（完整命令等，2026-11-22 审批卡升级；空 = 没有原文） */
+        private const val EXTRA_RAW_DETAIL = "raw_detail"
+
         /**
          * 自关兜底相对通道超时的**宽限**（2026-10-13 审计修 M2）。
          *
@@ -61,11 +64,13 @@ class ToolConfirmActivity : AppCompatActivity() {
             toolName: String,
             prompt: String,
             timeoutMs: Long,
+            rawDetail: String = "",
         ): Intent =
             Intent(context, ToolConfirmActivity::class.java)
                 .putExtra(EXTRA_REQUEST_ID, requestId)
                 .putExtra(EXTRA_TOOL, toolName)
                 .putExtra(EXTRA_PROMPT, prompt)
+                .putExtra(EXTRA_RAW_DETAIL, rawDetail)
                 // ★ 2026-10-17 二轮审计修：timeoutMs 收了却没塞进 Intent，
                 //   onCreate 读 EXTRA_TIMEOUT 恒为 0 → scheduleExpiry 直接 return，
                 //   自关兜底整条失效（弹窗永久残留，晚点的"允许"只落 unknown id）。
@@ -108,8 +113,12 @@ class ToolConfirmActivity : AppCompatActivity() {
         // 摘要的产地是工具自己的 ToolEntry.summarize（由闸门随 confirm 传入）。
         // 只有它为空时才退到工具名 —— 绝不在这里自己拼参数。
         val detail = intent.getStringExtra(EXTRA_PROMPT)?.takeIf { it.isNotBlank() } ?: toolName
+        // 原文块（2026-11-22 审批卡升级）：完整命令等，空白则不出块
+        val rawDetail = intent.getStringExtra(EXTRA_RAW_DETAIL).orEmpty()
+        // 「总是允许」按钮的出没判据：run_shell 不可记忆（分阶段保护不可买断），不出按钮
+        val allowAlways = com.rokidlab.phone.ai.approval.ApprovedToolMemory.canRemember(toolName)
 
-        showDialog(detail)
+        showDialog(detail, rawDetail, allowAlways)
         scheduleExpiry(intent.getLongExtra(EXTRA_TIMEOUT, 0L))
     }
 
@@ -144,9 +153,15 @@ class ToolConfirmActivity : AppCompatActivity() {
     /**
      * 只问一句"要不要做"，不提供"去设置"之类的分支 ——
      * 用户此刻的选择只有两个：允许（AI 继续）或取消（AI 改口）。
+     *
+     * 2026-11-22 审批卡升级补两项：
+     *  - [rawDetail] 非空时，摘要下方挂一块**等宽原文**（完整命令）—— 摘要说"哪一步危险"，
+     *    原文让用户核对"那条命令到底长什么样"，这是决策依据不是装饰；
+     *  - [allowAlways] 时多一个中性按钮**「总是允许」**：允许本次 + 记住该工具
+     *    （`run_shell` 不出 —— 它的危险在单条命令层面，按工具买断等于拆除阶段保护）。
      */
-    private fun showDialog(detail: String) {
-        AlertDialog.Builder(this)
+    private fun showDialog(detail: String, rawDetail: String, allowAlways: Boolean) {
+        val builder = AlertDialog.Builder(this)
             .setTitle(getString(R.string.tool_confirm_title))
             .setMessage(getString(R.string.tool_confirm_message, detail))
             .setCancelable(false)
@@ -156,13 +171,34 @@ class ToolConfirmActivity : AppCompatActivity() {
             .setNegativeButton(getString(R.string.tool_confirm_deny)) { _, _ ->
                 answer(allowed = false, cancelled = true)
             }
-            .show()
+        if (allowAlways) {
+            builder.setNeutralButton(getString(R.string.tool_confirm_always_allow)) { _, _ ->
+                answer(allowed = true, cancelled = false, always = true)
+            }
+        }
+        if (rawDetail.isNotBlank()) {
+            // 等宽原文块：摘要之外的第二个信息层。放在自定义 view 里随弹窗滚动，
+            // 长命令不会被 setMessage 的文本框截断。颜色用系统语义色（不进设计系统 ——
+            // 这是临时透明 Activity 的兜底界面，BrewDialog 是 Compose 侧组件，不适用此处）
+            val pad = (resources.displayMetrics.density * 12).toInt()
+            val mono = android.widget.TextView(this).apply {
+                typeface = android.graphics.Typeface.MONOSPACE
+                textSize = 13f
+                text = rawDetail
+                setTextIsSelectable(true)
+                setPadding(pad, pad, pad, pad)
+                setBackgroundColor(android.graphics.Color.argb(0x14, 0, 0, 0))
+            }
+            val scroll = android.widget.ScrollView(this).apply { addView(mono) }
+            builder.setView(scroll)
+        }
+        builder.show()
     }
 
-    private fun answer(allowed: Boolean, cancelled: Boolean) {
+    private fun answer(allowed: Boolean, cancelled: Boolean, always: Boolean = false) {
         if (answered) return
         answered = true
-        val accepted = PhoneToolConfirmChannel.onUserAnswer(requestId, allowed, cancelled)
+        val accepted = PhoneToolConfirmChannel.onUserAnswer(requestId, allowed, cancelled, always)
         // ★ 2026-10-13 审计修 M2：本次回执没被认领 ⇒ 这次确认早已作废（超时/被中止），
         //   必须如实告诉用户，不能让他以为"是我点的允许/取消"起了作用。
         if (!accepted) {

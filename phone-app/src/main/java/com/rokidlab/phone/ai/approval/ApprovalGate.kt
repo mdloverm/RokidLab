@@ -136,6 +136,22 @@ internal object ApprovalGate {
             ConfirmOutcome(confirm(toolName, prompt, maxWaitMs), wasCancelled())
 
         /**
+         * 带**原文块**的确认（2026-11-22 审批卡升级）：[detail] 是待确认动作的原始内容
+         * （`run_shell` 完整命令等，见 [ToolDecision.Ask.detail]）。
+         *
+         * 默认实现直接退化到 [confirmOutcome]（丢掉 detail）—— 眼镜通道**不必**覆写
+         * （TTS 念摘要、悬浮层无等宽块，原文塞过去只会念出乱码）；
+         * 手机通道覆写它把原文渲染进审批卡。不做成 confirmOutcome 的新参数：
+         * 那会破坏所有既有的测试假实现签名，而 detail 只有单条通道消费。
+         */
+        fun confirmDetail(
+            toolName: String,
+            prompt: String,
+            maxWaitMs: Long,
+            detail: String,
+        ): ConfirmOutcome = confirmOutcome(toolName, prompt, maxWaitMs)
+
+        /**
          * 上一次确认是否被用户**显式取消**。
          *
          * ⚠️ **生产通道不应再覆写它** —— 实例级状态无法区分"哪一次调用被取消"，
@@ -343,9 +359,10 @@ internal object ApprovalGate {
      * ⚠️ 显式 [ToolDecision.Allow] 与 `null` **不再同等对待**（2026-10-07 更正）：
      * `Allow` 显式返回即「到此为止，后面别问了」，因此**立即终止**求值。
      * 旧实现把它当 `null` 忽略，于是后续 guard 的 Deny 能推翻一个显式放行 ——
-     * 语义上"放行"被降级成了"没意见"。当前 8 道 guard 无一返回 Allow（故无实害），
-     * 但未来若有一道"该工具不走闸门"的短路 guard，会静默失效。
+     * 语义上"放行"被降级成了"没意见"。
      * 与 [ToolDecision.Allow] 的定义对齐后，这类 guard 才有可预期的行为。
+     * 2026-11-22 起有了第一个使用者：[RememberedApprovalGuard]（「总是允许」记忆）——
+     * 显式放行 = "这个工具不用再问了"，它必须能终止后面的确认 guard。
      */
     internal fun compose(
         ctx: ToolCallContext,
@@ -411,8 +428,10 @@ internal object ApprovalGate {
             return ToolDecision.Allow
         }
         val maxWait = if (source == ToolSource.AIUI_PAGE) PAGE_CONFIRM_TIMEOUT_MS else Long.MAX_VALUE
-        // ★ 只读这一次调用的返回值；不再回读通道的实例状态（并发时会串味）
-        val outcome = runCatching { channel.confirmOutcome(toolName, ask.prompt, maxWait) }
+        // ★ 只读这一次调用的返回值；不再回读通道的实例状态（并发时会串味）。
+        //   2026-11-22：改走 confirmDetail —— Ask.detail（原文块）只有手机通道消费，
+        //   眼镜通道走默认实现退化到 confirmOutcome，行为不变。
+        val outcome = runCatching { channel.confirmDetail(toolName, ask.prompt, maxWait, ask.detail) }
             .getOrElse { ConfirmOutcome.NOT_ANSWERED }
         if (outcome.allowed) {
             Log.i(TAG, "confirmed via ${channel.channelId} (tool=$toolName)")
