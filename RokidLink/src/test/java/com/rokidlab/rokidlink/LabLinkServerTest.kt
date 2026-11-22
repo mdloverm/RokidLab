@@ -15,6 +15,7 @@ import java.net.Socket
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * LabLinkServer 端到端测试（真 loopback socket + :protocol LinkEndpoint 扮演手机端）。
@@ -197,6 +198,28 @@ class LabLinkServerTest {
     }
 
     @Test
+    fun `half-open transport tears down session immediately with reason`() {
+        // 真机 2026-11-06 回归：RFCOMM 通道被别的隧道踢掉时，眼镜→手机方向静默死亡，
+        // 会话仍显示 ACTIVE 直到 30s 后判死。宿主必须在传输 EOF 当刻就拆会话并通知。
+        val phone = PhoneRig(server.boundPort, token)
+        assertTrue(upLatch.await(3, TimeUnit.SECONDS))
+        assertTrue(server.hasActiveSession)
+
+        // 不发 GO_AWAY、不走 endpoint.close()：模拟进程被杀/单向链路断裂
+        phone.socket.close()
+
+        val deadline = System.currentTimeMillis() + 3000
+        while (downReasons.isEmpty() && System.currentTimeMillis() < deadline) Thread.sleep(20)
+        assertTrue("host must be notified about transport death", downReasons.isNotEmpty())
+        assertTrue(
+            "reason must name the dead direction, got ${downReasons.first()}",
+            downReasons.first().startsWith("transport-reader"),
+        )
+        assertFalse(server.hasActiveSession)
+        phone.close()
+    }
+
+    @Test
     fun `new session replaces stale one`() {
         val first = PhoneRig(server.boundPort, token)
         assertTrue(upLatch.await(3, TimeUnit.SECONDS))
@@ -238,6 +261,88 @@ class LabLinkServerTest {
         )
         val reply = phone.readMessage(Channels.CTL, timeoutMs = 3000)
         assertEquals(topics, ControlMessage.parseTopics(reply))
+        phone.close()
+    }
+
+    /**
+     * 与手机端 LabLinkClientTest 对称的根因 A 回归（docs §14.9）：
+     * onSessionUp 里 currentSession 已置位、hasActiveSession 仍是 false 的窗口内，
+     * 手机端 SYN 到达会起静态流读线程。旧实现读循环用全局 while (hasActiveSession)，
+     * 读线程判到 false 立即退出 ⇒ ctl 流永久无消费者、TOPICS? 无人应答、
+     * 下行 100% 回落 CXR，而 PING 仍刷新 lastActivityAt 永不判死。修复前这条必红。
+     */
+    @Test
+    fun `static stream readers consume messages before global active flag is set`() {
+        server.stop()
+        val holder = AtomicReference<PhoneRig?>(null)
+        val sentInGate = CountDownLatch(1)
+        val gated = LabLinkServer(
+            port = 0, blacklistMs = 500, logFn = { },
+            attachGate = {
+                // AUTH 响应先于客户端 openStaticChannels，等 PhoneRig 构造完再发消息
+                val deadline = System.currentTimeMillis() + 2_000
+                while (holder.get() == null && System.currentTimeMillis() < deadline) Thread.sleep(10)
+                Thread.sleep(200) // 让五条读线程充分调度；此刻 hasActiveSession 仍为 false
+                holder.get()?.let { p ->
+                    p.channels.getValue("ctl").write(
+                        StreamFramer.frame("{\"gate\":1}".toByteArray(Charsets.UTF_8))
+                    )
+                    sentInGate.countDown()
+                }
+                Thread.sleep(200) // 给读线程消费时间；若它们已退出，消息会永远积压在流缓冲里
+            },
+        )
+        gated.listener = listener
+        gated.provisionToken(token)
+        assertTrue(gated.start())
+        server = gated
+
+        val phone = PhoneRig(gated.boundPort, token)
+        holder.set(phone)
+        assertTrue("session up", upLatch.await(4, TimeUnit.SECONDS))
+        assertTrue("gate must have delivered a ctl message", sentInGate.await(0, TimeUnit.MILLISECONDS))
+        assertTrue(
+            "message sent while hasActiveSession=false must still reach onMessage",
+            inboundLatch.await(2, TimeUnit.SECONDS),
+        )
+        phone.close()
+    }
+
+    /**
+     * 与手机端 releaseSession 对称的锁竞争回归（docs §14.11）：
+     * 旧实现 closeCurrentSession 在 synchronized(sessionLock) 内跑完整 ActiveSession.close()
+     * （endpoint.close/join、socket.close、log→snapshot 重入、onSessionDown），
+     * 持锁约 2s，主线程 snapshot() 被卡住。把 closeGate 放回锁内即必红。
+     */
+    @Test
+    fun `snapshot stays responsive while a dead session is being closed`() {
+        server.stop()
+        val closingEntered = CountDownLatch(1)
+        val allowClose = CountDownLatch(1)
+        val snapshotDone = CountDownLatch(1)
+        val gated = LabLinkServer(
+            port = 0, blacklistMs = 500, logFn = { },
+            closeGate = {
+                closingEntered.countDown()
+                allowClose.await(2, TimeUnit.SECONDS)
+            },
+        )
+        gated.listener = listener
+        gated.provisionToken(token)
+        assertTrue(gated.start())
+        server = gated
+
+        val phone = PhoneRig(gated.boundPort, token)
+        assertTrue(upLatch.await(3, TimeUnit.SECONDS))
+        phone.socket.close() // 触发 reader EOF → onTransportDied → closeSession
+        assertTrue("closeGate must be entered", closingEntered.await(3, TimeUnit.SECONDS))
+
+        val probe = Thread({ gated.snapshot(); snapshotDone.countDown() }, "snapshot-probe")
+            .apply { isDaemon = true; start() }
+        val responsive = snapshotDone.await(500, TimeUnit.MILLISECONDS)
+        allowClose.countDown() // 无论断言结果都放行，避免测试线程泄漏
+        probe.join(1_000)
+        assertTrue("snapshot() must not wait for session close (sessionLock held during close)", responsive)
         phone.close()
     }
 }

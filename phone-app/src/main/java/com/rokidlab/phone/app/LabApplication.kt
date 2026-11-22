@@ -530,6 +530,11 @@ class LabApplication : Application() {
         session.setAgentTraceSink(
             onStep = { step ->
                 com.rokidlab.phone.store.ChatStateHolder.upsertTrace(step)
+                // 桌宠「等确认举手」信号（dsh WAITING_FOR_USER→waiting）：每个步骤事件覆盖写，
+                // 确认放行后的 OK/FAILED 步骤与 onFinish 收尾自然清 false
+                com.rokidlab.phone.store.PetTurnSignal.reportWaiting(
+                    step.state == com.rokidlab.phone.ai.AgentStep.State.AWAITING_CONFIRM,
+                )
                 // 过程时间线上眼镜（v4.7）：同一个 AgentStep 多路复用到眼镜端。
                 // 内部按 Cap.PROCESS_TIMELINE 门禁 —— 旧眼镜端在此静默跳过，
                 // 继续走 Ai 频道单行进度帧（sendGlassesProgress），两条通道不会同时亮。
@@ -542,6 +547,7 @@ class LabApplication : Application() {
             },
             onFinish = { failed ->
                 com.rokidlab.phone.store.ChatStateHolder.finishTrace(failed)
+                com.rokidlab.phone.store.PetTurnSignal.reportWaiting(false)
                 com.rokidlab.phone.glasses.GlassesProcessBridge.finish(failed)
                 com.rokidlab.phone.glasses.HudDataHub.updateAiState(false)
             },
@@ -554,6 +560,10 @@ class LabApplication : Application() {
         com.rokidlab.phone.glasses.HudThemeScheduler.attach(this)
         // 歌词逐字数据流（2026-10-29）：放歌时把滚动窗口 8 个字推进 ext.lc0~7（歌词逐字特效数据面）
         com.rokidlab.phone.glasses.LyricHudFeed.attach()
+        // HUD 预置主题（2026-11-19 代码人数字人）：首次启动静默导入主题库（一次性标记，删除不复活）
+        Thread {
+            com.rokidlab.phone.glasses.HudPresetInstaller.ensureInstalled(this)
+        }.apply { name = "hud-preset-install"; isDaemon = true }.start()
         // calendar_next 首刷（内部走后台线程查询日历；后续随 30 分钟自检链刷新）
         runCatching {
             com.rokidlab.phone.proactive.CalendarBriefing.get(this).refreshHud()

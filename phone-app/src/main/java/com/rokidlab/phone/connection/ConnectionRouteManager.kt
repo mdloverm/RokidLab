@@ -8,6 +8,7 @@ import android.content.Context
 import android.util.Log
 import com.rokidlab.phone.util.LogCollector
 import com.rokidlab.phone.util.namedThread
+import com.rokidlab.protocol.LinkTransport
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.DataInputStream
@@ -77,8 +78,14 @@ class ConnectionRouteManager(private val context: Context) {
     companion object {
         private const val TAG = "ConnRoute"
 
-        /** 蓝牙隧道 RFCOMM 服务 UUID（SPP 串口标准） */
-        val TUNNEL_UUID: UUID = UUID.fromString("00001101-0000-1000-8000-00805F9B34FB")
+        /**
+         * 既有蓝牙 SPP 隧道 UUID（标准串口 profile）。
+         * 真值在 `:protocol/LinkTransport`，双端同码；保留别名以兼容既有调用点。
+         */
+        val TUNNEL_UUID: UUID = LinkTransport.TUNNEL_UUID
+
+        /** LabLink 专用 SCN，见 [LinkTransport.LABLINK_UUID] */
+        val LABLINK_UUID: UUID = LinkTransport.LABLINK_UUID
 
         /** WiFi 探测超时（毫秒） */
         private const val PROBE_TIMEOUT_MS = 2000
@@ -329,6 +336,26 @@ class ConnectionRouteManager(private val context: Context) {
         return if (tunnel.start(localPort, targetPort)) localPort else null
     }
 
+    /**
+     * 建立/复用 **LabLink 专用**蓝牙隧道，返回手机侧本地端口（7701）。
+     *
+     * 与 [tunnelTo] 的唯一区别是 UUID：走 [LABLINK_UUID] 注册的独立 SCN，不与
+     * 5556(adbd)/7660(推送)/7654(投屏)/8849(WebServer) 争抢同一条 RFCOMM 客户端通道 ——
+     * Android 蓝牙栈对「同一设备 + 同一 SCN」只允许一条通道，LabLink 是常驻长连接，
+     * 共用 SPP 时任何旧通道新建连接都会把它踢掉（2026-11-06 真机实测）。
+     *
+     * 线格式不变：仍先发 4B 目标端口，眼镜端复用同一个 `BtTunnelServer.handleConnection()`。
+     * 眼镜端是旧包（未注册专用 SCN）时，`BtTunnelClient.handleConnection` 会在专用 SCN
+     * 建链失败后自动回落共享 SPP，保证升级期链路不断。
+     */
+    fun tunnelToLabLink(): Int? =
+        if (tunnel.start(
+                LinkTransport.LABLINK_LOCAL_PORT,
+                LinkTransport.LABLINK_PORT,
+                LABLINK_UUID,
+            )
+        ) LinkTransport.LABLINK_LOCAL_PORT else null
+
     /** TCP 可达性探测 */
     private fun probeTcp(ip: String, port: Int): Boolean = try {
         Socket().apply {
@@ -560,8 +587,13 @@ class BtTunnelClient(private val context: Context) {
      *
      * @param localPort  本地 TCP 端口（如 5556）
      * @param targetPort 眼镜端目标端口（如 5555=ADB, 7654=投屏）
+     * @param uuid       RFCOMM 服务 UUID；默认共享 SPP，LabLink 传 [ConnectionRouteManager.LABLINK_UUID]
      */
-    fun start(localPort: Int, targetPort: Int): Boolean {
+    fun start(
+        localPort: Int,
+        targetPort: Int,
+        uuid: UUID = ConnectionRouteManager.TUNNEL_UUID,
+    ): Boolean {
         if (servers.containsKey(localPort)) return true
 
         val glasses = findGlasses() ?: run {
@@ -576,7 +608,8 @@ class BtTunnelClient(private val context: Context) {
             }
             servers[localPort] = server
             isRunning = true
-            Log.i(TAG, "Tunnel :$localPort → :$targetPort listening")
+            val scnLabel = if (uuid == ConnectionRouteManager.LABLINK_UUID) "dedicated-LabLink" else "shared-SPP"
+            Log.i(TAG, "Tunnel :$localPort → :$targetPort listening ($scnLabel)")
 
             val thread = Thread {
                 while (servers.containsKey(localPort)) {
@@ -588,7 +621,7 @@ class BtTunnelClient(private val context: Context) {
                         // 会阻塞其他模块的短连接，导致 TCP 排队超时（握手失败/命令卡死）。
                         // 每条 handleConnection 自带空闲超时（TUNNEL_IDLE_TIMEOUT_MS），
                         // 线程不会无限堆积；RFCOMM 并发由眼镜端 maxActive 上限约束。
-                        Thread { handleConnection(tcpSocket, glasses, targetPort) }
+                        Thread { handleConnection(tcpSocket, glasses, targetPort, uuid) }
                             .apply { name = "bt-tunnel-$localPort-conn"; isDaemon = true; start() }
                     } catch (e: IOException) {
                         if (servers.containsKey(localPort)) Log.e(TAG, "Accept error: ${e.message}")
@@ -608,10 +641,24 @@ class BtTunnelClient(private val context: Context) {
      * 处理一个隧道连接。
      * 新建蓝牙 RFCOMM Socket，先发目标端口，再双向透传 TCP ↔ RFCOMM。
      */
-    private fun handleConnection(tcpSocket: Socket, glasses: BluetoothDevice, targetPort: Int) {
+    private fun handleConnection(
+        tcpSocket: Socket,
+        glasses: BluetoothDevice,
+        targetPort: Int,
+        uuid: UUID,
+    ) {
         var btSocket: BluetoothSocket? = null
         try {
-            btSocket = openRfcomm(glasses)
+            btSocket = try {
+                openRfcomm(glasses, uuid)
+            } catch (e: Exception) {
+                if (uuid != ConnectionRouteManager.LABLINK_UUID) throw e
+                // 眼镜端仍是旧包（没注册专用 SCN）或蓝牙栈拒绝第二个 SDP 服务时，
+                // 回落共享 SPP 保证升级期链路不断。代价是重新暴露通道争抢，属已知降级，
+                // 由日志显式标记，避免被误判成「专用通道已生效」。
+                Log.w(TAG, "LabLink dedicated SCN failed, fallback to shared SPP: ${e.message}")
+                openRfcomm(glasses, ConnectionRouteManager.TUNNEL_UUID)
+            }
             Log.i(TAG, "BT RFCOMM connected to ${glasses.name}")
 
             // 隧道握手：发送 4 字节目标端口号
@@ -743,13 +790,13 @@ class BtTunnelClient(private val context: Context) {
      * 按栈语义必有一条失败（实测 21:01:01 / 21:02:14 均如此），串行后这种自伤消失。
      * 锁只覆盖「建链」，不覆盖数据转发，否则会把并发隧道退化成单路。
      */
-    private fun openRfcomm(glasses: BluetoothDevice): BluetoothSocket {
+    private fun openRfcomm(glasses: BluetoothDevice, uuid: UUID): BluetoothSocket {
         var lastError: Exception? = null
         var backoff = RFCOMM_RETRY_BASE_MS
         for (attempt in 1..RFCOMM_RETRY_ATTEMPTS) {
             var socket: BluetoothSocket? = null
             try {
-                socket = glasses.createRfcommSocketToServiceRecord(ConnectionRouteManager.TUNNEL_UUID)
+                socket = glasses.createRfcommSocketToServiceRecord(uuid)
                 rfcommEstablishLock.lock()
                 try {
                     connectWithTimeout(socket, BT_CONNECT_TIMEOUT_MS)

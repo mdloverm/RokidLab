@@ -1,13 +1,22 @@
 Bundled third-party component
 =============================
 
-ink  (@yodaos-pkg/ink@0.18.0)
+ink  (@yodaos-pkg/ink@0.20.0)
 License: Apache License 2.0
 
 Upstream: https://github.com/yodaos-project/AIUI (npm @yodaos-pkg/ink)
-Upgraded from 0.13.0 on 2026-09-24. Changelog highlights 0.14 -> 0.18:
+Upgraded from 0.18.0 on 2026-11-17. Changelog highlights 0.19 -> 0.20:
+dispatchConnectivityState (network snapshot), hostCapabilities.speech
+(speak/synthesize/cancelSpeak), hostCapabilities.permissions.request,
+setAgentProvider / view.modelContext (official tools.call bridge),
+openSource/startSourceStream (single-page streaming load, typewriter
+preview), scriptExecution.timeoutMs (default 2000ms sync limit),
+window.open() callback split into url/query/fragment/rawUrl,
+network & memory leak fixes.
+
+Earlier: upgraded from 0.13.0 on 2026-09-24 (0.14 -> 0.18 highlights:
 streaming fetch/ReadableStream compat, <streamdown>/<table>/<video>,
-custom components, OPFS storage, widgets, agentWorkers, Web Audio.
+custom components, OPFS storage, widgets, agentWorkers, Web Audio).
 
 Files bundled in this directory:
     index.html
@@ -17,7 +26,7 @@ Files bundled in this directory:
     lab-page-bridge.js
     pkg/ink_web.js
     pkg/ink_web_bg.wasm
-    pkg/snippets/ink-web-5262d3ba706f4d95/src/audio_worklet/host.js
+    pkg/snippets/ink-web-5473222bbc392bcc/src/audio_worklet/host.js
     audio/ink_audio_worklet_processor.js
     audio/ink_audio_worklet_processor_bg.wasm
     audio/ink_audio_worklet_processor_bg.wasm.d.ts
@@ -28,6 +37,7 @@ Files bundled in this directory:
 lab-page-bridge.js is authored by this project and is covered by the
 project license, not the upstream one. index.html and host.js are this
 project's integration glue around the upstream runtime (createInkView /
-openBundle / startRendering) and are maintained locally.
+openBundle / startRendering / startSourceStream) and are maintained
+locally.
 
 The full license text is provided in the LICENSE file next to this NOTICE.

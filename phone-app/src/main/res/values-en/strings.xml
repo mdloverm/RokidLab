@@ -251,7 +251,10 @@
     <string name="glasses_wifi_config_title">Configure Glasses WiFi</string>
     <string name="glasses_wifi_config_desc">Set up the same WiFi network as your phone</string>
     <string name="settings_glasses_wifi_title">Glasses WiFi</string>
-    <string name="settings_glasses_wifi_connected">Connected to %1$s</string>
+    <string name="settings_glasses_wifi_connected">Configured to %1$s (see glasses for live status)</string>
+    <string name="settings_glasses_wifi_live_connected">Connected to %1$s (live)</string>
+    <string name="settings_glasses_wifi_live_connected_unknown">Connected to WiFi (live, name hidden)</string>
+    <string name="settings_glasses_wifi_live_disconnected">Not connected to WiFi (live)</string>
     <string name="settings_glasses_wifi_not_configured">Not configured yet</string>
     <string name="glasses_wifi_needed_hint">Screen mirroring and file manager require the glasses to be on WiFi</string>
     <string name="glasses_wifi_needed_action">Configure</string>
@@ -311,6 +314,47 @@
     <string name="chat_sessions_new">New chat</string>
     <string name="chat_sessions_close">Close</string>
     <string name="chat_sessions_empty">No chats yet</string>
+    <string name="chat_sessions_search">Search chats (title or content)</string>
+    <!-- Quick panel (sidebar) + pet -->
+    <string name="chat_side_panel_title">Quick panel</string>
+    <string name="chat_side_panel_close">Close</string>
+    <string name="chat_side_panel_section_skills">Skills (tap to use)</string>
+    <string name="chat_side_panel_section_tools">Enabled tools</string>
+    <string name="chat_side_panel_section_plugins">DSH plugins</string>
+    <!-- Sidebar tasks/history sections (2026-11-22, dsh console parity) -->
+    <string name="chat_side_panel_section_tasks">Tasks</string>
+    <string name="chat_side_panel_section_history">History</string>
+    <string name="side_task_status_running">Running</string>
+    <string name="side_task_status_interrupted">Interrupted</string>
+    <string name="side_task_status_budget">Budget used</string>
+    <string name="side_task_artifacts">%1$d file(s) produced</string>
+    <string name="side_task_clear">Clear task card</string>
+    <string name="side_task_desc_interval">Every %1$ss × %2$s</string>
+    <string name="side_task_desc_fixed_daily">Daily at %1$s</string>
+    <string name="side_task_desc_fixed_once">At %1$s</string>
+    <string name="side_task_desc_countdown">Countdown %1$ss</string>
+    <string name="side_task_next_in">Fires in ~%1$d min</string>
+    <string name="side_task_next_soon">Due now</string>
+    <!-- Pet collection (lightweight petdex) -->
+    <string name="chat_side_panel_section_pet">Pet</string>
+    <string name="side_pet_default">Default icon</string>
+    <string name="side_pet_overlay">Plugin pet</string>
+    <string name="side_pet_overlay_hint">Click/drag/AI reactions by %1$s</string>
+    <string name="side_pet_overlay_none">Import a runnable plugin first</string>
+    <!-- New chat entry + block ordering -->
+    <string name="side_action_new_chat">New chat</string>
+    <string name="side_new_chat_confirm_title">Start a new chat?</string>
+    <string name="side_new_chat_confirm_msg">The current chat stays in your session history; switch back anytime.</string>
+    <string name="side_new_chat_confirm_ok">New chat</string>
+    <string name="side_new_chat_confirm_cancel">Cancel</string>
+    <string name="side_block_move_up">Move up</string>
+    <string name="side_block_move_down">Move down</string>
+    <string name="chat_side_panel_manage">Manage tools &amp; skills…</string>
+    <string name="chat_side_panel_remove_section">Remove this info card</string>
+    <string name="chat_side_panel_empty">No enabled tools or skills yet — turn them on in AI settings.</string>
+    <string name="chat_side_panel_skill_no_desc">(no description)</string>
+    <string name="chat_pet_desc">Rokid assistant</string>
+    <string name="chat_sessions_no_match">No matching chats</string>
     <string name="chat_sessions_rename">Rename</string>
     <string name="chat_sessions_delete">Delete</string>
     <string name="chat_sessions_count">%1$d messages</string>
@@ -458,6 +502,12 @@
     <string name="chat_send">Send</string>
     <string name="chat_stop">Stop</string>
     <string name="chat_generating_gate_hint">Still generating — tap stop first, then send</string>
+    <!-- Busy-send chooser (borrowed from DSH Go: queue / stop-and-send) -->
+    <string name="chat_busy_send_title">Still generating — send this how?</string>
+    <string name="chat_busy_send_hint">The reply is still generating. Queue = send automatically after it finishes; Stop &amp; send = interrupt the current reply and send the new message now.</string>
+    <string name="chat_busy_queue">Queue</string>
+    <string name="chat_busy_interrupt">Stop &amp; send</string>
+    <string name="chat_queued_bar">Queued · sends when the reply finishes</string>
     <string name="chat_think_on">Think On</string>
     <string name="chat_think_off">Think Off</string>
     <!-- Thinking depth (input bar popover; writes mode string + legacy boolean, default auto) -->
@@ -568,6 +618,7 @@
     <!-- Chat - AI process (thinking / tool calls) timeline -->
     <string name="chat_trace_title">Steps</string>
     <string name="chat_trace_steps">%1$d steps</string>
+    <string name="chat_trace_failed">Failed</string>
     <string name="chat_trace_live_tokens">%1$s tokens</string>
     <string name="chat_trace_thinking">Thinking</string>
     <string name="chat_trace_thought">Done thinking</string>
@@ -740,6 +791,68 @@
     <!-- LeQi Chat - AI Skills (user-defined) -->
     <string name="chat_settings_skills">AI Skills</string>
     <string name="chat_settings_skills_hint">Auto-runs steps when its description matches</string>
+
+    <!-- dsh plugin center (POC): same shell, native core; index is third-party content -->
+    <string name="plugin_center_title">Plugin Center</string>
+    <string name="plugin_center_hint">Browse dsh plugin indexes; sources are third-party claims, verify before installing</string>
+    <string name="plugin_center_discover">Discover</string>
+    <string name="plugin_center_installed">Installed</string>
+    <string name="plugin_center_add_source">Add index source</string>
+    <string name="plugin_center_no_source">No index sources yet. Tap "Add index source" to paste a dsh plugin index URL.</string>
+    <string name="plugin_center_add_source_title">Add index source</string>
+    <string name="plugin_center_add_source_hint">https only (http for loopback); userinfo and # fragment are rejected</string>
+    <string name="plugin_center_remove">Remove</string>
+    <string name="plugin_center_loading">Loading index…</string>
+    <string name="plugin_center_index_error">Index format error %1$s</string>
+    <string name="plugin_center_search">Search name/author/description</string>
+    <string name="plugin_center_author">Author: %1$s</string>
+    <string name="plugin_center_verified">Verified</string>
+    <string name="plugin_center_route">Target: %1$s · Confidence %2$s</string>
+    <string name="plugin_center_source">Source: %1$s</string>
+    <string name="plugin_center_show_all">Show all</string>
+    <string name="plugin_center_only_installable">Installable only</string>
+    <string name="plugin_center_hidden_count">%1$d not installable hidden (desktop-only / unclear / needs manual mapping)</string>
+    <string name="plugin_center_no_installable">No installable plugins in this source. Tap "Show all" to view raw entries.</string>
+    <string name="plugin_center_install">Install</string>
+    <string name="plugin_center_installed_mcp">External MCP (%1$d)</string>
+    <string name="plugin_center_installed_skill">AI Skills (%1$d)</string>
+    <string name="plugin_center_confirm_title">Confirm install "%1$s"</string>
+    <string name="plugin_center_confirm_body">This will continue in the "%1$s" channel.</string>
+    <string name="plugin_center_confirm_warn">Sources and capabilities in the index are third-party claims. Verify the source before continuing.</string>
+    <string name="plugin_center_mcp_added">Added to External MCP (disabled and untrusted by default); fill in the start command</string>
+    <string name="plugin_center_already_added">Already in the list</string>
+    <string name="plugin_center_skill_hint">Import with a real download link on the AI Skills page (dsh indexes carry no directly downloadable md/zip URL)</string>
+    <string name="plugin_target_mcp">External MCP</string>
+    <string name="plugin_target_skill">AI Skill</string>
+    <string name="plugin_target_pet_skin">Pet skin (extract artwork)</string>
+    <string name="plugin_center_pet_start">Extracting pet skin…</string>
+    <string name="plugin_center_pet_ok">Skin imported and applied: %1$s (animation/interaction are native)</string>
+    <string name="plugin_center_pet_fail">Skin extraction failed: %1$s</string>
+    <string name="plugin_target_sidebar">Sidebar panel (extract info card)</string>
+    <string name="plugin_center_sidebar_start">Extracting sidebar plugin…</string>
+    <string name="plugin_center_sidebar_ok">Plugin card added to the quick panel: %1$s (runnable plugins show a "Run plugin panel" button in the sidebar)</string>
+    <string name="plugin_center_sidebar_fail">Sidebar plugin extraction failed: %1$s</string>
+    <string name="dsh_side_slots_line">Registered slots: %1$s</string>
+    <string name="dsh_side_note">Live interactive panels need the dsh web host; this card is static info</string>
+    <string name="dsh_side_note_runnable">Plugin panel ready — tap "Run plugin panel" in the sidebar to use it</string>
+    <string name="dsh_panel_run">Run plugin panel</string>
+    <string name="dsh_panel_back">Back to plugins</string>
+    <string name="dsh_panel_loading">Loading plugin panel…</string>
+    <string name="dsh_panel_fallback_empty">This plugin registered no renderable sidebar panel</string>
+    <string name="dsh_side_open_homepage">Open plugin homepage ↗</string>
+    <string name="plugin_center_fail_not_found">Package not found on mirror or official registry (404); it may have been unpublished</string>
+    <string name="plugin_center_fail_no_image">No usable static image in the package (Live2D/animated pets are not supported yet)</string>
+    <string name="plugin_center_fail_too_large">Package too large (over 48MB after decompression)</string>
+    <string name="plugin_center_fail_generic">Download or parse error: %1$s</string>
+    <string name="plugin_center_side_fail_no_client">No client.js in the package; not a sidebar panel plugin</string>
+    <string name="plugin_center_side_fail_no_slot">client.js registers no sidebar slot</string>
+    <string name="plugin_center_side_fail_no_manifest">No package.json in the package</string>
+    <string name="plugin_target_guard">Policy mapping (manual)</string>
+    <string name="plugin_target_desktop">Desktop only</string>
+    <string name="plugin_target_unknown">Unknown</string>
+    <string name="plugin_conf_high">high</string>
+    <string name="plugin_conf_medium">medium</string>
+    <string name="plugin_conf_low">low</string>
     <string name="skills_manage_title">AI Skills</string>
     <string name="skills_manage_hint">Loads steps on match, runs local tools</string>
     <string name="skills_enabled_switch">Enable skills</string>
@@ -1041,6 +1154,10 @@
     <string name="proactive_feat_ritual_desc">Greets you around your own schedule</string>
     <string name="proactive_vision_every">Looks around every 15 min while moving</string>
     <string name="proactive_soft_note">Rituals, schedule, care and follow-up keep their own timing, not the chat quota</string>
+    <string name="proactive_keepalive_title">Background keep-alive reminder (%1$s)</string>
+    <string name="proactive_keepalive_body">Scheduled tasks and proactive companionship need the app to stay alive in the background, which the system may cut off. Enable keep-alive and add this app to the battery optimization whitelist.</string>
+    <string name="proactive_keepalive_enable">Enable</string>
+    <string name="proactive_keepalive_settings">Settings</string>
 
     <!-- Care nudges (unified IMU entry: event detection + AI wording, fixed thresholds) -->
     <string name="proactive_care">Care nudges</string>
@@ -1224,6 +1341,10 @@
     <string name="ai_tool_list_my_aiui_apps_desc">List generated AIUI apps</string>
     <string name="ai_tool_pull_official_aiui_name">Get Official AIUI</string>
     <string name="ai_tool_pull_official_aiui_desc">Pull official agents from glasses</string>
+    <string name="ai_tool_list_page_tools_name">Page Tool List</string>
+    <string name="ai_tool_list_page_tools_desc">List tools registered by the glasses AIUI page</string>
+    <string name="ai_tool_call_page_tool_name">Call Page Tool</string>
+    <string name="ai_tool_call_page_tool_desc">Invoke a tool registered on the glasses AIUI page</string>
     <string name="aiui_demo_badge">Phone demo</string>
     <string name="aiui_demo_close">Close</string>
     <string name="aiui_demo_fullscreen">Fullscreen</string>
@@ -1295,6 +1416,12 @@
     <string name="ai_tool_set_flashlight_desc">Toggle the phone flashlight</string>
     <string name="ai_tool_get_step_count_name">Step Count</string>
     <string name="ai_tool_get_step_count_desc">Steps taken since boot</string>
+    <string name="ai_tool_get_phone_motion_name">Phone motion</string>
+    <string name="ai_tool_get_phone_motion_desc">Read acceleration, angular velocity and relative pose from the phone IMU; no glasses needed</string>
+    <string name="ai_tool_get_phone_motion_history_name">Phone motion history</string>
+    <string name="ai_tool_get_phone_motion_history_desc">Review recent phone motion series to detect shaking, movement or stillness</string>
+    <string name="ai_tool_control_phone_motion_name">Phone motion stream</string>
+    <string name="ai_tool_control_phone_motion_desc">Let an AIUI page subscribe to phone IMU frames and detect walking or shaking in the page</string>
     <string name="ai_tool_find_phone_name">Find my phone</string>
     <string name="ai_tool_find_phone_desc">Ring the phone to locate it (press the chat send key to stop)</string>
     <string name="chat_find_phone_stopped">Ringing stopped</string>

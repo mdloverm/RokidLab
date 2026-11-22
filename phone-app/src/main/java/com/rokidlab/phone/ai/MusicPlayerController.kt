@@ -45,6 +45,12 @@ object MusicPlayerController {
     /** 歌词行刷新周期（毫秒）：检查播放进度并定位当前歌词行 */
     private const val LYRIC_TICK_MS = 400L
 
+    /**
+     * AVRCP 会话保活心跳周期（毫秒）：非歌词模式的 PlaybackState.position 刷新频率。
+     * ROM 判「会话无活动」即把上报切回其他播放器会话（见 [startAvrcpKeepAlive]），1s 足够便宜。
+     */
+    private const val AVRCP_KEEPALIVE_MS = 1_000L
+
     @Volatile
     private var player: MediaPlayer? = null
     @Volatile
@@ -96,6 +102,10 @@ object MusicPlayerController {
 
     private var lyricHandler: Handler? = null
     private var currentLineText: String = ""
+
+    /** AVRCP 会话保活心跳（非歌词模式用；歌词模式有自己的 400ms tick，心跳自动让位） */
+    @Volatile
+    private var keepAliveHandler: Handler? = null
 
     /** 串行化 play/stop 的操作锁：工具并发执行时防止双音轨叠加与 MediaPlayer 泄漏（B2） */
     private val opLock = Any()
@@ -396,10 +406,40 @@ object MusicPlayerController {
         ensureMediaSession(context)
         val dur: Long = runCatching { player?.duration?.toLong() }.getOrDefault(0L) ?: 0L
         AvrcpLyricBridge.pushNowPlaying(currentTitle, currentArtist, currentAlbum, dur)
+        startAvrcpKeepAlive()
         // 有歌词就自动进入歌词模式（逐行推送），无歌词则仅上报歌名/歌手
         if (currentLyrics.isNotEmpty()) {
             startLyrics(context, currentLyrics, force = true)
         }
+    }
+
+    /**
+     * AVRCP 会话保活心跳（🚨 2026-11-17 真机实锤修复）。
+     *
+     * 之前 position 刷新只存在于歌词模式 tick（[updateLyricLine]→pushLine，400ms），
+     * **普通播放整首歌 PlaybackState 恒为初始值** → MIUI ROM 判本会话「无活动」，
+     * 把 AVRCP 上报切回手机上其他播放器的残留会话（实测：Lab 正在放许嵩，
+     * 眼镜却持续收到番茄小说残留的《七里香》暂停态，position 冻结在 92504 不动）。
+     * 用户观感＝「眼镜有时认得到 Lab 在播的歌、有时认不到」——认得到的那几次恰好开了歌词模式。
+     *
+     * 心跳每秒刷一次 position（[AvrcpLyricBridge.refreshPosition]，仅 PlaybackState、不动元数据），
+     * 让 ROM 持续看到会话活跃。自停摆语义：player 释放后下一拍自然退出，无需在各释放点显式 stop；
+     * 歌词模式期间心跳让位给 400ms 的歌词 tick（避免双打 setPlaybackState）。
+     */
+    private fun startAvrcpKeepAlive() {
+        val h = Handler(Looper.getMainLooper())
+        keepAliveHandler = h
+        h.post(object : Runnable {
+            override fun run() {
+                if (keepAliveHandler !== h) return  // 已被新一轮 start 取代
+                val p = player ?: return            // 播放器已释放 → 自停摆
+                if (!isLyricsMode && p.isPlaying) {
+                    val pos = runCatching { p.currentPosition.toLong() }.getOrDefault(0L)
+                    AvrcpLyricBridge.refreshPosition(pos)
+                }
+                h.postDelayed(this, AVRCP_KEEPALIVE_MS)
+            }
+        })
     }
 
     /**

@@ -1,21 +1,24 @@
 /*
  * AIUI 页面 realm 的 Lab 工具桥（自动注入，非页面代码）。
  *
- * ⚠️ 为什么不是 Promise 版 —— 2026-09-17 真机实测定案，**别改回去**：
- *   ink 页面的 QuickJS 沙箱**不驱动事件循环**：微任务/宏任务/定时器回调全部不执行。
- *   实测（宿主① AiuiLinkActivity）：onLoad 里同时放
- *     Promise.resolve().then(...) / setTimeout(...,100) / setInterval(...,200)
- *   眼镜端只输出同步的两行，异步回调一个都没有。
- *   只有 onLoad / onShow / onKeyDown / onMessage 这类**事件回调**会被派发（各自是新的同步执行块）。
- *
- *   ⇒ `fetch(...).then(...)` / `await fetch(...)` 的 Promise **永远不会 resolve/settle**，
- *     任何基于它的桥都会卡死（现象：页面 loading 不结束、调用无结果、且零报错）。
- *   ⇒ 因此本桥是**回调式**：
+ * ⚠️ 为什么工具桥不是 Promise 版 —— **别改回去**（结论仍成立，论据已更新）：
+ *   2026-09-17 在 ink 0.13 上实测「QuickJS 沙箱不驱动事件循环、定时器回调零执行」，
+ *   由此推出「fetch().then / await 永不结算 ⇒ 必须回调式」。
+ *   🆕 2026-11-07 在 ink **0.18.0** 上推 `ink-loop-probe.aix` 三态探针复测：
+ *     `setInterval` / `setTimeout` **确实执行**，且回调里的异步 `setData` 会触发重绘；
+ *     `Gyroscope.reading` 也可用。⇒ 旧论据「整个事件循环不驱动」**已被证伪**，
+ *     页面完全可以用 `setInterval(tick, 33)` + canvas 做帧循环，见 `lab-runtime.md §9.0`。
+ *   ⚠️ 但探针**没有**验证 `fetch(...).then(...)` / `await` 的 Promise 结算，也没有单独
+ *     确证 `Promise.resolve().then` / `requestAnimationFrame`。工具桥的下行结果本来就只能
+ *     由宿主 `dispatchHostMessage` → 页面 `onMessage` → `Lab.onHostMessage(e)` **同步派发**，
+ *     没有已验证的异步结算路径 ⇒ **回调式结论独立成立，不随旧论据一起作废**。
+ *   ⇒ 因此本桥仍是**回调式**：
  *       - 上行：fire-and-forget `fetch(__lab/tool_call?...)` —— 只把请求发出去，**不 await、不 .then**
  *       - 下行：宿主 dispatchHostMessage → 页面 onMessage → `Lab.onHostMessage(e)` 同步派发结果
  *   ⇒ **页面必须在 onMessage 里调用 `globalThis.Lab.onHostMessage(e)`**，否则永远收不到结果。
- *   ⇒ 也**不要**用 setTimeout/setInterval 做超时或重试 —— 定时器不执行。
- *      超时保护在宿主/手机侧（手机端 ToolGateway 15s、眼镜端同步端点 25s）。
+ *   ⇒ 也**不要**用 setTimeout/setInterval 做工具调用的超时或重试 —— 不是因为定时器不执行，
+ *     而是页面销毁后回调会打空、且超时保护已在宿主/手机侧
+ *     （手机端 ToolGateway 15s、眼镜端同步端点 25s）。
  *
  * 背景：AIUI 页面运行在 quickjs-wasm 沙箱里，与 WebView 主 realm 隔离 ——
  * host.js 在 WebView 主 realm 定义的 window.Lab / window.Android 在页面 realm 完全不可见。

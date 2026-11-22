@@ -61,6 +61,10 @@ import com.rokidlab.phone.design.BrewChat
 import com.rokidlab.phone.design.BrewMuted
 import com.rokidlab.phone.design.BrewPanel
 import com.rokidlab.phone.design.BrewPanelHi
+import com.rokidlab.phone.design.BrewDialog
+import com.rokidlab.phone.design.BrewDialogActions
+import com.rokidlab.phone.design.BrewDialogButton
+import com.rokidlab.phone.design.BrewDialogContent
 import com.rokidlab.phone.design.BrewRed
 import com.rokidlab.phone.design.BrewTextBright
 import kotlinx.coroutines.Dispatchers
@@ -267,28 +271,41 @@ internal fun KbManageDialog(
         }
     }
 
-    // 删除确认（与 HUD 主题管理同款形态；正文不可恢复，必须二次确认）
+    // 删除确认（正文不可恢复，必须二次确认）
     pendingDelete?.let { doc ->
-        androidx.compose.material3.AlertDialog(
-            onDismissRequest = { pendingDelete = null },
-            title = { Text(stringResource(R.string.chat_kb_delete_title), color = BrewTextBright) },
-            text = { Text(stringResource(R.string.chat_kb_confirm_delete, doc.name), color = BrewMuted) },
-            confirmButton = {
-                TextButton(onClick = {
-                    pendingDelete = null
-                    scope.launch {
-                        withContext(Dispatchers.IO) { KnowledgeBase.deleteDoc(ctx, doc.id) }
-                        if (viewingId == doc.id) viewingId = null
-                        docs = KnowledgeBase.listDocs(ctx)
-                    }
-                }) { Text(stringResource(R.string.chat_kb_delete), color = BrewRed) }
-            },
-            dismissButton = {
-                TextButton(onClick = { pendingDelete = null }) {
-                    Text(stringResource(R.string.chat_key_dialog_cancel), color = BrewMuted)
-                }
-            },
-        )
+        BrewDialog(
+            onDismiss = { pendingDelete = null },
+            title = stringResource(R.string.chat_kb_delete_title),
+            icon = "🗑",
+            color = BrewRed,
+        ) {
+            BrewDialogContent {
+                androidx.compose.material3.Text(
+                    stringResource(R.string.chat_kb_confirm_delete, doc.name),
+                    color = BrewMuted,
+                )
+            }
+            BrewDialogActions {
+                BrewDialogButton(
+                    text = stringResource(R.string.chat_key_dialog_cancel),
+                    onClick = { pendingDelete = null },
+                    color = BrewMuted,
+                )
+                Spacer(Modifier.width(8.dp))
+                BrewDialogButton(
+                    text = stringResource(R.string.chat_kb_delete),
+                    onClick = {
+                        pendingDelete = null
+                        scope.launch {
+                            withContext(Dispatchers.IO) { KnowledgeBase.deleteDoc(ctx, doc.id) }
+                            if (viewingId == doc.id) viewingId = null
+                            docs = KnowledgeBase.listDocs(ctx)
+                        }
+                    },
+                    color = BrewRed,
+                )
+            }
+        }
     }
 
     // 查看/编辑：单独一个窗口叠在 sheet 之上（放在 sheet 外层组合，不嵌进 sheet 的 popup 里）。

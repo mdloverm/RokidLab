@@ -395,6 +395,23 @@ object HudDataHub {
      */
     fun updateMusicPos(pct: String) = update("music_pos", pct)
 
+    /**
+     * mouth（2026-11-19 数字人口型数据面）：口型开合度 0-100（MouthHudFeed 推送；"" = 清）。
+     * 系统预留键（BIND_NUMBER_KEYS 双端已登记），不占 ext 名额。
+     *
+     * ⚠️ 绕过 [MIN_FLUSH_INTERVAL_MS] 400ms 合并节流**直发**：口型要跟语音节拍走，
+     * 合并窗口会把它压成 ~2.5Hz（观感=抽搐）。节流责任在调用方（MouthHudFeed
+     * 33ms tick + 80ms 最小发包间隔 + 变化阈值），这里同值幂等不发兜底。
+     * 发包量记账：语音期间 ~12 包/秒、每包 1 键（几十字节小包），语音结束归零，
+     * 与 TTS PCM 流（云萌链路）不共存于同一下行——不挤占蓝牙串行窗口。
+     */
+    fun updateMouth(v: String) {
+        val old = data.put("mouth", v)
+        if (old == v && anchors.containsKey("mouth")) return
+        anchors["mouth"] = SystemClock.elapsedRealtime()
+        send(listOf("mouth" to v), quiet = true)
+    }
+
     // ── ext.* 动态数据键（2026-10-27 P1-2 插件数据生态入口）────────────────
 
     /** hub 内 ext.* 键存量上限（防 dataMap 膨胀；键是模型起的，必须有总量闸门） */
@@ -523,17 +540,19 @@ object HudDataHub {
         }
     }
 
-    /** 下行门禁三态与 GlassesProcessBridge.send 同款：Cap.HUD + liveSession + aiCmdLock。 */
-    private fun send(entries: List<Pair<String, String>>) {
+    /** 下行门禁三态与 GlassesProcessBridge.send 同款：Cap.HUD + liveSession + aiCmdLock。
+     *  [quiet]=true 跳过逐包日志（mouth ~12 包/秒高频流，逐包打日志刷屏——§14.15 节流纪律）。 */
+    private fun send(entries: List<Pair<String, String>>, quiet: Boolean = false) {
         if (GlassesHandshake.supports(LinkProtocol.Cap.HUD) != true) return
         val session = GlassToolConfirmChannel.global.liveSession() ?: return
         val link = session.cxrLink ?: return
+        if (!quiet) Log.i(TAG, "hud data↓ ${entries.joinToString { "${it.first}=${it.second}" }}")
         runCatching {
             synchronized(session.aiCmdLock) {
                 val caps = Caps()
                 for (f in AiChannel.encodeHudData(entries)) caps.write(f)
                 session.rawSendCustomCmd(link, AiChannel.TOPIC_HUD_DATA, caps)
             }
-        }.onFailure { Log.w(TAG, "send hud data failed: ${it.message}") }
+        }.onFailure { if (!quiet) Log.w(TAG, "send hud data failed: ${it.message}") }
     }
 }

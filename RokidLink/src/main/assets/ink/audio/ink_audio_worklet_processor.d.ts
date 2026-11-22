@@ -13,7 +13,10 @@ export class AudioProcessor {
     events(): string;
     frame(): number;
     has_events(): boolean;
-    history(index: number, generation: number): number;
+    /**
+     * Copy only the requested history window into the preallocated scratch area.
+     */
+    history(index: number, generation: number, length: number): number;
     input_memory(): number;
     media_input(index: number, generation: number, channels: number): void;
     constructor(rate: number);
@@ -33,7 +36,7 @@ export interface InitOutput {
     readonly audioprocessor_events: (a: number, b: number) => void;
     readonly audioprocessor_frame: (a: number) => number;
     readonly audioprocessor_has_events: (a: number) => number;
-    readonly audioprocessor_history: (a: number, b: number, c: number, d: number) => void;
+    readonly audioprocessor_history: (a: number, b: number, c: number, d: number, e: number) => void;
     readonly audioprocessor_input_memory: (a: number) => number;
     readonly audioprocessor_media_input: (a: number, b: number, c: number, d: number, e: number) => void;
     readonly audioprocessor_new: (a: number, b: number) => void;

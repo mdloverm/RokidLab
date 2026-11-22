@@ -327,6 +327,19 @@ internal object ChatStateHolder {
         Thread(r, "chat-history-writer").apply { isDaemon = true }
     }
 
+    /**
+     * 会话标题 AI 生成的独立单线程池（对齐 dsh session-titles）。
+     *
+     * 绝不复用 [writer]：那是落盘串行队列，标题要发一次网络请求（数秒），
+     * 塞进去会把所有消息落盘堵住。标题是锦上添花，失败/超时都不影响主链路。
+     */
+    private val titleExecutor: ExecutorService by lazy {
+        Executors.newSingleThreadExecutor { r -> Thread(r, "session-title-gen").apply { isDaemon = true } }
+    }
+
+    /** 已排队/正在生成标题的会话 id（主线程访问），防止同一会话重复触发多次网络调用 */
+    private val pendingTitleSessions = mutableSetOf<String>()
+
     /** 后台读取完成后把结果投回主线程（SnapshotStateList 只能在主线程写） */
     private val mainHandler: Handler by lazy { Handler(Looper.getMainLooper()) }
 
@@ -1659,18 +1672,62 @@ internal object ChatStateHolder {
         val idx = sessions.indexOfFirst { it.id == currentSessionId }
         if (idx < 0) return
         val old = sessions[idx]
+        val isFirstTurn = old.messageCount == 0 && messages.isNotEmpty()
+        val derivedTitle = if (isFirstTurn) ChatSessionStore.titleFrom(messages) else old.title
         sessions[idx] = old.copy(
             updatedAt = System.currentTimeMillis(),
             preview = ChatSessionStore.previewFrom(messages),
             messageCount = messages.size,
-            title = if (old.messageCount == 0 && messages.isNotEmpty()) {
-                ChatSessionStore.titleFrom(messages)
-            } else {
-                old.title
-            },
+            title = derivedTitle,
         )
         settleOrder()
         persistIndex()
+        // dsh session-titles：首轮落定后异步把截断标题精炼成主题标题。
+        // 只在"从空变有"这一刻触发一次；失败/本地模型由生成器内部静默降级。
+        if (isFirstTurn) scheduleTitleRefine(currentSessionId, derivedTitle)
+    }
+
+    /**
+     * 首轮对话后把"首条消息截断"的标题交给轻量模型精炼成主题标题（对齐 dsh session-titles）。
+     * 全程不碰主线程以外的 [messages]/[sessions]：后台只做纯文本 LLM 调用，
+     * 回写前用三条不变式校验，任一不满足就放弃，绝不覆盖用户操作。
+     *
+     * ## 为什么只用首条用户消息
+     * 触发点是用户第一句话落定（[add] → [touchSession]，此时 messageCount 0→1），
+     * AI 回复还没生成；等到回复落定时已不满足 isFirstTurn，不会二次触发。
+     * 用户第一句通常已含主题（"查Q3财报""写个冒泡排序"），够模型定标题，
+     * 且避免为"等 AI 回复"引入多阶段状态机/代际判断。
+     *
+     * @param sessionId 触发时的会话 id（回写时要比对 currentSessionId，防用户切走后串会话）
+     * @param truncatedAtTrigger 触发瞬间的截断标题（回写时比对其是否仍是当前标题——用户改过就放弃）
+     */
+    private fun scheduleTitleRefine(sessionId: String, truncatedAtTrigger: String) {
+        val ctx = appContext ?: return
+        if (sessionId.isEmpty() || truncatedAtTrigger == ChatSessionStore.DEFAULT_TITLE) return
+        if (!pendingTitleSessions.add(sessionId)) return
+        // 触发瞬间只有用户第一句（见上方说明）；firstAi 通常为空，生成器能容忍
+        val firstUser = messages.firstOrNull { it.isUser && !it.isStatus && it.content.isNotBlank() }?.content.orEmpty()
+        val firstAi = messages.firstOrNull { !it.isUser && !it.isStatus && it.content.isNotBlank() }?.content.orEmpty()
+        if (firstUser.isBlank()) {
+            pendingTitleSessions.remove(sessionId)
+            return
+        }
+        titleExecutor.execute {
+            val refined = runCatching {
+                com.rokidlab.phone.ai.SessionTitleGenerator.generate(ctx.applicationContext, firstUser, firstAi)
+            }.getOrNull()
+            pendingTitleSessions.remove(sessionId)
+            if (refined.isNullOrBlank()) return@execute
+            runOnMain {
+                // 不变式①：用户没切走会话；②：会话还在索引里；③：标题仍是我们设的截断值（没被手动改）
+                if (currentSessionId != sessionId) return@runOnMain
+                val i = sessions.indexOfFirst { it.id == sessionId }
+                if (i < 0 || sessions[i].title != truncatedAtTrigger) return@runOnMain
+                sessions[i] = sessions[i].copy(title = refined)
+                persistIndex()
+                LogCollector.i(TAG, "title refined: '$truncatedAtTrigger' -> '$refined'")
+            }
+        }
     }
 
     /** 列表按最近更新重排；顺序没变时不动列表（避免每轮对话都整表重组） */

@@ -19,9 +19,11 @@ import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import com.rokidlab.phone.ai.ToolGateway
+import com.rokidlab.phone.glasses.GlassesDisplaySpec
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
 import java.io.File
+import java.lang.ref.WeakReference
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
@@ -41,7 +43,8 @@ import java.util.concurrent.TimeUnit
  * 其余（`__lab/` 各端点、导航锁、boot 时序、bundle 装配、lab-page-bridge 注入）刻意保持一致，
  * 否则「手机上演示」就不再等于「眼镜上看到的样子」。
  *
- * ⚠️ 设计尺寸不等于控件尺寸：[designWidth] × [designHeight]（默认 480×640，AIUI 页面的
+ * ⚠️ 设计尺寸不等于控件尺寸：[designWidth] × [designHeight]（默认取眼镜实际显示规格
+ * GlassesDisplaySpec，未上报回退 480×640 —— AIUI 页面的
  * 设计基准）决定**页面视口**，也就是 ink 渲染的画布逻辑尺寸；控件本身可以任意大小
  * （对话内卡片预览很小、全屏 Activity 很大），Canvas 由 CSS 铺满控件。所以预览与全屏
  * 看到的是同一份布局，只是缩放比不同。
@@ -71,9 +74,10 @@ internal class AiuiWebHost(
     companion object {
         private const val TAG = "AiuiWebHost"
 
-        /** AIUI 页面的设计基准（见 aiui-dev 技能：页面按 480×640 全屏设计） */
-        const val DESIGN_WIDTH = 480
-        const val DESIGN_HEIGHT = 640
+        /** AIUI 页面的设计基准（跟随眼镜实际显示规格 GlassesDisplaySpec，二代光机适配
+         *  2026-11-18；未收到上行时回退一代 480×640。见 aiui-dev 技能：页面按设计基准全屏设计） */
+        val DESIGN_WIDTH get() = GlassesDisplaySpec.width
+        val DESIGN_HEIGHT get() = GlassesDisplaySpec.height
 
         /**
          * 宿主自己的虚拟 origin。页面所有同源资源（index.html / host.js / index.js /
@@ -93,6 +97,58 @@ internal class AiuiWebHost(
 
         /** 工具结果缓存 TTL：页面轮询窗口内有效即可 */
         private const val TOOL_RESULT_TTL_MS = 30_000L
+
+        /**
+         * 活跃宿主栈（后进先出）。
+         *
+         * 与眼镜端 `AiuiLinkActivity.activeActivity` / `activeWebView` 的静态兜底通道对称：
+         * 外部推流器（如眼镜端的 phoneMotion 下行）拿不到实例引用，必须走静态入口，
+         * 语义取「最近一个活跃宿主」。
+         *
+         * ⚠️ 不能用单个「最近一个」引用：对话内卡片与全屏 Activity 可能并存，
+         * 后创建的宿主先 destroy() 会把引用抹成 null，先创建、仍存活的那个再也收不到
+         * phoneMotion（销毁时没有回退）。改成栈后从栈尾找第一个未销毁宿主即可自动回退。
+         */
+        private val activeHosts = ArrayList<WeakReference<AiuiWebHost>>()
+
+        /**
+         * 把自定义 type 的 hostMessage 投给手机预览页面的 `onMessage`。
+         * `lab-page-bridge.js` 只消费 `toolResult`，其余 type 由页面自己处理。
+         * @return true = 有活跃宿主接下了这包（不等于页面已渲染，见判据⑬）
+         */
+        @JvmStatic
+        fun dispatchHostMessageToActive(json: String): Boolean {
+            val h = synchronized(activeHosts) {
+                // 顺手清掉已被 GC / 已销毁的引用，避免长会话里列表无限增长
+                activeHosts.removeAll { ref ->
+                    val cur = ref.get()
+                    cur == null || cur.destroyed
+                }
+                activeHosts.lastOrNull()?.get()
+            } ?: return false
+            h.dispatchHostMessage(json)
+            return true
+        }
+
+        internal fun rememberHost(host: AiuiWebHost) = synchronized(activeHosts) {
+            activeHosts.removeAll { ref ->
+                val cur = ref.get()
+                cur == null || cur.destroyed || cur === host
+            }
+            activeHosts.add(WeakReference(host))
+        }
+
+        internal fun forgetHost(host: AiuiWebHost) = synchronized(activeHosts) {
+            // 只移除自己；剩下仍存活的宿主由 dispatch 从栈尾回退命中
+            activeHosts.removeAll { ref ->
+                val cur = ref.get()
+                cur == null || cur === host
+            }
+        }
+    }
+
+    init {
+        rememberHost(this)
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -532,6 +588,9 @@ internal class AiuiWebHost(
 
     fun destroy() {
         destroyed = true
+        // 只移除自己：期间若已创建了新宿主，别把它的静态引用一起抹掉；
+        // 若自己是栈顶，下面仍存活的旧宿主会被 dispatch 自动回退命中
+        forgetHost(this)
         // 页面可能来不及 sensorStop（宿主被销毁），这里兜底注销，避免传感器一直吃电
         synchronized(sensorLock) {
             val sm = sensorManager

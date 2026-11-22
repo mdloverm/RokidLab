@@ -67,6 +67,7 @@ internal fun MainActivity.MainScreen() {
                         linkUpdateAvailable = linkUpdateAvailable,
                         showGlassesWifiConfig = showGlassesWifiConfig,
                         glassesWifiSsid = glassesWifiSsid,
+                        glassesWifiLive = glassesWifiLive,
                     ),
                     actions = buildStoreActions(),
                     iconLoader = iconLoader,

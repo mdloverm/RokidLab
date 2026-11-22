@@ -1,5 +1,7 @@
 package com.rokidlab.phone.util
 
+import com.rokidlab.phone.glasses.GlassesDisplaySpec
+
 /**
  * 应用配置常量
  * 集中管理硬编码的配置项，便于维护和修改
@@ -26,18 +28,22 @@ object AppConfig {
 
     // ── 投屏/镜像双套参数（WiFi vs 蓝牙） ──
 
-    /** WiFi 投屏分辨率（宽x高，竖屏） */
-    const val MIRROR_WIFI_WIDTH = 480
-    const val MIRROR_WIFI_HEIGHT = 640
+    /** WiFi 投屏分辨率（宽x高，竖屏）：跟随眼镜实际显示规格（二代光机适配 2026-11-18；
+     *  未收到上行时回退一代 480×640，行为与历史硬编码一致） */
+    val MIRROR_WIFI_WIDTH get() = GlassesDisplaySpec.width
+    val MIRROR_WIFI_HEIGHT get() = GlassesDisplaySpec.height
     /** WiFi 投屏目标帧率 */
     const val MIRROR_WIFI_FPS = 30
     /** WiFi 投屏 Socket 接收缓冲区（字节） */
     const val MIRROR_WIFI_BUFFER_SIZE = 16384
 
     /** 蓝牙投屏分辨率（牺牲画质换稳定：RFCOMM 实际吞吐约 1-2Mbps，
-     *  原 240x320@12fps≈7.2Mbps 远超带宽导致数据积压、断连、投屏失败） */
-    const val MIRROR_BT_WIDTH = 160
-    const val MIRROR_BT_HEIGHT = 213
+     *  原 240x320@12fps≈7.2Mbps 远超带宽导致数据积压、断连、投屏失败）。
+     *  宽固定 160，高按眼镜宽高比等比（一代 480×640 → 160×213，二代 480×380 → 160×127） */
+    val MIRROR_BT_WIDTH get() = 160
+    val MIRROR_BT_HEIGHT get() =
+        kotlin.math.round(160f * GlassesDisplaySpec.height / GlassesDisplaySpec.width).toInt()
+            .coerceIn(80, 640)
     /** 蓝牙投屏目标帧率（160x213@6fps≈1.6Mbps，配合跳帧机制可稳定传输） */
     const val MIRROR_BT_FPS = 6
     /** 蓝牙投屏 Socket 接收缓冲区（更小，加快 flush） */
@@ -45,8 +51,8 @@ object AppConfig {
 
     /** WiFi 镜像 scrcpy 视频码率 */
     const val SCRCPY_WIFI_BITRATE = 4000000
-    /** WiFi 镜像 scrcpy max_size */
-    const val SCRCPY_WIFI_MAX_SIZE = 640
+    /** WiFi 镜像 scrcpy max_size：眼镜显示规格长边（480×640 → 640；480×380 → 480） */
+    val SCRCPY_WIFI_MAX_SIZE get() = maxOf(GlassesDisplaySpec.width, GlassesDisplaySpec.height)
     /** WiFi 镜像 Socket 超时（ms） */
     const val SCRCPY_WIFI_TIMEOUT_MS = 80
 

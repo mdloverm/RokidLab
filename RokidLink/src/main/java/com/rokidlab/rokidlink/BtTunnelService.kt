@@ -15,10 +15,6 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.util.Log
-import com.rokid.cxr.Caps
-import com.rokidlab.protocol.Channels
-import com.rokidlab.protocol.ControlMessage
-import com.rokidlab.protocol.DownlinkMessage
 import java.net.InetSocketAddress
 import java.net.Socket
 
@@ -67,10 +63,13 @@ class BtTunnelService : Service() {
 
     /**
      * LabLink 服务端（v3.1 重构旁路）：与 ADB 隧道/推送通道并行新建、旧路不删。
-     * TCP 监听不依赖蓝牙（WiFi 直连 + RFCOMM 透传兜底两条路径共用同一监听），
-     * 随本服务生命周期启停。会话令牌由手机端经 CXR ll_discover 引导（任务 #3 接线）。
+     * TCP 监听不依赖蓝牙（WiFi 直连 + RFCOMM 透传兜底两条路径共用同一监听）。
+     *
+     * ⚠️ 实例不再由本类持有：LabLinkServer 的生命周期改由 [LabLinkBootstrap] 进程级
+     *    幂等托管（onCreate / onStartCommand / 30s 巡检 / CXR ll_discover 四入口共用）。
+     *    曾因「唯一启动点 + 空比较写错」导致服务端从未创建、全量静默回落 CXR。
+     * 会话令牌由手机端经 CXR ll_discover 引导（任务 #3 接线）。
      */
-    private var labLinkServer: LabLinkServer? = null
 
     /** ADB 启用线程引用，onDestroy 时中断避免线程泄漏 */
     private var enableAdbThread: Thread? = null
@@ -98,6 +97,8 @@ class BtTunnelService : Service() {
         // 兜底：startForegroundService 后系统要求 5 秒内建立前台状态，
         // 若 onCreate 因主线程繁忙延迟，这里再补一次，避免 ForegroundServiceDidNotStartInTimeException 崩溃
         startForegroundSafe("onStartCommand")
+        // 与前台状态同级的兜底：onCreate 中途失败/被抢占时仍能拉起数据面（幂等，开销仅一次状态检查）
+        LabLinkBootstrap.ensureStarted("onStartCommand")
         return START_STICKY
     }
 
@@ -117,7 +118,7 @@ class BtTunnelService : Service() {
         // 独立于 Activity 启用 ADB TCP，确保纯蓝牙模式下 adbd 监听 5555
         enableAdbTcp()
         // LabLink 服务端（旁路新建，不动既有通道；见 lablink-protocol-design.md）
-        startLabLink()
+        LabLinkBootstrap.ensureStarted("service-onCreate")
         // 健康看门狗：隧道异常 / ADB 失效 / BridgeActivity 销毁时自动恢复，防止链路永久失效
         startWatchdog()
     }
@@ -176,6 +177,12 @@ class BtTunnelService : Service() {
             if (tunnelServer?.isRunning != true) {
                 Log.w(TAG, "Tunnel server not running, restarting tunnel")
                 startTunnel()
+            }
+            // LabLink 监听健康：accept 线程意外死亡 / 绑定失败 / 服务重建后的第二重自愈。
+            // 判据是「真在 listen」而非「active 非空」，避免持有绑定失败的死实例。
+            if (LabLinkServer.active?.isListening != true) {
+                Log.w(TAG, "LabLink not listening, rebuilding")
+                LabLinkBootstrap.ensureStarted("watchdog")
             }
         } catch (e: Exception) {
             Log.w(TAG, "checkHealth error: ${e.message}")
@@ -246,52 +253,10 @@ class BtTunnelService : Service() {
     }
 
     // ---------------- LabLink 服务端 ----------------
-
-    private fun startLabLink() {
-        if (labLinkServer?.boundPort != -1) return // 已在监听（START_STICKY 重启幂等）
-        val server = LabLinkServer(logFn = { Log.i("LabLinkServer", it) })
-        LabLinkServer.setActive(server)
-        // 下行入站接线（任务 #4）：LabLink 消息 → 还原 Caps → 复用 CXR 订阅的同一个回调。
-        // 手机端只对「本端通告过的 topic」改道，因此这里收到的每条消息都必然有 handler。
-        server.listener = object : LabLinkServer.Listener {
-            override fun onMessage(streamId: Int, payload: ByteArray) {
-                // ctl 流：手机端建连后请求能力通告（白名单唯一真值 = 本端订阅表）
-                if (ControlMessage.isTopicsRequest(payload)) {
-                    val topics = LabDownlinkDispatcher.registeredTopics()
-                    server.sendUp(Channels.CTL, ControlMessage.topicsAnnounce(topics))
-                    Log.i(TAG, "LabLink topics announced (${topics.size} migratable)")
-                    return
-                }
-                val decoded = DownlinkMessage.decode(payload) ?: run {
-                    Log.w(TAG, "LabLink downlink malformed (stream=$streamId, ${payload.size}B)")
-                    return
-                }
-                // Caps 序列化格式与 CXR sendCustomCmd 完全相同（同一 SDK），
-                // fromBytes 还原后交给原 MsgCallback —— AiChannel 编解码与 handler 零改动。
-                val caps = if (decoded.second.isEmpty()) {
-                    runCatching { Caps() }.getOrNull()
-                } else {
-                    runCatching { Caps.fromBytes(decoded.second) }.getOrNull()
-                }
-                if (caps == null) {
-                    Log.w(TAG, "LabLink downlink caps decode failed: ${decoded.first}")
-                    return
-                }
-                if (!LabDownlinkDispatcher.dispatch(decoded.first, caps)) {
-                    Log.w(TAG, "LabLink downlink no handler: ${decoded.first}")
-                }
-            }
-        }
-        val ok = server.start()
-        Log.i(TAG, "LabLinkServer started: $ok (port ${server.boundPort})")
-        labLinkServer = server
-    }
-
-    private fun stopLabLink() {
-        labLinkServer?.stop()
-        labLinkServer = null
-        LabLinkServer.setActive(null)
-    }
+    //
+    // 启动 / 下行接线 / 幂等 / 失败重建已全部迁到 [LabLinkBootstrap]（进程级单例）：
+    // 本类只保留 onCreate、onStartCommand、30s 巡检、onDestroy 四个调用点。
+    // 不再持有实例字段 —— 服务实例重建时字段会被重置，与进程级 active 容易产生状态分歧。
 
     private fun isAdbTcpListening(): Boolean {
         var socket: Socket? = null
@@ -355,7 +320,7 @@ class BtTunnelService : Service() {
         tunnelServer?.stop()
         tunnelServer = null
         AsrPushServer.stop()
-        stopLabLink()
+        LabLinkBootstrap.stop()
         Log.i(TAG, "BtTunnelService destroyed")
         // 自愈：app idle 可能停掉本服务（实测日志：Stopping service due to app idle），
         // 主动补拉 —— 与 START_STICKY 构成双重保障。

@@ -286,7 +286,123 @@ object SkillFetcher {
         "apis-window.md" to "references/apis/window.md",
         "apis-widget.md" to "references/apis/widget.md",
         "apis-agent-worker.md" to "references/apis/agent-worker.md",
+        // ── 2026-11 官方重构后新增（同步时拉取，保持与上游同步更新）──
+        "animation.md" to "references/animation.md",
+        "design-full-color.md" to "references/design/full-color.md",
+        // geo 域：系统导航（navigator.maps）与定位（navigator.geolocation / Geocoder）
+        "apis-geo.md" to "references/apis/geo/index.md",
+        "apis-geo-geolocation.md" to "references/apis/geo/geolocation.md",
+        "apis-geo-gpx-document.md" to "references/apis/geo/gpx-document.md",
+        "apis-geo-maps.md" to "references/apis/geo/maps.md",
+        // 内置组件按组件分册（components.md 仍为索引；官方 references/components/）
+        "components-a2ui.md" to "references/components/a2ui.md",
+        "components-b.md" to "references/components/b.md",
+        "components-blockquote.md" to "references/components/blockquote.md",
+        "components-button.md" to "references/components/button.md",
+        "components-calendar.md" to "references/components/calendar.md",
+        "components-canvas.md" to "references/components/canvas.md",
+        "components-card.md" to "references/components/card.md",
+        "components-chart.md" to "references/components/chart.md",
+        "components-error-state.md" to "references/components/error-state.md",
+        "components-formula.md" to "references/components/formula.md",
+        "components-header.md" to "references/components/header.md",
+        "components-i.md" to "references/components/i.md",
+        "components-icon.md" to "references/components/icon.md",
+        "components-image.md" to "references/components/image.md",
+        "components-input.md" to "references/components/input.md",
+        "components-list-item.md" to "references/components/list-item.md",
+        "components-list.md" to "references/components/list.md",
+        "components-lottie-view.md" to "references/components/lottie-view.md",
+        "components-map.md" to "references/components/map.md",
+        "components-p.md" to "references/components/p.md",
+        "components-scroll-view.md" to "references/components/scroll-view.md",
+        "components-snippet.md" to "references/components/snippet.md",
+        "components-streamdown.md" to "references/components/streamdown.md",
+        "components-swiper.md" to "references/components/swiper.md",
+        "components-switch.md" to "references/components/switch.md",
+        "components-table.md" to "references/components/table.md",
+        "components-text.md" to "references/components/text.md",
+        "components-textarea.md" to "references/components/textarea.md",
+        "components-timed-text.md" to "references/components/timed-text.md",
+        "components-video.md" to "references/components/video.md",
+        "components-view.md" to "references/components/view.md",
     )
+
+    /** 上游路径 → 本地平铺名（[OFFICIAL_AIUI_DEV_FILES] 的反向视图；链接改写用） */
+    private val OFFICIAL_UPSTREAM_TO_LOCAL: Map<String, String> =
+        OFFICIAL_AIUI_DEV_FILES.entries.associate { (local, upstream) -> upstream to local }
+
+    /** 供测试/诊断：官方映射表的本地文件名集合 */
+    internal fun officialAiuiDevLocalNames(): Set<String> = OFFICIAL_AIUI_DEV_FILES.keys
+
+    /** 供测试/诊断：官方映射表的上游路径集合 */
+    internal fun officialAiuiDevUpstreamPaths(): Set<String> = OFFICIAL_UPSTREAM_TO_LOCAL.keys
+
+    /**
+     * 把官方文档正文里的相对链接改写为本地扁平文件名。
+     *
+     * 背景：上游 2026-11 重构出 references/ 子目录树且文档间互相引用（如 SKILL.md 引
+     * `./references/apis/media.md`、components 分册互相引用），而本地是平铺目录、文件名
+     * 还被映射表改名（references/design/monochrome-green.md → design-system-green.md）。
+     * 不改写的话，模型按 SKILL.md 里的链接找文件会全部落空。
+     *
+     * 规则：
+     * - 相对目标按「源文件在上游的目录」解析成上游绝对路径，查反向映射表得本地名，
+     *   改写为 `./<本地名>`；`#fragment` 锚点原样保留；
+     * - `./assets/`（官方最小样例 .ink/.js）：本地只 seed .md、不装样例，链接改写成
+     *   纯文本说明「官方样例，本地未同步」；
+     * - http(s)://、#、mailto: 等非相对目标原样保留；查不到映射表的相对目标也原样保留
+     *   （宁可留死链也不猜名字）。
+     *
+     * @param sourceUpstreamPath 源文件在上游仓库内的相对路径（相对 OFFICIAL_DIR，如
+     *   "references/apis/navigator.md"），用于解析 ../ 前缀的兄弟目录引用
+     * @param content 官方文件原文
+     * @return 链接已本地化的正文
+     */
+    internal fun rewriteUpstreamLinks(sourceUpstreamPath: String, content: String): String {
+        val sourceDir = sourceUpstreamPath.substringBeforeLast('/', "")
+        // ](target) 形式：target 不含空白与右括号；锚点（#xxx）单独拆出
+        return REGEX_MD_LINK.replace(content) { m ->
+            val target = m.groupValues[1]
+            if (target.startsWith("http://") || target.startsWith("https://") ||
+                target.startsWith("mailto:") || target.startsWith("#")
+            ) {
+                return@replace m.value // 外链/纯锚点：原样
+            }
+            val (path, fragment) = if (target.contains('#')) {
+                target.substringBefore('#') to "#" + target.substringAfter('#')
+            } else {
+                target to ""
+            }
+            if (path.isBlank()) return@replace m.value // 纯锚点目标（如 ](#section) 已在上面拦）
+            if (path.endsWith(".ink") || path.endsWith(".js")) {
+                // 官方 assets/ 最小样例：本地不同步（seed 只装 .md），链接降级成纯文本
+                // （保留前导 ] 使 [text]（…） 形态闭合，不产生断裂的 markdown）
+                return@replace "]（官方样例 ${path.removePrefix("./")}，本地未同步）"
+            }
+            val upstreamAbs = normalizeUpstreamPath(
+                if (path.startsWith("/")) path.removePrefix("/")
+                else if (sourceDir.isEmpty()) path else "$sourceDir/$path",
+            )
+            val localName = OFFICIAL_UPSTREAM_TO_LOCAL[upstreamAbs] ?: return@replace m.value
+            "](./$localName$fragment)"
+        }
+    }
+
+    /** 解析 ./ 与 ../ 段，归一化成无冗余的相对路径（"a/b/../c" → "a/c"） */
+    internal fun normalizeUpstreamPath(path: String): String {
+        val out = ArrayDeque<String>()
+        for (seg in path.split('/')) {
+            when (seg) {
+                "", "." -> {}
+                ".." -> out.removeLastOrNull()
+                else -> out.addLast(seg)
+            }
+        }
+        return out.joinToString("/")
+    }
+
+    private val REGEX_MD_LINK = Regex("""\]\(([^()\s]+)\)""")
 
     /** 官方 aiui-dev 技能仓库信息 */
     private const val OFFICIAL_OWNER = "yodaos-project"
@@ -311,7 +427,10 @@ object SkillFetcher {
             var ok = false
             for (src in sources) {
                 try {
-                    result[localName] = String(downloadBytes(src, 8000, 12000), Charsets.UTF_8)
+                    result[localName] = rewriteUpstreamLinks(
+                        upstreamPath,
+                        String(downloadBytes(src, 8000, 12000), Charsets.UTF_8),
+                    )
                     ok = true
                     break
                 } catch (e: Exception) {

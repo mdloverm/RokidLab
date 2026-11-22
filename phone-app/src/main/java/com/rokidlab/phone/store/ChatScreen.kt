@@ -22,6 +22,7 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
@@ -38,6 +39,9 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.systemGestureExclusion
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.core.Animatable
@@ -122,6 +126,12 @@ import androidx.compose.material.icons.outlined.Terminal
 import com.rokidlab.phone.design.BrewBg
 import com.rokidlab.phone.design.BrewBorder
 import com.rokidlab.phone.design.BrewChat
+import com.rokidlab.phone.design.BrewCoral
+import com.rokidlab.phone.design.BrewDialog
+import com.rokidlab.phone.design.BrewDialogActions
+import com.rokidlab.phone.design.BrewDialogButton
+import com.rokidlab.phone.design.BrewDialogContent
+import com.rokidlab.phone.design.BrewInfo
 import com.rokidlab.phone.design.BrewMuted
 import com.rokidlab.phone.design.BrewPanel
 import com.rokidlab.phone.design.BrewPanelHi
@@ -130,6 +140,7 @@ import com.rokidlab.phone.design.BrewShapeLarge
 import com.rokidlab.phone.design.BrewSuccess
 import com.rokidlab.phone.design.BrewText
 import com.rokidlab.phone.design.BrewTextBright
+import com.rokidlab.phone.design.BrewWarning
 import com.rokidlab.phone.glasses.CxrLHiRokidSession
 import com.rokidlab.phone.glasses.PhotoQuizFlow
 import com.rokidlab.phone.platform.InteractiveRunManager
@@ -289,6 +300,12 @@ private data class SlashCommand(
 @Composable
 internal fun ChatModule(app: LabApplication) {
     val ctx = LocalContext.current
+    // 进入聊天页时确保眼镜端 RokidLink 在运行（2026-11-19）：此前只有 Activity onResume
+    // 触发一次，应用内从主页切到聊天页不会再尝试拉起——用户反馈"进聊天 link 没自动起来"。
+    // 内部有引导 READY / 已运行去重 / 用户已停止 / 未授权四道门 + skip 原因日志（RokidLinkAuto）。
+    LaunchedEffect(Unit) {
+        (ctx as? com.rokidlab.phone.app.MainActivity)?.rokidLinkController?.ensureRokidLinkRunning()
+    }
     val prefs = remember { ctx.getSharedPreferences(CHAT_PREFS, Context.MODE_PRIVATE) }
     val savedKey = remember { prefs.getString(KEY_DEEPSEEK, "").orEmpty() }
 
@@ -323,6 +340,8 @@ internal fun ChatModule(app: LabApplication) {
     var showClearConfirm by remember { mutableStateOf(false) }
     // 会话列表弹窗（多会话：新建 / 切换 / 重命名 / 删除）
     var showSessions by remember { mutableStateOf(false) }
+    // 快捷面板（侧边栏）：全页右滑 / 桌宠点击唤起（见 ChatSidePanel）
+    var showSidePanel by remember { mutableStateOf(false) }
     // 对话记录图的目标会话（从会话列表进入；null = 未打开）
     var recordsTarget by remember { mutableStateOf<ChatSessionMeta?>(null) }
     // 正在编辑提示词的会话（从会话列表进入）
@@ -358,6 +377,12 @@ internal fun ChatModule(app: LabApplication) {
     var lastImage by remember { mutableStateOf<PickedImage?>(null) }
     // 引用：把某条历史消息挂到下一轮当上下文（比"复制再粘贴"少一步，也不会丢原文）
     var quoted by remember { mutableStateOf<ChatMsg?>(null) }
+    // ── 生成中发送三选（DSH Go SendMode 借鉴，2026-11-22）──
+    // 排队消息：本轮回复结束自动发出（SendMode.queue）。Lab 引擎（sendAiTextMessage）不支持
+    // 生成中注入上下文，没有真 steer——只有 queue + interrupt 两态，诚实提供，不放假选项。
+    var queuedPrompt by remember { mutableStateOf<String?>(null) }
+    // 生成中点了发送（有输入）→ 弹「排队 / 停止并发送」选择弹窗
+    var showBusySendMenu by remember { mutableStateOf(false) }
     // 输入栏供应商图标显示谁：**已配置（在线槽位有密钥）时显示该品牌图标，否则默认云图标**。
     // null = 未配置 / 官方档 / 本地模型档 ⇒ 画默认图标。
     var activeProviderId by remember { mutableStateOf<String?>(null) }
@@ -888,6 +913,8 @@ internal fun ChatModule(app: LabApplication) {
                     onResult = { success, err ->
                         // onResult 由会话层 runOnUiThread 回调，已在主线程
                         sending = false
+                        // 宠物结果姿态（dsh SUCCESS→review / ERROR→failed）：静默中止不发信号
+                        if (success || !err.isNullOrBlank()) PetTurnSignal.report(success)
                         // 用户停止/被新请求抢占时 success=false 且 err=null：静默，不显示失败气泡
                         if (!success && !err.isNullOrBlank()) {
                             appendMsg(
@@ -895,6 +922,16 @@ internal fun ChatModule(app: LabApplication) {
                                 ctx.getString(R.string.chat_reply_failed) + ": $err",
                                 failed = true,
                             )
+                        }
+                        // DSH Go 排队发送借鉴（2026-11-22）：本轮结束（成功/失败/被抢占）后，
+                        // 排队消息自动开新轮。放在失败气泡之后 → 气泡顺序正确；
+                        // 被停止（err=null）也照发 —— 「排队」语义就是一定会发，想全停点排队条上的取消。
+                        val q = queuedPrompt
+                        if (!q.isNullOrBlank()) {
+                            queuedPrompt = null
+                            val qb = AgentSessionManager.currentTurn()
+                            appendMsg(true, q, turn = qb + 1)
+                            dispatchAi(q, qb)
                         }
                         // 「过程」卡片的收尾已由会话层统一负责（sendAiTextMessage 入口包装 onResult +
                         // 抢占/中止两处兜底），此处不再重复 —— 见 AiConversationService.setAgentTraceSink
@@ -924,6 +961,7 @@ internal fun ChatModule(app: LabApplication) {
                 Log.e(TAG, "sendAiTextMessage crashed", e)
                 scope.launch {
                     sending = false
+                    PetTurnSignal.report(false)
                     ChatStateHolder.finishTrace(failed = true)
                     appendMsg(
                         false,
@@ -1127,9 +1165,9 @@ internal fun ChatModule(app: LabApplication) {
             return
         }
         if (sending || ChatStateHolder.isGenerating()) {
-            // 2026-10-29 交互审计修：键盘 Send 直达这里，此前静默 return —— 生成中打字
-            // 回车毫无反应，像卡死。给一句 Toast 指路（停止按钮在右下角红钮）。
-            Toast.makeText(ctx, R.string.chat_generating_gate_hint, Toast.LENGTH_SHORT).show()
+            // DSH Go 插话体系借鉴（2026-11-22）：生成中发送不再干等 Toast（原提示「先点停止」），
+            // 直接弹「排队 / 停止并发送」选择。能走到这里输入必非空（send() 开头已 return）。
+            showBusySendMenu = true
             return
         }
         // ── 「/」快捷指令：输入**精确等于**指令名时直接执行（底部菜单点选的同义路径）──
@@ -1140,6 +1178,7 @@ internal fun ChatModule(app: LabApplication) {
         when (text) {
             ctx.getString(R.string.chat_slash_cmd_new) -> {
                 input = ""
+                queuedPrompt = null
                 ChatStateHolder.newSession()
                 return
             }
@@ -1364,6 +1403,9 @@ internal fun ChatModule(app: LabApplication) {
         }
     }
 
+    // 左边缘右滑唤起侧栏（2026-11-21，对齐 dsh 侧栏手势）：整页包一层 Box，左缘
+    // 16dp 隐形热区监听右滑——独立热区不占布局、不干扰列表滚动，只吃从左缘起的横向拖动
+    Box(modifier = Modifier.fillMaxSize()) {
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -1493,10 +1535,28 @@ internal fun ChatModule(app: LabApplication) {
             val suggestions = List(defaultSuggestions.size) { i ->
                 suggestOverrides[i] ?: defaultSuggestions[i]
             }
-            Column(
+            // 空对话也要能看到桌宠（2026-11-20 用户反馈）：Column 外包一层 Box，
+            // 桌宠常驻右下角（与有消息分支同一挂法）。
+            Box(
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth()
+                    // 全页右滑唤起侧栏（与有消息分支同款）
+                    .pointerInput(Unit) {
+                        var total = 0f
+                        detectHorizontalDragGestures(
+                            onDragStart = { total = 0f },
+                            onHorizontalDrag = { change, amount ->
+                                if (amount > 0) total += amount else total = 0f
+                                change.consume()
+                            },
+                            onDragEnd = { if (total > 80f) showSidePanel = true },
+                        )
+                    },
+            ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
                     .padding(horizontal = 32.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.Center,
@@ -1555,45 +1615,81 @@ internal fun ChatModule(app: LabApplication) {
                 // 长按自定义建议词：清空并确定 = 恢复默认（见 saveSuggestion）
                 editSuggest?.let { idx ->
                     var draft by remember(idx) { mutableStateOf(suggestions[idx]) }
-                    AlertDialog(
-                        onDismissRequest = { editSuggest = null },
-                        title = { Text(stringResource(R.string.chat_suggest_edit_title)) },
-                        text = {
-                            Column {
-                                OutlinedTextField(
-                                    value = draft,
-                                    onValueChange = { draft = it },
-                                    singleLine = true,
-                                    modifier = Modifier.fillMaxWidth(),
-                                )
-                                Spacer(Modifier.height(6.dp))
-                                Text(
-                                    text = stringResource(R.string.chat_suggest_edit_hint),
-                                    color = BrewMuted,
-                                    fontSize = 11.sp,
-                                )
-                            }
-                        },
-                        confirmButton = {
-                            TextButton(onClick = {
-                                hapticTick()
-                                saveSuggestion(idx, draft)
-                                editSuggest = null
-                            }) { Text(stringResource(R.string.chat_common_confirm)) }
-                        },
-                        dismissButton = {
-                            TextButton(onClick = { editSuggest = null }) {
-                                Text(stringResource(R.string.chat_common_cancel))
-                            }
-                        },
-                    )
+                    BrewDialog(
+                        onDismiss = { editSuggest = null },
+                        title = stringResource(R.string.chat_suggest_edit_title),
+                        icon = "💡",
+                        color = BrewCoral,
+                    ) {
+                        BrewDialogContent {
+                            OutlinedTextField(
+                                value = draft,
+                                onValueChange = { draft = it },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                            Spacer(Modifier.height(6.dp))
+                            Text(
+                                text = stringResource(R.string.chat_suggest_edit_hint),
+                                color = BrewMuted,
+                                fontSize = 11.sp,
+                            )
+                        }
+                        BrewDialogActions {
+                            BrewDialogButton(
+                                text = stringResource(R.string.chat_common_cancel),
+                                onClick = { editSuggest = null },
+                                color = BrewMuted,
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            BrewDialogButton(
+                                text = stringResource(R.string.chat_common_confirm),
+                                onClick = {
+                                    hapticTick()
+                                    saveSuggestion(idx, draft)
+                                    editSuggest = null
+                                },
+                                color = BrewCoral,
+                            )
+                        }
+                    }
                 }
+            }
+                // 空对话分支的桌宠：与有消息分支同款（可全屏拖动 / 点击开侧边栏）。
+                // 「插件桌宠」开关语义（2026-11-22 用户定调）：开 = 显示宠物（插件宠物优先，
+                // 插件无 overlay 内容时回落原生）；关 = 宠物整个不显示（原生也藏）
+                if (DshPetOverlayState.liveEnabled && !DshPetOverlayState.overlayHasContent) ChatPet(
+                    busy = sending,
+                    waitingForUser = PetTurnSignal.waitingConfirm,
+                    onClick = {
+                        hapticTick()
+                        showSidePanel = true
+                    },
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(end = 8.dp, bottom = 8.dp),
+                )
             }
         } else {
             Box(
                 modifier = Modifier
                     .weight(1f)
-                    .fillMaxWidth(),
+                    .fillMaxWidth()
+                    // 全页右滑唤起侧栏（2026-11-22 用户要求）：水平拖拽与 LazyColumn
+                    // 垂直滚动分轴竞争（Compose 手势系统按主导轴自动分流），
+                    // 竖滑滚列表、横滑开侧栏；贴右缘 24dp 内起滑会被系统返回手势吃掉，
+                    // 从页面中部起滑无此问题
+                    .pointerInput(Unit) {
+                        var total = 0f
+                        detectHorizontalDragGestures(
+                            onDragStart = { total = 0f },
+                            onHorizontalDrag = { change, amount ->
+                                if (amount > 0) total += amount else total = 0f
+                                change.consume()
+                            },
+                            onDragEnd = { if (total > 80f) showSidePanel = true },
+                        )
+                    },
             ) {
                 LazyColumn(
                     state = listState,
@@ -1647,58 +1743,70 @@ internal fun ChatModule(app: LabApplication) {
                         item(key = "aiui-demo") { AiuiDemoCard() }
                     }
                 }
-                // 「回到底部」悬浮钮：用户上翻（贴底跟随解除）后出现，一键回最新消息。
-                // 上翻翻历史 + 生成中想看最新进展是高频动作，手动划回去太费劲。
-                androidx.compose.animation.AnimatedVisibility(
-                    visible = !pinnedToBottom,
+                // 「回到底部」钮（2026-11-22 用户确认保留）：在此行**居中**（两侧等重 Spacer），
+                // 翻历史时出现，点击回底并恢复粘底。
+                // 桌宠：右下角常驻入口（可全屏拖动避让；点击开侧边栏）；
+                // 开关语义同左侧：开且无插件内容 → 原生；关 → 藏
+                if (DshPetOverlayState.liveEnabled && !DshPetOverlayState.overlayHasContent) ChatPet(
+                    busy = sending,
+                    waitingForUser = PetTurnSignal.waitingConfirm,
+                    onClick = {
+                        hapticTick()
+                        showSidePanel = true
+                    },
                     modifier = Modifier
                         .align(Alignment.BottomEnd)
-                        .padding(end = 4.dp, bottom = 4.dp),
-                    enter = fadeIn(tween(150)) + scaleIn(
-                        initialScale = 0.8f,
-                        animationSpec = tween(150),
-                    ),
-                    exit = fadeOut(tween(150)) + scaleOut(
-                        targetScale = 0.8f,
-                        animationSpec = tween(150),
-                    ),
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(36.dp)
-                            .clip(RoundedCornerShape(18.dp))
-                            .background(BrewPanelHi)
-                            .border(1.dp, BrewBorder, RoundedCornerShape(18.dp))
-                            .clickable {
-                                hapticTick()
-                                pinnedToBottom = true
-                                scope.launch { stickToBottom(animated = true) }
-                            },
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Icon(
-                            imageVector = Icons.Filled.KeyboardArrowDown,
-                            contentDescription = stringResource(R.string.chat_scroll_bottom),
-                            tint = BrewText,
-                            modifier = Modifier.size(20.dp),
-                        )
-                    }
-                }
+                        .padding(end = 8.dp, bottom = 8.dp),
+                )
             }
         }
 
         // 输入框上方那一行（2026-10-12 用户要求）：两个**图标并列**
         //   左 = 任务计划（恒常可见，点开计划浮层）
         //   右 = 上下文占用（原先是细长条，已去掉 —— 占用高低改由图标颜色表达）
-        Row(
+        //   中 = 「回到底部」钮（2026-11-22 用户指出两侧 Spacer 的"剩余空间居中"≠屏幕居中，
+        //        改为 Box 内 align(Center) 悬浮，真正落在屏幕中轴）
+        Box(
             modifier = Modifier
                 .fillMaxWidth()
+                // 固定行高（2026-11-22 用户反馈"按钮出现时往上弹一下"）：
+                // 按钮悬浮不占流式空间，但 Box 高度会随按钮可见从 26dp 跳到 32dp，
+                // 把输入区顶得一弹。min=32dp 恒定，出现/消失不再改变行高。
+                .heightIn(min = 32.dp)
                 .padding(start = 12.dp, end = 12.dp, top = 4.dp),
-            verticalAlignment = Alignment.CenterVertically,
         ) {
-            PlanChip(step = latestPlanStep, onClick = { planSheetOpen = true })
-            contextUsage?.takeIf { it.enabled }?.let { usage ->
-                ContextChip(usage = usage, onClick = { showContextInfo = true })
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                PlanChip(step = latestPlanStep, onClick = { planSheetOpen = true })
+                contextUsage?.takeIf { it.enabled }?.let { usage ->
+                    ContextChip(usage = usage, onClick = { showContextInfo = true })
+                }
+            }
+            androidx.compose.animation.AnimatedVisibility(
+                visible = !pinnedToBottom,
+                enter = fadeIn(tween(150)),
+                exit = fadeOut(tween(150)),
+                modifier = Modifier.align(Alignment.Center),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(32.dp)
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(BrewPanelHi)
+                        .border(1.dp, BrewBorder, RoundedCornerShape(16.dp))
+                        .clickable {
+                            hapticTick()
+                            pinnedToBottom = true
+                            scope.launch { stickToBottom(animated = true) }
+                        },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.KeyboardArrowDown,
+                        contentDescription = stringResource(R.string.chat_scroll_bottom),
+                        tint = BrewText,
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
             }
         }
 
@@ -1833,6 +1941,58 @@ internal fun ChatModule(app: LabApplication) {
             )
         }
 
+        // 生成中发送选择弹窗（DSH Go 借鉴 2026-11-22）：排队 / 停止并发送。
+        // 走 BrewDialog 规范；橙色 = 等待语义（同定时功能色）。
+        if (showBusySendMenu) {
+            BrewDialog(
+                onDismiss = { showBusySendMenu = false },
+                title = stringResource(R.string.chat_busy_send_title),
+                icon = "⏳",
+                color = BrewWarning,
+            ) {
+                BrewDialogContent {
+                    Text(
+                        text = stringResource(R.string.chat_busy_send_hint),
+                        color = BrewMuted,
+                        fontSize = 12.sp,
+                    )
+                    Spacer(Modifier.height(14.dp))
+                    BrewDialogButton(
+                        text = stringResource(R.string.chat_busy_queue),
+                        color = BrewWarning,
+                        onClick = {
+                            queuedPrompt = input.trim()
+                            input = ""
+                            showBusySendMenu = false
+                        },
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    BrewDialogButton(
+                        text = stringResource(R.string.chat_busy_interrupt),
+                        color = BrewRed,
+                        onClick = {
+                            queuedPrompt = input.trim()
+                            input = ""
+                            showBusySendMenu = false
+                            // 停止本轮（abort 异步落定后 onResult 触发排队自动发送，
+                            // 与「仅停止」共用同一条收尾路径，无竞态）
+                            sending = false
+                            val sess = try { app.cxrL } catch (e: Exception) { null }
+                            if (sess != null) {
+                                scope.launch(Dispatchers.IO) { sess.abortCurrentAi() }
+                            }
+                        },
+                    )
+                }
+                BrewDialogActions {
+                    BrewDialogButton(
+                        text = stringResource(R.string.chat_common_cancel),
+                        onClick = { showBusySendMenu = false },
+                    )
+                }
+            }
+        }
+
         // 引用条（把某条历史消息挂到下一轮当上下文）
         quoted?.let { q ->
             PendingAttachBar(
@@ -1846,6 +2006,11 @@ internal fun ChatModule(app: LabApplication) {
                 onRemoveImage = {},
                 onRemoveQuote = { quoted = null },
             )
+        }
+
+        // 排队条（DSH Go 借鉴 2026-11-22）：生成中排队的消息，本轮回复结束自动发出
+        queuedPrompt?.let { qp ->
+            QueuedPromptBar(text = qp, onCancel = { queuedPrompt = null })
         }
 
         // 待发送附件提示条（选了文件/图片但还没发）
@@ -1899,250 +2064,17 @@ internal fun ChatModule(app: LabApplication) {
                 .border(1.dp, BrewBorder, BrewShapeLarge)
                 .padding(start = 16.dp, end = 8.dp, top = 8.dp, bottom = 8.dp),
         ) {
-            // 上层：文字输入占满整行
-            // 字号 18sp（2026-09-25 用户指定）：输入区是当前焦点，明显大于正文（14sp）是
-            // 刻意的层级表达；行高按 1.4 倍给 25sp，多行时不会挤。
-            // 最小高度 38dp（2026-09-25 用户反馈"输入窗口也提高一点"）：单行时只有 ~25sp 高，
-            // 比下面 38dp 的工具行薄一截，视觉上不协调 ⇒ 与工具行按钮同高起底，单行垂直居中
-            // @知识库引用：输入以「@」结尾时浮出文档清单，点选把「文档名 」补进输入。
-            // 模型看到 @文档名 会用知识库检索工具取内容 —— @ 只是降低引用门槛的快捷入口。
-            var atDismissed by remember { mutableStateOf(false) }
-            var kbDocs by remember { mutableStateOf<List<KbDocInfo>>(emptyList()) }
-            LaunchedEffect(input.endsWith("@")) {
-                if (input.endsWith("@")) {
-                    val docs = withContext(Dispatchers.IO) {
-                        runCatching { KnowledgeBase.listDocs(ctx) }.getOrDefault(emptyList())
-                    }
-                    kbDocs = docs
-                    // 空库也必须给反馈：菜单弹出条件要求 kbDocs 非空，静默不弹就是「输入 @ 没反应」
-                    if (docs.isEmpty()) {
-                        Toast.makeText(ctx, ctx.getString(R.string.chat_at_kb_empty), Toast.LENGTH_SHORT).show()
-                    }
-                }
-            }
-            // 「/」快捷菜单：输入以「/」开头（且还没打完第一个词）时浮出「内置指令 + 已装技能」。
-            // 与 @ 同款模式：菜单可见性只认输入形状；技能点击插入自然语言指引（模型按技能名
-            // 调 load_skill —— 系统提示里已注入技能清单），内置指令点击直接执行。
-            // ⚠️ 与 @ 菜单互斥：输入同时以 / 开头又以 @ 结尾（"/foo@"）时只显示 / 菜单
-            //    （两个 popup 同时展开会重叠，见下方 @ 菜单的 expanded 条件）。
-            var slashDismissed by remember { mutableStateOf(false) }
-            var slashSkills by remember { mutableStateOf<List<SkillRegistry.SkillMeta>>(emptyList()) }
-            val slashActive = input.startsWith("/") && !input.contains(" ") && !input.contains("\n")
-            LaunchedEffect(slashActive) {
-                if (slashActive) {
-                    slashSkills = withContext(Dispatchers.IO) {
-                        runCatching {
-                            // 技能总开关关掉时 load_skill 工具根本不下发，菜单列了也白列
-                            if (SkillRegistry.isEnabled(ctx)) {
-                                SkillRegistry.listSkills(ctx).filter { it.enabled }
-                            } else {
-                                emptyList()
-                            }
-                        }.getOrDefault(emptyList())
-                    }
-                }
-            }
-            Box(modifier = Modifier.fillMaxWidth()) {
-                BasicTextField(
-                    value = input,
-                    onValueChange = {
-                        input = it
-                        // 手动删掉 @ 后允许再次触发（点菜单外关闭则不再自动弹出，直到 @ 重新输入）
-                        if (!it.endsWith("@")) atDismissed = false
-                        // 「/」菜单同理；额外放行「删回裸 /」—— 否则点过菜单外关闭后，
-                        // 把 "/ab" 删成 "/" 不会重置 dismissed，菜单像坏掉一样不再弹
-                        val slashActiveNow = it.startsWith("/") && !it.contains(" ") && !it.contains("\n")
-                        if (!slashActiveNow || it == "/") slashDismissed = false
-                    },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = 38.dp)
-                        // 进入编辑态时自动聚焦（否则键盘不弹，用户还得再点一下输入框）
-                        .focusRequester(inputFocus),
-                    textStyle = TextStyle(color = BrewTextBright, fontSize = 18.sp, lineHeight = 25.sp),
-                    cursorBrush = SolidColor(BrewChat),
-                    singleLine = false,
-                    maxLines = 4,
-                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
-                    keyboardActions = KeyboardActions(onSend = { send() }),
-                    decorationBox = { inner ->
-                        Box(
-                            modifier = Modifier.fillMaxWidth(),
-                            // 单行（≤最小高度）时居中；多行后内容撑满，对齐方式不再起作用
-                            contentAlignment = Alignment.CenterStart,
-                        ) {
-                            if (input.isEmpty()) {
-                                Text(
-                                    // 程序模式下提示语换成"发给程序"，读的人不用猜输入去哪了
-                                    text = if (programMode && latestRun != null) {
-                                        stringResource(R.string.chat_input_hint_program, latestRun.label)
-                                    } else {
-                                        stringResource(R.string.chat_input_hint)
-                                    },
-                                    color = BrewMuted,
-                                    fontSize = 18.sp,
-                                )
-                            }
-                            inner()
-                        }
-                    },
-                )
-                DropdownMenu(
-                    // ⚠️ !slashActive："/foo@" 这种输入下两个菜单会同时展开（重叠 popup）
-                    expanded = input.endsWith("@") && !slashActive && !atDismissed && kbDocs.isNotEmpty(),
-                    onDismissRequest = { atDismissed = true },
-                    modifier = Modifier.widthIn(max = 280.dp),
-                ) {
-                    Text(
-                        text = stringResource(R.string.chat_at_kb_title),
-                        color = BrewMuted,
-                        fontSize = 11.sp,
-                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
-                    )
-                    kbDocs.forEach { doc ->
-                        DropdownMenuItem(
-                            text = {
-                                Text(
-                                    text = doc.name,
-                                    color = BrewText,
-                                    fontSize = 13.sp,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            },
-                            leadingIcon = {
-                                Icon(
-                                    imageVector = Icons.Outlined.MenuBook,
-                                    contentDescription = null,
-                                    tint = BrewChat,
-                                    modifier = Modifier.size(16.dp),
-                                )
-                            },
-                            onClick = {
-                                hapticTick()
-                                // 输入正以 @ 结尾：把「@」替换为「@文档名 」，保留一个空格方便继续输入
-                                input = input.dropLast(1) + "@${doc.name} "
-                                atDismissed = true
-                            },
-                        )
-                    }
-                }
-                // 「/」菜单：内置指令（点了直接执行）+ 已装技能（点了插入指引，用户接着打字）
-                DropdownMenu(
-                    expanded = slashActive && !slashDismissed,
-                    onDismissRequest = { slashDismissed = true },
-                    modifier = Modifier.widthIn(max = 280.dp),
-                ) {
-                    Text(
-                        text = stringResource(R.string.chat_slash_title),
-                        color = BrewMuted,
-                        fontSize = 11.sp,
-                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
-                    )
-                    val slashQuery = input.drop(1)
-                    val slashCommands = listOf(
-                        SlashCommand(stringResource(R.string.chat_slash_cmd_new), Icons.Filled.Add) {
-                            ChatStateHolder.newSession()
-                            input = ""
-                            slashDismissed = false
-                        },
-                        SlashCommand(stringResource(R.string.chat_slash_cmd_clear), Icons.Filled.Clear) {
-                            if (ChatStateHolder.messages.isNotEmpty()) showClearConfirm = true
-                            else Toast.makeText(ctx, ctx.getString(R.string.chat_slash_clear_empty), Toast.LENGTH_SHORT).show()
-                            input = ""
-                            slashDismissed = false
-                        },
-                        SlashCommand(stringResource(R.string.chat_slash_cmd_summary), Icons.Outlined.Summarize) {
-                            input = ctx.getString(R.string.chat_slash_summary_prompt)
-                            send()
-                            slashDismissed = false
-                        },
-                    )
-                    // 输入 "/xxx" 时按名字/描述过滤（没打完也能缩小范围）；裸 "/" 列全部
-                    val visibleCommands = if (slashQuery.isBlank()) {
-                        slashCommands
-                    } else {
-                        slashCommands.filter { it.label.contains(slashQuery) }
-                    }
-                    val visibleSkills = if (slashQuery.isBlank()) {
-                        slashSkills
-                    } else {
-                        slashSkills.filter { it.name.contains(slashQuery) || it.description.contains(slashQuery) }
-                    }
-                    if (visibleCommands.isEmpty() && visibleSkills.isEmpty()) {
-                        Text(
-                            text = stringResource(R.string.chat_slash_no_match),
-                            color = BrewMuted,
-                            fontSize = 13.sp,
-                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
-                        )
-                    }
-                    visibleCommands.forEach { cmd ->
-                        DropdownMenuItem(
-                            text = {
-                                Text(
-                                    text = "/${cmd.label}",
-                                    color = BrewText,
-                                    fontSize = 13.sp,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            },
-                            leadingIcon = {
-                                Icon(
-                                    imageVector = cmd.icon,
-                                    contentDescription = null,
-                                    tint = BrewChat,
-                                    modifier = Modifier.size(16.dp),
-                                )
-                            },
-                            onClick = {
-                                hapticTick()
-                                cmd.exec()
-                            },
-                        )
-                    }
-                    visibleSkills.forEach { skill ->
-                        DropdownMenuItem(
-                            text = {
-                                Column {
-                                    Text(
-                                        text = skill.name,
-                                        color = BrewText,
-                                        fontSize = 13.sp,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                    if (skill.description.isNotBlank()) {
-                                        Text(
-                                            text = skill.description,
-                                            color = BrewMuted,
-                                            fontSize = 11.sp,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                        )
-                                    }
-                                }
-                            },
-                            leadingIcon = {
-                                Icon(
-                                    imageVector = Icons.Outlined.Extension,
-                                    contentDescription = null,
-                                    tint = BrewChat,
-                                    modifier = Modifier.size(16.dp),
-                                )
-                            },
-                            onClick = {
-                                hapticTick()
-                                // 插入自然语言指引（不是裸 "/name"）—— 模型按技能名调 load_skill，
-                                // 裸斜杠名没有对应约定，发过去只会让模型猜
-                                input = ctx.getString(R.string.chat_slash_skill_insert, skill.name)
-                                slashDismissed = false
-                            },
-                        )
-                    }
-                }
-            }
+            // 上层：文字输入占满整行（ChatInputField 已拆出——ChatModule ART 体积红线，见其 KDoc）
+            ChatInputField(
+                input = input,
+                onInputChange = { input = it },
+                onSend = { send() },
+                onClearRequest = { showClearConfirm = true },
+                onHaptic = { hapticTick() },
+                inputFocus = inputFocus,
+                programMode = programMode,
+                programLabel = latestRun?.label,
+            )
             Spacer(Modifier.height(8.dp))
             // 下层工具行：左＝供应商图标（已配置则画该品牌图标，未配置默认云图标）+ 思考深度（默认自动）
             // + 原顶部标题栏的四个功能图标（本机模式 / 拍照 / 知识库 / 清空，风格与左边两个统一）；
@@ -2302,13 +2234,20 @@ internal fun ChatModule(app: LabApplication) {
                         .clickable(enabled = canSend) {
                             hapticTick()
                             if (sending) {
-                                // 停止当前回复：取消模型生成 + 停眼镜端播报（abortCurrentAi 内含
-                                // tts_stop 下行，放后台线程避免阻塞主线程）
-                                sending = false
-                                val sess = try { app.cxrL } catch (e: Exception) { null }
-                                if (sess != null) {
-                                    scope.launch(Dispatchers.IO) {
-                                        sess.abortCurrentAi()
+                                if (input.isNotBlank()) {
+                                    // DSH Go 插话体系借鉴（2026-11-22）：生成中输入框有字点发送
+                                    // = 弹「排队 / 停止并发送」选择（点按意图明显是想发这条消息）；
+                                    // 空输入点按 = 仅停止（原行为不变）。
+                                    showBusySendMenu = true
+                                } else {
+                                    // 停止当前回复：取消模型生成 + 停眼镜端播报（abortCurrentAi 内含
+                                    // tts_stop 下行，放后台线程避免阻塞主线程）
+                                    sending = false
+                                    val sess = try { app.cxrL } catch (e: Exception) { null }
+                                    if (sess != null) {
+                                        scope.launch(Dispatchers.IO) {
+                                            sess.abortCurrentAi()
+                                        }
                                     }
                                 }
                             } else if (finding) {
@@ -2348,6 +2287,12 @@ internal fun ChatModule(app: LabApplication) {
                 }
             }
         }
+    }
+
+    // 左缘热区：从屏幕最左侧向右滑超过阈值 → 唤起快捷面板（独立小 Composable，
+    // 避免 ChatModule 方法体继续膨胀触发 ART VerifyError——2026-11-21 装机踩过）
+    // 全页右滑手势已挂在消息区容器上（见上方两处 pointerInput），边缘热区不再需要
+
     }
 
     // 上拉菜单：发送给大模型（文件 / 图片 / 拍照，可选重发上次附件）
@@ -2406,6 +2351,40 @@ internal fun ChatModule(app: LabApplication) {
             openProviderPage = settingsOpenProvider,
         )
     }
+
+    // 快捷面板（侧边栏）：桌宠点击唤起。技能行点击 = 把使用指引填进输入框（与「/」菜单同款
+    // 语义，模型按技能名调 load_skill）；「管理」跳 AI 设置。
+    // 历史对话轮次（侧栏「历史对话」区块）：消息流变化时重抽（纯函数，最近 20 轮在上）
+    val historyTurns = remember(messages) { ChatTurns.userTurns(messages) }
+
+    // 插件宠物覆盖层（2026-11-22）：开关开启且侧栏 store 有可运行插件时，
+    // 全屏透明 WebView 跑插件自绘宠物（点击/拖拽/AI 反应全是插件自带），
+    // 同时隐藏原生 ChatPet（一个屏幕一只宠物）。放在 ChatSidePanel 之前 = 侧栏盖住它。
+    LaunchedEffect(sending) { DshPetOverlayState.labBusy = sending }
+    // 进聊天页先无条件恢复持久化状态（prefs 开关 + 侧栏插件勾选）——之前 sync 藏在
+    // DshPetOverlay 里、而它只在 liveEnabled=true 时才组合，重启后永远读不回开关（死锁）。
+    LaunchedEffect(Unit) { DshPetOverlayState.sync(ctx) }
+    if (DshPetOverlayState.liveEnabled) {
+        DshPetOverlay(Modifier.fillMaxSize())
+    }
+
+    ChatSidePanel(
+        visible = showSidePanel,
+        onDismiss = { showSidePanel = false },
+        onUseSkill = { name ->
+            input = ctx.getString(R.string.chat_slash_skill_insert, name)
+            showSidePanel = false
+        },
+        onOpenSettings = {
+            showSidePanel = false
+            showSettings = true
+        },
+        turns = historyTurns,
+        onJumpToMessage = { idx ->
+            showSidePanel = false
+            scope.launch { listState.animateScrollToItem(idx) }
+        },
+    )
 
     if (showClearConfirm) {
         ConfirmClearChatDialog(
@@ -2540,40 +2519,46 @@ internal fun ChatModule(app: LabApplication) {
 
     // 首次进入乐奇的通知权限说明框
     if (showNotifPermDialog) {
-        AlertDialog(
-            onDismissRequest = {
+        BrewDialog(
+            onDismiss = {
                 showNotifPermDialog = false
                 prefs.edit().putBoolean(KEY_NOTIF_PERM_PROMPTED, true).apply()
             },
-            title = { Text(stringResource(R.string.notif_perm_title)) },
-            text = { Text(stringResource(R.string.notif_perm_message)) },
-            confirmButton = {
-                Button(onClick = {
-                    if (notifPermNeedSettings) {
-                        openAppNotificationSettings()
+            title = stringResource(R.string.notif_perm_title),
+            icon = "🔔",
+            color = BrewInfo,
+        ) {
+            BrewDialogContent {
+                Text(stringResource(R.string.notif_perm_message), color = BrewMuted, fontSize = 14.sp)
+            }
+            BrewDialogActions {
+                BrewDialogButton(
+                    text = stringResource(R.string.notif_perm_later),
+                    onClick = {
                         showNotifPermDialog = false
                         prefs.edit().putBoolean(KEY_NOTIF_PERM_PROMPTED, true).apply()
-                    } else {
-                        notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-                    }
-                }) {
-                    Text(
-                        stringResource(
-                            if (notifPermNeedSettings) R.string.notif_perm_open_settings
-                            else R.string.notif_perm_enable
-                        )
-                    )
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = {
-                    showNotifPermDialog = false
-                    prefs.edit().putBoolean(KEY_NOTIF_PERM_PROMPTED, true).apply()
-                }) {
-                    Text(stringResource(R.string.notif_perm_later))
-                }
-            },
-        )
+                    },
+                    color = BrewMuted,
+                )
+                Spacer(Modifier.width(8.dp))
+                BrewDialogButton(
+                    text = stringResource(
+                        if (notifPermNeedSettings) R.string.notif_perm_open_settings
+                        else R.string.notif_perm_enable
+                    ),
+                    onClick = {
+                        if (notifPermNeedSettings) {
+                            openAppNotificationSettings()
+                            showNotifPermDialog = false
+                            prefs.edit().putBoolean(KEY_NOTIF_PERM_PROMPTED, true).apply()
+                        } else {
+                            notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                        }
+                    },
+                    color = BrewInfo,
+                )
+            }
+        }
     }
 }
 
@@ -2631,4 +2616,261 @@ private fun WelcomeSuggestion(
             )
             .padding(horizontal = 12.dp, vertical = 8.dp),
     )
+}
+
+/**
+ * 底部输入框 + @知识库 / /指令 两个下拉菜单（2026-11-21 自 ChatModule 拆出）。
+ * ChatModule 方法体在 ART 校验器寄存器上限边缘（copy-cat1 VerifyError，装机实测），
+ * 输入区整段（BasicTextField + 两菜单 ≈240 行）必须独立成 Composable。
+ * at/slash 的四个局部状态只被输入区消费，随块一起迁出，ChatModule 不再感知。
+ */
+@Composable
+private fun ChatInputField(
+    input: String,
+    onInputChange: (String) -> Unit,
+    onSend: () -> Unit,
+    onClearRequest: () -> Unit,
+    onHaptic: () -> Unit,
+    inputFocus: FocusRequester,
+    programMode: Boolean,
+    programLabel: String?,
+) {
+    val ctx = LocalContext.current
+    var atDismissed by remember { mutableStateOf(false) }
+    var kbDocs by remember { mutableStateOf<List<KbDocInfo>>(emptyList()) }
+    LaunchedEffect(input.endsWith("@")) {
+        if (input.endsWith("@")) {
+            val docs = withContext(Dispatchers.IO) {
+                runCatching { KnowledgeBase.listDocs(ctx) }.getOrDefault(emptyList())
+            }
+            kbDocs = docs
+            // 空库也必须给反馈：菜单弹出条件要求 kbDocs 非空，静默不弹就是「输入 @ 没反应」
+            if (docs.isEmpty()) {
+                Toast.makeText(ctx, ctx.getString(R.string.chat_at_kb_empty), Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+    // 「/」快捷菜单：输入以「/」开头（且还没打完第一个词）时浮出「内置指令 + 已装技能」。
+    // 与 @ 同款模式：菜单可见性只认输入形状；技能点击插入自然语言指引（模型按技能名
+    // 调 load_skill —— 系统提示里已注入技能清单），内置指令点击直接执行。
+    // ⚠️ 与 @ 菜单互斥：输入同时以 / 开头又以 @ 结尾（"/foo@"）时只显示 / 菜单
+    //    （两个 popup 同时展开会重叠，见下方 @ 菜单的 expanded 条件）。
+    var slashDismissed by remember { mutableStateOf(false) }
+    var slashSkills by remember { mutableStateOf<List<SkillRegistry.SkillMeta>>(emptyList()) }
+    val slashActive = input.startsWith("/") && !input.contains(" ") && !input.contains("\n")
+    LaunchedEffect(slashActive) {
+        if (slashActive) {
+            slashSkills = withContext(Dispatchers.IO) {
+                runCatching {
+                    // 技能总开关关掉时 load_skill 工具根本不下发，菜单列了也白列
+                    if (SkillRegistry.isEnabled(ctx)) {
+                        SkillRegistry.listSkills(ctx).filter { it.enabled }
+                    } else {
+                        emptyList()
+                    }
+                }.getOrDefault(emptyList())
+            }
+        }
+    }
+    Box(modifier = Modifier.fillMaxWidth()) {
+        BasicTextField(
+            value = input,
+            onValueChange = {
+                onInputChange(it)
+                // 手动删掉 @ 后允许再次触发（点菜单外关闭则不再自动弹出，直到 @ 重新输入）
+                if (!it.endsWith("@")) atDismissed = false
+                // 「/」菜单同理；额外放行「删回裸 /」—— 否则点过菜单外关闭后，
+                // 把 "/ab" 删成 "/" 不会重置 dismissed，菜单像坏掉一样不再弹
+                val slashActiveNow = it.startsWith("/") && !it.contains(" ") && !it.contains("\n")
+                if (!slashActiveNow || it == "/") slashDismissed = false
+            },
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 38.dp)
+                // 进入编辑态时自动聚焦（否则键盘不弹，用户还得再点一下输入框）
+                .focusRequester(inputFocus),
+            textStyle = TextStyle(color = BrewTextBright, fontSize = 18.sp, lineHeight = 25.sp),
+            cursorBrush = SolidColor(BrewChat),
+            singleLine = false,
+            maxLines = 4,
+            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+            keyboardActions = KeyboardActions(onSend = { onSend() }),
+            decorationBox = { inner ->
+                Box(
+                    modifier = Modifier.fillMaxWidth(),
+                    // 单行（≤最小高度）时居中；多行后内容撑满，对齐方式不再起作用
+                    contentAlignment = Alignment.CenterStart,
+                ) {
+                    if (input.isEmpty()) {
+                        Text(
+                            // 程序模式下提示语换成"发给程序"，读的人不用猜输入去哪了
+                            text = if (programMode && programLabel != null) {
+                                stringResource(R.string.chat_input_hint_program, programLabel)
+                            } else {
+                                stringResource(R.string.chat_input_hint)
+                            },
+                            color = BrewMuted,
+                            fontSize = 18.sp,
+                        )
+                    }
+                    inner()
+                }
+            },
+        )
+        DropdownMenu(
+            // ⚠️ !slashActive："/foo@" 这种输入下两个菜单会同时展开（重叠 popup）
+            expanded = input.endsWith("@") && !slashActive && !atDismissed && kbDocs.isNotEmpty(),
+            onDismissRequest = { atDismissed = true },
+            modifier = Modifier.widthIn(max = 280.dp),
+        ) {
+            Text(
+                text = stringResource(R.string.chat_at_kb_title),
+                color = BrewMuted,
+                fontSize = 11.sp,
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+            )
+            kbDocs.forEach { doc ->
+                DropdownMenuItem(
+                    text = {
+                        Text(
+                            text = doc.name,
+                            color = BrewText,
+                            fontSize = 13.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    },
+                    leadingIcon = {
+                        Icon(
+                            imageVector = Icons.Outlined.MenuBook,
+                            contentDescription = null,
+                            tint = BrewChat,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    },
+                    onClick = {
+                        onHaptic()
+                        // 输入正以 @ 结尾：把「@」替换为「@文档名 」，保留一个空格方便继续输入
+                        onInputChange(input.dropLast(1) + "@${doc.name} ")
+                        atDismissed = true
+                    },
+                )
+            }
+        }
+        // 「/」菜单：内置指令（点了直接执行）+ 已装技能（点了插入指引，用户接着打字）
+        DropdownMenu(
+            expanded = slashActive && !slashDismissed,
+            onDismissRequest = { slashDismissed = true },
+            modifier = Modifier.widthIn(max = 280.dp),
+        ) {
+            Text(
+                text = stringResource(R.string.chat_slash_title),
+                color = BrewMuted,
+                fontSize = 11.sp,
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+            )
+            val slashQuery = input.drop(1)
+            val slashCommands = listOf(
+                SlashCommand(stringResource(R.string.chat_slash_cmd_new), Icons.Filled.Add) {
+                    ChatStateHolder.newSession()
+                    onInputChange("")
+                    slashDismissed = false
+                },
+                SlashCommand(stringResource(R.string.chat_slash_cmd_clear), Icons.Filled.Clear) {
+                    if (ChatStateHolder.messages.isNotEmpty()) onClearRequest()
+                    else Toast.makeText(ctx, ctx.getString(R.string.chat_slash_clear_empty), Toast.LENGTH_SHORT).show()
+                    onInputChange("")
+                    slashDismissed = false
+                },
+                SlashCommand(stringResource(R.string.chat_slash_cmd_summary), Icons.Outlined.Summarize) {
+                    onInputChange(ctx.getString(R.string.chat_slash_summary_prompt))
+                    onSend()
+                    slashDismissed = false
+                },
+            )
+            // 输入 "/xxx" 时按名字/描述过滤（没打完也能缩小范围）；裸 "/" 列全部
+            val visibleCommands = if (slashQuery.isBlank()) {
+                slashCommands
+            } else {
+                slashCommands.filter { it.label.contains(slashQuery) }
+            }
+            val visibleSkills = if (slashQuery.isBlank()) {
+                slashSkills
+            } else {
+                slashSkills.filter { it.name.contains(slashQuery) || it.description.contains(slashQuery) }
+            }
+            if (visibleCommands.isEmpty() && visibleSkills.isEmpty()) {
+                Text(
+                    text = stringResource(R.string.chat_slash_no_match),
+                    color = BrewMuted,
+                    fontSize = 13.sp,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                )
+            }
+            visibleCommands.forEach { cmd ->
+                DropdownMenuItem(
+                    text = {
+                        Text(
+                            text = "/${cmd.label}",
+                            color = BrewText,
+                            fontSize = 13.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    },
+                    leadingIcon = {
+                        Icon(
+                            imageVector = cmd.icon,
+                            contentDescription = null,
+                            tint = BrewChat,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    },
+                    onClick = {
+                        onHaptic()
+                        cmd.exec()
+                    },
+                )
+            }
+            visibleSkills.forEach { skill ->
+                DropdownMenuItem(
+                    text = {
+                        Column {
+                            Text(
+                                text = skill.name,
+                                color = BrewText,
+                                fontSize = 13.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            if (skill.description.isNotBlank()) {
+                                Text(
+                                    text = skill.description,
+                                    color = BrewMuted,
+                                    fontSize = 11.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                    },
+                    leadingIcon = {
+                        Icon(
+                            imageVector = Icons.Outlined.Extension,
+                            contentDescription = null,
+                            tint = BrewChat,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    },
+                    onClick = {
+                        onHaptic()
+                        // 插入自然语言指引（不是裸 "/name"）—— 模型按技能名调 load_skill，
+                        // 裸斜杠名没有对应约定，发过去只会让模型猜
+                        onInputChange(ctx.getString(R.string.chat_slash_skill_insert, skill.name))
+                        slashDismissed = false
+                    },
+                )
+            }
+        }
+    }
 }

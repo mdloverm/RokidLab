@@ -25,7 +25,6 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.OutlinedTextField
@@ -57,6 +56,10 @@ import com.rokidlab.phone.ai.tools.GlassHudToolProvider
 import com.rokidlab.phone.design.BrewBg
 import com.rokidlab.phone.design.BrewBorder
 import com.rokidlab.phone.design.BrewChat
+import com.rokidlab.phone.design.BrewDialog
+import com.rokidlab.phone.design.BrewDialogActions
+import com.rokidlab.phone.design.BrewDialogButton
+import com.rokidlab.phone.design.BrewDialogContent
 import com.rokidlab.phone.design.BrewMuted
 import com.rokidlab.phone.design.BrewPanel
 import com.rokidlab.phone.design.BrewPanelHi
@@ -296,31 +299,44 @@ internal fun HudThemeManagePage(
 
     // 删除确认
     pendingDelete?.let { t ->
-        AlertDialog(
-            onDismissRequest = { pendingDelete = null },
-            title = { Text(stringResource(R.string.hud_theme_delete_confirm_title), color = BrewTextBright) },
-            text = { Text(stringResource(R.string.hud_theme_delete_confirm, t.name), color = BrewMuted) },
-            confirmButton = {
-                TextButton(onClick = {
-                    pendingDelete = null
-                    runOp {
-                        val ok = HudThemeStore.delete(ctx, t.id)
-                        themes = HudThemeStore.list(ctx)
-                        if (ok && activeId == t.id) { // 删的是常驻主题 → 无从「停止」，一并清状态
-                            HudThemeStore.setActiveId(ctx, null)
-                            activeId = null
+        BrewDialog(
+            onDismiss = { pendingDelete = null },
+            title = stringResource(R.string.hud_theme_delete_confirm_title),
+            icon = "🎨",
+            color = BrewRed,
+        ) {
+            BrewDialogContent {
+                androidx.compose.material3.Text(
+                    stringResource(R.string.hud_theme_delete_confirm, t.name),
+                    color = BrewMuted,
+                )
+            }
+            BrewDialogActions {
+                BrewDialogButton(
+                    text = stringResource(R.string.chat_key_dialog_cancel),
+                    onClick = { pendingDelete = null },
+                    color = BrewMuted,
+                )
+                Spacer(Modifier.width(8.dp))
+                BrewDialogButton(
+                    text = stringResource(R.string.delete),
+                    onClick = {
+                        pendingDelete = null
+                        runOp {
+                            val ok = HudThemeStore.delete(ctx, t.id)
+                            themes = HudThemeStore.list(ctx)
+                            if (ok && activeId == t.id) {
+                                HudThemeStore.setActiveId(ctx, null)
+                                activeId = null
+                            }
+                            if (ok) ctx.getString(R.string.hud_theme_delete_ok)
+                            else ctx.getString(R.string.hud_theme_delete_fail)
                         }
-                        if (ok) ctx.getString(R.string.hud_theme_delete_ok)
-                        else ctx.getString(R.string.hud_theme_delete_fail)
-                    }
-                }) { Text(stringResource(R.string.delete), color = BrewChat) }
-            },
-            dismissButton = {
-                TextButton(onClick = { pendingDelete = null }) {
-                    Text(stringResource(R.string.chat_key_dialog_cancel), color = BrewMuted)
-                }
-            },
-        )
+                    },
+                    color = BrewRed,
+                )
+            }
+        }
     }
 
     // 实时动画预览（与对话流预览卡同源画布）
@@ -528,118 +544,125 @@ private fun HudRuleEditor(
     var cond by remember { mutableStateOf(initial.cond.ifEmpty { "ai_state:busy" }) }
     var error by remember { mutableStateOf<String?>(null) }
 
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text(stringResource(R.string.hud_theme_sched_edit_title), color = BrewTextBright) },
-        text = {
-            Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    HudKindChip(
-                        stringResource(R.string.hud_theme_sched_kind_time),
-                        kind == HudThemeScheduler.KIND_TIME,
-                    ) { kind = HudThemeScheduler.KIND_TIME }
-                    HudKindChip(
-                        stringResource(R.string.hud_theme_sched_kind_state),
-                        kind == HudThemeScheduler.KIND_STATE,
-                    ) { kind = HudThemeScheduler.KIND_STATE }
+    BrewDialog(
+        onDismiss = onDismiss,
+        title = stringResource(R.string.hud_theme_sched_edit_title),
+        icon = "⏱",
+        color = BrewChat,
+    ) {
+        BrewDialogContent(modifier = Modifier.verticalScroll(rememberScrollState())) {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                HudKindChip(
+                    stringResource(R.string.hud_theme_sched_kind_time),
+                    kind == HudThemeScheduler.KIND_TIME,
+                ) { kind = HudThemeScheduler.KIND_TIME }
+                HudKindChip(
+                    stringResource(R.string.hud_theme_sched_kind_state),
+                    kind == HudThemeScheduler.KIND_STATE,
+                ) { kind = HudThemeScheduler.KIND_STATE }
+            }
+            Spacer(Modifier.height(10.dp))
+            OutlinedTextField(
+                value = themeName,
+                onValueChange = { themeName = it },
+                label = { Text(stringResource(R.string.hud_theme_sched_theme)) },
+                singleLine = true,
+                colors = hudFieldColors(),
+                modifier = Modifier.fillMaxWidth(),
+            )
+            if (themeNames.isNotEmpty()) {
+                Text(stringResource(R.string.hud_theme_sched_theme_pick), color = BrewMuted, fontSize = 11.sp)
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    themeNames.forEach { n -> HudKindChip(n, themeName == n) { themeName = n } }
                 }
-                Spacer(Modifier.height(10.dp))
+            }
+            Spacer(Modifier.height(10.dp))
+            if (kind == HudThemeScheduler.KIND_TIME) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = start,
+                        onValueChange = { start = it },
+                        label = { Text(stringResource(R.string.hud_theme_sched_start)) },
+                        singleLine = true,
+                        colors = hudFieldColors(),
+                        modifier = Modifier.weight(1f),
+                    )
+                    OutlinedTextField(
+                        value = end,
+                        onValueChange = { end = it },
+                        label = { Text(stringResource(R.string.hud_theme_sched_end)) },
+                        singleLine = true,
+                        colors = hudFieldColors(),
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+                // 跨零点提示（开始 > 结束 = 跨夜，如 22:00 → 07:00）
+                Text(
+                    text = stringResource(R.string.hud_theme_sched_rule_time, "22:00", "07:00") +
+                        "（开始晚于结束 = 跨零点）",
+                    color = BrewMuted,
+                    fontSize = 11.sp,
+                )
+            } else {
                 OutlinedTextField(
-                    value = themeName,
-                    onValueChange = { themeName = it },
-                    label = { Text(stringResource(R.string.hud_theme_sched_theme)) },
+                    value = cond,
+                    onValueChange = { cond = it },
+                    label = { Text(stringResource(R.string.hud_theme_sched_cond)) },
                     singleLine = true,
                     colors = hudFieldColors(),
                     modifier = Modifier.fillMaxWidth(),
                 )
-                if (themeNames.isNotEmpty()) {
-                    Text(stringResource(R.string.hud_theme_sched_theme_pick), color = BrewMuted, fontSize = 11.sp)
-                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        themeNames.forEach { n -> HudKindChip(n, themeName == n) { themeName = n } }
-                    }
-                }
-                Spacer(Modifier.height(10.dp))
-                if (kind == HudThemeScheduler.KIND_TIME) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        OutlinedTextField(
-                            value = start,
-                            onValueChange = { start = it },
-                            label = { Text(stringResource(R.string.hud_theme_sched_start)) },
-                            singleLine = true,
-                            colors = hudFieldColors(),
-                            modifier = Modifier.weight(1f),
-                        )
-                        OutlinedTextField(
-                            value = end,
-                            onValueChange = { end = it },
-                            label = { Text(stringResource(R.string.hud_theme_sched_end)) },
-                            singleLine = true,
-                            colors = hudFieldColors(),
-                            modifier = Modifier.weight(1f),
-                        )
-                    }
-                    // 跨零点提示（开始 > 结束 = 跨夜，如 22:00 → 07:00）
-                    Text(
-                        text = stringResource(R.string.hud_theme_sched_rule_time, "22:00", "07:00") +
-                            "（开始晚于结束 = 跨零点）",
-                        color = BrewMuted,
-                        fontSize = 11.sp,
-                    )
-                } else {
-                    OutlinedTextField(
-                        value = cond,
-                        onValueChange = { cond = it },
-                        label = { Text(stringResource(R.string.hud_theme_sched_cond)) },
-                        singleLine = true,
-                        colors = hudFieldColors(),
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    Text(stringResource(R.string.hud_theme_sched_cond_hint), color = BrewMuted, fontSize = 11.sp)
-                }
-                error?.let {
-                    Spacer(Modifier.height(6.dp))
-                    Text(it, color = BrewRed, fontSize = 12.sp)
-                }
+                Text(stringResource(R.string.hud_theme_sched_cond_hint), color = BrewMuted, fontSize = 11.sp)
             }
-        },
-        confirmButton = {
-            TextButton(onClick = {
-                val rule = if (kind == HudThemeScheduler.KIND_TIME) {
-                    val s = parseHhMm(start)
-                    val e = parseHhMm(end)
-                    if (s == null || e == null) {
-                        error = ctx.getString(R.string.hud_theme_sched_time_bad)
-                        return@TextButton
-                    }
-                    HudThemeScheduler.Rule(
-                        id = initial.id, kind = kind, themeName = themeName.trim(), startMin = s, endMin = e,
-                    )
-                } else {
-                    HudThemeScheduler.Rule(
-                        id = initial.id, kind = kind, themeName = themeName.trim(), cond = cond.trim(),
-                    )
-                }
-                val v = HudThemeScheduler.validate(ctx, rule)
-                if (v != null) {
-                    error = v
-                    return@TextButton
-                }
-                onSave(rule)
-            }) { Text(stringResource(R.string.hud_theme_sched_save), color = BrewChat) }
-        },
-        dismissButton = {
-            Row {
-                if (!isNew) {
-                    TextButton(onClick = { onDelete(initial.id) }) {
-                        Text(stringResource(R.string.hud_theme_sched_delete_rule), color = BrewRed)
-                    }
-                }
-                TextButton(onClick = onDismiss) {
-                    Text(stringResource(R.string.chat_key_dialog_cancel), color = BrewMuted)
-                }
+            error?.let {
+                Spacer(Modifier.height(6.dp))
+                Text(it, color = BrewRed, fontSize = 12.sp)
             }
-        },
-    )
+        }
+        BrewDialogActions {
+            if (!isNew) {
+                BrewDialogButton(
+                    text = stringResource(R.string.hud_theme_sched_delete_rule),
+                    onClick = { onDelete(initial.id) },
+                    color = BrewRed,
+                )
+                Spacer(Modifier.width(8.dp))
+            }
+            BrewDialogButton(
+                text = stringResource(R.string.chat_key_dialog_cancel),
+                onClick = onDismiss,
+                color = BrewMuted,
+            )
+            Spacer(Modifier.width(8.dp))
+            BrewDialogButton(
+                text = stringResource(R.string.hud_theme_sched_save),
+                onClick = {
+                    val rule = if (kind == HudThemeScheduler.KIND_TIME) {
+                        val s = parseHhMm(start)
+                        val e = parseHhMm(end)
+                        if (s == null || e == null) {
+                            error = ctx.getString(R.string.hud_theme_sched_time_bad)
+                            return@BrewDialogButton
+                        }
+                        HudThemeScheduler.Rule(
+                            id = initial.id, kind = kind, themeName = themeName.trim(), startMin = s, endMin = e,
+                        )
+                    } else {
+                        HudThemeScheduler.Rule(
+                            id = initial.id, kind = kind, themeName = themeName.trim(), cond = cond.trim(),
+                        )
+                    }
+                    val v = HudThemeScheduler.validate(ctx, rule)
+                    if (v != null) {
+                        error = v
+                        return@BrewDialogButton
+                    }
+                    onSave(rule)
+                },
+                color = BrewChat,
+            )
+        }
+    }
 }
 
 /** "HH:mm" → 分钟（0..1439）；非法返回 null */

@@ -487,12 +487,12 @@
 
 | 属性 | 值 |
 |------|-----|
-| 形状 | AlertDialog RoundedCornerShape(12dp) |
-| 容器色 | BrewPanel |
-| 标题 | "退出应用" 20sp Bold BrewRed, letterSpacing 2sp |
-| 内容 | 装饰线 48×4dp BrewRed + "确定要退出吗？" 14sp BrewText + "退出后所有投屏连接将断开。" 12sp BrewMuted |
-| 退出按钮 | 120×44dp, 背景 BrewBg, 边框 1dp BrewRed 12dp, 文字 "退出" 14sp Bold BrewRed |
-| 取消按钮 | 120×44dp, 背景 BrewBg, 边框 1dp BrewBorder 12dp, 文字 "取消" 14sp Bold BrewText |
+| 形状 | `BrewDialog`（RokidLink 卡片样式，§2.1.2） |
+| 标题条 | "退出应用"，模块色 `BrewRed` |
+| 内容 | "确定要退出吗？" 14sp `BrewText`（letterSpacing 1sp）+ "退出后所有投屏连接将断开。" 12sp `BrewMuted` |
+| 操作行 | `BrewDialogActions`（spacedBy 8dp, End）："取消" `BrewDialogButton` 缺省色 / "退出" `BrewDialogButton` `BrewRed` |
+
+> 定义：[store/StoreHomeScreen.kt](file:///d:/rokidapp/cxrl/RokidLab/phone-app/src/main/java/com/rokidlab/phone/store/StoreHomeScreen.kt)（2026-11-16 已随全仓 AlertDialog→BrewDialog 迁移更新本节）
 
 ### 2.14 ConnectionInfoCard（设备信息卡片）
 
@@ -1024,7 +1024,7 @@ SectionLabel("ADB 工具", BrewTeal)
 - 三入口 `EntryButton`（各 `weight(1f)`，圆角 12dp + `BrewPanel`/`BrewBorder`，文字 `BrewChat` 12sp Bold）：手动填写 / 导入 zip·md / URL 下载
 - 计数文案 → `Column(weight(1f).verticalScroll)` → 空态提示 或 `SkillRow`
 - `SkillRow`：名称 14sp Medium + 描述 11sp（maxLines 2）+ 行内操作 11sp（编辑 / 删除 / 同步官方，仅内置技能）+ 右侧 `Switch`（同配色）
-- 删除确认 `AlertDialog(containerColor = BrewPanel)`：确认按钮 `BrewChat` / 取消按钮 `chat_key_dialog_cancel`
+- 删除确认 `BrewDialog`（icon ⚡, color `BrewRed`）：正文 14sp `BrewMuted`；操作 `BrewDialogButton` 确认 `BrewRed` / 取消 `BrewMuted`
 
 **SkillDialogs**
 | 弹窗 | 规格 |
@@ -1045,9 +1045,9 @@ SectionLabel("ADB 工具", BrewTeal)
 - **启动引导** `guidance` = `PERMISSION` / `DENIED` / `TIMEOUT` → `BrewWarning` 13sp 提示（同时弹 Toast），并给出授权 / Termux 设置 / 复制安装命令（`pkg update && pkg install -y ollama`）按钮
 - **对话接入卡**：`local_model_chat_title` + `local_model_use_chat`；`chatModel` 非空时展示模型名、1dp 分隔线（`BrewBorder`）与调参 `ParamChipRow`（predict：-1/128/256/512/1024，ctx：-1/2048/4096/8192，temp：-1/0.2/0.7/1.0，选中即时生效）
 - **模型库**：已安装数量 + 拉取区展开/收起；`PullSection`（进度 + 状态 + 取消）+ 建议模型 `SuggestChip` + 内存提示 / 空间不足 / 完成 / 失败文案；`ModelRow`（设为对话模型 / 删除）
-- 删除确认 `AlertDialog(containerColor = BrewPanel)`，确认按钮 `BrewRed`
+- 删除确认 `BrewDialog`（icon 🤖, color `BrewRed`）：正文 14sp `BrewMuted`；操作 `BrewDialogButton` 确认 `BrewRed` / 取消 `BrewMuted`
 
-> ⚠️ **现状说明**：本页当前仍直接使用 Material3 原生组件（`Button` / `TextButton` / `AlertDialog`）与 `RoundedCornerShape(...)` 字面量，**尚未迁移到 `Brew*` 设计系统**；且只提供 `setLocalChatModel()`（切到本地），没有反向开关。完整改进方案见 [docs/UI-IMPROVEMENT-LocalModelPage.md](file:///d:/rokidapp/cxrl/RokidLab/docs/UI-IMPROVEMENT-LocalModelPage.md)（**提案文档，尚未落地**）。
+> ⚠️ **现状说明**：删除确认弹窗已迁移 `BrewDialog`（2026-11-16）；页面其余部分仍直接使用 Material3 原生组件（`Button` / `TextButton` / `OutlinedTextField`）与 `RoundedCornerShape(...)` 字面量，**尚未整体迁移到 `Brew*` 设计系统**；且只提供 `setLocalChatModel()`（切到本地），没有反向开关。（曾有改进提案文档，未落地，已随 2026-11-15 文档清理移除；迁移时以 §1.3/§1.4 设计系统规范为准。）
 
 ### 4.11 知识库管理弹窗（KbManageDialog）
 

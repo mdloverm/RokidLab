@@ -48,8 +48,28 @@ internal class AiTakeoverCoordinator(
          * 400ms 与 [TtsPlaybackHelper] 内部的块间稳定延时同量级。
          */
         private const val CONTINUE_DIALOG_DELAY_MS = 400L
+        /** 播完息屏前提示（Toast「即将息屏」）到实际下发指令的缓冲：够看清提示又不拖沓 */
+        private const val IDLE_EXIT_HINT_LINGER_MS = 900L
+        /** 播完收尾决策：自动续听（连续对话开） */
+        internal const val DECISION_CONTINUE = 1
+        /** 播完收尾决策：空闲退出息屏（连续对话关，2026-11-17 用户报告的缺口） */
+        internal const val DECISION_IDLE_EXIT = 2
+
+        /** 播完收尾决策（纯函数，[AiTakeoverPostReplyDecisionTest] 守护）：
+         *  连续对话开关开 → 自动续听；关 → 空闲退出息屏（2026-11-17 用户报告的缺口）。 */
+        internal fun postReplyDecision(continueDialogEnabled: Boolean): Int =
+            if (continueDialogEnabled) DECISION_CONTINUE else DECISION_IDLE_EXIT
         /** 环境音 TTS 硬闸播完后的尾音窗：覆盖扬声器余音 + 云端 ASR 已起流那半句的收尾 */
         private const val TTS_SHIELD_TAIL_MS = 1_500L
+        /**
+         * 回复播完空闲退出延时（2026-11-17，用户指定 1.5s）：连续对话开关关闭时，
+         * Lab 回复 TTS 播完 → 若此窗口内没有新一轮播报（新 tts_play 会撤掉本任务），
+         * 推 [LinkProtocol.MARKER_REPLY_IDLE_EXIT] 请手机端下发官方
+         * `Ai_OnLineInstruct control_screen=off`（先 exitAI 退出助手、再息屏）。
+         * 1.5s 与 [TTS_SHIELD_TAIL_MS] 尾音窗同值：既给用户读完最后一眼的缓冲，
+         * 又不会黑得太突兀。
+         */
+        private const val REPLY_IDLE_EXIT_DELAY_MS = 1_500L
         /**
          * tts_play 同帧双投递去重窗口（2026-11-01 真机实锤）：
          * cxr-service→flora 链路对 `tts_play` 存在**同毫秒双投递**——同一订阅同一线程
@@ -94,9 +114,9 @@ internal class AiTakeoverCoordinator(
     @Volatile
     private var lastPlayAtMs = 0L
 
-    /** 待执行的「自动续听」延时任务；null = 当前没有排队中的续听 */
+    /** 待执行的「播完收尾」延时任务（自动续听 或 空闲退出息屏）；null = 当前没有排队中的任务 */
     @Volatile
-    private var pendingContinueDialog: Runnable? = null
+    private var pendingPostReplyTask: Runnable? = null
 
     /**
      * 处理 "Ai" 频道消息（官方 AI 链路，手机端 → 眼镜端）。
@@ -150,8 +170,8 @@ internal class AiTakeoverCoordinator(
                     }
                     Log.i(TAG, "AI ASR complete: $finalText")
                     // 用户已开口（能走到这里说明不是 Lab 下行重发——那些已被 downlinkUntilMs 拦掉）：
-                    // 撤掉排队中的自动续听任务，避免它稍后插进来把这新一轮抢掉
-                    cancelPendingContinueDialog()
+                    // 撤掉排队中的播完收尾任务（自动续听 / 空闲退出），避免它稍后插进来把这新一轮抢掉
+                    cancelPendingPostReplyTask()
 
                     // 所有命令统一接管（含歌词命令）：
                     // 之前对"歌词"命令放行官方（期望官方打开 music_word 歌词场景），
@@ -444,9 +464,9 @@ internal class AiTakeoverCoordinator(
         return r
     }
 
-    /** 服务销毁：撤销排队中的续听任务 */
+    /** 服务销毁：撤销排队中的播完收尾任务（自动续听 / 空闲退出） */
     fun onDestroy() {
-        pendingContinueDialog = null
+        pendingPostReplyTask = null
     }
 
     // ──────────────────────────────────────────────
@@ -472,8 +492,9 @@ internal class AiTakeoverCoordinator(
             if (text.isNotBlank()) {
                 lastPlayText = text
                 lastPlayAtMs = now
-                // 新一轮播报覆盖上一轮：先撤掉上一轮遗留的续听任务（本轮播完会重新调度）
-                cancelPendingContinueDialog()
+                // 新一轮播报覆盖上一轮：先撤掉上一轮遗留的播完收尾任务
+                //（自动续听 / 空闲退出息屏；本轮播完会按当时开关状态重新调度）
+                cancelPendingPostReplyTask()
                 lastLabReply = text
                 // 环境音 TTS 硬闸：播报期间远场麦必拾到自己的声音，字幕帧一律丢弃
                 AmbientListenController.ttsPlaying = true
@@ -529,21 +550,57 @@ internal class AiTakeoverCoordinator(
             Log.i(TAG, "continue dialog: skipped (official ai mode)")
             return
         }
-        if (!KeyButtonService.isContinueDialogEnabled(service)) {
-            Log.i(TAG, "continue dialog: skipped (switch off)")
-            return
+        when (postReplyDecision(KeyButtonService.isContinueDialogEnabled(service))) {
+            DECISION_CONTINUE -> scheduleContinueDialog()
+            DECISION_IDLE_EXIT -> scheduleReplyIdleExit()
         }
-        cancelPendingContinueDialog()
+    }
+
+    private fun scheduleContinueDialog() {
+        cancelPendingPostReplyTask()
         val task = Runnable { runContinueDialog() }
-        pendingContinueDialog = task
+        pendingPostReplyTask = task
         core.mainHandler.postDelayed(task, CONTINUE_DIALOG_DELAY_MS)
         Log.i(TAG, "continue dialog: scheduled in ${CONTINUE_DIALOG_DELAY_MS}ms")
     }
 
-    /** 撤销尚未执行的自动续听（用户已开口 / 新一轮播报覆盖 / 开关关闭 / 服务销毁） */
-    fun cancelPendingContinueDialog() {
-        pendingContinueDialog?.let { core.mainHandler.removeCallbacks(it) }
-        pendingContinueDialog = null
+    /**
+     * 连续对话开关**关闭**时的收尾：延时 [REPLY_IDLE_EXIT_DELAY_MS]（1.5s）内没有新一轮
+     * 播报 / 用户开口 / 开关切换（都会经 [cancelPendingPostReplyTask] 撤销本任务），
+     * 推 [LinkProtocol.MARKER_REPLY_IDLE_EXIT] 请手机端下发官方
+     * `Ai_OnLineInstruct control_screen=off` —— 官方指令一条完成两件事：先 `exitAI()`
+     * 退出助手、200ms 后 `screenSleep()` 息屏（见手机端 DeviceControlService.sendControlScreenOff）。
+     * 修复 2026-11-17 用户报告：关连续对话后回复完助手页常驻、不自动息屏。
+     */
+    private fun scheduleReplyIdleExit() {
+        cancelPendingPostReplyTask()
+        val task = Runnable {
+            // 2026-11-17 体验补齐 ⑤：息屏突兀（说黑就黑）——先 Toast 一句，稍缓 900ms
+            // 再发指令，让用户来得及看到"为什么黑了"。第二段任务仍存 pendingPostReplyTask：
+            // 这 900ms 里用户开口/新一轮播报/开关切换照旧能整体取消，不会出现"提示了还是灭"。
+            runCatching {
+                android.widget.Toast.makeText(
+                    core.service,
+                    "无后续对话，即将息屏",
+                    android.widget.Toast.LENGTH_SHORT,
+                ).show()
+            }
+            val sendTask = Runnable {
+                val ok = AsrPushServer.pushControl(LinkProtocol.MARKER_REPLY_IDLE_EXIT)
+                Log.i(TAG, "reply idle exit marker -> $ok (phone will send official control_screen=off)")
+            }
+            pendingPostReplyTask = sendTask
+            core.mainHandler.postDelayed(sendTask, IDLE_EXIT_HINT_LINGER_MS)
+        }
+        pendingPostReplyTask = task
+        core.mainHandler.postDelayed(task, REPLY_IDLE_EXIT_DELAY_MS)
+        Log.i(TAG, "reply idle exit: scheduled in ${REPLY_IDLE_EXIT_DELAY_MS}ms")
+    }
+
+    /** 撤销尚未执行的播完收尾任务（自动续听 / 空闲退出；用户已开口 / 新一轮播报覆盖 / 开关切换 / 服务销毁） */
+    fun cancelPendingPostReplyTask() {
+        pendingPostReplyTask?.let { core.mainHandler.removeCallbacks(it) }
+        pendingPostReplyTask = null
     }
 
     /**
@@ -582,7 +639,7 @@ internal class AiTakeoverCoordinator(
      *（那条路径的 ASR_End 拦截会 cancel 本任务），这里是双保险。
      */
     private fun runContinueDialog() {
-        pendingContinueDialog = null
+        pendingPostReplyTask = null
         if (!core.isCustomAiMode() || !KeyButtonService.isContinueDialogEnabled(service)) return
         // 手机端下行序列（KeyDown_Client→open→…→TTS_Result）仍在途中时不要抢链路，
         // 让本轮下行自然走完（下一次播完还会再调度）。

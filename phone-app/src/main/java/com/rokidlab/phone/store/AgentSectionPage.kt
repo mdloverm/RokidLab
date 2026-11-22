@@ -49,9 +49,14 @@ import com.rokidlab.phone.app.LabApplication
 import com.rokidlab.phone.design.BrewBg
 import com.rokidlab.phone.design.BrewBorder
 import com.rokidlab.phone.design.BrewChat
+import com.rokidlab.phone.design.BrewDialog
+import com.rokidlab.phone.design.BrewDialogActions
+import com.rokidlab.phone.design.BrewDialogButton
+import com.rokidlab.phone.design.BrewDialogContent
 import com.rokidlab.phone.design.BrewMuted
 import com.rokidlab.phone.design.BrewPanel
 import com.rokidlab.phone.design.BrewPanelHi
+import com.rokidlab.phone.design.BrewRed
 import com.rokidlab.phone.design.BrewTextBright
 
 // ===== Agent 会话记忆子页面 =====
@@ -288,49 +293,71 @@ internal fun AgentSectionPage(
     }
 
     if (showClearConfirm) {
-        AlertDialog(
-            onDismissRequest = { showClearConfirm = false },
-            title = { Text(stringResource(R.string.agent_memory_clear), color = BrewTextBright, fontWeight = FontWeight.Bold) },
-            text = { Text(stringResource(R.string.agent_memory_clear_confirm, clearScope), color = BrewMuted, fontSize = 14.sp) },
-            confirmButton = {
-                TextButton(onClick = {
-                    com.rokidlab.phone.ai.AgentSessionManager.clearAll(ctx)
-                    showClearConfirm = false
-                    Toast.makeText(ctx, ctx.getString(R.string.agent_memory_cleared), Toast.LENGTH_SHORT).show()
-                }) {
-                    Text(stringResource(R.string.confirm), color = BrewChat, fontWeight = FontWeight.Bold)
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { showClearConfirm = false }) {
-                    Text(stringResource(R.string.chat_key_dialog_cancel), color = BrewMuted)
-                }
-            },
-            containerColor = BrewPanel,
-        )
+        BrewDialog(
+            onDismiss = { showClearConfirm = false },
+            title = stringResource(R.string.agent_memory_clear),
+            icon = "🧠",
+            color = BrewRed,
+        ) {
+            BrewDialogContent {
+                androidx.compose.material3.Text(
+                    stringResource(R.string.agent_memory_clear_confirm, clearScope),
+                    color = BrewMuted,
+                    fontSize = 14.sp,
+                )
+            }
+            BrewDialogActions {
+                BrewDialogButton(
+                    text = stringResource(R.string.chat_key_dialog_cancel),
+                    onClick = { showClearConfirm = false },
+                    color = BrewMuted,
+                )
+                Spacer(Modifier.width(8.dp))
+                BrewDialogButton(
+                    text = stringResource(R.string.confirm),
+                    onClick = {
+                        com.rokidlab.phone.ai.AgentSessionManager.clearAll(ctx)
+                        showClearConfirm = false
+                        Toast.makeText(ctx, ctx.getString(R.string.agent_memory_cleared), Toast.LENGTH_SHORT).show()
+                    },
+                    color = BrewRed,
+                )
+            }
+        }
     }
 
     if (showLongClearConfirm) {
-        AlertDialog(
-            onDismissRequest = { showLongClearConfirm = false },
-            title = { Text(stringResource(R.string.agent_longterm_clear), color = BrewTextBright, fontWeight = FontWeight.Bold) },
-            text = { Text(stringResource(R.string.agent_longterm_clear_confirm), color = BrewMuted, fontSize = 14.sp) },
-            confirmButton = {
-                TextButton(onClick = {
-                    com.rokidlab.phone.ai.LongTermMemoryManager.clear(ctx)
-                    longTermCount = 0
-                    showLongClearConfirm = false
-                    Toast.makeText(ctx, ctx.getString(R.string.agent_longterm_cleared), Toast.LENGTH_SHORT).show()
-                }) {
-                    Text(stringResource(R.string.confirm), color = BrewChat, fontWeight = FontWeight.Bold)
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { showLongClearConfirm = false }) {
-                    Text(stringResource(R.string.chat_key_dialog_cancel), color = BrewMuted)
-                }
-            },
-            containerColor = BrewPanel,
-        )
+        BrewDialog(
+            onDismiss = { showLongClearConfirm = false },
+            title = stringResource(R.string.agent_longterm_clear),
+            icon = "💾",
+            color = BrewRed,
+        ) {
+            BrewDialogContent {
+                androidx.compose.material3.Text(
+                    stringResource(R.string.agent_longterm_clear_confirm),
+                    color = BrewMuted,
+                    fontSize = 14.sp,
+                )
+            }
+            BrewDialogActions {
+                BrewDialogButton(
+                    text = stringResource(R.string.chat_key_dialog_cancel),
+                    onClick = { showLongClearConfirm = false },
+                    color = BrewMuted,
+                )
+                Spacer(Modifier.width(8.dp))
+                BrewDialogButton(
+                    text = stringResource(R.string.confirm),
+                    onClick = {
+                        com.rokidlab.phone.ai.LongTermMemoryManager.clear(ctx)
+                        longTermCount = 0
+                        showLongClearConfirm = false
+                        Toast.makeText(ctx, ctx.getString(R.string.agent_longterm_cleared), Toast.LENGTH_SHORT).show()
+                    },
+                    color = BrewRed,
+                )
+            }
+        }
     }
 }

@@ -251,7 +251,10 @@
     <string name="glasses_wifi_config_title">配置眼镜 WiFi</string>
     <string name="glasses_wifi_config_desc">为眼镜设置与手机相同的 WiFi 网络</string>
     <string name="settings_glasses_wifi_title">眼镜 WiFi</string>
-    <string name="settings_glasses_wifi_connected">已连接到 %1$s</string>
+    <string name="settings_glasses_wifi_connected">已配置到 %1$s（以眼镜实际连接为准）</string>
+    <string name="settings_glasses_wifi_live_connected">已连接 %1$s（实时）</string>
+    <string name="settings_glasses_wifi_live_connected_unknown">已连接 WiFi（实时，网络名不可见）</string>
+    <string name="settings_glasses_wifi_live_disconnected">未连接 WiFi（实时）</string>
     <string name="settings_glasses_wifi_not_configured">尚未配置</string>
     <string name="glasses_wifi_needed_hint">投屏 / 文件管理需要眼镜先连接 WiFi</string>
     <string name="glasses_wifi_needed_action">去配置</string>
@@ -310,6 +313,47 @@
     <string name="chat_sessions_new">新对话</string>
     <string name="chat_sessions_close">关闭</string>
     <string name="chat_sessions_empty">还没有对话</string>
+    <string name="chat_sessions_search">搜索对话（标题或内容）</string>
+    <!-- 快捷面板（侧边栏）+ 桌宠 -->
+    <string name="chat_side_panel_title">快捷面板</string>
+    <string name="chat_side_panel_close">关闭</string>
+    <string name="chat_side_panel_section_skills">技能（点一下即可使用）</string>
+    <string name="chat_side_panel_section_tools">已启用工具</string>
+    <string name="chat_side_panel_section_plugins">dsh 插件</string>
+    <!-- 侧栏任务/历史区块（2026-11-22 对齐 dsh 控制台） -->
+    <string name="chat_side_panel_section_tasks">任务</string>
+    <string name="chat_side_panel_section_history">历史对话</string>
+    <string name="side_task_status_running">进行中</string>
+    <string name="side_task_status_interrupted">已中断</string>
+    <string name="side_task_status_budget">预算用尽</string>
+    <string name="side_task_artifacts">已产出 %1$d 个文件</string>
+    <string name="side_task_clear">清除任务卡</string>
+    <string name="side_task_desc_interval">每 %1$s 秒 × %2$s 次</string>
+    <string name="side_task_desc_fixed_daily">每天 %1$s</string>
+    <string name="side_task_desc_fixed_once">%1$s 触发</string>
+    <string name="side_task_desc_countdown">倒计时 %1$s 秒</string>
+    <string name="side_task_next_in">约 %1$d 分钟后触发</string>
+    <string name="side_task_next_soon">即将触发</string>
+    <!-- 宠物目录（petdex 轻量版） -->
+    <string name="chat_side_panel_section_pet">宠物</string>
+    <string name="side_pet_default">默认图标</string>
+    <string name="side_pet_overlay">插件桌宠</string>
+    <string name="side_pet_overlay_hint">由 %1$s 提供点击/拖拽/AI 反应</string>
+    <string name="side_pet_overlay_none">需先在插件中心导入可运行插件</string>
+    <!-- 新对话入口 + 区块排序 -->
+    <string name="side_action_new_chat">新对话</string>
+    <string name="side_new_chat_confirm_title">开启新对话？</string>
+    <string name="side_new_chat_confirm_msg">当前对话会保留在会话记录里，随时可以切换回来。</string>
+    <string name="side_new_chat_confirm_ok">开新对话</string>
+    <string name="side_new_chat_confirm_cancel">取消</string>
+    <string name="side_block_move_up">上移</string>
+    <string name="side_block_move_down">下移</string>
+    <string name="chat_side_panel_manage">管理工具与技能…</string>
+    <string name="chat_side_panel_remove_section">移除此信息卡</string>
+    <string name="chat_side_panel_empty">还没有启用的工具或技能，去 AI 设置里开启。</string>
+    <string name="chat_side_panel_skill_no_desc">（无描述）</string>
+    <string name="chat_pet_desc">乐奇助手</string>
+    <string name="chat_sessions_no_match">没有匹配的对话</string>
     <string name="chat_sessions_rename">重命名</string>
     <string name="chat_sessions_delete">删除</string>
     <string name="chat_sessions_count">%1$d 条消息</string>
@@ -460,6 +504,12 @@
     <string name="chat_stop">停止</string>
     <!-- 生成中发送/重试被门禁拦下时的反馈（此前静默 return，用户以为卡死） -->
     <string name="chat_generating_gate_hint">正在生成回复，请先点停止再发送</string>
+    <!-- 生成中发送选择弹窗（DSH Go 插话体系借鉴：排队 / 停止并发送） -->
+    <string name="chat_busy_send_title">正在生成，这条消息怎么发？</string>
+    <string name="chat_busy_send_hint">回复还在生成中。排队 = 本轮结束后自动发出；停止并发送 = 中断当前回复，立即发送新消息。</string>
+    <string name="chat_busy_queue">排队发送</string>
+    <string name="chat_busy_interrupt">停止并发送</string>
+    <string name="chat_queued_bar">排队中 · 回复结束后自动发送</string>
     <string name="chat_think_on">思考开</string>
     <string name="chat_think_off">思考关</string>
     <!-- 思考深度（输入栏思考图标弹出面板；同键写 mode 串与旧布尔，默认自动） -->
@@ -570,6 +620,7 @@
     <!-- 乐奇聊天 - AI 过程（思考 / 工具调用）时间线 -->
     <string name="chat_trace_title">过程</string>
     <string name="chat_trace_steps">%1$d 步</string>
+    <string name="chat_trace_failed">失败</string>
     <string name="chat_trace_live_tokens">%1$s tokens</string>
     <string name="chat_trace_thinking">正在思考</string>
     <string name="chat_trace_thought">思考完毕</string>
@@ -744,6 +795,68 @@
     <!-- 乐奇聊天 - AI 技能（用户自定义） -->
     <string name="chat_settings_skills">AI 技能</string>
     <string name="chat_settings_skills_hint">命中描述时自动按步骤执行</string>
+
+    <!-- dsh 插件中心（POC）：同款外壳 + 原生内核，索引为第三方内容 -->
+    <string name="plugin_center_title">插件中心</string>
+    <string name="plugin_center_hint">浏览 dsh 插件索引；来源为第三方声明，安装前务必核对</string>
+    <string name="plugin_center_discover">发现</string>
+    <string name="plugin_center_installed">已安装</string>
+    <string name="plugin_center_add_source">添加索引源</string>
+    <string name="plugin_center_no_source">还没有索引源。点右上角「添加索引源」填入一份 dsh 插件索引的 URL。</string>
+    <string name="plugin_center_add_source_title">添加索引源</string>
+    <string name="plugin_center_add_source_hint">只支持 https（本地回环可用 http），不接收 userinfo 与 # fragment</string>
+    <string name="plugin_center_remove">移除</string>
+    <string name="plugin_center_loading">正在加载索引…</string>
+    <string name="plugin_center_index_error">索引格式错误 %1$s</string>
+    <string name="plugin_center_search">搜索名称/作者/描述</string>
+    <string name="plugin_center_author">作者：%1$s</string>
+    <string name="plugin_center_verified">已验证</string>
+    <string name="plugin_center_route">去向：%1$s · 置信度 %2$s</string>
+    <string name="plugin_center_source">来源：%1$s</string>
+    <string name="plugin_center_show_all">显示全部</string>
+    <string name="plugin_center_only_installable">只看可装</string>
+    <string name="plugin_center_hidden_count">已隐藏 %1$d 个不可安装的插件（桌面端/线索不足/需人工映射）</string>
+    <string name="plugin_center_no_installable">该索引源没有可安装的插件，点「显示全部」可查看原始条目</string>
+    <string name="plugin_center_install">安装</string>
+    <string name="plugin_center_installed_mcp">外部 MCP（%1$d）</string>
+    <string name="plugin_center_installed_skill">AI 技能（%1$d）</string>
+    <string name="plugin_center_confirm_title">确认安装「%1$s」</string>
+    <string name="plugin_center_confirm_body">将进入「%1$s」通道继续配置。</string>
+    <string name="plugin_center_confirm_warn">索引里的来源与能力都是第三方声明，请核对来源后再继续。</string>
+    <string name="plugin_center_mcp_added">已加入外部 MCP 列表（默认停用、不信任），请补全启动命令</string>
+    <string name="plugin_center_already_added">该项已在列表中</string>
+    <string name="plugin_center_skill_hint">请在 AI 技能页用真实下载链接导入（dsh 索引不含可直接下载的 md/zip 地址）</string>
+    <string name="plugin_target_mcp">外部 MCP</string>
+    <string name="plugin_target_skill">AI 技能</string>
+    <string name="plugin_target_pet_skin">桌宠皮肤（提取形象素材）</string>
+    <string name="plugin_center_pet_start">正在提取桌宠造型…</string>
+    <string name="plugin_center_pet_ok">造型已导入并换装：%1$s（动画与交互为乐奇原生实现）</string>
+    <string name="plugin_center_pet_fail">造型提取失败：%1$s</string>
+    <string name="plugin_target_sidebar">侧边栏面板（提取信息卡）</string>
+    <string name="plugin_center_sidebar_start">正在提取侧边栏插件…</string>
+    <string name="plugin_center_sidebar_ok">已装入快捷面板插件卡：%1$s（可运行的插件在侧栏点「运行插件面板」）</string>
+    <string name="plugin_center_sidebar_fail">侧边栏插件提取失败：%1$s</string>
+    <string name="dsh_side_slots_line">注册插槽：%1$s</string>
+    <string name="dsh_side_note">实时交互面板需 dsh web 宿主，此卡片为静态信息</string>
+    <string name="dsh_side_note_runnable">插件面板已就绪，侧栏内点「运行插件面板」即可使用</string>
+    <string name="dsh_side_open_homepage">打开插件主页 ↗</string>
+    <string name="dsh_panel_run">运行插件面板</string>
+    <string name="dsh_panel_back">返回插件列表</string>
+    <string name="dsh_panel_loading">正在加载插件面板…</string>
+    <string name="dsh_panel_fallback_empty">此插件没有注册可渲染的侧栏面板</string>
+    <string name="plugin_center_fail_not_found">该包在镜像与官方源都不存在（404），可能已下架</string>
+    <string name="plugin_center_fail_no_image">包内没有可用的静态图片素材（Live2D/动画类桌宠暂不支持）</string>
+    <string name="plugin_center_fail_too_large">包体过大（解压后超过 48MB）</string>
+    <string name="plugin_center_fail_generic">下载或解析出错：%1$s</string>
+    <string name="plugin_center_side_fail_no_client">包内没有 client.js，不是侧栏面板插件</string>
+    <string name="plugin_center_side_fail_no_slot">client.js 未注册侧栏插槽</string>
+    <string name="plugin_center_side_fail_no_manifest">包内没有 package.json</string>
+    <string name="plugin_target_guard">策略映射（需人工）</string>
+    <string name="plugin_target_desktop">仅桌面端</string>
+    <string name="plugin_target_unknown">未知</string>
+    <string name="plugin_conf_high">高</string>
+    <string name="plugin_conf_medium">中</string>
+    <string name="plugin_conf_low">低</string>
     <string name="skills_manage_title">AI 技能</string>
     <string name="skills_manage_hint">命中描述时加载步骤并执行</string>
     <string name="skills_enabled_switch">启用技能</string>
@@ -1046,6 +1159,10 @@
     <string name="proactive_feat_ritual_desc">按你的作息说早安晚安</string>
     <string name="proactive_vision_every">行走中每 15 分钟看一眼</string>
     <string name="proactive_soft_note">早晚安、日程、关怀、回访各有自己的时机，不占闲聊额度</string>
+    <string name="proactive_keepalive_title">后台保活提醒（%1$s）</string>
+    <string name="proactive_keepalive_body">定时任务和主动陪伴需要应用在后台存活，系统可能把它拦下。建议开启保活，并把本应用加入电池优化白名单。</string>
+    <string name="proactive_keepalive_enable">开启保活</string>
+    <string name="proactive_keepalive_settings">去设置</string>
 
     <!-- 关怀提醒（IMU 统一入口：事件检测 + AI 判断说法，阈值固定） -->
     <string name="proactive_care">关怀提醒</string>
@@ -1232,6 +1349,10 @@
     <string name="ai_tool_list_my_aiui_apps_desc">列出生成过的 AIUI 应用</string>
     <string name="ai_tool_pull_official_aiui_name">获取官方AIUI</string>
     <string name="ai_tool_pull_official_aiui_desc">从眼镜拉取官方智能体到手机</string>
+    <string name="ai_tool_list_page_tools_name">页面工具清单</string>
+    <string name="ai_tool_list_page_tools_desc">列出眼镜 AIUI 页面注册的工具</string>
+    <string name="ai_tool_call_page_tool_name">调用页面工具</string>
+    <string name="ai_tool_call_page_tool_desc">调用眼镜 AIUI 页面上注册的工具</string>
     <string name="aiui_demo_badge">手机演示</string>
     <string name="aiui_demo_close">关闭</string>
     <string name="aiui_demo_fullscreen">全屏操作</string>
@@ -1303,6 +1424,12 @@
     <string name="ai_tool_set_flashlight_desc">开关手机手电筒</string>
     <string name="ai_tool_get_step_count_name">读取计步</string>
     <string name="ai_tool_get_step_count_desc">查开机以来累计步数</string>
+    <string name="ai_tool_get_phone_motion_name">手机姿态</string>
+    <string name="ai_tool_get_phone_motion_desc">读取手机自身 IMU 的加速度、角速度与相对姿态，不需要连接眼镜</string>
+    <string name="ai_tool_get_phone_motion_history_name">手机动作历史</string>
+    <string name="ai_tool_get_phone_motion_history_desc">查看最近一段时间手机的动作序列，判断晃动、摇动或静止</string>
+    <string name="ai_tool_control_phone_motion_name">手机动作订阅</string>
+    <string name="ai_tool_control_phone_motion_desc">让 AIUI 页面订阅手机 IMU 数值帧，在页面里识别走路、摇一摇等动作</string>
     <string name="ai_tool_find_phone_name">查找手机</string>
     <string name="ai_tool_find_phone_desc">让手机响铃帮助定位（按聊天页发送键停止）</string>
     <string name="chat_find_phone_stopped">已停止响铃</string>

@@ -34,10 +34,18 @@ class LabDownlinkRouterTest {
     }
 
     private lateinit var fake: FakeSender
+    private val progressLogs = ArrayList<String>()
+
+    /** 固定时钟：由用例自己推进，才能确定性断言「20 帧 / 15s」两个进度阈值 */
+    private var fakeNowMs = 1_000_000L
 
     @Before
     fun setUp() {
         LabDownlinkRouter.resetForTest()
+        progressLogs.clear()
+        fakeNowMs = 1_000_000L
+        LabDownlinkRouter.progressClock = { fakeNowMs }
+        LabDownlinkRouter.progressLog = { progressLogs.add(it) }
         fake = FakeSender()
         LabDownlinkRouter.bindSender(fake)
     }
@@ -174,5 +182,101 @@ class LabDownlinkRouterTest {
     fun `snapshot reports the routing state`() {
         LabDownlinkRouter.onTopics(setOf(AiChannel.TOPIC_SHOW_IMAGE))
         assertTrue(LabDownlinkRouter.snapshot().contains("topics=1"))
+    }
+
+    // ── 改道计数：真机第五轮后补，「没发 / 发了没到」要靠数字而不是反推 ──
+
+    @Test
+    fun `successful routes are counted with bytes and exposed in snapshot`() {
+        LabDownlinkRouter.onTopics(setOf(AiChannel.TOPIC_SHOW_IMAGE))
+        assertEquals(0L, LabDownlinkRouter.routedCount())
+        val caps = byteArrayOf(1, 2, 3)
+        assertTrue(LabDownlinkRouter.route(AiChannel.TOPIC_SHOW_IMAGE, caps))
+        assertTrue(LabDownlinkRouter.route(AiChannel.TOPIC_SHOW_IMAGE, caps))
+        assertEquals(2L, LabDownlinkRouter.routedCount())
+        assertEquals(2L, LabDownlinkRouter.windowRoutedCount())
+        assertEquals(
+            fake.sent.fold(0L) { acc, p -> acc + p.second.size },
+            LabDownlinkRouter.routedByteCount(),
+        )
+        assertEquals(0L, LabDownlinkRouter.failureCount())
+        assertTrue(LabDownlinkRouter.snapshot().contains("routed=2"))
+    }
+
+    @Test
+    fun `send failure is counted separately and never counted as routed`() {
+        LabDownlinkRouter.onTopics(setOf(AiChannel.TOPIC_SHOW_IMAGE))
+        fake.result = false
+        assertFalse(LabDownlinkRouter.route(AiChannel.TOPIC_SHOW_IMAGE, byteArrayOf(1)))
+        assertEquals(1L, LabDownlinkRouter.failureCount())
+        assertEquals(0L, LabDownlinkRouter.routedCount())
+        assertTrue(LabDownlinkRouter.snapshot().contains("failed=1"))
+    }
+
+    @Test
+    fun `each announce closes the accounting window but keeps cumulative counters`() {
+        LabDownlinkRouter.onTopics(setOf(AiChannel.TOPIC_SHOW_IMAGE))
+        LabDownlinkRouter.route(AiChannel.TOPIC_SHOW_IMAGE, byteArrayOf(1))
+        LabDownlinkRouter.route(AiChannel.TOPIC_SHOW_IMAGE, byteArrayOf(1))
+        assertEquals(2L, LabDownlinkRouter.windowRoutedCount())
+        LabDownlinkRouter.onTopics(setOf(AiChannel.TOPIC_SHOW_IMAGE))
+        assertEquals("window must reset at each announce", 0L, LabDownlinkRouter.windowRoutedCount())
+        assertEquals("cumulative counters must survive re-announce", 2L, LabDownlinkRouter.routedCount())
+    }
+
+    @Test
+    fun `commands that stay on CXR by design are not counted as failures`() {
+        LabDownlinkRouter.onTopics(setOf(AiChannel.TOPIC_SHOW_IMAGE))
+        assertFalse(LabDownlinkRouter.route(AiChannel.TOPIC_PING, byteArrayOf(1)))
+        assertFalse(LabDownlinkRouter.route("never_announced", byteArrayOf(1)))
+        assertEquals(0L, LabDownlinkRouter.routedCount())
+        assertEquals(0L, LabDownlinkRouter.failureCount())
+    }
+
+    // ── 进度/收尾日志：第七轮真机「整段会话只看到通告时刻的 routed=0」修复 ──
+
+    @Test
+    fun `progress snapshot appears once the frame stride is reached`() {
+        LabDownlinkRouter.onTopics(setOf(AiChannel.TOPIC_SHOW_IMAGE))
+        repeat(19) { assertTrue(LabDownlinkRouter.route(AiChannel.TOPIC_SHOW_IMAGE, byteArrayOf(1))) }
+        assertTrue("19 帧不该打进度日志", progressLogs.isEmpty())
+        assertTrue(LabDownlinkRouter.route(AiChannel.TOPIC_SHOW_IMAGE, byteArrayOf(1)))
+        assertEquals("去掉 route 成功路径的进度日志就会红", 1, progressLogs.size)
+        assertTrue(progressLogs[0].contains("routed=20"))
+        assertTrue(progressLogs[0].contains("windowRouted=20"))
+    }
+
+    @Test
+    fun `low traffic still reports progress after the time window`() {
+        LabDownlinkRouter.onTopics(setOf(AiChannel.TOPIC_SHOW_IMAGE))
+        assertTrue(LabDownlinkRouter.route(AiChannel.TOPIC_SHOW_IMAGE, byteArrayOf(1)))
+        assertTrue("刚通告完且只有 1 帧时不该刷日志", progressLogs.isEmpty())
+        fakeNowMs += LabDownlinkRouter.PROGRESS_INTERVAL_MS
+        assertTrue(LabDownlinkRouter.route(AiChannel.TOPIC_SHOW_IMAGE, byteArrayOf(1)))
+        assertEquals(1, progressLogs.size)
+        assertTrue(progressLogs[0].contains("+2 routed=2"))
+    }
+
+    @Test
+    fun `progress log reports incremental deltas instead of repeating totals`() {
+        LabDownlinkRouter.onTopics(setOf(AiChannel.TOPIC_SHOW_IMAGE))
+        repeat(20) { assertTrue(LabDownlinkRouter.route(AiChannel.TOPIC_SHOW_IMAGE, byteArrayOf(1))) }
+        repeat(19) { assertTrue(LabDownlinkRouter.route(AiChannel.TOPIC_SHOW_IMAGE, byteArrayOf(1))) }
+        assertEquals("每帧都打日志会退化成刷屏", 1, progressLogs.size)
+        fakeNowMs += LabDownlinkRouter.PROGRESS_INTERVAL_MS
+        assertTrue(LabDownlinkRouter.route(AiChannel.TOPIC_SHOW_IMAGE, byteArrayOf(1)))
+        assertEquals(2, progressLogs.size)
+        assertTrue("第二条应按增量对账，实际=${progressLogs[1]}", progressLogs[1].contains("+20 routed=40"))
+    }
+
+    @Test
+    fun `window end snapshot reports how many frames were routed before disconnect`() {
+        LabDownlinkRouter.onTopics(setOf(AiChannel.TOPIC_SHOW_IMAGE))
+        repeat(3) { assertTrue(LabDownlinkRouter.route(AiChannel.TOPIC_SHOW_IMAGE, byteArrayOf(1))) }
+        LabDownlinkRouter.logWindowEnd("transport EOF")
+        assertEquals(1, progressLogs.size)
+        assertTrue(progressLogs[0].contains("transport EOF"))
+        assertTrue(progressLogs[0].contains("windowRouted=3"))
+        assertEquals("收尾快照不能清窗口，下一条通告还要结算", 3L, LabDownlinkRouter.windowRoutedCount())
     }
 }

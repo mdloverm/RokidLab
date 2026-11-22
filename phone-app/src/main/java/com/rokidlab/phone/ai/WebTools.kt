@@ -660,6 +660,15 @@ object WebTools {
                 return "保存失败：$proj/$rel 不符合 AIUI 页面规范：$err"
             }
         }
+        // 宿主未配置 API 拦截（.ink 页面与 agent-worker .js 都可能调 navigator.*）：
+        // 官方技能文档可能超前于本端 runtime，落盘前静态扫描直接拒绝 + 给改法，
+        // 模型在工具循环里自动重写（详见 AiuiProject.validateHostCapabilities 注释）。
+        if (fileName.endsWith(".ink", ignoreCase = true) || fileName.endsWith(".js", ignoreCase = true)) {
+            AiuiProject.validateHostCapabilities(content)?.let { err ->
+                Log.w(TAG, "writeProjectFile: host-api rejected: $proj/$rel")
+                return "保存失败：$proj/$rel $err"
+            }
+        }
         // 私有目录镜像：build_aiui_app 打包 .aix 时从 filesDir/aiui_projects/<project>/ 读取全部生成文件
         // ★ 2026-10-17 审计修：镜像写失败**必须如实上报**，不能再 runCatching 空吞 ——
         //   旧代码镜像写失败时工具照样回「已生成」，模型以为落盘成功就继续下一步，

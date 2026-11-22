@@ -8,6 +8,7 @@ import com.rokidlab.phone.adb.AdbScreenMirrorClient
 import com.rokidlab.phone.adb.ScreenStreamDecoder
 import com.rokidlab.phone.app.LabApplication
 import com.rokidlab.phone.connection.ConnectionRoute
+import com.rokidlab.phone.glasses.GlassesDisplaySpec
 import com.rokidlab.phone.mirror.ScreenMirrorActivity
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -173,6 +174,8 @@ internal class ScreenMirrorStateHolder(private val activity: ScreenMirrorActivit
                         glassesWidth = bitmap.width
                         glassesHeight = bitmap.height
                     }
+                    // 二代光机适配：首帧尺寸回填显示规格单一事实源（投屏页之外也消费）
+                    GlassesDisplaySpec.update(bitmap.width, bitmap.height, "mirror-first-frame")
                 }
                 drawFallbackFrame()
             }
@@ -214,6 +217,8 @@ internal class ScreenMirrorStateHolder(private val activity: ScreenMirrorActivit
                             glassesWidth = w
                             glassesHeight = h
                             streamStarted = true  // 审计修 2026-10-26：H.264 首帧配置完成，视频流真正开始
+                            // 二代光机适配：首帧尺寸回填显示规格单一事实源（投屏页之外也消费）
+                            GlassesDisplaySpec.update(w, h, "mirror-first-frame")
                             Log.i(TAG, "video size: ${w}x${h}")
                         }
                     }
@@ -247,6 +252,8 @@ internal class ScreenMirrorStateHolder(private val activity: ScreenMirrorActivit
                                 glassesWidth = bitmap.width
                                 glassesHeight = bitmap.height
                             }
+                            // 二代光机适配：首帧尺寸回填显示规格单一事实源（投屏页之外也消费）
+                            GlassesDisplaySpec.update(bitmap.width, bitmap.height, "mirror-first-frame")
                         }
                         drawFallbackFrame()
                     },

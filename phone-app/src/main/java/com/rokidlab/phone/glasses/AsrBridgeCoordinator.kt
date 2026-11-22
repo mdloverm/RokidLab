@@ -61,6 +61,20 @@ internal class AsrBridgeCoordinator(
      */
     private val onContinueDialog: () -> Unit = {},
     /**
+     * 收到「回复播完空闲退出」标记（[LinkProtocol.MARKER_REPLY_IDLE_EXIT]）：
+     * 连续对话开关关闭时，眼镜端 Lab 回复 TTS 播完 1.5s 无新一轮播报即上行本标记；
+     * 手机端下发官方 `Ai_OnLineInstruct control_screen=off`（先 exitAI 退出助手、
+     * 再息屏）——与续听标记同理只有入站帧才进官方分发器（见 [onContinueDialog] 注释）。
+     */
+    private val onReplyIdleExit: () -> Unit = {},
+    /**
+     * 收到「眼镜 WiFi 真实状态上报」（[LinkProtocol.MARKER_GLASSES_WIFI] 前缀 + JSON 载荷）：
+     * 眼镜端 GlassesWifiReporter 在网络变化 / 收到 wifi_query / 推送链路建立时上行。
+     * 载荷 `{"connected":bool,"ssid":"X"|null,"ssidKnown":bool}`，交设置卡显示实时状态
+     * （2026-11-17 修「设置卡 WiFi 状态不真实」——本地只存"配过一次"的记录）。
+     */
+    private val onGlassesWifiReport: (String) -> Unit = {},
+    /**
      * 收到「打开 AI 助手」标记（[LinkProtocol.MARKER_OPEN_AI]）：
      * 抬头唤醒命中（action=assistant）时由眼镜端推送。2026-11-01 12:xx 终版＝双帧下发：
      * ① `KeyDown_Client`（官方自开场景+麦克风）② +400ms `KeyDown`（武装 AIUI 识别器）。
@@ -130,6 +144,8 @@ internal class AsrBridgeCoordinator(
         /** AIUI 页面工具调用上行：本前缀 + JSON 载荷 {cbId,name,args}。
          *  与其他标记不同，它是【前缀】而非整条相等 —— 后面跟着工具参数。 */
         private val TOOL_CALL_PREFIX = LinkProtocol.MARKER_TOOL_CALL
+        /** ink 0.20 配套：页面工具结果上行前缀（与 RokidLink LinkProtocol 双端同源） */
+        private val PAGE_TOOL_RESULT_PREFIX = LinkProtocol.MARKER_PAGE_TOOL_RESULT
         private val ASR_READY_MARKER = LinkProtocol.MARKER_ASR_READY
         /**
          * 连续对话续听标记（眼镜端 → 手机端）：眼镜端 Lab 回复 TTS 播完后推送，
@@ -137,6 +153,10 @@ internal class AsrBridgeCoordinator(
          * [LinkProtocol.MARKER_CONTINUE_DIALOG] 与 [onContinueDialog]）。
          */
         private val CONTINUE_DIALOG_MARKER = LinkProtocol.MARKER_CONTINUE_DIALOG
+        /** 回复播完空闲退出标记（连续对话关，整条相等，见 [onReplyIdleExit]） */
+        private val REPLY_IDLE_EXIT_MARKER = LinkProtocol.MARKER_REPLY_IDLE_EXIT
+        /** 眼镜 WiFi 真实状态上报（前缀 + JSON，见 [onGlassesWifiReport]） */
+        private val GLASSES_WIFI_MARKER = LinkProtocol.MARKER_GLASSES_WIFI
         /** 抬头唤醒「打开 AI 助手」标记（眼镜端 → 手机端，见 [onOpenAi]） */
         private val OPEN_AI_MARKER = LinkProtocol.MARKER_OPEN_AI
         /**
@@ -193,6 +213,9 @@ internal class AsrBridgeCoordinator(
      * 本类经同一 [handlePushText] 分发 —— 上层无感知、无重复投递。
      */
     private var labLinkClient: LabLinkClient? = null
+
+    /** 能力通告重试（会话建立后白名单迟迟不到时重发 TOPICS?，见 [scheduleTopicsRetry]） */
+    private var topicsProbeJob: Job? = null
 
     private var pingJob: Job? = null
     private var lastAsrText = ""
@@ -398,7 +421,8 @@ internal class AsrBridgeCoordinator(
         val newClient = LabLinkClient(
             wifiIpProvider = { (appContext as? LabApplication)?.glassesIp.orEmpty() },
             rfcommLocalPortProvider = {
-                (appContext as? LabApplication)?.routeManager?.tunnelTo(LabLinkClient.GLASSES_PORT)
+                // 专用 SCN：不与 5556/7660/8849 抢同一条 RFCOMM 客户端通道
+                (appContext as? LabApplication)?.routeManager?.tunnelToLabLink()
             },
             provisionSession = { sendLabDiscover() },
             onMessage = { streamId, payload ->
@@ -423,12 +447,20 @@ internal class AsrBridgeCoordinator(
                     ControlMessage.topicsRequest(),
                 ) == true
                 Log.i(TAG, "LabLink topics request sent: $ok")
+                // 首次请求可能撞上「反向链路刚断/通告帧被吞」：白名单为空时 2s 后重发，
+                // 最多 3 次；仍不到就显式告警，不再让「下行 100% 回落 CXR」静默假绿。
+                scheduleTopicsRetry()
             },
             onSessionDown = { reason ->
+                topicsProbeJob?.cancel()
                 LabDownlinkRouter.clearTopics()
+                // 窗口结算：把「本会话改道了多少帧」在断链瞬间打出来，
+                // 与眼镜端 onSessionDown 的 delivered 收尾日志直接对账。
+                LabDownlinkRouter.logWindowEnd(reason)
                 Log.i(TAG, "LabLink session down ($reason) — downlink falls back to CXR")
             },
             logFn = { Log.i(TAG, it) },
+            provisionFailureReason = { lastDiscoverFailure },
         )
         labLinkClient = newClient
         LabDownlinkRouter.bind(newClient)
@@ -442,6 +474,8 @@ internal class AsrBridgeCoordinator(
         accepting = false
         pollJob?.cancel()
         pollJob = null
+        topicsProbeJob?.cancel()
+        topicsProbeJob = null
         pushClient?.stop()
         pushClient = null
         labLinkClient?.stop()
@@ -456,31 +490,72 @@ internal class AsrBridgeCoordinator(
     }
 
     /**
+     * 能力通告重试 + 缺失告警（2026-11-06 真机第二轮验证驱动）。
+     *
+     * 真机现象：眼镜端三次发出 25 个 topic 的通告，手机端零次收到，会话仍显示 ACTIVE、
+     * 功能全走 CXR，日志里没有任何异常 —— 「零容忍指标全 0」其实是零覆盖的静默假绿。
+     * 现在白名单为空时每 2s 重发一次 TOPICS?（最多 3 次），通告一旦到达立即停止；
+     * 三轮仍为空则显式告警，让「下行根本没走 LabLink」在日志里可见。
+     */
+    private fun scheduleTopicsRetry() {
+        topicsProbeJob?.cancel()
+        topicsProbeJob = appScope.launch {
+            var attempt = 0
+            while (attempt < 3 && isActive) {
+                delay(2_000)
+                if (!isActive) return@launch
+                val client = labLinkClient ?: return@launch
+                if (!client.hasActiveSession || LabDownlinkRouter.hasTopics()) return@launch
+                attempt++
+                val ok = client.send(Channels.CTL, ControlMessage.topicsRequest()) == true
+                Log.i(TAG, "LabLink topics request retry #$attempt sent: $ok (${client.snapshot()})")
+            }
+            if (labLinkClient?.hasActiveSession == true && !LabDownlinkRouter.hasTopics()) {
+                Log.w(TAG, "LabLink topics announce missing after 3 retries — downlink stays on CXR (no LabLink traffic)")
+            }
+        }
+    }
+
+    /**
      * 经 CXR `ll_discover` 下发 LabLink 会话令牌（幂等；随官方配对链路分发 ⇒
      * 同网段任意主机拿不到 ⇒ 无法挤占 LabLink 数据面，docs §5）。
      * 返回 false = 链路不可用/发送失败，LabLinkClient 本轮跳过建连
      * （避免对着未引导令牌的端点白吃 AUTH 失败拉黑）。
+     *
+     * ⚠️ 每个早退分支都必须写 [lastDiscoverFailure]：原实现三处静默 return false，
+     * headless（CXR 未连接）时外部只看到每轮一条 `not delivered`，分不清是
+     * 「没链路 / 没连上 / 客户端没起来」。日志统一由 LabLinkClient 里的
+     * ProvisionFailureLogger 打（同原因节流），这里只负责给出准确原因。
      */
+    @Volatile
+    private var lastDiscoverFailure: String? = null
+
     private fun sendLabDiscover(): Boolean {
-        val link = linkProvider() ?: return false
-        if (!linkAlive()) return false
-        val client = labLinkClient ?: return false
+        val link = linkProvider() ?: return discoverBlocked(DiscoverReasons.NO_LINK)
+        if (!linkAlive()) return discoverBlocked(DiscoverReasons.LINK_DOWN)
+        val client = labLinkClient ?: return discoverBlocked(DiscoverReasons.NO_CLIENT)
         val fields = AiChannel.encodeLabDiscover(client.sessionTokenB64, LabLinkClient.GLASSES_PORT)
         val caps = Caps().also { c -> fields.forEach { c.write(it) } }
         return try {
             // 按条加锁与下行主链路（KeyDown/open/ASR/TTS/ping）串行，避免插进指令序列中间
             val r = synchronized(cmdLock) { link.sendCustomCmd(AiChannel.TOPIC_LAB_DISCOVER, caps) }
             if (r == 0) {
+                lastDiscoverFailure = null
                 Log.d(TAG, "ll_discover sent (token=${client.sessionTokenB64.take(8)}…, port=${LabLinkClient.GLASSES_PORT})")
                 true
             } else {
                 Log.w(TAG, "ll_discover sendCustomCmd -> $r")
-                false
+                discoverBlocked(DiscoverReasons.sendRejected(r))
             }
         } catch (e: Exception) {
             Log.w(TAG, "ll_discover send failed: ${e.message}")
-            false
+            discoverBlocked(DiscoverReasons.sendThrew(e.message))
         }
+    }
+
+    private fun discoverBlocked(reason: String): Boolean {
+        lastDiscoverFailure = reason
+        return false
     }
 
     /**
@@ -498,6 +573,23 @@ internal class AsrBridgeCoordinator(
                 Log.i(TAG, "AIUI tool call via push channel: ${payload.take(160)}")
                 // 工具可能走外网耗时数秒，切后台线程，避免阻塞 RFCOMM 读线程
                 namedThread("asr-tool-call", daemon = true, start = true) { onToolCall(payload) }
+                return
+            }
+            // ink 0.20 配套：页面工具执行结果上行（call_page_tool 工具的应答帧）。
+            // 直接同线程唤醒等待者（AiuiPageToolBridge.onResult 只是入队，无 IO），
+            // 语义与 TOOL_CALL 分流同级：不能漏进 ASR 文字链路。
+            if (text.startsWith(PAGE_TOOL_RESULT_PREFIX)) {
+                val payload = text.substring(PAGE_TOOL_RESULT_PREFIX.length)
+                Log.i(TAG, "AIUI page tool result via push channel: ${payload.take(160)}")
+                AiuiPageToolBridge.onResult(payload)
+                return
+            }
+            // 眼镜 WiFi 真实状态上报（设置卡实时显示用）：轻量回调无 IO，同线程直调即可。
+            if (text.startsWith(GLASSES_WIFI_MARKER)) {
+                val payload = text.substring(GLASSES_WIFI_MARKER.length)
+                Log.i(TAG, "glasses wifi report via push channel: ${payload.take(160)}")
+                runCatching { onGlassesWifiReport(payload) }
+                    .onFailure { Log.w(TAG, "onGlassesWifiReport failed: ${it.message}") }
                 return
             }
             // 用户关闭助手标记（眼镜端双击退出对话窗口时推送，新版）：
@@ -554,6 +646,20 @@ internal class AsrBridgeCoordinator(
                         Log.e(TAG, "onContinueDialog failed", e)
                     }
                 }.apply { name = "continue-dialog"; isDaemon = true }.start()
+                return
+            }
+            // 回复播完空闲退出标记（连续对话关）：手机端下发官方 control_screen=off
+            // （先 exitAI 退出助手、再息屏）。切后台线程，避免 sendCustomCmd 在链路
+            // 半开时阻塞 RFCOMM 读线程把后续 ASR 文字全丢掉。
+            if (text == REPLY_IDLE_EXIT_MARKER) {
+                Log.i(TAG, "reply-idle-exit marker received via RFCOMM push (screen off + exit assistant)")
+                Thread {
+                    try {
+                        onReplyIdleExit()
+                    } catch (e: Throwable) {
+                        Log.e(TAG, "onReplyIdleExit failed", e)
+                    }
+                }.apply { name = "reply-idle-exit"; isDaemon = true }.start()
                 return
             }
             // 抬头唤醒「打开 AI 助手」标记：眼镜端只负责检测，实际开界面由手机端下发入站帧完成

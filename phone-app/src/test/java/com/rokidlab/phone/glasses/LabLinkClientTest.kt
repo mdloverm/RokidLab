@@ -1,6 +1,7 @@
 package com.rokidlab.phone.glasses
 
 import com.rokidlab.protocol.Channels
+import com.rokidlab.protocol.ControlMessage
 import com.rokidlab.protocol.LinkEndpoint
 import com.rokidlab.protocol.MuxStream
 import com.rokidlab.protocol.StreamFramer
@@ -107,6 +108,8 @@ class LabLinkClientTest {
         wifiIp: String,
         rfcommPort: Int?,
         provision: () -> Boolean = { true },
+        attachGate: (() -> Unit)? = null,
+        closeGate: (() -> Unit)? = null,
     ): LabLinkClient = LabLinkClient(
         port = checkNotNull(fake?.boundPort),
         wifiIpProvider = { wifiIp },
@@ -118,6 +121,8 @@ class LabLinkClientTest {
         logFn = { /* 静音 */ },
         // 测试两端共享同一固定令牌（生产由 ll_discover 下发，此处无该环节）
         testToken = token,
+        attachGate = attachGate,
+        closeGate = closeGate,
     )
 
     @After
@@ -182,6 +187,72 @@ class LabLinkClientTest {
     }
 
     @Test
+    fun `glasses ctl topics announce reaches phone onMessage`() {
+        // 真机 2026-11-06 回归：眼镜端三次通告、手机端零次收到。
+        // 这条用例锁死「服务端主动在 ctl 流发消息 → 手机 onMessage(CTL) 被调用」的完整链路，
+        // 包括 LabLinkClient 的静态流读循环与 StreamFramer 分帧。
+        fake = FakeGlasses(token)
+        val c = newClient(wifiIp = "127.0.0.1", rfcommPort = null)
+        client = c
+        c.start()
+        assertTrue(upLatch.await(3, TimeUnit.SECONDS))
+        assertTrue(fake!!.awaitStreams())
+
+        val topics = setOf("rokidlab_show_image", "rokidlab_hud_ctrl", "rokidlab_tool_confirm")
+        var delivered: Pair<Int, ByteArray>? = null
+        val deadline = System.currentTimeMillis() + 3000
+        while (delivered == null && System.currentTimeMillis() < deadline) {
+            if (fake!!.send(Channels.CTL, ControlMessage.topicsAnnounce(topics))) {
+                delivered = if (messageLatch.await(500, TimeUnit.MILLISECONDS)) received.firstOrNull() else null
+            }
+            if (delivered == null) Thread.sleep(20)
+        }
+        assertEquals("message must arrive on ctl stream", Channels.CTL, delivered?.first)
+        assertEquals(topics, ControlMessage.parseTopics(delivered?.second ?: ByteArray(0)))
+    }
+
+    @Test
+    fun `static stream readers consume messages before global active flag is set`() {
+        // 真机 2026-11-06 回归（根因 A）：11:11:30 重连后眼镜端连发 4 次
+        // `topics announced (accepted=true)`、手机端 rx 持续上涨，onMessage 却一次没调用，
+        // 之后 PING 保活使 up=true 永久挂起、彻底不再重连。
+        //
+        // 原因：attach() 的读线程 while 条件读了**全局** hasActiveSession，而该标志在
+        // attach() 之后才置位 —— 读线程 start 后判到 false 立即退出，五条静态流全无消费者。
+        // 这里用 attachGate 把「读线程已 start、全局位仍为 false」的窗口撑成确定性时序：
+        // gate 期间发的消息必须被消费。修复前必红（读线程早已退出），修复后必绿。
+        fake = FakeGlasses(token)
+        val topics = setOf("rokidlab_show_image", "rokidlab_hud_ctrl")
+        var sentInGate = false
+        val c = newClient(
+            wifiIp = "127.0.0.1",
+            rfcommPort = null,
+            attachGate = {
+                // 先让五条读线程充分调度（此时 hasActiveSession 仍为 false）
+                Thread.sleep(200)
+                fake!!.awaitStreams()
+                val deadline = System.currentTimeMillis() + 1000
+                while (!sentInGate && System.currentTimeMillis() < deadline) {
+                    sentInGate = fake!!.send(Channels.CTL, ControlMessage.topicsAnnounce(topics))
+                    if (!sentInGate) Thread.sleep(20)
+                }
+                // 再给读线程消费时间；若它们已退出，消息会永远积压在流缓冲里
+                Thread.sleep(200)
+            },
+        )
+        client = c
+        c.start()
+        assertTrue("session up", upLatch.await(4, TimeUnit.SECONDS))
+        assertTrue("gate must have delivered a ctl message", sentInGate)
+        assertTrue(
+            "ctl message sent before hasActiveSession=true must still reach onMessage",
+            messageLatch.await(2, TimeUnit.SECONDS),
+        )
+        assertEquals(Channels.CTL, received.firstOrNull()?.first)
+        assertEquals(topics, ControlMessage.parseTopics(received.first().second))
+    }
+
+    @Test
     fun `wifi failure falls back to rfcomm tunnel`() {
         fake = FakeGlasses(token)
         // WiFi 目标用黑洞地址（不可达 → 2s 超时/快速拒绝），强制走蓝牙隧道兜底；
@@ -210,5 +281,76 @@ class LabLinkClientTest {
         assertFalse(c.hasActiveSession)
         assertEquals(0L, c.sessionsOpened.get())
         assertTrue(downReasons.isEmpty())
+    }
+
+    @Test
+    fun `snapshot stays responsive while a dead session is being closed`() {
+        // 真机 2026-11-06 13:01:31：ART `Long monitor contention ... connectLoop()
+        // (LabLinkClient.kt:196) ... snapshot() for 2.002s` —— ActiveSession.close()
+        // 被放在 synchronized(sessionLock) 内，主线程 snapshot() 被卡 2s。
+        // closeGate 把「会话清理中」窗口撑成确定性时序：若实现把 gate/close 放回
+        // 锁内，下面的 500ms 断言必红（gate 要等 2s 才放行）。
+        fake = FakeGlasses(token)
+        val closingEntered = CountDownLatch(1)
+        val allowClose = CountDownLatch(1)
+        val snapshotDone = CountDownLatch(1)
+        val c = newClient(
+            wifiIp = "127.0.0.1",
+            rfcommPort = null,
+            closeGate = {
+                closingEntered.countDown()
+                allowClose.await(2, TimeUnit.SECONDS)
+            },
+        )
+        client = c
+        c.start()
+        assertTrue("session up", upLatch.await(3, TimeUnit.SECONDS))
+
+        fake!!.close() // 对端断开 → onTransportDied/onGoAway → closeSession → releaseSession
+        assertTrue("closeGate must be entered", closingEntered.await(3, TimeUnit.SECONDS))
+
+        val probe = Thread({ c.snapshot(); snapshotDone.countDown() }, "snapshot-probe")
+            .apply { isDaemon = true; start() }
+        val responsive = snapshotDone.await(500, TimeUnit.MILLISECONDS)
+        allowClose.countDown() // 无论断言结果都放行，避免测试线程泄漏
+        probe.join(1000)
+        assertTrue(
+            "snapshot() must not wait for session close (sessionLock held during close)",
+            responsive,
+        )
+    }
+
+    /** 第六/七轮真机：headless 下 20 条同文 `not delivered` 既刷屏又分不清原因。 */
+    @Test
+    fun `provision failure log carries the concrete reason and is throttled`() {
+        fake = FakeGlasses(token)
+        val logs = ConcurrentLinkedQueue<String>()
+        val c = LabLinkClient(
+            port = fake!!.boundPort,
+            wifiIpProvider = { "127.0.0.1" },
+            rfcommLocalPortProvider = { null },
+            provisionSession = { false },
+            onMessage = messageCallback,
+            logFn = { logs.add(it) },
+            testToken = token,
+            provisionFailureReason = { DiscoverReasons.LINK_DOWN },
+        )
+        client = c
+        c.start()
+        val deadline = System.currentTimeMillis() + 2500
+        while (logs.none { it.contains("not delivered") } && System.currentTimeMillis() < deadline) {
+            Thread.sleep(20)
+        }
+        assertTrue(
+            "日志必须带出具体原因，实际=$logs",
+            logs.any { it.contains(DiscoverReasons.LINK_DOWN) },
+        )
+        Thread.sleep(1200)
+        assertEquals(
+            "同一原因的重复退避必须被节流，实际=$logs",
+            1,
+            logs.count { it.contains("not delivered") },
+        )
+        assertFalse(c.hasActiveSession)
     }
 }

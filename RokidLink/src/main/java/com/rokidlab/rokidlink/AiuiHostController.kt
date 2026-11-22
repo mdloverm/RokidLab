@@ -9,7 +9,9 @@ import java.io.File
  *
  * 职责：
  *  1. 常驻 .aix 接收服务（AiuiPackageServer，端口 7658）：手机端推送 .aix → 落盘 → 拉起宿主
- *  2. 处理 AIUI_HOST_TOPIC 指令：open [fileName?] [launchParams?] / close / msg [json]
+ *  2. 处理 AIUI_HOST_TOPIC 指令：open [fileName?] [launchParams?] / close / msg [json] /
+ *     openstream（ink 0.20 流式预览）/ pagetool [cbId,name,argsJson]（执行页面注册工具）/
+ *     pagetools [cbId]（枚举页面注册工具）
  */
 internal class AiuiHostController(
     private val service: KeyButtonService,
@@ -20,6 +22,14 @@ internal class AiuiHostController(
         private const val CMD_AIUI_OPEN = "open"
         private const val CMD_AIUI_CLOSE = "close"
         private const val CMD_AIUI_MSG = "msg"
+
+        // ── ink 0.20 配套（双端同源，勿单侧改动）──────────────────────────
+        /** 流式预览模式拉起宿主：不解包 .aix，等 CMD_AIUI_MSG 的 sourceStream 分片 */
+        private const val CMD_AIUI_OPENSTREAM = "openstream"
+        /** 执行页面注册工具：caps[1]=cbId caps[2]=name caps[3]=argsJson → 结果经 MARKER_PAGE_TOOL_RESULT 上行 */
+        private const val CMD_AIUI_PAGE_TOOL = "pagetool"
+        /** 枚举页面注册工具：caps[1]=cbId → 结果经 MARKER_PAGE_TOOL_RESULT 上行 */
+        private const val CMD_AIUI_PAGE_TOOLS = "pagetools"
     }
 
     /** AIUI .aix 接收服务（7658）：手机端推送 .aix → 落盘 → 拉起自托管宿主 */
@@ -65,6 +75,22 @@ internal class AiuiHostController(
                     core.mainHandler.post { openAiuiHost(file, launchParams) }
                 }
                 CMD_AIUI_CLOSE -> core.mainHandler.post { AiuiLinkActivity.closeActive() }
+                CMD_AIUI_OPENSTREAM -> core.mainHandler.post {
+                    // 息屏中启动流式宿主：先点亮（keep_screen_on 只保亮不唤醒，同 open 分支）
+                    ChatWake.wakeIfAsleep(service)
+                    runCatching { AiuiLinkActivity.openStream(service) }
+                        .onFailure { Log.e(TAG, "open stream host failed", it) }
+                }
+                CMD_AIUI_PAGE_TOOL -> {
+                    val cbId = f.getOrNull(1)?.takeIf { it.isNotBlank() } ?: return
+                    val name = f.getOrNull(2)?.takeIf { it.isNotBlank() } ?: return
+                    val argsJson = f.getOrNull(3) ?: "{}"
+                    core.mainHandler.post { AiuiLinkActivity.dispatchPageToolToActive(cbId, name, argsJson) }
+                }
+                CMD_AIUI_PAGE_TOOLS -> {
+                    val cbId = f.getOrNull(1)?.takeIf { it.isNotBlank() } ?: return
+                    core.mainHandler.post { AiuiLinkActivity.dispatchPageToolsListToActive(cbId) }
+                }
                 CMD_AIUI_MSG -> {
                     val json = f.getOrNull(1)
                     // 诊断：toolResult 回不到页面时，先看这条 —— len=0 表示 caps[1] 没传过来
@@ -82,6 +108,11 @@ internal class AiuiHostController(
 
     private fun openAiuiHost(file: File, launchParams: String? = null) {
         try {
+            // 息屏中「说启动某个 AIUI 项目」/ .aix 推完自动拉起：屏幕不会自己亮
+            // （Activity 启动不唤醒睡眠态，FLAG_KEEP_SCREEN_ON 只保亮不唤醒），
+            // 先用 ChatWake 点亮再 startActivity（语音启动/推送完成都是明确的用户可见呈现物，
+            // 符合 ChatWake 的点亮判据——不是数据刷新通道）
+            ChatWake.wakeIfAsleep(service)
             AiuiLinkActivity.open(service, file.absolutePath, launchParams)
         } catch (e: Exception) {
             Log.e(TAG, "open AiuiLinkActivity failed", e)

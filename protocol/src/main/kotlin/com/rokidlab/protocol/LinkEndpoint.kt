@@ -24,11 +24,20 @@ class LinkEndpoint(
     /** 可注入时序（仅测试用；生产恒用 LinkTiming 默认值） */
     private val pingIntervalMs: Long = LinkTiming.PING_INTERVAL_MS,
     private val deadAfterMs: Long = LinkTiming.DEAD_AFTER_MS,
+    /**
+     * 保活诊断出口：只在 idle 超过判死窗口一半、以及判死当刻回调。
+     * 正常链路零日志；异常前约 15s 起每轮一条，内容含双端帧计数，
+     * 用来区分「PING 根本没发出去」与「发出去了对端没收到」。
+     */
+    private val onKeepaliveWarning: ((String) -> Unit)? = null,
 ) {
 
     interface Listener : MuxSession.Listener {
         fun onStateChanged(state: State) {}
         fun onDead() {}
+
+        /** 见 [MuxSession.Listener.onTransportDied]：半开传输必须即时拆会话，不等判死 */
+        override fun onTransportDied(direction: String, cause: String) {}
     }
 
     enum class State { OFFLINE, AUTHENTICATING, ACTIVE, CLOSED }
@@ -74,6 +83,14 @@ class LinkEndpoint(
      */
     fun start(input: InputStream, output: OutputStream, config: Config, postAuthAction: (() -> Unit)? = null) {
         check(state == State.OFFLINE || state == State.CLOSED) { "endpoint already started" }
+        // 支持同一实例 CLOSED → 再次 start。上一轮 close() 用 stopping 做一次性护栏，
+        // 不重置的话第二轮 close() 会直接 CAS 失败返回：keepalive 线程不中断、
+        // MuxSession 不关闭、socket 不释放。当前双端宿主都是每会话新建，但 :protocol
+        // 是公共模块，复用实例时这就是静默资源泄漏。
+        stopping.set(false)
+        session = null
+        keepaliveThread = null
+        negotiatedCaps = 0
         setState(State.AUTHENTICATING)
         val dataIn = java.io.DataInputStream(input)
         val dataOut = java.io.DataOutputStream(output)
@@ -138,6 +155,13 @@ class LinkEndpoint(
             while (state == State.ACTIVE) {
                 TimeUnit.MILLISECONDS.sleep(pingIntervalMs)
                 val idle = System.currentTimeMillis() - lastActivityAt.get()
+                if (idle > deadAfterMs / 2) {
+                    val mux = session
+                    onKeepaliveWarning?.invoke(
+                        "idle=${idle}ms tx=${mux?.framesSent?.get() ?: 0} " +
+                            "rx=${mux?.framesReceived?.get() ?: 0} pending=${mux?.pendingBytes ?: 0}",
+                    )
+                }
                 if (idle > deadAfterMs) {
                     listener.onDead()
                     close(GoAwayCode.INTERNAL_ERROR)

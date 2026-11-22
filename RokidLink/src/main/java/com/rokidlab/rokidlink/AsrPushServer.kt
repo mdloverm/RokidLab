@@ -309,6 +309,7 @@ object AsrPushServer {
             clientConn = conn
             clientOut = output
         }
+        onLinkStateChanged?.invoke(true)
         // 连接读循环放独立线程，accept 循环立即回到 accept，不被死连接阻塞。
         // WiFi 连接的握手令牌已在 verifyHandshake 中消费；此后本通道只下行，
         // 手机端不应再写数据，读到即丢弃（读返回 -1 即对端断开）。
@@ -325,6 +326,9 @@ object AsrPushServer {
                 if (clientConn === conn) {
                     clientConn = null
                     clientOut = null
+                    // 只有"当前客户端真的断开"才算下线：旧连接被新连接替换时
+                    // clientConn !== conn，此时链路仍是通的，发 false 会误报离线。
+                    onLinkStateChanged?.invoke(false)
                 }
             }
             try { conn.close() } catch (_: Exception) {} // catch-ok: 关闭失败无补救
@@ -359,6 +363,16 @@ object AsrPushServer {
      */
     @Volatile
     var onWriteFailed: ((text: String) -> Unit)? = null
+
+    /**
+     * 链路连接状态回调（ink 0.20 AIUI 配套）：手机推送通道建立/断开时触发，
+     * 消费方（AiuiLinkActivity）经 dispatchMessageToActive(type=networkState) 转发给
+     * ink 页面作网络状态快照 —— 页面的 fetch 实际经蓝牙代理到手机，
+     * 链路断 = 页面离线（dispatchConnectivityState，官方网络状态通道）。
+     * 语义：true = 有客户端接入（上行通道可用）；false = 当前客户端断开/服务停止。
+     * 重复接入（替换式单客户端）会连续触发 true，页面侧按快照语义重发无害。
+     */
+    var onLinkStateChanged: ((connected: Boolean) -> Unit)? = null
 
     /**
      * 推送一条控制指令（如拍照答题意图），与 ASR 文字共用同一帧协议。
@@ -451,6 +465,8 @@ object AsrPushServer {
         try { clientConn?.close() } catch (_: Exception) {} // catch-ok: stop 收尾，关闭失败无补救
         clientConn = null
         clientOut = null
+        // stop 可能是 restart（远程踢活）的中间步：先发 false，重连成功后 attachClient 再发 true
+        onLinkStateChanged?.invoke(false)
         try { rfcommServerSocket?.close() } catch (_: Exception) {} // catch-ok: stop 收尾，关闭失败无补救
         rfcommServerSocket = null
         try { tcpServerSocket?.close() } catch (_: Exception) {} // catch-ok: stop 收尾，关闭失败无补救

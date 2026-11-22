@@ -68,9 +68,10 @@ import java.util.concurrent.atomic.AtomicInteger
 object ChartGlassPush {
     private const val TAG = "ChartGlassPush"
 
-    /** 快照渲染尺寸 = 眼镜面板原生分辨率（实测 wm size 480x640），1:1 像素最清晰。 */
-    private const val SNAPSHOT_W = 480
-    private const val SNAPSHOT_H = 640
+    /** 快照渲染尺寸 = 眼镜实际显示分辨率（GlassesDisplaySpec 单一事实源，未上报回退 480×640），
+     *  1:1 像素最清晰。getter 而非 const：消费点（ChatWebRenderCard 快照容器）须同源取值。 */
+    internal val SNAPSHOT_W get() = GlassesDisplaySpec.width
+    internal val SNAPSHOT_H get() = GlassesDisplaySpec.height
 
     /** 快照渲染超时：与渲染卡同因（脚本没跑起来时 JS 永不上报），8s 覆盖 1MB 脚本解析 */
     private const val RENDER_TIMEOUT_MS = 8_000L

@@ -1551,6 +1551,367 @@ private fun executeToolInTurn(
         return out
     }
 
+    /** [runSummaryPhase] 的显式依赖包：原闭包隐式捕获 → 显式入参（2026-11-15 搬迁）。 */
+    private class SummaryPhaseDeps(
+        val generation: Long,
+        val text: String,
+        val onTrace: ((AgentStep) -> Unit)?,
+        val readOnlyTools: Boolean,
+        val budgetExhausted: Boolean,
+        val localLight: Boolean,
+        val agentTurn: com.rokidlab.phone.ai.session.AgentTurn?,
+        val streamedBuf: StringBuilder,
+        val service: com.rokidlab.phone.ai.OpenAiService,
+        val execCtx: TurnExecContext,
+        val isSuperseded: () -> Boolean,
+        val buildMessages: () -> JSONArray,
+        val isCodeGenCall: (String, String) -> Boolean,
+        val buildTools: (Set<String>) -> MutableList<JSONObject>,
+        val artifactBaseDirOf: (String) -> String?,
+        val saveCodeArtifact: (String, Boolean) -> List<AgentStep.Artifact>,
+        val codeFileTargetOf: (com.rokidlab.phone.ai.ToolCallInfo) -> Pair<String, String>?,
+    )
+
+    /** 收尾阶段会改写的跨边界可变量；调用方在返回后原样抄回闭包局部（行为等价于闭包 var）。 */
+    private class SummaryPhaseState(
+        var messages: JSONArray,
+        var activeTools: MutableList<JSONObject>,
+        var assembledToolNames: Set<String>,
+        var aiuiMode: Boolean,
+        var codeGenUsed: Boolean,
+    )
+
+    /**
+     * @property interrupted true = 入口已发现被抢占并做完中断仪式，调用方直接退出本轮；
+     * @property reply 收尾正文（可为空串：交给定稿链 finalizeCodeGenReply / 最终兜底决定）。
+     */
+    private class SummaryPhaseOutcome(
+        val interrupted: Boolean,
+        val reply: String,
+    )
+
+    /**
+     * 收尾阶段（summary rounds）：主循环空轮退出后强制模型给出最终结论，仅放行
+     * save_code_file 落盘。2026-11-15 从 [sendAiTextViaLink] **逐字搬迁**（行为零变更）：
+     * 隐式捕获转显式入参（[SummaryPhaseDeps]），跨边界可变量经 [SummaryPhaseState] 原样带回
+     * （genFilesByProject 就地变更、无需回传）。语义契约：轮次上限 [SUMMARY_MAX_ROUNDS]、
+     * 入口/轮内双代际检查点、每轮注入收尾引导（策略在 SummaryNudgePolicy）、工具结果走
+     * 同一注入隔离出口。正文逐字保留 —— 改行为先补测试，别在搬迁件里顺手改。
+     */
+    private fun runSummaryPhase(
+        deps: SummaryPhaseDeps,
+        st: SummaryPhaseState,
+        genFilesByProject: LinkedHashMap<String, MutableSet<String>>,
+    ): SummaryPhaseOutcome {
+        // —— 隐式捕获转显式（别名区）：正文逐字保留原捕获名，与搬迁前语义一致 ——
+        val generation = deps.generation
+        val text = deps.text
+        val onTrace = deps.onTrace
+        val readOnlyTools = deps.readOnlyTools
+        val budgetExhausted = deps.budgetExhausted
+        val localLight = deps.localLight
+        val agentTurn = deps.agentTurn
+        val streamedBuf = deps.streamedBuf
+        val service = deps.service
+        val execCtx = deps.execCtx
+        val isSuperseded = deps.isSuperseded
+        val buildMessages = deps.buildMessages
+        val isCodeGenCall = deps.isCodeGenCall
+        val buildTools = deps.buildTools
+        val artifactBaseDirOf = deps.artifactBaseDirOf
+        val saveCodeArtifact = deps.saveCodeArtifact
+        val codeFileTargetOf = deps.codeFileTargetOf
+        var reply = ""
+        var messages = st.messages
+        var activeTools = st.activeTools
+        var assembledToolNames = st.assembledToolNames
+        var aiuiMode = st.aiuiMode
+        var codeGenUsed = st.codeGenUsed
+
+        fun writeBackState() {
+            st.messages = messages
+            st.activeTools = activeTools
+            st.assembledToolNames = assembledToolNames
+            st.aiuiMode = aiuiMode
+            st.codeGenUsed = codeGenUsed
+        }
+
+
+        // 用户已打断或链路已失效：跳过非流式兜底请求，直接放弃
+        if (isSuperseded()) {
+            Log.i(TAG, "AI summary superseded (gen=$generation, latest=$aiGenSeq), skip final chat")
+            agentTurn?.attempt(
+                com.rokidlab.phone.ai.session.AttemptOutcome.SUPERSEDED,
+                "summary",
+            )
+            agentTurn?.finish(
+                com.rokidlab.phone.ai.session.TurnEndReason.INTERRUPTED,
+                partialReply = streamedBuf.toString(),
+            )
+            if (!localLight) {
+                com.rokidlab.phone.ai.AgentTaskStore.markStatus(
+                    session.appContext,
+                    com.rokidlab.phone.ai.AgentTaskStore.STATUS_INTERRUPTED,
+                    "收尾阶段被新消息打断（可续做）",
+                    userText = text,
+                )
+            }
+            // ★ 进「过程」（2026-10-12，P1）：收尾阶段被抢占也不再静默（同轮首检查点）
+            onTrace?.invoke(
+                AgentStep.framework(
+                    "收尾被打断，进度已保存；说「继续」可接着做",
+                    id = "superseded_summary",
+                )
+            )
+            // （原地 return@launchAiGeneration 的语义由调用方的 summary.interrupted 分支承接）
+            writeBackState()
+            return SummaryPhaseOutcome(interrupted = true, reply = "")
+        }
+        var finalTurn: com.rokidlab.phone.ai.ChatTurn? = null
+        // 最近一次注入的收尾引导语正文（2026-10-18 复审修，同 :2013 主循环）
+        var injectedNudge: String? = null
+        // 总结轮里模型给出的正文。不能用「最后一轮的 content」代替 —— 末轮若只调了工具，
+        // content 为空，而前一轮的结论句其实是有效的（旧实现会连它一起丢掉）。
+        var summaryText: String? = null
+        // 收尾占位是否真的发出去过（决定要不要补一条 summaryDone 结清它）
+        var summaryStepShown = false
+        // 收尾阶段摘掉出图工具（look_at_view / capture_screen）：总结轮没有
+        // takePendingImage 的带图注入链，模型调了只会得到「图片会随本条消息一起交给你」
+        // 的空头承诺 —— 图片永不投递，模型极易幻觉描述画面。收尾唯一必要动作是
+        // save_code_file 落盘（收尾引导也是这么说的），出图在这里没有任何正当用途。
+        activeTools.removeAll { t ->
+            val n = t.optJSONObject("function")?.optString("name")
+            n != null && n in com.rokidlab.phone.ai.tools.VisionToolProvider.pendingImageTools
+        }
+        for (retry in 0 until SUMMARY_MAX_ROUNDS) {
+            // ★ 2026-10-17 审计修：轮内代际检查点。改造前只有**入口**查一次
+            //   isSuperseded —— 用户在那之后叫停/发新消息，收尾轮照跑：
+            //   最多 3×120s 的同步请求 + 工具执行全程无检查，期间一直持着
+            //   aiSendLock（外层 runBlocking join 在锁内），用户的新消息
+            //   全部干等。与轮首检查点（:2038 同款）保持一致。
+            //   用 break 不用 return：下方还有 summaryDone 占位结清与
+            //   reply 收敛，跳过着会留下一颗永远转圈的点。
+            if (isSuperseded()) {
+                Log.i(TAG, "AI summary superseded (gen=$generation, latest=$aiGenSeq), skip final chat")
+                agentTurn?.attempt(
+                    com.rokidlab.phone.ai.session.AttemptOutcome.SUPERSEDED,
+                    "summary",
+                )
+                agentTurn?.finish(
+                    com.rokidlab.phone.ai.session.TurnEndReason.INTERRUPTED,
+                    partialReply = streamedBuf.toString(),
+                )
+                if (!localLight) {
+                    com.rokidlab.phone.ai.AgentTaskStore.markStatus(
+                        session.appContext,
+                        com.rokidlab.phone.ai.AgentTaskStore.STATUS_INTERRUPTED,
+                        "收尾阶段被新消息打断（可续做）",
+                        userText = text,
+                    )
+                }
+                onTrace?.invoke(
+                    AgentStep.framework(
+                        "收尾被打断，进度已保存；说「继续」可接着做",
+                        id = "superseded_summary",
+                    )
+                )
+                break
+            }
+            // 每轮都必须注入收尾引导：实测模型会把总结轮额度继续花在「再读一个文件」上，
+            // 三轮 content 全空、最后 reply 落到固定兜底文案，用户被告知"无法处理"，
+            // 而文件其实已经落盘。只放行 save_code_file —— 收尾阶段唯一必要的工作是落盘，
+            // 其余读取类调用纯属浪费轮次；若上一轮仍没给结论，措辞升级为「禁止」。
+            // （构造与合并规则抽为 ai/SummaryNudgePolicy 纯策略，语义与测试见彼处。）
+            val nudge = com.rokidlab.phone.ai.SummaryNudgePolicy.compose(
+                readOnlyTools = readOnlyTools,
+                retry = retry,
+                budgetExhausted = budgetExhausted,
+            )
+            com.rokidlab.phone.ai.SummaryNudgePolicy.mergeIntoTail(messages, injectedNudge, nudge)
+            injectedNudge = nudge
+            finalTurn = try {
+                // 总结轮常携带大工具参数/大段代码，deepseek 单次生成可能远超默认 30s：
+                // 用 120s 单次（不重试，避免翻倍等待）保证能等到模型产出 save_code_file 调用。
+                service.chatTurn(messages, tools = activeTools, readTimeout = CODE_GEN_READ_TIMEOUT_MS, attempts = 1)
+            } catch (e: Exception) {
+                // 不能静默吞：收尾轮失败时如果只留 contentLen=0，日志里看不出是
+                // 「模型没给结论」还是「请求本身被拒」，而那正是本次事故的排查瓶颈
+                Log.w(TAG, "summary chatTurn failed: ${e.message}")
+                null
+            }
+            // 成本记账：收尾轮也是真实请求（且常是大 prompt），一并累进本轮
+            agentTurn?.recordModelCall(finalTurn?.usage)
+            // 先留下正文（模型可能一边调工具一边给结论），再判断是否继续
+            finalTurn?.content?.takeIf { it.isNotBlank() }?.let { summaryText = it }
+            // ★ 收尾阶段也要进「过程」（2026-10-10）。此前这段跑工具完全静默：
+            //   过程卡片停在主循环最后一个 THINKING:OK 上，用户以为已经答完了，
+            //   而模型实际上还在最多 [SUMMARY_MAX_ROUNDS] 轮里写着文件
+            //   （每轮最长 [CODE_GEN_READ_TIMEOUT_MS]）—— 界面看着空转。
+            // 用 [AgentStep.Kind.SUMMARY] 而非 THINKING：这次等待的语义是
+            //   「框架在补跑落盘」，不是「模型在想」—— 用 THINKING 会让用户
+            //   以为它还在推理，而实际它在写文件。
+            if (!finalTurn?.toolCalls.isNullOrEmpty()) {
+                onTrace?.invoke(AgentStep.summaryRunning())
+                summaryStepShown = true
+            }
+            // 收尾轮逐轮打点：这一阶段此前没有任何日志，出问题时只能从"没有输出"反推
+            Log.i(
+                TAG,
+                "summary round=$retry/$SUMMARY_MAX_ROUNDS toolCalls=${finalTurn?.toolCalls?.size ?: 0} " +
+                    "contentLen=${finalTurn?.content?.length ?: 0} finish=${finalTurn?.finishReason ?: "none"}",
+            )
+            if (finalTurn == null || finalTurn.toolCalls.isEmpty()) break
+            // 回填 assistant tool_calls 消息（协议要求原样携带）
+            val assistantMsg = JSONObject()
+            assistantMsg.put("role", "assistant")
+            assistantMsg.put("content", JSONObject.NULL)
+            // 思考开启时回传 reasoning_content（同主循环，DeepSeek V4 多轮校验）
+            if (finalTurn.reasoning != null) assistantMsg.put("reasoning_content", finalTurn.reasoning)
+            val calls = JSONArray()
+            finalTurn.toolCalls.forEach { tc ->
+                calls.put(JSONObject().apply {
+                    put("id", tc.id)
+                    put("type", "function")
+                    put("function", JSONObject().apply {
+                        put("name", tc.name)
+                        put("arguments", tc.arguments)
+                    })
+                })
+            }
+            assistantMsg.put("tool_calls", calls)
+            messages.put(assistantMsg)
+            // 同步执行本轮工具调用并回填结果（总结轮工具极少，无需并发）
+            finalTurn.toolCalls.forEach { tc ->
+                // ★ 收尾轮的工具也进「过程」（与主循环同一条通道，见上方说明）。
+                //   这是目前**唯一**能看到"文件还在陆续落盘"的地方 ——
+                //   收尾最多跑 3 轮、每轮可达 120s，此前这段时间界面完全无反馈。
+                val isSumCodeFile = tc.name == ToolRegistry.TOOL_CODE_FILE
+                val sumBase = if (isSumCodeFile) null else artifactBaseDirOf(tc.arguments)
+                // save_code_file 的产物走专用提取（参数是 project+file，不在通用表里）；
+                // 不传的话 tool() 会把含源码正文的原始参数漏进过程行。
+                val sumArtifacts = if (isSumCodeFile) {
+                    // （搬迁注：函数类型入参不支持具名实参，原 `succeeded = false` 转位置传参，语义不变）
+                    saveCodeArtifact(tc.arguments, false)
+                } else {
+                    null
+                }
+                onTrace?.invoke(
+                    AgentStep.tool(
+                        tc.id, tc.name, AgentStep.State.RUNNING,
+                        argsRaw = tc.arguments, artifactBaseDir = sumBase,
+                        artifacts = sumArtifacts,
+                    )
+                )
+                val sumT0 = android.os.SystemClock.elapsedRealtime()
+                // ★ 2026-10-17 审计修：工具执行前的代际检查点（与串行泳道
+                //   :2890 同款）。收尾轮的工具此前完全没有这道守卫 ——
+                //   用户叫停后 save_code_file（LOCAL 档、无确认）照旧落盘，
+                //   事件流记 COMPLETED 而回复被外层丢弃（三边都对不上）。
+                val sumSuperseded = isSuperseded()
+                val out = if (sumSuperseded) {
+                    "（任务已被用户中止，本步骤未执行）"
+                } else {
+                    runToolInTurn(tc, agentTurn, execCtx)
+                }
+                onTrace?.invoke(
+                    AgentStep.tool(
+                        tc.id,
+                        tc.name,
+                        when {
+                            sumSuperseded -> AgentStep.State.FAILED
+                            AgentStep.isFailureResult(out) -> AgentStep.State.FAILED
+                            else -> AgentStep.State.OK
+                        },
+                        argsRaw = tc.arguments,
+                        result = out,
+                        durationMs = android.os.SystemClock.elapsedRealtime() - sumT0,
+                        artifactBaseDir = sumBase,
+                        artifacts = if (isSumCodeFile) {
+                            saveCodeArtifact(tc.arguments, out.startsWith("已生成"))
+                        } else {
+                            null
+                        },
+                    )
+                )
+                // 兜底排水：schema 已摘但模型凭记忆复述出图工具名时仍会真执行 ——
+                // ThreadLocal 里的图必须取走（否则滞留到同线程后续轮），并把空头承诺
+                // 纠正成明确的事实，防止模型幻觉描述画面
+                val outWithDrain = if (tc.name in com.rokidlab.phone.ai.tools.VisionToolProvider.pendingImageTools) {
+                    val drained = com.rokidlab.phone.ai.tools.VisionToolProvider.takePendingImage()
+                    if (drained != null) {
+                        out + "\n（系统更正：收尾阶段无法携带图片，这张图已被丢弃。请不要再调用拍照/截屏工具，直接用文字给出最终结论。）"
+                    } else out
+                } else out
+                if (tc.name == ToolRegistry.TOOL_CODE_FILE) {
+                    codeGenUsed = true
+                    if (out.startsWith("已生成")) {
+                        codeFileTargetOf(tc)?.let { (p, f) ->
+                            genFilesByProject.getOrPut(p) { LinkedHashSet() }.add(f)
+                        }
+                    }
+                }
+                messages.put(JSONObject().apply {
+                    put("role", "tool")
+                    put("tool_call_id", tc.id)
+                    // 同一处注入隔离出口（与主工具循环一致）
+                    put(
+                        "content",
+                        com.rokidlab.phone.ai.UntrustedContent.wrap(
+                            ToolRegistry.contentTrustOf(tc.name), tc.name, outWithDrain,
+                        ),
+                    )
+                })
+            }
+            // 兜底总结轮同样支持进入 AIUI 精简工具子集（省 session.token），下一轮重试即生效
+            if (!readOnlyTools && !aiuiMode && finalTurn.toolCalls.any { isCodeGenCall(it.name, it.arguments) }) {
+                aiuiMode = true
+                activeTools = buildTools(ToolRegistry.SESSION_AIUI_DOMAINS)
+                assembledToolNames = ToolRegistry.namesOf(activeTools)
+                // 同主循环 :2244 —— 只换工具表不重建 messages，下一轮的 system
+                // 仍带切换前的全量 has() 闸门，引导模型去调已摘域的工具。
+                //
+                // ⚠️ 2026-10-09 修正：此处原先是无条件重建，且原注释写着
+                // 「buildMessages 从 agentTurn.historyForRequest() 重建、不自引用，
+                //  所以在这里重建不会丢掉本轮刚注入的图片消息」—— **与事实相反**：
+                // 多模态图片只存在于 messages（事件流只存文本，不存 base64），
+                // 而上面几行刚把工具结果 put 进 messages，重建会把它们一并冲掉。
+                // 闸门与主循环一致：仅在本轮无工具调用时重建。
+                //
+                // ⚠️ 2026-10-17 审计备注（**死分支**，不是疏漏）：外层进入条件
+                //   `finalTurn.toolCalls.any { isCodeGenCall(...) }` 已经保证
+                //   本轮工具调用非空（且 :3505 的 break 也挡在更前面），
+                //   所以这个 `isEmpty()` 分支当前永不可达，实际恒走 else。
+                // 保留它的理由：① 与主循环 :3232 保持同构，两边对照时不至于
+                //   误以为"一边漏了重建"；② 万一将来外层条件放宽成按**意图**
+                //   切换（不再依赖本轮真的发出调用），重建判据仍然正确，
+                //   不必重新推导一遍"什么时候才能重建"。
+                if (finalTurn.toolCalls.isEmpty()) {
+                    messages = buildMessages()
+                    Log.i(TAG, "aiuiMode on (final chat): tools switched to SESSION_AIUI_DOMAINS (${activeTools.size}), messages rebuilt")
+                } else {
+                    Log.i(TAG, "aiuiMode on (final chat): tools switched to SESSION_AIUI_DOMAINS (${activeTools.size}), messages NOT rebuilt (in-flight tool results)")
+                }
+            }
+        }
+        // 收尾结束：结清那条「收尾中」占位（同 key 覆盖，不需要单独的收尾调用）。
+        // ⚠️ **无论有没有产物都要结清** —— 收尾轮 break 有多条出口
+        // （无工具调用 / 用完 SUMMARY_MAX_ROUNDS / 请求失败），
+        // 漏一条就留下一颗永远转圈的点。
+        if (summaryStepShown) {
+            onTrace?.invoke(
+                AgentStep.summaryDone(genFilesByProject.values.sumOf { it.size })
+            )
+        }
+        // 全程没有正文时先留空，交给下方 finalizeCodeGenReply / 最终兜底决定。
+        // 不能在这里就填固定兜底文案：那串文案只有 23 字符、也不像代码，
+        // finalizeCodeGenReply 会把它当「模型给出的正常结论句」原样保留，
+        // 从而丢掉真正的权威结论 —— 实测表现为「文件已落盘却回报无法处理」。
+        reply = summaryText.orEmpty()
+
+        writeBackState()
+        return SummaryPhaseOutcome(interrupted = false, reply = reply)
+    }
+    
     internal fun sendAiTextViaLink(
         link: CXRLink?,
         text: String,
@@ -3805,303 +4166,47 @@ private fun executeToolInTurn(
                 // AIUI/代码生成回合模型可能仍需调 save_code_file 等工具落盘；摘掉工具会导致它只能
                 // 把源码当纯文本输出、随后被 finalizeCodeGenReply 收敛丢弃（“生成卡死/白耗”根因）。
                 // 收尾阶段最多 SUMMARY_MAX_ROUNDS 轮，每轮都注入收尾引导强制模型给出结论。
+                // 收尾阶段（summary rounds）整体搬为成员 [runSummaryPhase]（2026-11-15 逐字搬迁，行为零变更）：
+                // 入口被抢占的「中断仪式」在成员内自查完成（原地 return@launchAiGeneration 的语义由
+                // summary.interrupted 分支承接）；可变状态经 [SummaryPhaseState] 原样抄回。
                 if (reply.isBlank()) {
-                    // 用户已打断或链路已失效：跳过非流式兜底请求，直接放弃
-                    if (isSuperseded()) {
-                        Log.i(TAG, "AI summary superseded (gen=$generation, latest=$aiGenSeq), skip final chat")
-                        agentTurn?.attempt(
-                            com.rokidlab.phone.ai.session.AttemptOutcome.SUPERSEDED,
-                            "summary",
-                        )
-                        agentTurn?.finish(
-                            com.rokidlab.phone.ai.session.TurnEndReason.INTERRUPTED,
-                            partialReply = streamedBuf.toString(),
-                        )
-                        if (!localLight) {
-                            com.rokidlab.phone.ai.AgentTaskStore.markStatus(
-                                session.appContext,
-                                com.rokidlab.phone.ai.AgentTaskStore.STATUS_INTERRUPTED,
-                                "收尾阶段被新消息打断（可续做）",
-                                userText = text,
-                            )
-                        }
-                        // ★ 进「过程」（2026-10-12，P1）：收尾阶段被抢占也不再静默（同轮首检查点）
-                        onTrace?.invoke(
-                            AgentStep.framework(
-                                "收尾被打断，进度已保存；说「继续」可接着做",
-                                id = "superseded_summary",
-                            )
-                        )
-                        return@launchAiGeneration
-                    }
-                    var finalTurn: com.rokidlab.phone.ai.ChatTurn? = null
-                    // 最近一次注入的收尾引导语正文（2026-10-18 复审修，同 :2013 主循环）
-                    var injectedNudge: String? = null
-                    // 总结轮里模型给出的正文。不能用「最后一轮的 content」代替 —— 末轮若只调了工具，
-                    // content 为空，而前一轮的结论句其实是有效的（旧实现会连它一起丢掉）。
-                    var summaryText: String? = null
-                    // 收尾占位是否真的发出去过（决定要不要补一条 summaryDone 结清它）
-                    var summaryStepShown = false
-                    // 收尾阶段摘掉出图工具（look_at_view / capture_screen）：总结轮没有
-                    // takePendingImage 的带图注入链，模型调了只会得到「图片会随本条消息一起交给你」
-                    // 的空头承诺 —— 图片永不投递，模型极易幻觉描述画面。收尾唯一必要动作是
-                    // save_code_file 落盘（收尾引导也是这么说的），出图在这里没有任何正当用途。
-                    activeTools.removeAll { t ->
-                        val n = t.optJSONObject("function")?.optString("name")
-                        n != null && n in com.rokidlab.phone.ai.tools.VisionToolProvider.pendingImageTools
-                    }
-                    for (retry in 0 until SUMMARY_MAX_ROUNDS) {
-                        // ★ 2026-10-17 审计修：轮内代际检查点。改造前只有**入口**查一次
-                        //   isSuperseded —— 用户在那之后叫停/发新消息，收尾轮照跑：
-                        //   最多 3×120s 的同步请求 + 工具执行全程无检查，期间一直持着
-                        //   aiSendLock（外层 runBlocking join 在锁内），用户的新消息
-                        //   全部干等。与轮首检查点（:2038 同款）保持一致。
-                        //   用 break 不用 return：下方还有 summaryDone 占位结清与
-                        //   reply 收敛，跳过着会留下一颗永远转圈的点。
-                        if (isSuperseded()) {
-                            Log.i(TAG, "AI summary superseded (gen=$generation, latest=$aiGenSeq), skip final chat")
-                            agentTurn?.attempt(
-                                com.rokidlab.phone.ai.session.AttemptOutcome.SUPERSEDED,
-                                "summary",
-                            )
-                            agentTurn?.finish(
-                                com.rokidlab.phone.ai.session.TurnEndReason.INTERRUPTED,
-                                partialReply = streamedBuf.toString(),
-                            )
-                            if (!localLight) {
-                                com.rokidlab.phone.ai.AgentTaskStore.markStatus(
-                                    session.appContext,
-                                    com.rokidlab.phone.ai.AgentTaskStore.STATUS_INTERRUPTED,
-                                    "收尾阶段被新消息打断（可续做）",
-                                    userText = text,
-                                )
-                            }
-                            onTrace?.invoke(
-                                AgentStep.framework(
-                                    "收尾被打断，进度已保存；说「继续」可接着做",
-                                    id = "superseded_summary",
-                                )
-                            )
-                            break
-                        }
-                        // 每轮都必须注入收尾引导：实测模型会把总结轮额度继续花在「再读一个文件」上，
-                        // 三轮 content 全空、最后 reply 落到固定兜底文案，用户被告知"无法处理"，
-                        // 而文件其实已经落盘。只放行 save_code_file —— 收尾阶段唯一必要的工作是落盘，
-                        // 其余读取类调用纯属浪费轮次；若上一轮仍没给结论，措辞升级为「禁止」。
-                        val nudge = if (readOnlyTools) {
-                            // 只读模式（定时自主任务）：本轮不存在 save_code_file，别按"还能落盘"引导，
-                            // 直接要求给结论；也不需要"预算用尽让用户说继续"（无人值守没人接话）
-                            "请直接收尾：不要再调用任何工具，用一两句中文给出最终结论。"
-                        } else if (retry == 0) {
-                            "请收尾：如果还有文件没落盘，只允许再调用 save_code_file 写入（一次一个文件）；" +
-                                "除此之外不要再调用任何工具，直接用一两句中文给出最终结论。" +
-                                // 触顶是"预算用完"而非"任务做完"：必须让模型在结论里如实交代未完成部分，
-                                // 而不是让用户以为任务已结束（旧行为是静默截断）。
-                                if (budgetExhausted) {
-                                    "注意：本次工具调用轮次预算已经用尽，因此请在结论中如实说明还剩哪些步骤没做，" +
-                                        "并提示用户说「继续」以便接着完成。"
-                                } else {
-                                    ""
-                                }
-                        } else {
-                            "你上一次仍没有给出结论。现在除必要的 save_code_file 落盘外禁止再调用任何工具，" +
-                                "请立刻用一两句中文给出最终结论。"
-                        }
-                        // 主循环空轮退出时末尾已是一条 user 引导语：在原消息上**就地合并**而非
-                        // 追加（连续两条 user 消息会被部分服务端直接 400，把整个收尾阶段打掉）。
-                        // ★ 2026-10-18 复审修：若 tail 是上一轮注入的引导语先剥旧再并新（同 :2624）；
-                        //   tail 是用户真实消息（预算即刻耗尽直进收尾等）时保留原文合并，不整条替换。
-                        val tail = messages.optJSONObject(messages.length() - 1)
-                        if (tail != null && tail.optString("role") == "user") {
-                            val prev = tail.optString("content")
-                            val base = injectedNudge?.let { ln ->
-                                if (prev.endsWith(ln)) prev.removeSuffix(ln).trimEnd() else prev
-                            } ?: prev
-                            tail.put("content", if (base.isBlank()) nudge else "$base\n\n$nudge")
-                        } else {
-                            messages.put(JSONObject().apply {
-                                put("role", "user")
-                                put("content", nudge)
-                            })
-                        }
-                        injectedNudge = nudge
-                        finalTurn = try {
-                            // 总结轮常携带大工具参数/大段代码，deepseek 单次生成可能远超默认 30s：
-                            // 用 120s 单次（不重试，避免翻倍等待）保证能等到模型产出 save_code_file 调用。
-                            service.chatTurn(messages, tools = activeTools, readTimeout = CODE_GEN_READ_TIMEOUT_MS, attempts = 1)
-                        } catch (e: Exception) {
-                            // 不能静默吞：收尾轮失败时如果只留 contentLen=0，日志里看不出是
-                            // 「模型没给结论」还是「请求本身被拒」，而那正是本次事故的排查瓶颈
-                            Log.w(TAG, "summary chatTurn failed: ${e.message}")
-                            null
-                        }
-                        // 成本记账：收尾轮也是真实请求（且常是大 prompt），一并累进本轮
-                        agentTurn?.recordModelCall(finalTurn?.usage)
-                        // 先留下正文（模型可能一边调工具一边给结论），再判断是否继续
-                        finalTurn?.content?.takeIf { it.isNotBlank() }?.let { summaryText = it }
-                        // ★ 收尾阶段也要进「过程」（2026-10-10）。此前这段跑工具完全静默：
-                        //   过程卡片停在主循环最后一个 THINKING:OK 上，用户以为已经答完了，
-                        //   而模型实际上还在最多 [SUMMARY_MAX_ROUNDS] 轮里写着文件
-                        //   （每轮最长 [CODE_GEN_READ_TIMEOUT_MS]）—— 界面看着空转。
-                        // 用 [AgentStep.Kind.SUMMARY] 而非 THINKING：这次等待的语义是
-                        //   「框架在补跑落盘」，不是「模型在想」—— 用 THINKING 会让用户
-                        //   以为它还在推理，而实际它在写文件。
-                        if (!finalTurn?.toolCalls.isNullOrEmpty()) {
-                            onTrace?.invoke(AgentStep.summaryRunning())
-                            summaryStepShown = true
-                        }
-                        // 收尾轮逐轮打点：这一阶段此前没有任何日志，出问题时只能从"没有输出"反推
-                        Log.i(
-                            TAG,
-                            "summary round=$retry/$SUMMARY_MAX_ROUNDS toolCalls=${finalTurn?.toolCalls?.size ?: 0} " +
-                                "contentLen=${finalTurn?.content?.length ?: 0} finish=${finalTurn?.finishReason ?: "none"}",
-                        )
-                        if (finalTurn == null || finalTurn.toolCalls.isEmpty()) break
-                        // 回填 assistant tool_calls 消息（协议要求原样携带）
-                        val assistantMsg = JSONObject()
-                        assistantMsg.put("role", "assistant")
-                        assistantMsg.put("content", JSONObject.NULL)
-                        // 思考开启时回传 reasoning_content（同主循环，DeepSeek V4 多轮校验）
-                        if (finalTurn.reasoning != null) assistantMsg.put("reasoning_content", finalTurn.reasoning)
-                        val calls = JSONArray()
-                        finalTurn.toolCalls.forEach { tc ->
-                            calls.put(JSONObject().apply {
-                                put("id", tc.id)
-                                put("type", "function")
-                                put("function", JSONObject().apply {
-                                    put("name", tc.name)
-                                    put("arguments", tc.arguments)
-                                })
-                            })
-                        }
-                        assistantMsg.put("tool_calls", calls)
-                        messages.put(assistantMsg)
-                        // 同步执行本轮工具调用并回填结果（总结轮工具极少，无需并发）
-                        finalTurn.toolCalls.forEach { tc ->
-                            // ★ 收尾轮的工具也进「过程」（与主循环同一条通道，见上方说明）。
-                            //   这是目前**唯一**能看到"文件还在陆续落盘"的地方 ——
-                            //   收尾最多跑 3 轮、每轮可达 120s，此前这段时间界面完全无反馈。
-                            val isSumCodeFile = tc.name == ToolRegistry.TOOL_CODE_FILE
-                            val sumBase = if (isSumCodeFile) null else artifactBaseDirOf(tc.arguments)
-                            // save_code_file 的产物走专用提取（参数是 project+file，不在通用表里）；
-                            // 不传的话 tool() 会把含源码正文的原始参数漏进过程行。
-                            val sumArtifacts = if (isSumCodeFile) {
-                                saveCodeArtifact(tc.arguments, succeeded = false)
-                            } else {
-                                null
-                            }
-                            onTrace?.invoke(
-                                AgentStep.tool(
-                                    tc.id, tc.name, AgentStep.State.RUNNING,
-                                    argsRaw = tc.arguments, artifactBaseDir = sumBase,
-                                    artifacts = sumArtifacts,
-                                )
-                            )
-                            val sumT0 = android.os.SystemClock.elapsedRealtime()
-                            // ★ 2026-10-17 审计修：工具执行前的代际检查点（与串行泳道
-                            //   :2890 同款）。收尾轮的工具此前完全没有这道守卫 ——
-                            //   用户叫停后 save_code_file（LOCAL 档、无确认）照旧落盘，
-                            //   事件流记 COMPLETED 而回复被外层丢弃（三边都对不上）。
-                            val sumSuperseded = isSuperseded()
-                            val out = if (sumSuperseded) {
-                                "（任务已被用户中止，本步骤未执行）"
-                            } else {
-                                runToolInTurn(tc, agentTurn, execCtx)
-                            }
-                            onTrace?.invoke(
-                                AgentStep.tool(
-                                    tc.id,
-                                    tc.name,
-                                    when {
-                                        sumSuperseded -> AgentStep.State.FAILED
-                                        AgentStep.isFailureResult(out) -> AgentStep.State.FAILED
-                                        else -> AgentStep.State.OK
-                                    },
-                                    argsRaw = tc.arguments,
-                                    result = out,
-                                    durationMs = android.os.SystemClock.elapsedRealtime() - sumT0,
-                                    artifactBaseDir = sumBase,
-                                    artifacts = if (isSumCodeFile) {
-                                        saveCodeArtifact(tc.arguments, out.startsWith("已生成"))
-                                    } else {
-                                        null
-                                    },
-                                )
-                            )
-                            // 兜底排水：schema 已摘但模型凭记忆复述出图工具名时仍会真执行 ——
-                            // ThreadLocal 里的图必须取走（否则滞留到同线程后续轮），并把空头承诺
-                            // 纠正成明确的事实，防止模型幻觉描述画面
-                            val outWithDrain = if (tc.name in com.rokidlab.phone.ai.tools.VisionToolProvider.pendingImageTools) {
-                                val drained = com.rokidlab.phone.ai.tools.VisionToolProvider.takePendingImage()
-                                if (drained != null) {
-                                    out + "\n（系统更正：收尾阶段无法携带图片，这张图已被丢弃。请不要再调用拍照/截屏工具，直接用文字给出最终结论。）"
-                                } else out
-                            } else out
-                            if (tc.name == ToolRegistry.TOOL_CODE_FILE) {
-                                codeGenUsed = true
-                                if (out.startsWith("已生成")) {
-                                    codeFileTargetOf(tc)?.let { (p, f) ->
-                                        genFilesByProject.getOrPut(p) { LinkedHashSet() }.add(f)
-                                    }
-                                }
-                            }
-                            messages.put(JSONObject().apply {
-                                put("role", "tool")
-                                put("tool_call_id", tc.id)
-                                // 同一处注入隔离出口（与主工具循环一致）
-                                put(
-                                    "content",
-                                    com.rokidlab.phone.ai.UntrustedContent.wrap(
-                                        ToolRegistry.contentTrustOf(tc.name), tc.name, outWithDrain,
-                                    ),
-                                )
-                            })
-                        }
-                        // 兜底总结轮同样支持进入 AIUI 精简工具子集（省 session.token），下一轮重试即生效
-                        if (!readOnlyTools && !aiuiMode && finalTurn.toolCalls.any { isCodeGenCall(it.name, it.arguments) }) {
-                            aiuiMode = true
-                            activeTools = buildTools(ToolRegistry.SESSION_AIUI_DOMAINS)
-                            assembledToolNames = ToolRegistry.namesOf(activeTools)
-                            // 同主循环 :2244 —— 只换工具表不重建 messages，下一轮的 system
-                            // 仍带切换前的全量 has() 闸门，引导模型去调已摘域的工具。
-                            //
-                            // ⚠️ 2026-10-09 修正：此处原先是无条件重建，且原注释写着
-                            // 「buildMessages 从 agentTurn.historyForRequest() 重建、不自引用，
-                            //  所以在这里重建不会丢掉本轮刚注入的图片消息」—— **与事实相反**：
-                            // 多模态图片只存在于 messages（事件流只存文本，不存 base64），
-                            // 而上面几行刚把工具结果 put 进 messages，重建会把它们一并冲掉。
-                            // 闸门与主循环一致：仅在本轮无工具调用时重建。
-                            //
-                            // ⚠️ 2026-10-17 审计备注（**死分支**，不是疏漏）：外层进入条件
-                            //   `finalTurn.toolCalls.any { isCodeGenCall(...) }` 已经保证
-                            //   本轮工具调用非空（且 :3505 的 break 也挡在更前面），
-                            //   所以这个 `isEmpty()` 分支当前永不可达，实际恒走 else。
-                            // 保留它的理由：① 与主循环 :3232 保持同构，两边对照时不至于
-                            //   误以为"一边漏了重建"；② 万一将来外层条件放宽成按**意图**
-                            //   切换（不再依赖本轮真的发出调用），重建判据仍然正确，
-                            //   不必重新推导一遍"什么时候才能重建"。
-                            if (finalTurn.toolCalls.isEmpty()) {
-                                messages = buildMessages()
-                                Log.i(TAG, "aiuiMode on (final chat): tools switched to SESSION_AIUI_DOMAINS (${activeTools.size}), messages rebuilt")
-                            } else {
-                                Log.i(TAG, "aiuiMode on (final chat): tools switched to SESSION_AIUI_DOMAINS (${activeTools.size}), messages NOT rebuilt (in-flight tool results)")
-                            }
-                        }
-                    }
-                    // 收尾结束：结清那条「收尾中」占位（同 key 覆盖，不需要单独的收尾调用）。
-                    // ⚠️ **无论有没有产物都要结清** —— 收尾轮 break 有多条出口
-                    // （无工具调用 / 用完 SUMMARY_MAX_ROUNDS / 请求失败），
-                    // 漏一条就留下一颗永远转圈的点。
-                    if (summaryStepShown) {
-                        onTrace?.invoke(
-                            AgentStep.summaryDone(genFilesByProject.values.sumOf { it.size })
-                        )
-                    }
-                    // 全程没有正文时先留空，交给下方 finalizeCodeGenReply / 最终兜底决定。
-                    // 不能在这里就填固定兜底文案：那串文案只有 23 字符、也不像代码，
-                    // finalizeCodeGenReply 会把它当「模型给出的正常结论句」原样保留，
-                    // 从而丢掉真正的权威结论 —— 实测表现为「文件已落盘却回报无法处理」。
-                    reply = summaryText.orEmpty()
+                    val summaryState = SummaryPhaseState(
+                        messages = messages,
+                        activeTools = activeTools,
+                        assembledToolNames = assembledToolNames,
+                        aiuiMode = aiuiMode,
+                        codeGenUsed = codeGenUsed,
+                    )
+                    val summary = runSummaryPhase(
+                        SummaryPhaseDeps(
+                            generation = generation,
+                            text = text,
+                            onTrace = onTrace,
+                            readOnlyTools = readOnlyTools,
+                            budgetExhausted = budgetExhausted,
+                            localLight = localLight,
+                            agentTurn = agentTurn,
+                            streamedBuf = streamedBuf,
+                            service = service,
+                            execCtx = execCtx,
+                            isSuperseded = isSuperseded,
+                            buildMessages = buildMessages,
+                            isCodeGenCall = isCodeGenCall,
+                            buildTools = buildTools,
+                            artifactBaseDirOf = ::artifactBaseDirOf,
+                            saveCodeArtifact = ::saveCodeArtifact,
+                            codeFileTargetOf = ::codeFileTargetOf,
+                        ),
+                        summaryState,
+                        genFilesByProject,
+                    )
+                    if (summary.interrupted) return@launchAiGeneration
+                    reply = summary.reply
+                    messages = summaryState.messages
+                    activeTools = summaryState.activeTools
+                    assembledToolNames = summaryState.assembledToolNames
+                    aiuiMode = summaryState.aiuiMode
+                    codeGenUsed = summaryState.codeGenUsed
                 }
                 // AIUI/代码生成回合：把模型最终回复收敛为简短结论，严禁把整段源码当回复
                 // 播报/显示到眼镜；同时保证写入会话记忆的是干净文本，避免历史脏样本反复
@@ -4596,7 +4701,16 @@ private fun executeToolInTurn(
                 if (!abortAiSendIfLinkInvalid(link, onResult)) return -99
                 val ttsPlayCaps = Caps()
                 AiChannel.encodeTtsPlay(glassSpoken).forEach { ttsPlayCaps.write(it) }
-                return link.sendCustomCmd(AiChannel.TOPIC_TTS_PLAY, ttsPlayCaps)
+                val r = link.sendCustomCmd(AiChannel.TOPIC_TTS_PLAY, ttsPlayCaps)
+                // 口型数据面：眼镜端离线 TTS 手机无 PCM → 文本伪包络（音节节奏鼓包）。
+                // 时长为估算值，实际播完由包络自终止兕底；云萌链路不进这里（ VoiceBroadcast 钩子管）。
+                if (r == 0 && glassSpoken.isNotBlank()) {
+                    com.rokidlab.phone.glasses.MouthHudFeed.startSynthetic(
+                        glassSpoken,
+                        com.rokidlab.phone.glasses.MouthEnvelope.estimateDurationMs(glassSpoken),
+                    )
+                }
+                return r
             }
             fun sendTtsPlayWithRetry() {
                 val r = sendTtsPlay()
@@ -4689,6 +4803,8 @@ private fun executeToolInTurn(
         session.stopTtsOnGlass()
         // 云萌 PCM 流同步打断：手机端 AudioTrack 作废 + 眼镜端 PcmStreamPlayer 立即静音
         VoiceBroadcast.cancel()
+        // 口型闭嘴（两条语音链路的打断都汇到这里）
+        com.rokidlab.phone.glasses.MouthHudFeed.stop()
         runCatching {
             session.cxrLink?.let { l ->
                 val caps = Caps()

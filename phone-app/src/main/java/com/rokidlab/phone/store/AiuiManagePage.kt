@@ -15,10 +15,10 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
@@ -48,9 +48,14 @@ import com.rokidlab.phone.app.LabApplication
 import com.rokidlab.phone.design.BrewBg
 import com.rokidlab.phone.design.BrewBorder
 import com.rokidlab.phone.design.BrewChat
+import com.rokidlab.phone.design.BrewDialog
+import com.rokidlab.phone.design.BrewDialogActions
+import com.rokidlab.phone.design.BrewDialogButton
+import com.rokidlab.phone.design.BrewDialogContent
 import com.rokidlab.phone.design.BrewMuted
 import com.rokidlab.phone.design.BrewPanel
 import com.rokidlab.phone.design.BrewPanelHi
+import com.rokidlab.phone.design.BrewRed
 import com.rokidlab.phone.design.BrewTextBright
 import com.rokidlab.phone.glasses.AiuiFrontendController
 import kotlinx.coroutines.Dispatchers
@@ -253,50 +258,43 @@ internal fun AiuiManagePage(
     // 删除确认弹窗：询问是否连带删除项目源文件 / 眼镜端 .aix 文件
     pendingDelete?.let { target ->
         val hasSource = target.sourceProjectDir?.let { File(it).isDirectory } == true
-        AlertDialog(
-            onDismissRequest = { pendingDelete = null },
-            containerColor = BrewPanel,
-            title = {
+        BrewDialog(
+            onDismiss = { pendingDelete = null },
+            title = stringResource(R.string.aiui_delete_confirm_title),
+            icon = "🗑",
+            color = BrewRed,
+        ) {
+            BrewDialogContent {
                 Text(
-                    stringResource(R.string.aiui_delete_confirm_title),
-                    color = BrewTextBright,
-                    fontWeight = FontWeight.Bold,
+                    stringResource(R.string.aiui_delete_confirm_msg, target.appName),
+                    color = BrewMuted,
+                    fontSize = 14.sp,
                 )
-            },
-            text = {
-                Column {
-                    Text(
-                        stringResource(R.string.aiui_delete_confirm_msg, target.appName),
-                        color = BrewMuted,
-                        fontSize = 14.sp,
-                    )
-                    if (hasSource) {
-                        CheckRow(stringResource(R.string.aiui_delete_opt_source), delSource) { delSource = it }
-                    }
-                    if (target.aixOnGlasses && target.origin != AiuiAppRegistry.ORIGIN_OFFICIAL) {
-                        CheckRow(stringResource(R.string.aiui_delete_opt_glasses), delGlasses) { delGlasses = it }
-                    }
+                if (hasSource) {
+                    CheckRow(stringResource(R.string.aiui_delete_opt_source), delSource) { delSource = it }
                 }
-            },
-            confirmButton = {
-                TextButton(onClick = {
-                    val r = target
-                    pendingDelete = null
-                    runOp { deleteRecord(ctx, r, delSource && hasSource, delGlasses && target.aixOnGlasses) }
-                }) {
-                    Text(
-                        stringResource(R.string.aiui_action_delete),
-                        color = BrewChat,
-                        fontWeight = FontWeight.Bold,
-                    )
+                if (target.aixOnGlasses && target.origin != AiuiAppRegistry.ORIGIN_OFFICIAL) {
+                    CheckRow(stringResource(R.string.aiui_delete_opt_glasses), delGlasses) { delGlasses = it }
                 }
-            },
-            dismissButton = {
-                TextButton(onClick = { pendingDelete = null }) {
-                    Text(stringResource(R.string.chat_key_dialog_cancel), color = BrewMuted)
-                }
-            },
-        )
+            }
+            BrewDialogActions {
+                BrewDialogButton(
+                    text = stringResource(R.string.chat_key_dialog_cancel),
+                    onClick = { pendingDelete = null },
+                    color = BrewMuted,
+                )
+                Spacer(Modifier.width(8.dp))
+                BrewDialogButton(
+                    text = stringResource(R.string.aiui_action_delete),
+                    onClick = {
+                        val r = target
+                        pendingDelete = null
+                        runOp { deleteRecord(ctx, r, delSource && hasSource, delGlasses && target.aixOnGlasses) }
+                    },
+                    color = BrewRed,
+                )
+            }
+        }
     }
 }
 

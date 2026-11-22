@@ -43,6 +43,19 @@ class AiuiPackageServer(
     private val lock = Any()
     @Volatile
     private var hostDir: File? = null
+    /** 2026-11-17 体验补齐：接收期间眼镜端 Toast「正在接收」反馈（start 时登记） */
+    @Volatile
+    private var appContext: Context? = null
+
+    /** 主线程 Toast（socket 线程无 Looper，必须 post）；context 缺失时静默跳过 */
+    private fun toastOnMain(text: String) {
+        val ctx = appContext ?: return
+        android.os.Handler(android.os.Looper.getMainLooper()).post {
+            runCatching {
+                android.widget.Toast.makeText(ctx, text, android.widget.Toast.LENGTH_LONG).show()
+            }
+        }
+    }
 
     val isRunning: Boolean get() = running.get()
 
@@ -54,6 +67,7 @@ class AiuiPackageServer(
 
     fun start(context: Context): Boolean {
         if (!running.compareAndSet(false, true)) return false
+        appContext = context.applicationContext
         hostDir = File(context.filesDir, DIR_NAME).apply { mkdirs() }
         return try {
             val server = ServerSocket()
@@ -114,6 +128,8 @@ class AiuiPackageServer(
             val len = ((lenBytes[0].toInt() and 0xFF) shl 24) or ((lenBytes[1].toInt() and 0xFF) shl 16) or
                 ((lenBytes[2].toInt() and 0xFF) shl 8) or (lenBytes[3].toInt() and 0xFF)
             if (len <= 0 || len > MAX_FILE) throw IllegalStateException("bad file len $len")
+            // 2026-11-17 体验补齐：推送要数秒，此前眼镜端一直显示旧画面，用户不知道在传
+            toastOnMain("正在接收 AIUI 应用…")
             val tmpFile = File(dir, name + ".tmp")
             tmp = tmpFile
             BufferedOutputStream(tmpFile.outputStream(), 32 * 1024).use { out ->

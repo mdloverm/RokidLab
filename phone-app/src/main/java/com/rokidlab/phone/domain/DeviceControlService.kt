@@ -16,6 +16,7 @@ import com.rokidlab.phone.glasses.CxrLHiRokidSession.Companion.AI_PREFS
 import com.rokidlab.phone.glasses.CxrLHiRokidSession.Companion.KEY_KEY_QUIZ_ENABLED
 import com.rokidlab.phone.glasses.LinkProtocol
 import java.io.File
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.json.JSONArray
@@ -56,7 +57,15 @@ class DeviceControlService(private val session: com.rokidlab.phone.glasses.CxrLH
             fun send(): Int? {
                 val caps = Caps()
                 AiChannel.encodeTtsPlay(text).forEach { caps.write(it) }
-                return link.sendCustomCmd(AiChannel.TOPIC_TTS_PLAY, caps)
+                val r = link.sendCustomCmd(AiChannel.TOPIC_TTS_PLAY, caps)
+                if (r == 0) {
+                    // 口型数据面：定时提醒/工具语音也让数字人嘴动（眼镜端 TTS，文本伪包络）
+                    com.rokidlab.phone.glasses.MouthHudFeed.startSynthetic(
+                        text,
+                        com.rokidlab.phone.glasses.MouthEnvelope.estimateDurationMs(text),
+                    )
+                }
+                return r
             }
             var result: Int? = send()
             Log.i(TAG, "sendTtsToGlass(\"${text.take(40)}...\") -> $result")
@@ -305,57 +314,81 @@ class DeviceControlService(private val session: com.rokidlab.phone.glasses.CxrLH
                     val caps = Caps()
                     caps.write("Wifi_Connect")
                     caps.write(json)
-                    
-                    var statusReceived = false
-                    val timeoutHandler = android.os.Handler(android.os.Looper.getMainLooper())
-                    
-                    // WiFi 状态回执由统一指令监听（session.registerGlobalCmdListener）转发到此处
+
+                    // 收尾单次化：官方回执快路径与轮询主路径可能竞争，先到者收尾
+                    val settled = java.util.concurrent.atomic.AtomicBoolean(false)
+                    fun finish(success: Boolean, errorMsg: String?) {
+                        if (!settled.compareAndSet(false, true)) return
+                        session.connection.completeActiveOperation()
+                        session.onBusyChanged(false)
+                        if (success) {
+                            session.onStatus(session.appContext.getString(com.rokidlab.phone.R.string.wifi_config_success, ssid))
+                            onResult?.invoke(true, null)
+                        } else {
+                            session.onStatus(session.appContext.getString(com.rokidlab.phone.R.string.wifi_config_failed) + ": $errorMsg")
+                            onResult?.invoke(false, errorMsg)
+                        }
+                    }
+
+                    // 快路径：官方 Wifi_Connect_Status 回执。
+                    // ⚠️ 2026-11-17 真机实锤：系统层（CxrController onValueUpdate）收到了回执，
+                    // 但 App 层 setCXRCustomCmdCbk **从不**回调 cmd=Wifi/Wifi_Connect_Status
+                    // —— 官方回执到不了 App。旧版 5s 超时假成功一直掩盖着这条死路。
+                    // 保留监听：若日后 SDK 路由修复，此处抢先收尾。
                     session.wifiStatusCallback = { statusJson ->
-                        statusReceived = true
-                        timeoutHandler.removeCallbacksAndMessages(null)
                         try {
                             Log.i(TAG, "Received Wifi_Connect_Status: $statusJson")
-                            
                             val jsonObj = org.json.JSONObject(statusJson)
                             val code = jsonObj.getInt("code")
                             val status = jsonObj.getString("status")
-                            
-                            session.connection.completeActiveOperation()
-                            session.onBusyChanged(false)
-                            
                             if (code == 0 && status == "CONNECTED") {
-                                session.onStatus(session.appContext.getString(com.rokidlab.phone.R.string.wifi_config_success, ssid))
-                                onResult?.invoke(true, null)
+                                finish(true, null)
                             } else {
-                                val errorMsg = jsonObj.optString("message", "连接失败，请检查密码")
-                                session.onStatus(session.appContext.getString(com.rokidlab.phone.R.string.wifi_config_failed) + ": $errorMsg")
-                                onResult?.invoke(false, errorMsg)
+                                finish(false, jsonObj.optString("message", "连接失败，请检查密码"))
                             }
                         } catch (e: Exception) {
                             Log.e(TAG, "Parse Wifi_Connect_Status failed", e)
-                            session.connection.completeActiveOperation()
-                            session.onBusyChanged(false)
-                            onResult?.invoke(true, null)
+                            // 回执解析失败**绝不能报成功**——未知结果当已连接会污染设置卡（假成功）
+                            finish(false, "眼镜回执异常，请到眼镜端确认网络是否已连接")
                         }
                     }
-                    
+
                     val result = link.sendCustomCmd(LinkProtocol.CXR_CHANNEL_WIFI, caps)
                     Log.i(TAG, "sendCustomCmd(Wifi) -> $result")
-                    
+
                     if (result != 0) {
-                        timeoutHandler.removeCallbacksAndMessages(null)
-                        session.connection.completeActiveOperation()
-                        session.onBusyChanged(false)
-                        onResult?.invoke(false, "发送失败")
+                        finish(false, "发送失败")
                     } else {
-                        timeoutHandler.postDelayed({
-                            if (!statusReceived) {
-                                Log.w(TAG, "WiFi config timeout after 5s, assuming success")
-                                session.connection.completeActiveOperation()
-                                session.onBusyChanged(false)
-                                onResult?.invoke(true, null)
+                        // 主路径：轮询眼镜端**此刻真实** WiFi 状态（2026-11-17）。
+                        // 依赖本日新建的三件套：眼镜端 GlassesWifiReporter 落盘
+                        // glasses_wifi.json（含 ts）、wifi_query 信令强刷状态文件、
+                        // 共享 ADB 会话 cat 拉取。官方回执既到不了，就以真实状态为回执——
+                        // 比官方回执更可信（连错网络也能看出来）。
+                        val deadline = System.currentTimeMillis() + 20_000
+                        session.appScope.launch(Dispatchers.IO) {
+                            var lastSsid: String? = null
+                            while (!settled.get() && System.currentTimeMillis() < deadline) {
+                                kotlinx.coroutines.delay(2_000)
+                                runCatching { sendWifiQuery() } // 眼镜端 force 重写状态文件
+                                kotlinx.coroutines.delay(800)   // 给眼镜端读系统+落文件的处理窗口
+                                val json = session.pullGlassesWifiStateJson() ?: continue
+                                val live = com.rokidlab.phone.store.GlassesWifiLive.fromJson(json) ?: continue
+                                lastSsid = live.ssid
+                                if (live.connected) {
+                                    if (live.ssidKnown && !live.ssid.isNullOrBlank() && live.ssid != ssid) {
+                                        // 眼镜端拿得到 SSID 且连错了别的网络：如实报失败
+                                        finish(false, "眼镜连到了别的网络 ${live.ssid}（目标：$ssid）")
+                                    } else {
+                                        finish(true, null)
+                                    }
+                                    return@launch
+                                }
                             }
-                        }, 5_000)
+                            if (!settled.get()) {
+                                val current = lastSsid?.let { "，当前在 $it" } ?: ""
+                                finish(false, "20 秒未确认眼镜连上目标 WiFi（期间状态：未连接$current），请检查密码或信号后重试")
+                            }
+                        }
                     }
                 },
                 onFailure = {
@@ -388,6 +421,30 @@ class DeviceControlService(private val session: com.rokidlab.phone.glasses.CxrLH
             r
         } catch (e: Exception) {
             Log.e(TAG, "sendImuControl(start=$start) failed", e)
+            -3
+        }
+    }
+
+    /**
+     * 查询眼镜端当前 WiFi 真实状态（[AiChannel.TOPIC_WIFI_QUERY]，2026-11-17 设置卡实时显示）。
+     *
+     * 与 [sendImuControl] 同一轻量信令模式：链路就绪时复用现有连接直发空载荷，
+     * 不走全链路重建；眼镜端收到后经 MARKER_GLASSES_WIFI 上行当前连接状态
+     * （AsrBridgeCoordinator.onGlassesWifiReport → 设置卡）。失败返回负数，调用方静默即可——
+     * 眼镜端的网络变化常驻上报会兜底补推。
+     *
+     * @return 0=成功；-2=链路未就绪；-3=SDK 发送失败
+     */
+    fun sendWifiQuery(): Int {
+        val link = session.cxrLink ?: return -2
+        if (!session.cxrlConnected || !session.glassBtConnected) return -2
+        return try {
+            val caps = Caps()
+            val r = synchronized(session.aiCmdLock) { link.sendCustomCmd(AiChannel.TOPIC_WIFI_QUERY, caps) } ?: -3
+            Log.i(TAG, "sendWifiQuery -> $r")
+            r
+        } catch (e: Exception) {
+            Log.e(TAG, "sendWifiQuery failed", e)
             -3
         }
     }

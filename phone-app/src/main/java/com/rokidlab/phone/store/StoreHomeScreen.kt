@@ -38,6 +38,35 @@ import androidx.compose.ui.unit.sp
 import java.util.Locale
 
 // ===== UI 状态 =====
+/**
+ * 眼镜端 WiFi **真实**连接状态（2026-11-17 修「设置卡 WiFi 状态不真实」）。
+ * 来自眼镜端 GlassesWifiReporter 的主动上报（MARKER_GLASSES_WIFI 载荷），
+ * 与「配过一次」的本地记录（[StoreUiState.glassesWifiSsid]）语义不同。
+ */
+internal data class GlassesWifiLive(
+    val connected: Boolean,
+    /** 眼镜当前连的 SSID；无定位权限/未连接时为 null */
+    val ssid: String?,
+    /** false = 眼镜端拿不到 SSID（定位权限缺失），connected 仍可信 */
+    val ssidKnown: Boolean,
+) {
+    companion object {
+        /**
+         * 解析眼镜端 GlassesWifiReporter 的载荷（MARKER_GLASSES_WIFI 推送 与
+         * glasses_wifi.json 状态文件共用同一 JSON 结构；文件多一个 ts 字段，此处忽略）。
+         * 解析失败返回 null（脏数据不更新状态）。
+         */
+        fun fromJson(json: String): GlassesWifiLive? = runCatching {
+            val o = org.json.JSONObject(json)
+            GlassesWifiLive(
+                connected = o.optBoolean("connected", false),
+                ssid = o.optString("ssid").takeIf { it.isNotBlank() && it != "null" },
+                ssidKnown = o.optBoolean("ssidKnown", false),
+            )
+        }.getOrNull()
+    }
+}
+
 internal data class StoreUiState(
     val apps: List<BrewApp>,
     val busy: Boolean,
@@ -66,6 +95,8 @@ internal data class StoreUiState(
     val showGlassesWifiConfig: Boolean = false,
     // 眼镜端 WiFi 已配置到的 SSID（null = 未配过；仅设置页卡展示）
     val glassesWifiSsid: String? = null,
+    // 眼镜端 WiFi 真实连接状态（眼镜端主动上报；null = 尚未收到上报，回落显示配置记录）
+    val glassesWifiLive: GlassesWifiLive? = null,
 )
 
 // ===== UI 操作回调 =====
@@ -143,9 +174,13 @@ internal data class StoreActions(
     val onSendWifiConfig: ((String, String, (Boolean, String?) -> Unit) -> Unit)? = null,
     // 眼镜端 RokidLink 更新（redesign 2026-10-24）——主页横幅「立即更新」/ 设置页重装共用
     val onUpdateRokidLink: (() -> Unit)? = null,
+    /** 设置页强制重查眼镜端 RokidLink 安装态（SDK 查询绕过运行时缓存；2026-11-17 修「已装却显示未安装」） */
+    val onCheckRokidLinkInstall: (() -> Unit)? = null,
     // 「眼镜 WiFi 配置」浮层开/关（设置页卡 + 乐奇工具页按需入口共用）
     val onOpenGlassesWifiConfig: (() -> Unit)? = null,
     val onCloseGlassesWifiConfig: (() -> Unit)? = null,
+    /** 查询眼镜端当前 WiFi 真实状态（设置卡出现时触发；眼镜端回 MARKER_GLASSES_WIFI 上报） */
+    val onQueryGlassesWifi: (() -> Unit)? = null,
     // 引导 — 安装 RokidLink 到眼镜
     val onInstallLink: ((onComplete: (Boolean) -> Unit) -> Unit)? = null,
     // 引导 — 跳过当前步骤

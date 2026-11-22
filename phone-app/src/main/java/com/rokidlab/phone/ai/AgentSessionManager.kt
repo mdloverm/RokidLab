@@ -5,6 +5,8 @@ import android.util.Log
 import com.rokidlab.phone.ai.compaction.CompactionPolicy
 import com.rokidlab.phone.ai.compaction.CompactionResult
 import com.rokidlab.phone.ai.compaction.CompactionTrigger
+import com.rokidlab.phone.ai.dsh.PluginServiceKeys
+import com.rokidlab.phone.ai.dsh.PluginServiceRegistry
 import com.rokidlab.phone.ai.llm.ModelCapabilities
 import com.rokidlab.phone.ai.session.AgentSessionStore
 import com.rokidlab.phone.ai.session.AgentTurn
@@ -359,7 +361,12 @@ private val boundSessionId: String get() = binding.id
      */
     internal fun applyModelCapabilities(caps: ModelCapabilities) {
         val s = storeOrNull() ?: return
-        val next = CompactionPolicy.forWindow(caps.contextWindow)
+        // 插件若覆盖压缩策略：经 registry 的钳制 + 失败回落内置（插件坏了≠App 坏了）。
+        // 无覆盖时 inject 返回的就是原 forWindow 结果——默认行为逐字不变。
+        val next = PluginServiceRegistry.inject(
+            PluginServiceKeys.COMPACTION_POLICY,
+            caps.contextWindow,
+        ) { window -> CompactionPolicy.forWindow(window) }
         if (!s.applyPolicy(next)) return
         Log.i(
             TAG,

@@ -300,6 +300,8 @@ class AiChannelTest {
     @Test
     fun `跨端 topic 与 cmd 常量稳定（改名即断双端）`() {
         assertEquals("rokidlab_glasses_ip", AiChannel.TOPIC_GLASSES_IP)
+        assertEquals("rokidlab_glasses_display", AiChannel.TOPIC_GLASSES_DISPLAY)
+        assertEquals("glasses_display", AiChannel.CMD_GLASSES_DISPLAY)
         assertEquals("rokidlab_show_image", AiChannel.TOPIC_SHOW_IMAGE)
         assertEquals("rokidlab_open_app", AiChannel.TOPIC_OPEN_APP)
         assertEquals("rokidlab_stop_phone_mirror", AiChannel.TOPIC_STOP_PHONE_MIRROR)
@@ -314,6 +316,25 @@ class AiChannelTest {
         assertEquals("chart_resend", AiChannel.CMD_CHART_RESEND)
         assertEquals("rokidlab_hud_image", AiChannel.TOPIC_HUD_IMAGE)
         assertEquals("hud_image", AiChannel.CMD_HUD_IMAGE)
+    }
+
+    // ── glasses_display（眼镜显示规格上行，二代光机适配 2026-11-18）──
+
+    @Test
+    fun `glasses_display roundtrip 且非法载荷整体丢弃`() {
+        assertEquals(
+            listOf(AiChannel.CMD_GLASSES_DISPLAY, "1", "480", "640"),
+            AiChannel.encodeGlassesDisplay(480, 640),
+        )
+        assertEquals(Pair(480, 640), AiChannel.decodeGlassesDisplay(AiChannel.encodeGlassesDisplay(480, 640)))
+        // 二代光机实测值也必须能通
+        assertEquals(Pair(500, 380), AiChannel.decodeGlassesDisplay(AiChannel.encodeGlassesDisplay(500, 380)))
+        assertNull("版本不符必须整体丢弃", AiChannel.decodeGlassesDisplay(listOf(AiChannel.CMD_GLASSES_DISPLAY, "2", "480", "640")))
+        assertNull("宽低于合理区间", AiChannel.decodeGlassesDisplay(AiChannel.encodeGlassesDisplay(50, 640)))
+        assertNull("高超过合理区间", AiChannel.decodeGlassesDisplay(AiChannel.encodeGlassesDisplay(480, 8192)))
+        assertNull("长度不足", AiChannel.decodeGlassesDisplay(listOf(AiChannel.CMD_GLASSES_DISPLAY, "1", "480")))
+        assertNull(AiChannel.decodeGlassesDisplay(listOf("wrong", "1", "480", "640")))
+        assertNull(AiChannel.decodeGlassesDisplay(listOf(AiChannel.CMD_GLASSES_DISPLAY, "1", null, "640")))
     }
 
     // ── hud_image（HUD 主视觉图片资源）──

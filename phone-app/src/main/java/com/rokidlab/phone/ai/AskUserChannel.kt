@@ -135,8 +135,16 @@ internal object AskUserChannel {
             val s = GlassToolConfirmChannel.global.liveSession() ?: return
             val link = s.cxrLink ?: return
             val caps = Caps()
-            AiChannel.encodeTtsPlay("我有一个问题需要你选择，请拿出手机查看").forEach { caps.write(it) }
+            val hint = "我有一个问题需要你选择，请拿出手机查看"
+            AiChannel.encodeTtsPlay(hint).forEach { caps.write(it) }
             val r = s.rawSendCustomCmd(link, AiChannel.TOPIC_TTS_PLAY, caps)
+            if (r == 0) {
+                // 口型数据面：眼镜端 TTS 提醒也让数字人嘴动（文本伪包络）
+                com.rokidlab.phone.glasses.MouthHudFeed.startSynthetic(
+                    hint,
+                    com.rokidlab.phone.glasses.MouthEnvelope.estimateDurationMs(hint),
+                )
+            }
             Log.i(TAG, "glasses tts hint sent -> $r (q=${question.text.take(20)})")
         }.onFailure { Log.w(TAG, "glasses tts hint failed: ${it.message}") }
     }

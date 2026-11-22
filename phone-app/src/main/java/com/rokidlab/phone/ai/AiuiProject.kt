@@ -472,6 +472,45 @@ object AiuiProject {
     }
 
     /**
+     * 生成时拦截「官方文档有、本宿主未配置」的 API（2026-11-17）。
+     *
+     * 背景：aiui-dev 技能文档同步官方 main，可能**超前**于本端内嵌的 ink runtime 与
+     * 自托管宿主能力（lab-runtime.md §0.3/§9.01 有书面警告，但模型不总是遵守）。
+     * 与其在真机上页面报 `Host capability … not configured` 再人工排查，不如在
+     * save_code_file 落盘前静态扫描，直接拒绝并给纠偏提示 —— 模型在工具循环里
+     * 收到反馈即可自动重写，闭环无需用户介入。
+     *
+     * ⚠️ 名单只收「调用必失败」的宿主能力，宁缺毋滥：文档超前但 runtime 已实现的
+     * 不拦（真机可跑），拿不准的不拦（避免误杀合法代码阻断生成）。
+     */
+    private val UNCONFIGURED_HOST_APIS: List<Pair<Regex, String>> = listOf(
+        Regex("""navigator\s*\.\s*geolocation\b""") to
+            "navigator.geolocation 在本宿主**未配置**（调用必抛 Host capability … not configured）。" +
+                "取位置请改用端侧工具：`globalThis.Lab.callTool('get_location', {}, cb)`，" +
+                "返回一句人话（地址+经纬度），必须解析进页面主数据字段（见 lab-runtime §9.01）",
+        Regex("""navigator\s*\.\s*maps\b""") to
+            "navigator.maps（系统导航）在本宿主**未配置**。" +
+                "导航/路线需求改用 Lab.callTool 工具口获取位置信息后页面内自行展示",
+    )
+
+    /** 供测试/诊断：拦截名单规模（名单只收「调用必失败」的能力，规模要钉住防手滑扩大） */
+    internal fun unconfiguredHostApiCount(): Int = UNCONFIGURED_HOST_APIS.size
+
+    /**
+     * 扫描生成内容里对宿主未配置 API 的调用（[UNCONFIGURED_HOST_APIS]）。
+     * @return 命中时的报错文案（含全部命中项与改法）；未命中返回 null
+     */
+    fun validateHostCapabilities(content: String): String? {
+        val hits = UNCONFIGURED_HOST_APIS.mapNotNull { (pattern, hint) ->
+            if (pattern.containsMatchIn(content)) hint else null
+        }
+        if (hits.isEmpty()) return null
+        return "调用了本宿主未配置的 API，落盘被拦截：\n" +
+            hits.joinToString("\n") { "- $it" } +
+            "\n（本宿主可用的能力清单见 lab-runtime.md；官方文档超前于 runtime 的部分一律以 lab-runtime 为准）"
+    }
+
+    /**
      * 打包前整体校验项目是否满足 AIUI 规范（源文件 → .aix 的守门员）。
      *
      * 覆盖：项目镜像存在、app.json 可解析且 pages 含入口、pages 下全部 .ink

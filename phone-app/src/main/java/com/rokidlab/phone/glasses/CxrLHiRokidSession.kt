@@ -360,6 +360,14 @@ class CxrLHiRokidSession(
     )
 
     /** ASR 桥接协调器（双通道接收/去重/控制标记/下行 ping，从本类拆出，职责见其文档） */
+    /**
+     * 眼镜 WiFi 真实状态上报监听（MARKER_GLASSES_WIFI 载荷 JSON）。
+     * MainActivity 装配：解析后写设置卡实时状态（2026-11-17 修「WiFi 状态不真实」）。
+     * 在任意推送线程回调——消费方自行切主线程。
+     */
+    @Volatile
+    var glassesWifiReportListener: ((String) -> Unit)? = null
+
     internal val asrBridge = AsrBridgeCoordinator(
         appContext = appContext,
         appScope = appScope,
@@ -378,6 +386,12 @@ class CxrLHiRokidSession(
         // 连续对话续听：眼镜端 Lab 回复 TTS 播完 → 手机端下发 TTS_AudioFinished，
         // 触发官方 AudioFinishedHandler → startNewTalk 重开拾音（必须在手机侧发，见常量注释）。
         onContinueDialog = { requestGlassesContinueDialog() },
+        // 回复播完空闲退出（连续对话关）：下发官方 control_screen=off——官方一条指令
+        // 先 exitAI() 退出助手、200ms 后 screenSleep() 息屏；链路未就绪时返回 -1 静默无害。
+        onReplyIdleExit = { deviceControl.sendControlScreenOff() },
+        // 眼镜 WiFi 真实状态上报：经 listener 转发（MainActivity 装配，设置卡实时显示）。
+        // 中转属性而非直连 deviceControl：上游消费方在 UI 层，session 不该耦合它的状态存储。
+        onGlassesWifiReport = { json -> glassesWifiReportListener?.invoke(json) },
         onOpenAi = { requestGlassesOpenAi() },
         // 环境音转写：眼镜端官方字幕链路结果 → AmbientListenCoordinator 收集
         onAmbientText = { json -> ambientListen.onAmbientFrame(json) },
@@ -887,6 +901,91 @@ class CxrLHiRokidSession(
 
     /** 以 onMessage 协议向宿主页面注入消息 */
     fun sendAiuiHostMessage(json: String): Int = aiuiHost.sendAiuiHostMessage(json)
+
+    /** 查询眼镜端当前 WiFi 真实状态（轻量信令，不走全链路重建；结果经 MARKER_GLASSES_WIFI 上报） */
+    fun sendWifiQuery(): Int = deviceControl.sendWifiQuery()
+
+    /**
+     * 经 ADB 拉取眼镜端 WiFi 状态文件（2026-11-17「推送断开兜底」）。
+     *
+     * 眼镜端 GlassesWifiReporter 在推送通道无客户端（NO_CLIENT）时上报全部丢失，
+     * 设置卡因此永远回落到「已配置」旧记录。眼镜端已改为把同一份 JSON（含 ts）
+     * 同步落盘 `getExternalFilesDir(null)/glasses_wifi.json`，本方法用共享 ADB 会话
+     * `cat` 回来——与 ai_asr.log 文件通道同款，不依赖推送长连接。
+     *
+     * 返回文件原文（含 ts 的 JSON）；无 ADB 会话（被长连接让路/眼镜离线）返回 null，
+     * 调用方保留既有状态即可。**不得 disconnect 共享会话**（别的消费者在用）。
+     * 必须在后台线程调用（同步阻塞）。
+     */
+    fun pullGlassesWifiStateJson(): String? {
+        val client = getAdbShellClient() ?: return null
+        return runCatching {
+            client.executeShellCommand(
+                "cat /sdcard/Android/data/com.rokidlab.rokidlink/files/glasses_wifi.json 2>/dev/null",
+                10_000,
+            )?.trim()?.takeIf { it.isNotEmpty() }
+        }.getOrNull()
+    }
+
+    /**
+     * 经共享 ADB 会话查眼镜端包是否安装（2026-11-17 RokidLink「未安装」误报交叉核验）。
+     * shell uid 直读 pm，与 CXR SDK 查询通道独立 —— SDK 报 false 而 pm 有包（adb 直装场景）
+     * 时以本结果为准。null = ADB 不可用（无法核验，不表态）。
+     */
+    fun adbPackageInstalled(packageName: String): Boolean? {
+        val client = getAdbShellClient() ?: return null
+        return runCatching {
+            client.executeShellCommand("pm list packages $packageName 2>/dev/null", 10_000)
+                ?.trim()?.contains("package:$packageName") == true
+        }.getOrNull()
+    }
+
+    /**
+     * 经共享 ADB 会话从眼镜端 `dumpsys wifi` 抓当前真实 SSID（2026-11-17 WiFi 卡「网络名不可见」兜底）。
+     *
+     * 根因：眼镜端 RokidLink 无定位权限 ⇒ WifiManager.connectionInfo.ssid 恒 `<unknown ssid>`
+     * （Android 10+ 系统限制），GlassesWifiReporter 只能上报 ssidKnown:false；而 ADB shell uid
+     * 不受该限制，dumpsys 可见真实 SSID。grep 条件要求 SSID 带引号 —— 自动排除
+     * `<unknown ssid>`（无引号）。null = ADB 不可用/未连接/解析失败（不猜不编）。
+     */
+    fun pullGlassesWifiSsidViaDumpsys(): String? {
+        val client = getAdbShellClient() ?: return null
+        return runCatching {
+            val out = client.executeShellCommand(
+                "dumpsys wifi 2>/dev/null | grep -m1 -E 'connected to \"|SSID: \"'",
+                10_000,
+            )?.trim().orEmpty()
+            val m = Regex("\"([^\"]+)\"").find(out) ?: return@runCatching null
+            val ssid = m.groupValues[1]
+            ssid.takeIf { it.isNotBlank() && !it.equals("<unknown ssid>", ignoreCase = true) }
+        }.getOrNull()
+    }
+
+    // ── ink 0.20 配套：流式预览 + 页面工具（facade 转发，双端同源协议）──
+
+    /** 以流式预览模式拉起宿主（不解包 .aix，等 sourceStream 分片） */
+    fun openAiuiHostStream(): Int = aiuiHost.openAiuiHostStream()
+
+    /** 流式预览开始（随后逐片 [sendAiuiSourceChunk]，最后 [sendAiuiSourceFinish]） */
+    fun sendAiuiSourceStart(appId: String, sourceName: String = "app.js"): Int =
+        aiuiHost.sendAiuiSourceStart(appId, sourceName)
+
+    /** 流式预览追加源码（内部按 ≤6KB 自动分块） */
+    fun sendAiuiSourceChunk(chunk: String): Int = aiuiHost.sendAiuiSourceChunk(chunk)
+
+    /** 流式预览收尾：校验并激活 */
+    fun sendAiuiSourceFinish(launchParams: String? = null): Int = aiuiHost.sendAiuiSourceFinish(launchParams)
+
+    /** 取消流式预览 */
+    fun sendAiuiSourceAbort(): Int = aiuiHost.sendAiuiSourceAbort()
+
+    /** 调用眼镜页面注册的工具（阻塞等待结果；null = 超时/下发失败） */
+    fun callPageTool(name: String, argsJson: String, timeoutMs: Long = 25_000L): String? =
+        aiuiHost.callPageTool(name, argsJson, timeoutMs)
+
+    /** 枚举眼镜页面注册的工具清单（null = 超时/下发失败/页面无 modelContext） */
+    fun listPageToolsFromGlasses(timeoutMs: Long = 15_000L): String? =
+        aiuiHost.listPageToolsFromGlasses(timeoutMs)
 
     /** 把本地 .aix 推到 RokidLink aiui_host 目录并自动拉起宿主渲染 */
     fun pushAixToRokidLinkHost(
@@ -1582,6 +1681,18 @@ class CxrLHiRokidSession(
                             (appContext as? LabApplication)?.setGlassesIp(ip)
                         } else {
                             Log.w(TAG, "Received glasses IP payload but decode failed (size=${data?.size ?: 0})")
+                        }
+                    }
+                    AiChannel.TOPIC_GLASSES_DISPLAY -> {
+                        // 二代光机适配（2026-11-18）：眼镜端上报真实 displayMetrics，
+                        // 手机端据此把投屏编码 / AIUI 设计基准 / 图表快照切到实际分辨率
+                        //（GlassesDisplaySpec 单一事实源，未上报时回退 480×640）。
+                        val size = AiChannel.decodeGlassesDisplay(capsToFieldList(data))
+                        if (size != null) {
+                            Log.i(TAG, "Received glasses display spec: ${size.first}x${size.second}")
+                            GlassesDisplaySpec.update(size.first, size.second, "uplink")
+                        } else {
+                            Log.w(TAG, "Received glasses display payload but decode failed (size=${data?.size ?: 0})")
                         }
                     }
                     AiChannel.TOPIC_IMU_DATA -> {

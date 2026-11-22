@@ -1,5 +1,6 @@
 import initInkWasm, {
   InkWebView as RawInkWebView,
+  InkWebWorkerHost as RawInkWebWorkerHost,
   get_bundle_version as getInkBundleVersionFromWasm,
   get_version as getInkVersionFromWasm,
   parse_aix_manifest_bytes as parseAixManifestBytesFromWasm,
@@ -12,6 +13,18 @@ import {
   fetchWithInkRequestInterceptor,
   setInkRequestInterceptor as setInkRequestInterceptorBridge,
 } from './env.js';
+
+/** Host operations grouped by service namespace; values are native protocol names. */
+export const InkHostOperation = Object.freeze({
+  Conversation: Object.freeze({
+    UpdateContext: 'conversation.updateContext',
+    SendMessage: 'conversation.sendMessage',
+    SendCard: 'conversation.sendCard',
+    UpdateCard: 'conversation.updateCard',
+  }),
+  Tools: Object.freeze({ Call: 'tools.call' }),
+  Resources: Object.freeze({ List: 'resources.list', Read: 'resources.read' }),
+});
 
 let bindingsPromise;
 let configuredNavigatorHost = null;
@@ -34,6 +47,24 @@ function normalizeScaleFactor(value) {
   }
 
   return 1;
+}
+
+function normalizeScriptExecutionOptions(options = {}) {
+  if (options === null || typeof options !== 'object' || Array.isArray(options)) {
+    throw new TypeError('`scriptExecution` must be an options object.');
+  }
+  const value = options.timeoutMs === undefined ? 2000 : options.timeoutMs;
+  if (!Number.isSafeInteger(value) || value < 0) {
+    throw new RangeError('`scriptExecution.timeoutMs` must be a non-negative safe integer.');
+  }
+  const instantWorkerTimeoutMs =
+    options.instantWorkerTimeoutMs === undefined ? 30000 : options.instantWorkerTimeoutMs;
+  if (!Number.isSafeInteger(instantWorkerTimeoutMs) || instantWorkerTimeoutMs <= 0) {
+    throw new RangeError(
+      '`scriptExecution.instantWorkerTimeoutMs` must be a positive safe integer.',
+    );
+  }
+  return { timeoutMs: value, instantWorkerTimeoutMs };
 }
 
 function normalizeAppFps(value) {
@@ -703,6 +734,26 @@ function normalizeThemeCss(value) {
   return themeCss ? themeCss : null;
 }
 
+function normalizeDisplayColor(value) {
+  if (value != null && (typeof value !== 'object' || Array.isArray(value))) {
+    throw new TypeError('Invalid display color mode or depth.');
+  }
+  const mode = value?.mode ?? 'unknown';
+  const bits = value?.bits ?? 0;
+  if (
+    !Number.isInteger(bits) ||
+    bits < 0 ||
+    bits > 255 ||
+    !(
+      (mode === 'unknown' && bits === 0) ||
+      ((mode === 'color' || mode === 'monochrome') && bits > 0)
+    )
+  ) {
+    throw new TypeError('Invalid display color mode or depth.');
+  }
+  return { mode, bits };
+}
+
 function isResizeOptions(value) {
   return value != null && typeof value === 'object' && !Array.isArray(value);
 }
@@ -1135,7 +1186,27 @@ function normalizeMediaRecorderDescriptor(result) {
     throw new TypeError('`media.createMediaRecorder()` must provide a non-empty `mimeType`.');
   }
 
-  return { recorderId, mimeType };
+  const vad = result.vad;
+  const vadSupported =
+    vad?.supported === true &&
+    Number.isInteger(vad.minSilenceDurationMs) &&
+    Number.isInteger(vad.maxSilenceDurationMs) &&
+    vad.minSilenceDurationMs >= 0 &&
+    vad.maxSilenceDurationMs >= vad.minSilenceDurationMs &&
+    vad.maxSilenceDurationMs <= 0xffffffff;
+  return {
+    recorderId,
+    mimeType,
+    ...(vadSupported
+      ? {
+          vad: {
+            supported: true,
+            minSilenceDurationMs: vad.minSilenceDurationMs,
+            maxSilenceDurationMs: vad.maxSilenceDurationMs,
+          },
+        }
+      : {}),
+  };
 }
 
 function serializeCreateMediaRecorderResponse(result) {
@@ -1250,7 +1321,123 @@ function serializeSpeechRecognitionCapabilitiesResponse(result) {
   });
 }
 
+function normalizeMediaLibraryAsset(result, method) {
+  if (result == null || typeof result !== 'object' || Array.isArray(result)) {
+    throw new TypeError(`\`mediaLibrary.${method}()\` must return an asset object.`);
+  }
+  const id = String(result.id || '').trim();
+  if (!id) {
+    throw new TypeError(`\`mediaLibrary.${method}()\` must return a non-empty asset \`id\`.`);
+  }
+  const mediaType = String(result.mediaType || '');
+  if (mediaType !== 'image' && mediaType !== 'audio') {
+    throw new TypeError(
+      `\`mediaLibrary.${method}()\` must return \`mediaType\` as \`image\` or \`audio\`.`,
+    );
+  }
+  return {
+    id,
+    mediaType,
+    mimeType: result.mimeType == null ? null : String(result.mimeType),
+    width: result.width == null ? null : Math.max(0, Math.trunc(Number(result.width) || 0)),
+    height: result.height == null ? null : Math.max(0, Math.trunc(Number(result.height) || 0)),
+    durationMs:
+      result.durationMs == null ? null : Math.max(0, Math.trunc(Number(result.durationMs) || 0)),
+    creationTime: result.creationTime == null ? null : Math.trunc(Number(result.creationTime)),
+    modificationTime:
+      result.modificationTime == null ? null : Math.trunc(Number(result.modificationTime)),
+    filename: result.filename == null ? null : String(result.filename),
+    size: result.size == null ? null : Math.max(0, Math.trunc(Number(result.size) || 0)),
+  };
+}
+
+function serializeMediaLibraryAuthorizationStatus(result) {
+  const status = String(result);
+  if (!['prompt', 'restricted', 'denied', 'limited', 'granted'].includes(status)) {
+    throw new TypeError('Media-library authorization status is invalid.');
+  }
+  return serializeIpcResponseData({
+    type: 'MediaLibrary',
+    data: { type: 'AuthorizationStatus', data: status },
+  });
+}
+
+function serializeMediaLibraryListResponse(result) {
+  if (result == null || typeof result !== 'object' || Array.isArray(result)) {
+    throw new TypeError('`mediaLibrary.list()` must return a page object.');
+  }
+  const access = String(result.access);
+  if (access !== 'limited' && access !== 'full') {
+    throw new TypeError('`mediaLibrary.list()` must return `access` as `limited` or `full`.');
+  }
+  return serializeIpcResponseData({
+    type: 'MediaLibrary',
+    data: {
+      type: 'ListResult',
+      data: {
+        items: Array.isArray(result.items)
+          ? result.items.map((asset) => normalizeMediaLibraryAsset(asset, 'list'))
+          : [],
+        nextCursor: result.nextCursor == null ? null : String(result.nextCursor),
+        access,
+      },
+    },
+  });
+}
+
+function serializeMediaLibraryGetResponse(result) {
+  if (result == null || typeof result !== 'object' || Array.isArray(result)) {
+    throw new TypeError('`mediaLibrary.get()` must return a resource object.');
+  }
+  const data = cloneUint8Array(result.data);
+  if (!data) {
+    throw new TypeError(
+      '`mediaLibrary.get()` must return binary `data` as Uint8Array, ArrayBuffer, or TypedArray.',
+    );
+  }
+  const mimeType = String(result.mimeType || '').trim();
+  const filename = String(result.filename || '').trim();
+  if (!mimeType || !filename) {
+    throw new TypeError('`mediaLibrary.get()` must return non-empty `mimeType` and `filename`.');
+  }
+  return serializeIpcResponseData({
+    type: 'MediaLibrary',
+    data: {
+      type: 'GetResult',
+      data: {
+        asset: normalizeMediaLibraryAsset(result.asset, 'get'),
+        data: Array.from(data),
+        mimeType,
+        filename,
+      },
+    },
+  });
+}
+
+function serializeMediaLibrarySaveResponse(result) {
+  return serializeIpcResponseData({
+    type: 'MediaLibrary',
+    data: { type: 'SaveResult', data: normalizeMediaLibraryAsset(result, 'save') },
+  });
+}
+
 const HOST_CAPABILITY_SERIALIZERS = {
+  permissions: {
+    request: (result) => {
+      if (
+        !Array.isArray(result) ||
+        result.some(
+          (item) =>
+            !item ||
+            !['geolocation', 'camera', 'microphone'].includes(item.name) ||
+            typeof item.granted !== 'boolean',
+        )
+      ) {
+        throw new TypeError('permissions.request() must return permission decisions.');
+      }
+      return JSON.stringify({ type: 'Permissions', data: result });
+    },
+  },
   speech: {
     cancelSpeak: () => serializeSuccessResponse(),
     speak: () => serializeSuccessResponse(),
@@ -1313,6 +1500,13 @@ const HOST_CAPABILITY_SERIALIZERS = {
     requestMediaRecorderData: () => serializeSuccessResponse(),
     stopMediaRecorder: () => serializeSuccessResponse(),
     takePhoto: (result) => serializeTakePhotoResponse(result),
+  },
+  mediaLibrary: {
+    getAuthorizationStatus: (result) => serializeMediaLibraryAuthorizationStatus(result),
+    requestAuthorization: (result) => serializeMediaLibraryAuthorizationStatus(result),
+    list: (result) => serializeMediaLibraryListResponse(result),
+    get: (result) => serializeMediaLibraryGetResponse(result),
+    save: (result) => serializeMediaLibrarySaveResponse(result),
   },
   openService: {
     getManifest: (result) => serializeOpenServiceManifestResponse(result),
@@ -1894,6 +2088,7 @@ function createDefaultBrowserMediaCapability(eventTarget) {
         });
       });
       recorder.addEventListener('dataavailable', (event) => {
+        const voiceActive = event.voiceActive;
         session.pendingData = session.pendingData.then(async () => {
           const bytes = await blobToUint8Array(event?.data);
           const isLastChunk =
@@ -1909,6 +2104,7 @@ function createDefaultBrowserMediaCapability(eventTarget) {
             bytes,
             mimeType: String(event?.data?.type || session.mimeType || ''),
             isLastChunk,
+            ...(typeof voiceActive === 'boolean' ? { voiceActive } : {}),
           });
         });
       });
@@ -1961,15 +2157,95 @@ function createDefaultBrowserMediaCapability(eventTarget) {
   };
 }
 
-function normalizeHostCapabilities(capabilities, eventTarget = null) {
+function statusBarState(result, request) {
+  if (!['auto', 'visible', 'hidden'].includes(request.preferredVisibility)) {
+    throw new TypeError('Invalid preferred status bar visibility.');
+  }
+  if (
+    !result ||
+    typeof result.supported !== 'boolean' ||
+    typeof result.controllable !== 'boolean' ||
+    (result.visible !== null && typeof result.visible !== 'boolean')
+  ) {
+    throw new TypeError(
+      'Status bar host must report supported, controllable, and visible (boolean or null).',
+    );
+  }
+  return {
+    preferredVisibility: request.preferredVisibility,
+    supported: result.supported,
+    controllable: request.active && result.controllable,
+    visible: result.visible,
+  };
+}
+
+function normalizeHostCapabilities(capabilities, eventTarget = null, previousCleanup = null) {
   const normalizedCapabilities = ensureHostCapabilitiesObject(capabilities);
   const defaultMediaCapability = createDefaultBrowserMediaCapability(eventTarget);
   if (!normalizedCapabilities && !defaultMediaCapability) {
     return null;
   }
 
+  let statusBarQueue = Promise.resolve(previousCleanup);
+  let lastStatusBarRequest = null;
+  let disposed = false;
+  let cleanup = null;
+  let statusBarGeneration = 0;
+  const releaseStatusBar = () => {
+    statusBarGeneration++;
+    const release = statusBarQueue
+      .then(async () => {
+        const hook = normalizedCapabilities?.window?.setPreferredStatusBarVisibility;
+        if (lastStatusBarRequest?.active && typeof hook === 'function') {
+          await hook({ ...lastStatusBarRequest, active: false, queryOnly: false });
+        }
+        lastStatusBarRequest = null;
+      })
+      .catch((error) => console.error('InkView status bar release failed.', error));
+    statusBarQueue = release;
+    return release;
+  };
+
   return {
+    release: releaseStatusBar,
+    dispose() {
+      if (cleanup) return cleanup;
+      disposed = true;
+      cleanup = releaseStatusBar();
+      return cleanup;
+    },
     async handleRequest(capability, method, requestJson) {
+      if (capability === 'window' && method === 'setPreferredStatusBarVisibility') {
+        const request = parseHostCapabilityRequest(requestJson, capability, method);
+        if (
+          !Number.isSafeInteger(request.revision) ||
+          request.revision < 1 ||
+          typeof request.pageId !== 'string' ||
+          typeof request.active !== 'boolean' ||
+          typeof request.queryOnly !== 'boolean' ||
+          !['auto', 'visible', 'hidden'].includes(request.preferredVisibility)
+        ) {
+          throw new TypeError('Invalid versioned status bar request.');
+        }
+        const generation = statusBarGeneration;
+        const operation = statusBarQueue.then(async () => {
+          if (disposed || generation !== statusBarGeneration) {
+            throw new Error('AbortError: Status bar host has been released.');
+          }
+          lastStatusBarRequest = request;
+          const hook = normalizedCapabilities?.window?.setPreferredStatusBarVisibility;
+          const result =
+            typeof hook === 'function'
+              ? await hook(request)
+              : { supported: false, controllable: false, visible: null };
+          return serializeIpcResponseData({
+            type: 'Window',
+            data: { type: 'StatusBar', data: statusBarState(result, request) },
+          });
+        });
+        statusBarQueue = operation.catch(() => {});
+        return operation;
+      }
       const serializer = HOST_CAPABILITY_SERIALIZERS[capability]?.[method];
       const hook =
         normalizedCapabilities?.[capability]?.[method] ||
@@ -1978,14 +2254,21 @@ function normalizeHostCapabilities(capabilities, eventTarget = null) {
         parseHostCapabilityRequest(requestJson, capability, method);
         return serializer({});
       }
+      if (capability === 'permissions' && method === 'request' && hook == null) {
+        const request = parseHostCapabilityRequest(requestJson, capability, method);
+        return serializer(request.permissions.map((name) => ({ name, granted: false })));
+      }
       if (typeof serializer !== 'function' || typeof hook !== 'function') {
         throw new Error(
-          `Host capability ${String(capability)}.${String(method)} is not configured on Web host`,
+          `${capability === 'mediaLibrary' ? 'NotSupportedError: ' : ''}Host capability ${String(capability)}.${String(method)} is not configured on Web host`,
         );
       }
       const request = parseHostCapabilityRequest(requestJson, capability, method);
       if (capability === 'speech' && method === 'writeRecognitionAudio') {
         request.bytes = Uint8Array.from(request.bytes || []);
+      }
+      if (capability === 'mediaLibrary' && method === 'save') {
+        request.data = Uint8Array.from(request.data || []);
       }
       const result = await hook(request);
       return serializer(result, request);
@@ -2257,6 +2540,24 @@ function buildMediaRecordingEvent(eventType, variant, detail, data) {
 }
 
 const HOST_CAPABILITY_EVENT_BUILDERS = {
+  'window.statusBarChange': (detail) => {
+    const payload = requireDetailObject(detail, 'window.statusBarChange');
+    const pageId = requireStringField(payload.pageId, 'pageId', 'window.statusBarChange');
+    if (!Number.isSafeInteger(payload.revision) || payload.revision < 1) {
+      throw new TypeError('Status bar events require the originating request revision.');
+    }
+    return createIpcEvent('statusbarchange', pageId, {
+      type: 'Window',
+      data: {
+        type: 'StatusBarChanged',
+        data: {
+          pageId,
+          revision: payload.revision,
+          state: statusBarState(payload.state, { ...payload.state, active: true }),
+        },
+      },
+    });
+  },
   'speech.synthesisChunk': (detail) =>
     buildSpeechSynthesisEvent('speech.synthesisChunk', 'SynthesisChunk', detail, (payload, id) => {
       const audio = cloneUint8Array(payload.audio);
@@ -2307,6 +2608,17 @@ const HOST_CAPABILITY_EVENT_BUILDERS = {
   'speech.end': (detail) => buildSpeechSessionEvent('speech.end', 'End', detail),
   'geolocation.position': (detail) => buildGeolocationPositionEvent('geolocation.position', detail),
   'geolocation.error': (detail) => buildGeolocationErrorEvent('geolocation.error', detail),
+  'permissions.change': (detail) => {
+    const payload = requireDetailObject(detail, 'permissions.change');
+    if (
+      !['geolocation', 'camera', 'microphone'].includes(payload.name) ||
+      !['prompt', 'granted', 'denied'].includes(payload.state) ||
+      typeof payload.targetId !== 'string'
+    ) {
+      throw new TypeError('Invalid permission change.');
+    }
+    return createIpcEvent('permissions.change', null, { type: 'Permissions', data: payload });
+  },
   'battery.statuschange': (detail) => buildBatteryStatusChangeEvent('battery.statuschange', detail),
   'absoluteOrientation.activate': (detail) =>
     buildSensorSessionEvent(
@@ -2396,6 +2708,7 @@ const HOST_CAPABILITY_EVENT_BUILDERS = {
       bytes: Array.from(bytes),
       mimeType: String(payload.mimeType || ''),
       isLastChunk: Boolean(payload.isLastChunk),
+      ...(typeof payload.voiceActive === 'boolean' ? { voiceActive: payload.voiceActive } : {}),
     });
   },
   'media.mediaRecorderPaused': (detail) => {
@@ -2441,6 +2754,76 @@ const HOST_CAPABILITY_EVENT_BUILDERS = {
 
 const HOST_CAPABILITY_EVENT_TYPES = Object.keys(HOST_CAPABILITY_EVENT_BUILDERS);
 
+// randomUUID is restricted to secure contexts; getRandomValues also works in
+// HTTP hosts. Keep CSPRNG entropy and the UUID v4/variant bits in both paths.
+function createHostStreamId() {
+  const crypto = globalThis.crypto;
+  if (typeof crypto?.randomUUID === 'function') return crypto.randomUUID();
+  const bytes = new Uint8Array(16);
+  crypto.getRandomValues(bytes);
+  bytes[6] = (bytes[6] & 0x0f) | 0x40;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const hex = Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('');
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
+// Raw text transport shared by MessageStream and SourceStream. Consumer wrappers
+// own their lifecycle; this layer only assigns an ID and sends ordered envelopes.
+// Values match the Wasm InkWebStreamKind / InkWebStreamAction enums.
+const HOST_STREAM_KINDS = { message: 0, source: 1 };
+const HOST_STREAM_ACTIONS = { open: 0, write: 1, close: 2, abort: 3 };
+
+class InkHostStream {
+  #rawView;
+  #binding;
+  #isDestroyed;
+
+  constructor(rawView, kind, options, isDestroyed) {
+    this.#rawView = rawView;
+    this.#isDestroyed = isDestroyed;
+    this.#binding = isDestroyed()
+      ? null
+      : rawView.bindStream(
+          createHostStreamId(),
+          HOST_STREAM_KINDS[kind],
+          options.origin,
+          options.lastEventId,
+          kind === 'source' ? JSON.stringify(options) : null,
+        );
+  }
+
+  get destroyed() {
+    const destroyed = this.#isDestroyed();
+    if (destroyed) this.#dispose();
+    return destroyed;
+  }
+
+  #dispose() {
+    this.#binding?.free();
+    this.#binding = null;
+  }
+
+  send(action, chunk = null) {
+    if (this.destroyed) throw new Error('InkView is destroyed');
+    try {
+      this.#rawView.streamEventText(this.#binding, HOST_STREAM_ACTIONS[action], chunk);
+    } catch (error) {
+      if (action === 'open') this.#dispose();
+      throw error;
+    }
+    if (action === 'close' || action === 'abort' || (action === 'open' && chunk !== null)) {
+      this.#dispose();
+    }
+  }
+
+  write(chunk) {
+    this.send('write', chunk);
+  }
+  close() {
+    this.send('close');
+  }
+}
+
 class InkHostMessageStream {
   #rawStream;
   #requestRender;
@@ -2456,12 +2839,14 @@ class InkHostMessageStream {
     if (typeof chunk !== 'string') {
       throw new TypeError('`chunk` must be a string.');
     }
+    if (this.#rawStream.destroyed) throw new Error('InkView is destroyed');
+    if (this.#closed) throw new Error('MessageStream is already closed');
     this.#rawStream.write(chunk);
     this.#requestRender();
   }
 
   close() {
-    if (this.#closed) {
+    if (this.#closed || this.#rawStream.destroyed) {
       return;
     }
     this.#rawStream.close();
@@ -2547,16 +2932,305 @@ export function satisfiesInkEngine(range) {
   return satisfiesInkEngineFromWasm(range);
 }
 
+const HOST_ERROR_NAMES = new Set([
+  'NotSupportedError',
+  'NotAllowedError',
+  'InvalidStateError',
+  'AbortError',
+  'TimeoutError',
+  'NetworkError',
+  'DataError',
+  'OperationError',
+  'QuotaExceededError',
+]);
+
+function serializeHostJson(value) {
+  const seen = new Set();
+  const visit = (value, depth) => {
+    if (value === null || typeof value === 'string' || typeof value === 'boolean') return value;
+    if (typeof value === 'number' && Number.isFinite(value)) return value;
+    if (!value || typeof value !== 'object' || depth > 64 || seen.has(value))
+      throw new DOMException('Expected finite, acyclic JSON', 'DataError');
+    if (
+      !Array.isArray(value) &&
+      Object.getPrototypeOf(value) !== Object.prototype &&
+      Object.getPrototypeOf(value) !== null
+    )
+      throw new DOMException('Expected plain JSON data', 'DataError');
+    seen.add(value);
+    const result = Array.isArray(value)
+      ? value.map((child) => visit(child, depth + 1))
+      : Object.fromEntries(
+          Object.entries(value).map(([key, child]) => [key, visit(child, depth + 1)]),
+        );
+    seen.delete(value);
+    return result;
+  };
+  const serialized = JSON.stringify(visit(value, 0));
+  if (new TextEncoder().encode(serialized).length > 1024 * 1024)
+    throw new DOMException('Host data exceeds size limit', 'QuotaExceededError');
+  return serialized;
+}
+
+function hostServiceError(value) {
+  try {
+    const detail = typeof value === 'string' ? JSON.parse(value) : value;
+    if (HOST_ERROR_NAMES.has(detail?.name))
+      return new DOMException(String(detail.message || '').slice(0, 4096), detail.name);
+  } catch (_) {
+    /* Opaque transport failures do not expose private provider details. */
+  }
+  return new DOMException('Host provider operation failed', 'OperationError');
+}
+
+class HostProviderBinding {
+  #raw;
+  #provider;
+  #render;
+  #active = new Map();
+  #closed = false;
+  #cleanup;
+  constructor(raw, provider, render) {
+    this.#raw = raw;
+    this.#provider = provider;
+    this.#render = render;
+    raw.bindHostProvider(async (serialized) => {
+      const event = JSON.parse(serialized);
+      const key = `${event.realm}:${event.id}`;
+      if (event.type === 'cancel') {
+        this.#active.get(key)?.abort();
+        this.#active.delete(key);
+        return;
+      }
+      if (event.type === 'release') {
+        for (const [id, controller] of this.#active) {
+          if (id.startsWith(`${event.realm}:`)) {
+            controller.abort();
+            this.#active.delete(id);
+          }
+        }
+        try {
+          await provider.release?.({ session: event.session, realm: event.realm });
+        } catch (_) {
+          /* Cleanup cannot prevent realm destruction. */
+        }
+        return;
+      }
+      if (event.type !== 'request' || this.#closed)
+        return JSON.stringify({
+          Err: { name: 'NetworkError', message: 'Host provider disconnected' },
+        });
+      const request = event.request;
+      const requestKey = `${request.realm}:${request.id}`;
+      const controller = new AbortController();
+      this.#active.set(requestKey, controller);
+      try {
+        const result = await provider.request(Object.freeze(request), {
+          signal: controller.signal,
+          onProgress: (value) => {
+            if (!this.#closed && !controller.signal.aborted) {
+              raw.reportHostProgress(request.realm, request.id, JSON.stringify(value));
+              render();
+            }
+          },
+        });
+        return JSON.stringify({ Ok: result === undefined ? null : result });
+      } catch (value) {
+        const failure = hostServiceError(value);
+        return JSON.stringify({ Err: { name: failure.name, message: failure.message } });
+      } finally {
+        this.#active.delete(requestKey);
+        if (!this.#closed) render();
+      }
+    });
+  }
+  async connect() {
+    const observer = Object.freeze({
+      update: (snapshot) => {
+        if (!this.#closed) {
+          this.#raw.updateHostProvider(JSON.stringify(snapshot));
+          this.#render();
+        }
+      },
+      patchContext: (patch) => {
+        if (!this.#closed) {
+          this.#raw.patchHostContext(JSON.stringify(patch));
+          this.#render();
+        }
+      },
+      notify: (event) => {
+        if (!this.#closed) {
+          this.#raw.notifyHostInvocation(JSON.stringify(event));
+          this.#render();
+        }
+      },
+      disconnect: () => this.dispose(),
+    });
+    try {
+      const result = await this.#provider.connect(observer);
+      if (this.#closed) {
+        result?.dispose?.();
+        return;
+      }
+      this.#cleanup = result?.dispose;
+      if (result?.snapshot) observer.update(result.snapshot);
+    } catch (failure) {
+      this.dispose();
+      throw hostServiceError(failure);
+    }
+  }
+  dispose() {
+    if (this.#closed) return;
+    this.#closed = true;
+    for (const controller of this.#active.values()) controller.abort();
+    this.#active.clear();
+    this.#raw.clearHostProvider();
+    try {
+      this.#cleanup?.();
+    } catch (_) {
+      /* Continue instance cleanup. */
+    }
+    this.#render();
+  }
+}
+
+class AppModelContext extends EventTarget {
+  #raw;
+  #render;
+  #closed = false;
+  #watch;
+  #revision;
+  #pending = new Map();
+  #handler;
+  constructor(raw, render) {
+    super();
+    this.#raw = raw;
+    this.#render = render;
+    this.#watch = setInterval(() => {
+      if (this.#closed) return;
+      try {
+        const snapshot = this.#command({ type: 'tools' });
+        if (this.#revision !== snapshot.revision) {
+          this.#revision = snapshot.revision;
+          this.dispatchEvent(new Event('toolchange'));
+        }
+      } catch (_) {
+        /* View teardown closes this facade. */
+      }
+    }, 50);
+  }
+  #command(command) {
+    if (this.#closed) throw new DOMException('View model context is closed', 'InvalidStateError');
+    const encoded = JSON.stringify(command);
+    if (this.#closed) throw new DOMException('View model context is closed', 'InvalidStateError');
+    const result = JSON.parse(this.#raw.agentCommand(encoded));
+    if (result.Err) throw new DOMException(result.Err.message, result.Err.name);
+    return result.Ok;
+  }
+  async getTools() {
+    return this.#command({ type: 'tools' }).tools;
+  }
+  get ontoolchange() {
+    return this.#handler || null;
+  }
+  set ontoolchange(handler) {
+    if (this.#handler) this.removeEventListener('toolchange', this.#handler);
+    this.#handler = typeof handler === 'function' ? handler : undefined;
+    if (this.#handler) this.addEventListener('toolchange', this.#handler);
+  }
+  executeTool(tool, input = {}, options = {}) {
+    return new Promise((resolve, reject) => {
+      if (!options || typeof options !== 'object')
+        throw new TypeError('Expected tool call options');
+      options = { ...options };
+      const timeout = options.timeoutMs ?? 30000;
+      if (!Number.isInteger(timeout) || timeout < 1 || timeout > 120000)
+        throw new TypeError('timeoutMs must be an integer from 1 to 120000');
+      if (options.signal !== undefined && !(options.signal instanceof AbortSignal))
+        throw new TypeError('signal must be an AbortSignal');
+      if (options.signal?.aborted) throw new DOMException('Tool call aborted', 'AbortError');
+      const id = this.#command({ type: 'execute', tool, input });
+      let timer;
+      const finish = (value, error, cancel = false) => {
+        if (!this.#pending.delete(id)) return;
+        clearTimeout(timer);
+        clearTimeout(deadline);
+        options.signal?.removeEventListener('abort', abort);
+        if (cancel && !this.#closed) {
+          try {
+            this.#command({ type: 'cancelTool', id });
+          } catch (_) {
+            /* Local settlement still completes. */
+          }
+        }
+        if (error) reject(error);
+        else resolve(value);
+      };
+      const abort = () =>
+        finish(undefined, new DOMException('Tool call aborted', 'AbortError'), true);
+      const deadline = setTimeout(
+        () => finish(undefined, new DOMException('Tool call timed out', 'TimeoutError'), true),
+        timeout,
+      );
+      this.#pending.set(id, () =>
+        finish(undefined, new DOMException('View destroyed', 'AbortError'), true),
+      );
+      options.signal?.addEventListener('abort', abort, { once: true });
+      if (options.signal?.aborted) {
+        abort();
+        return;
+      }
+      const poll = () => {
+        if (!this.#pending.has(id)) return;
+        try {
+          const outcome = this.#command({ type: 'pollTool', id });
+          if (outcome) {
+            finish(
+              outcome.Ok,
+              outcome.Err ? new DOMException(outcome.Err.message, outcome.Err.name) : undefined,
+            );
+            return;
+          }
+          this.#render();
+          timer = setTimeout(poll, 8);
+        } catch (error) {
+          finish(undefined, error, true);
+        }
+      };
+      poll();
+    });
+  }
+  dispose() {
+    if (this.#closed) return;
+    for (const cancel of [...this.#pending.values()]) cancel();
+    this.#closed = true;
+    clearInterval(this.#watch);
+    this.ontoolchange = null;
+  }
+}
+
 export class InkView {
+  #appModelContext;
+  get modelContext() {
+    if (this.#destroyed) throw new DOMException('View is destroyed', 'InvalidStateError');
+    if (!this.#appModelContext)
+      this.#appModelContext = new AppModelContext(this.#rawView, () => this.requestRender());
+    return this.#appModelContext;
+  }
+  setAgentProvider(provider) {
+    return this.setHostProvider(provider);
+  }
   static async create(options) {
     const config = options || {};
     const width = Number(config.width);
     const layoutMode = normalizeLayoutMode(config.layoutMode);
     const themeName = normalizeThemeName(config.themeName);
     const themeCss = normalizeThemeCss(config.themeCss);
+    const displayColor = normalizeDisplayColor(config.displayColor);
     const height = Number(config.height);
     const scaleFactor = normalizeScaleFactor(config.scaleFactor);
     const appFps = normalizeAppFps(config.appFps);
+    const scriptExecution = normalizeScriptExecutionOptions(config.scriptExecution);
     const loopbackRoutingPolicy = normalizeLoopbackRoutingPolicy(config.loopbackRoutingPolicy);
     if (!Number.isFinite(width)) {
       throw new Error('`width` is a required numeric value.');
@@ -2581,12 +3255,25 @@ export class InkView {
       themeName,
       themeCss,
       Boolean(config.systemAgent),
+      Boolean(config.permissionChecks),
+      Boolean(config.permissionRequests),
       loopbackRoutingPolicy,
       configuredNavigatorHost,
       normalizeHostPackages(config.hostPackages),
       normalizeHostFontsDir(config.hostFontsDir),
+      displayColor.mode,
+      displayColor.bits,
+      scriptExecution,
     );
     const view = new InkView(rawView, config);
+    if (config.hostProvider) {
+      try {
+        await view.setHostProvider(config.hostProvider);
+      } catch (failure) {
+        view.destroy();
+        throw failure;
+      }
+    }
     const initialSurface =
       config.surface || (config.canvas ? { type: 'html-canvas', canvas: config.canvas } : null);
     if (initialSurface) {
@@ -2626,6 +3313,9 @@ export class InkView {
   #onPerformanceEntry;
   #onOpenRequested;
   #hostCapabilitiesTarget;
+  #hostCapabilityController = null;
+  #hostCapabilityCleanup = null;
+  #hostProviderBinding = null;
 
   constructor(rawView, options = {}) {
     this.#rawView = rawView;
@@ -3186,6 +3876,7 @@ export class InkView {
         ? this.#rawView.currentClosedSource()
         : '';
     this.#closeRequested = true;
+    this.#hostCapabilityController?.release();
     this.stopRendering();
     if (typeof this.#onClosed === 'function') {
       this.#onClosed({ source });
@@ -3315,9 +4006,10 @@ export class InkView {
       const rect = canvas.getBoundingClientRect();
       const scaleX = rect.width > 0 ? canvas.width / rect.width : this.#scaleFactor;
       const scaleY = rect.height > 0 ? canvas.height / rect.height : this.#scaleFactor;
+      // DOM wheel deltas describe scrolling; Ink expects content movement.
       return {
-        deltaX: (event.deltaX || 0) * scaleX,
-        deltaY: (event.deltaY || 0) * scaleY,
+        deltaX: -(event.deltaX || 0) * scaleX,
+        deltaY: -(event.deltaY || 0) * scaleY,
       };
     };
 
@@ -3440,6 +4132,76 @@ export class InkView {
     };
 
     return this.#domCleanup;
+  }
+
+  /** Opens a complete single-file Ink program. */
+  openSource({ source, sourceName = null, appId }, query = null, hostOptions = null) {
+    if (typeof appId !== 'string' || !appId.trim()) {
+      throw new TypeError('`appId` must be a non-empty string.');
+    }
+    if (typeof source !== 'string') throw new TypeError('`source` must be a string.');
+    new InkHostStream(
+      this.#rawView,
+      'source',
+      {
+        appId,
+        sourceName,
+        query: serializeQuery(query),
+        hostOptions: normalizeOpenHostOptions(hostOptions),
+      },
+      () => this.#destroyed,
+    ).send('open', source);
+    this.#resetCloseRequestedState();
+    this.requestRender();
+    return this;
+  }
+
+  /** Streams a single page, then activates its script once finish succeeds. */
+  startSourceStream({ appId, sourceName = null }, query = null, hostOptions = null) {
+    if (typeof appId !== 'string' || !appId.trim()) {
+      throw new TypeError('`appId` must be a non-empty string.');
+    }
+    const stream = new InkHostStream(
+      this.#rawView,
+      'source',
+      {
+        appId,
+        sourceName,
+        query: serializeQuery(query),
+        hostOptions: normalizeOpenHostOptions(hostOptions),
+      },
+      () => this.#destroyed,
+    );
+    let state = 'open';
+    const send = (action, chunk = null) => {
+      stream.send(action, chunk);
+      this.requestRender();
+    };
+    send('open');
+    this.#resetCloseRequestedState();
+    const writer = Object.freeze({
+      write: (chunk) => {
+        if (state !== 'open') throw new Error('Source stream is closed.');
+        if (typeof chunk !== 'string') throw new TypeError('Source chunks must be strings.');
+        send('write', chunk);
+        return writer;
+      },
+      finish: () => {
+        if (state !== 'open') throw new Error('Source stream is closed.');
+        state = 'failed';
+        send('close');
+        state = 'closed';
+        return this;
+      },
+      abort: () => {
+        if (state === 'closed') throw new Error('Source stream is closed.');
+        send('abort');
+        this.#clearSurfaceContents();
+        state = 'closed';
+        return this;
+      },
+    });
+    return writer;
   }
 
   openBundle({ appId, files, initialPage = null, query = null, hostOptions = null }) {
@@ -3662,11 +4424,31 @@ export class InkView {
     return this;
   }
 
+  async setHostProvider(provider) {
+    this.#hostProviderBinding?.dispose();
+    this.#hostProviderBinding = null;
+    if (!provider) return this;
+    if (this.#destroyed) throw new DOMException('View is destroyed', 'InvalidStateError');
+    if (typeof provider.connect !== 'function' || typeof provider.request !== 'function')
+      throw new TypeError('Host provider requires connect and request callbacks');
+    if (typeof this.#rawView.bindHostProvider !== 'function')
+      throw new DOMException('WASM host provider support is unavailable', 'NotSupportedError');
+    const binding = new HostProviderBinding(this.#rawView, provider, () => this.requestRender());
+    this.#hostProviderBinding = binding;
+    await binding.connect();
+    return this;
+  }
+
   setHostCapabilities(capabilities) {
+    ensureHostCapabilitiesObject(capabilities);
+    const cleanup = this.#hostCapabilityController?.dispose() || this.#hostCapabilityCleanup;
+    this.#hostCapabilityCleanup = cleanup;
     const normalizedCapabilities = normalizeHostCapabilities(
       capabilities,
       this.#hostCapabilitiesTarget,
+      cleanup,
     );
+    this.#hostCapabilityController = normalizedCapabilities;
     if (typeof this.#rawView.setHostCapabilities === 'function') {
       this.#rawView.setHostCapabilities(normalizedCapabilities);
     }
@@ -3708,6 +4490,19 @@ export class InkView {
     return this;
   }
 
+  dispatchConnectivityState(state) {
+    if (state == null || typeof state !== 'object' || Array.isArray(state)) {
+      throw new TypeError('`state` must be an object.');
+    }
+    if (typeof this.#rawView.dispatchConnectivityState === 'function') {
+      this.#rawView.dispatchConnectivityState({ ...state });
+    } else {
+      this.#rawView.dispatchConnectivityEvent(state.online ? 'online' : 'offline');
+    }
+    this.requestRender();
+    return this;
+  }
+
   dispatchMessageEvent(dataOrJson, origin = 'host', lastEventId = '', format = 'auto') {
     const metadata = normalizeHostMessageMetadata(origin, lastEventId);
     const payload = serializeHostMessagePayload(dataOrJson, format);
@@ -3724,7 +4519,7 @@ export class InkView {
   createMessageStream(origin = 'host', lastEventId = '') {
     const metadata = normalizeHostMessageMetadata(origin, lastEventId);
     return new InkHostMessageStream(
-      this.#rawView.createMessageStream(metadata.origin, metadata.lastEventId),
+      new InkHostStream(this.#rawView, 'message', metadata, () => this.#destroyed),
       () => this.requestRender(),
     );
   }
@@ -3930,10 +4725,14 @@ export class InkView {
   }
 
   destroy() {
+    this.#appModelContext?.dispose();
     if (this.#destroyed) {
       return;
     }
     this.#destroyed = true;
+    this.#hostProviderBinding?.dispose();
+    this.#hostProviderBinding = null;
+    this.#hostCapabilityController?.dispose();
     this.stopRendering();
     if (this.#clearOnDestroy) {
       this.#clearSurfaceContents();
@@ -3992,6 +4791,7 @@ export async function renderPreviewToImageBitmap(files, options = {}) {
     'bounded',
     null,
     null,
+    false,
     false,
     'default-transport',
     configuredNavigatorHost,
@@ -4059,4 +4859,323 @@ export function createFrameworkBindings() {
     clearInkRequestInterceptor,
     createProxyUrlResolver,
   };
+}
+
+/** Explicit worker session. All operation code executes inside Ink QuickJS/WASM. */
+export class InkWorkerHost {
+  #raw;
+  #calls = new Map();
+  #timer = null;
+  #closed = false;
+  #services;
+  #serviceCalls = new Map();
+  #resources = new Map();
+  #deliveryEvents = [];
+  #deliveryIndex = 0;
+  static async create(options) {
+    await initInk(options.wasm || {});
+    const services = new Map(Object.entries(options.services || {}));
+    for (const handler of services.values())
+      if (typeof handler !== 'function')
+        throw new TypeError('Worker service handlers must be functions');
+    const raw = new RawInkWebWorkerHost(
+      normalizeBundleFiles(options.files),
+      options.worker,
+      serializeHostJson(options.configuration || {}),
+      JSON.stringify([...services.keys()]),
+    );
+    return new InkWorkerHost(raw, services);
+  }
+  constructor(raw, services = new Map()) {
+    this.#raw = raw;
+    this.#services = services;
+  }
+  invoke(operation, input, options = {}) {
+    return this.#invoke(operation, input, options, null);
+  }
+  invokeStream(operation, input, options = {}) {
+    const host = this;
+    const state = {
+      id: null,
+      previous: null,
+      queued: null,
+      waiter: null,
+      done: false,
+      error: null,
+      returned: false,
+    };
+    state.finish = (error) => {
+      state.done = true;
+      state.error = error;
+      if (error) state.queued = null;
+      if (state.waiter) {
+        const waiter = state.waiter;
+        state.waiter = null;
+        error ? waiter.reject(error) : waiter.resolve({ done: true });
+      }
+    };
+    state.push = (chunk) => {
+      if (state.done) return;
+      const data =
+        chunk.data.kind === 'bytes'
+          ? {
+              kind: 'bytes',
+              value: Uint8Array.from(atob(chunk.data.value), (value) => value.charCodeAt(0)),
+            }
+          : chunk.data;
+      const value = { data, sequence: chunk.sequence };
+      if (state.waiter) {
+        const waiter = state.waiter;
+        state.waiter = null;
+        state.previous = value.sequence;
+        waiter.resolve({ done: false, value: data });
+      } else state.queued = value;
+    };
+    const result = this.#invoke(operation, input, options, state);
+    result.catch((error) => state.finish(error)); // Iterator-only consumers do not cause an unhandled rejection.
+    const iterator = {
+      [Symbol.asyncIterator]() {
+        return this;
+      },
+      next() {
+        if (state.returned) return Promise.resolve({ done: true });
+        if (state.previous !== null && !host.#closed && state.id) {
+          host.#raw.acknowledge_chunk(state.id, state.previous);
+          state.previous = null;
+          host.#schedule();
+        }
+        if (state.queued) {
+          const chunk = state.queued;
+          state.queued = null;
+          state.previous = chunk.sequence;
+          return Promise.resolve({ done: false, value: chunk.data });
+        }
+        if (state.error) return Promise.reject(state.error);
+        if (state.done) return Promise.resolve({ done: true });
+        if (state.waiter)
+          return Promise.reject(new TypeError('Only one pending stream read is supported'));
+        return new Promise((resolve, reject) => (state.waiter = { resolve, reject }));
+      },
+      return() {
+        state.returned = true;
+        state.queued = null;
+        state.finish(null);
+        if (!host.#closed && state.id) {
+          host.#raw.cancel(state.id);
+          host.#schedule();
+        }
+        return Promise.resolve({ done: true });
+      },
+    };
+    return { chunks: iterator, result, cancel: () => iterator.return() };
+  }
+  #invoke(operation, input, options, stream) {
+    return new Promise((resolve, reject) => {
+      if (this.#closed) throw new DOMException('Worker host is closed', 'InvalidStateError');
+      const { signal, timeoutMs: requestedTimeout, onProgress } = options;
+      const timeoutMs = requestedTimeout ?? 30000;
+      if (this.#closed) throw new DOMException('Worker host is closed', 'InvalidStateError');
+      if (signal !== undefined && !(signal instanceof AbortSignal))
+        throw new DOMException('signal must be an AbortSignal', 'DataError');
+      if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 120000)
+        throw new DOMException('Invalid worker timeout', 'DataError');
+      if (signal?.aborted) throw new DOMException('Worker invocation aborted', 'AbortError');
+      let id;
+      try {
+        if (stream && typeof this.#raw.invoke_stream !== 'function')
+          throw new DOMException(
+            'Runtime does not support invocation streams',
+            'NotSupportedError',
+          );
+        const serializedInput = serializeHostJson(input);
+        if (signal?.aborted) throw new DOMException('Worker invocation aborted', 'AbortError');
+        if (this.#closed) throw new DOMException('Worker host is closed', 'InvalidStateError');
+        id = stream
+          ? this.#raw.invoke_stream(operation, serializedInput, timeoutMs)
+          : this.#raw.invoke(operation, serializedInput, timeoutMs);
+      } catch (failure) {
+        reject(hostServiceError(failure));
+        return;
+      }
+      if (stream) stream.id = id;
+      const abort = () => {
+        if (!this.#closed) {
+          this.#raw.cancel(id);
+          this.#schedule();
+        }
+      };
+      this.#calls.set(id, {
+        resolve,
+        reject,
+        stream,
+        progress: onProgress,
+        cleanup: () => signal?.removeEventListener('abort', abort),
+      });
+      signal?.addEventListener('abort', abort, { once: true });
+      this.#schedule();
+    });
+  }
+  #serviceCommand(command) {
+    const serialized = serializeHostJson(command);
+    if (this.#closed) throw new DOMException('Worker host is closed', 'InvalidStateError');
+    const result = JSON.parse(this.#raw.service_command(serialized));
+    if (result.Err) throw hostServiceError(result.Err);
+    return result.Ok;
+  }
+  #drainServices(events = JSON.parse(this.#raw.poll_services?.() || '[]')) {
+    for (const event of events) {
+      if (event.type === 'serviceRequest') {
+        if (this.#closed) continue;
+        const request = event.request;
+        const controller = new AbortController();
+        const call = { controller };
+        this.#serviceCalls.set(request.id, call);
+        const live = () => !this.#closed && this.#serviceCalls.get(request.id) === call;
+        const context = Object.freeze({
+          requestId: request.id,
+          scopeId: request.scope,
+          sessionId: request.session,
+          signal: controller.signal,
+          reportProgress: (value) => {
+            if (live()) this.#serviceCommand({ type: 'serviceProgress', id: request.id, value });
+          },
+          ownResource: (close) => {
+            if (typeof close !== 'function')
+              throw new TypeError('Resource close must be a function');
+            if (!live()) {
+              close();
+              throw new DOMException('Service call ended', 'InvalidStateError');
+            }
+            let id;
+            try {
+              id = this.#serviceCommand({ type: 'serviceResource', id: request.id });
+            } catch (error) {
+              close();
+              throw error;
+            }
+            this.#resources.set(id, close);
+            return id;
+          },
+        });
+        Promise.resolve()
+          .then(() => {
+            if (!live()) throw new DOMException('Service call cancelled', 'AbortError');
+            const handler = this.#services.get(request.name);
+            if (!handler) throw new DOMException('Worker service unavailable', 'NotSupportedError');
+            return handler(request.arguments, context);
+          })
+          .then((value) => {
+            if (live()) this.#serviceCommand({ type: 'serviceResponse', id: request.id, value });
+          })
+          .catch((error) => {
+            if (live()) {
+              const names = [
+                'DataError',
+                'QuotaExceededError',
+                'NotSupportedError',
+                'InvalidStateError',
+                'NetworkError',
+                'AbortError',
+                'TimeoutError',
+                'OperationError',
+              ];
+              this.#serviceCommand({
+                type: 'serviceResponse',
+                id: request.id,
+                error: {
+                  name: names.includes(error?.name) ? error.name : 'OperationError',
+                  message: String(error?.message || 'Host service failed').slice(0, 128),
+                },
+              });
+            }
+          })
+          .finally(() => {
+            if (this.#serviceCalls.get(request.id) === call) this.#serviceCalls.delete(request.id);
+            if (!this.#closed) this.#schedule();
+          });
+      } else if (event.type === 'serviceCancel') {
+        const call = this.#serviceCalls.get(event.id);
+        this.#serviceCalls.delete(event.id);
+        call?.controller.abort();
+      } else if (event.type === 'serviceRelease') {
+        const close = this.#resources.get(event.id);
+        this.#resources.delete(event.id);
+        try {
+          close?.();
+        } catch (_) {
+          /* Resource cleanup must continue. */
+        }
+      }
+    }
+  }
+  #schedule() {
+    if (this.#timer !== null || this.#closed) return;
+    this.#timer = setTimeout(() => {
+      this.#timer = null;
+      const events = JSON.parse(this.#raw.poll());
+      const chunks = JSON.parse(this.#raw.poll_chunks?.() || '[]');
+      const services = JSON.parse(this.#raw.poll_services?.() || '[]');
+      // User progress, cancellation and resource callbacks may destroy this host.
+      // Read every raw channel first and settle completed calls before service cleanup.
+      for (const chunk of chunks) this.#calls.get(chunk.requestId)?.stream?.push(chunk);
+      this.#deliver(events);
+      this.#drainServices(services);
+      if (this.#calls.size || this.#serviceCalls.size) this.#schedule();
+    }, 2);
+  }
+  #deliver(events) {
+    this.#deliveryEvents.push(...events);
+    // Reentrant destroy() must also settle terminal events already drained by poll().
+    while (this.#deliveryIndex < this.#deliveryEvents.length) {
+      const event = this.#deliveryEvents[this.#deliveryIndex++];
+      const call = this.#calls.get(event.requestId);
+      if (!call) continue;
+      if (event.type === 'progress') {
+        try {
+          call.progress?.(event.value);
+        } catch (_) {
+          /* Observer only. */
+        }
+      } else {
+        this.#calls.delete(event.requestId);
+        call.cleanup();
+        const error = event.error ? hostServiceError(event.error) : null;
+        call.stream?.finish(error);
+        error ? call.reject(error) : call.resolve(event.value);
+      }
+    }
+    this.#deliveryEvents = [];
+    this.#deliveryIndex = 0;
+  }
+  destroy() {
+    if (this.#closed) return;
+    this.#closed = true;
+    clearTimeout(this.#timer);
+    this.#deliver(JSON.parse(this.#raw.shutdown()));
+    // A transport may have drained native terminals before teardown started.
+    for (const [requestId] of this.#calls)
+      this.#deliver([
+        {
+          type: 'complete',
+          requestId,
+          error: { name: 'NetworkError', message: 'Worker host disconnected' },
+        },
+      ]);
+    this.#drainServices();
+    for (const call of this.#serviceCalls.values()) call.controller.abort();
+    this.#serviceCalls.clear();
+    const resources = [...this.#resources.values()];
+    this.#resources.clear();
+    for (const close of resources) {
+      try {
+        close();
+      } catch (_) {
+        /* Close all resources. */
+      }
+    }
+    this.#raw.free?.();
+  }
+}
+export function createInkWorkerHost(options) {
+  return InkWorkerHost.create(options);
 }

@@ -3,6 +3,7 @@ package com.rokidlab.rokidlink
 import android.util.Log
 import com.rokid.cxr.Caps
 import com.rokid.cxr.CXRServiceBridge
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * 眼镜端下行业务分发表（docs/lablink-protocol-design.md §6，任务 #4）。
@@ -22,10 +23,22 @@ import com.rokid.cxr.CXRServiceBridge
  *
  * 线程模型：CXR 回调原本跑在 binder 线程，现在多一个 LabLink 读线程。
  * [dispatch] 用同一把锁串行化，保持「下行回调互不并发」的原有语义。
+ *
+ * 可观测性：[dispatch] 是 LabLink 下行的唯一入口（CXR 侧不经过这里），因此
+ * [deliveredCount] 就是「新链路实际到达并成功分发」的累计帧数，可与手机端
+ * `LabDownlinkRouter.routedCount()` 对账，区分「没发」与「发了没到」。
  */
 object LabDownlinkDispatcher {
 
     private const val TAG = "LabDownlinkDispatcher"
+
+    /**
+     * 周期性到达日志的帧间隔（2026-11-06 第七轮真机修正）。
+     * 原值 50：真机一个会话只跑几十帧，整段日志里 `downlink delivered` 0 条，
+     * §14.11 加的计数等于没生效。降到 10 才能在短会话也看到增长；
+     * 阈值只在此定义一次，[shouldLogDelivered] 供 Bootstrap 与单测共用。
+     */
+    internal const val DELIVERED_LOG_STRIDE = 10L
 
     /**
      * 永不迁入 LabLink 的 topic —— 即使本端已订阅：
@@ -50,6 +63,9 @@ object LabDownlinkDispatcher {
     private val lock = Any()
     private val handlers = HashMap<String, CXRServiceBridge.MsgCallback>()
 
+    /** LabLink 下行实际到达并成功分发的帧数（进程级累计，跨会话保留用于对账） */
+    private val deliveredFrames = AtomicLong(0)
+
     /** 由 CxrBridgeCoordinator.subscribeTopic() 调用；重连重订阅时同 topic 覆盖即可。 */
     fun register(topic: String, callback: CXRServiceBridge.MsgCallback) {
         synchronized(lock) { handlers[topic] = callback }
@@ -63,6 +79,40 @@ object LabDownlinkDispatcher {
     /** 已注册 topic 总数（含不可迁移项，诊断用）。 */
     fun registeredCount(): Int = synchronized(lock) { handlers.size }
 
+    /** LabLink 下行到达数；与手机端改道数对照，差值即链路中途丢失的帧。 */
+    fun deliveredCount(): Long = deliveredFrames.get()
+
+    /** 每 [DELIVERED_LOG_STRIDE] 帧补一条到达数；集中判定便于纯 JVM 回归。 */
+    internal fun shouldLogDelivered(delivered: Long, lastLogged: Long): Boolean =
+        delivered - lastLogged >= DELIVERED_LOG_STRIDE
+
+    /**
+     * 通告窗口账本（每个 DownlinkListener 一份，即每个 server 实例一份）。
+     *
+     * 手机端 `prevWindowRouted` 的窗口边界也是「能力通告」时刻，因此本账本用
+     * 同一边界输出 `sinceLastAnnounce`：两端增量才具备可比性（旧日志只有进程级
+     * 累计 delivered，跨会话对账只能靠人工做减法）。
+     *
+     * [sinceAnnounce] 只查询、不推进边界：断链后下一次通告仍要结算完整上一窗口，
+     * 否则断链瞬间的到达数会从对账里凭空消失。
+     */
+    internal class WindowLedger {
+        private var lastAnnounce = 0L
+
+        fun onAnnounce(delivered: Long): Long {
+            val delta = delivered - lastAnnounce
+            lastAnnounce = delivered
+            return delta
+        }
+
+        fun sinceAnnounce(delivered: Long): Long = delivered - lastAnnounce
+    }
+
+    /** 仅供进程级重建/测试使用；正常运行不下线（重订阅是覆盖式，计数保留）。 */
+    fun resetDeliveredForTest() {
+        deliveredFrames.set(0)
+    }
+
     /**
      * 分发一条来自 LabLink 的下行消息。
      * @return true = 找到回调并已调用；false = 未注册（调用方应记为协议异常）
@@ -73,6 +123,7 @@ object LabDownlinkDispatcher {
         val callback = handlers[topic] ?: return@synchronized false
         try {
             callback.onReceive(topic, caps, value)
+            deliveredFrames.incrementAndGet()
             true
         } catch (e: Exception) {
             // 单个 handler 抛异常不得打掉 LabLink 读循环（CXR 侧也是各回调独立）

@@ -175,12 +175,15 @@ export function clearInkRequestInterceptor() {
 }
 
 export async function __inkFetch(input, init, metadata) {
+  const signal = init?.signal;
   const resolved = await resolveInkFetchRequest(input, init, metadata);
   const fetchImpl = ensureFetchImplementation();
+  if (signal !== undefined) resolved.init.signal = signal;
   return fetchImpl(resolved.url, resolved.init);
 }
 
 export async function fetchWithInkRequestInterceptor(input, init = {}, options = {}) {
+  const signal = init.signal;
   const resolved = await resolveInkFetchRequest(
     input,
     init,
@@ -188,6 +191,7 @@ export async function fetchWithInkRequestInterceptor(input, init = {}, options =
     options.interceptor || null,
   );
   const fetchImpl = ensureFetchImplementation(options.fetch);
+  if (signal !== undefined) resolved.init.signal = signal;
   return fetchImpl(resolved.url, resolved.init);
 }
 
@@ -232,10 +236,13 @@ function writeCString(ptr, maxBytes, value) {
   return encoded.length;
 }
 
-function trackedMalloc(size, align = 1) {
+function trackedMalloc(size) {
   const wasm = requireWasm();
   const normalizedSize = Math.max(1, size >>> 0);
-  const ptr = wasm.__wbindgen_export(normalizedSize, align >>> 0) >>> 0;
+  const ptr = wasm.ink_alloc(normalizedSize) >>> 0;
+  if (ptr === 0) {
+    throw new RangeError('Wasm allocation failed');
+  }
   allocationSizes.set(ptr, normalizedSize);
   return ptr;
 }
@@ -251,7 +258,7 @@ function trackedFree(ptr) {
     return;
   }
   allocationSizes.delete(ptr);
-  wasm.__wbindgen_export4(ptr, size, 1);
+  wasm.ink_dealloc(ptr, size);
 }
 
 function consoleWrite(prefix, text) {
@@ -283,49 +290,30 @@ function normalizePrintfValue(value) {
   return Number(value) || 0;
 }
 
-function createDirectArgumentReader(values, offset) {
-  let index = offset;
-  return {
-    next() {
-      const value = index < values.length ? values[index] : 0;
-      index += 1;
-      return value;
-    },
-    nextInt32() {
-      return Number(normalizePrintfValue(this.next())) | 0;
-    },
-    nextUint32() {
-      return Number(normalizePrintfValue(this.next())) >>> 0;
-    },
-    nextPointer() {
-      return Number(normalizePrintfValue(this.next())) >>> 0;
-    },
-    nextFloat64() {
-      return Number(normalizePrintfValue(this.next()));
-    },
-  };
-}
-
 function createVaListReader(argsPtr) {
   let cursor = argsPtr >>> 0;
   const view = memoryView();
-  const nextSlot = () => {
+  // wasm32 C varargs use each promoted type's natural size/alignment.
+  // An int followed by a pointer occupies two 4-byte slots, while double
+  // starts at the next 8-byte boundary.
+  const nextSlot = (size) => {
+    cursor = Math.ceil(cursor / size) * size;
     const slot = cursor;
-    cursor = (cursor + 8) >>> 0;
+    cursor = (cursor + size) >>> 0;
     return slot;
   };
   return {
     nextInt32() {
-      return view.getInt32(nextSlot(), true);
+      return view.getInt32(nextSlot(4), true);
     },
     nextUint32() {
-      return view.getUint32(nextSlot(), true);
+      return view.getUint32(nextSlot(4), true);
     },
     nextPointer() {
-      return view.getUint32(nextSlot(), true);
+      return view.getUint32(nextSlot(4), true);
     },
     nextFloat64() {
-      return view.getFloat64(nextSlot(), true);
+      return view.getFloat64(nextSlot(8), true);
     },
   };
 }
@@ -523,8 +511,8 @@ export function __assert_fail(assertionPtr, filePtr, line, functionPtr) {
   throw new Error(`assertion failed: ${assertion} at ${file}:${line} in ${func}`);
 }
 
-export function printf(fmtPtr) {
-  const message = formatPrintf(fmtPtr, createDirectArgumentReader(arguments, 1));
+export function printf(fmtPtr, argsPtr) {
+  const message = formatPrintf(fmtPtr, createVaListReader(argsPtr));
   consoleWrite('', message);
   return message.length | 0;
 }
@@ -545,8 +533,8 @@ export function putchar(ch) {
   return ch | 0;
 }
 
-export function fprintf(_stream, fmtPtr) {
-  const message = formatPrintf(fmtPtr, createDirectArgumentReader(arguments, 2));
+export function fprintf(_stream, fmtPtr, argsPtr) {
+  const message = formatPrintf(fmtPtr, createVaListReader(argsPtr));
   consoleWrite('', message);
   return message.length | 0;
 }
@@ -566,10 +554,8 @@ export function vsnprintf(dst, size, fmtPtr, argsPtr) {
   return writeCString(dst, size, formatPrintf(fmtPtr, createVaListReader(argsPtr))) | 0;
 }
 
-export function snprintf(dst, size, fmtPtr) {
-  return (
-    writeCString(dst, size, formatPrintf(fmtPtr, createDirectArgumentReader(arguments, 3))) | 0
-  );
+export function snprintf(dst, size, fmtPtr, argsPtr) {
+  return vsnprintf(dst, size, fmtPtr, argsPtr);
 }
 
 export function scalbn(x, n) {

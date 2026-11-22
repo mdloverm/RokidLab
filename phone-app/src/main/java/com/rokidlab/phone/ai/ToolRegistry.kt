@@ -10,6 +10,7 @@ import com.rokidlab.phone.adb.ui.TimerSchedule
 import com.rokidlab.phone.adb.ui.TimerTask
 import com.rokidlab.phone.app.LabApplication
 import com.rokidlab.phone.ai.tools.toolSchema
+import com.rokidlab.phone.ai.verify.EffectVerifiers
 import com.rokidlab.phone.model.BrewIndex
 import org.json.JSONObject
 import java.io.File
@@ -277,6 +278,7 @@ object ToolRegistry {
         com.rokidlab.phone.ai.tools.SubagentToolProvider,
         com.rokidlab.phone.ai.tools.VisionToolProvider,
         com.rokidlab.phone.ai.tools.MotionToolProvider,
+        com.rokidlab.phone.ai.tools.PhoneImuToolProvider,
         com.rokidlab.phone.ai.tools.HearingToolProvider,
         com.rokidlab.phone.ai.tools.BrowserToolProvider,
         com.rokidlab.phone.ai.tools.ScreenOpToolProvider,
@@ -1242,7 +1244,11 @@ object ToolRegistry {
         // 走 allProviders（静态 + 动态）：MCP 这类运行时注册的 provider 也要能命中
         val provider = allProviders.firstOrNull { name in it.toolNames }
             ?: throw IllegalArgumentException("未知工具: $name")
-        return provider.execute(context, name, args)
+        val raw = provider.execute(context, name, args)
+        // A1 验证层（v6.0 M1）：主循环唯一工具汇聚点上做「动作后效果核验」，
+        // 三态如实回报（Verified 不追加 / Unverified、Failed 附加纠正文本，不自动重试）。
+        // ⚠️ 本方法是工具结果到模型的唯一通道：新增工具调用点必须走这里，否则核验被绕过。
+        return EffectVerifiers.decorate(context, name, args, raw)
     }
 
     /**

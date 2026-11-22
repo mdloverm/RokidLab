@@ -8,7 +8,9 @@ import com.rokidlab.protocol.StreamFramer
 import java.io.IOException
 import java.net.InetSocketAddress
 import java.net.Socket
-import java.util.concurrent.Executors
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.random.Random
@@ -19,7 +21,8 @@ import kotlin.random.Random
  * 单条多路复用数据面的客户端宿主，与眼镜端 LabLinkServer 配对：
  * - 传输选择与 AsrPushClient 同纪律：WiFi 直连眼镜 [GLASSES_PORT] 优先（每次重连重新取 IP），
  *   不可达回落蓝牙隧道（经 [rfcommLocalPortProvider] 拿 127.0.0.1 本地端口 ——
- *   ConnectionRouteManager.tunnelTo(7700) → RFCOMM → 眼镜 127.0.0.1:7700）。
+ *   ConnectionRouteManager.tunnelToLabLink() → **LabLink 专用 SCN 的 RFCOMM** →
+ *   眼镜 127.0.0.1:7700；专用 SCN 与 adbd/推送/WebServer 物理隔离，见 LinkTransport）。
  * - AUTH：携带 16B 会话令牌（[sessionTokenB64]，已由调用方经 CXR ll_discover 下发到眼镜端）。
  *   每轮建连前先调 [provisionSession] 确认令牌已引导 —— 未引导就连 = 白吃 AUTH 失败拉黑。
  * - 五条静态流（ctl/asr/confirm/media/bulk）开流后逐流挂读循环，消息经
@@ -47,6 +50,24 @@ class LabLinkClient(
     private val logFn: (String) -> Unit = { println("[LabLinkClient] $it") },
     /** 令牌注入（仅测试用：测试两端须共享同一固定令牌；生产恒内部随机生成） */
     testToken: ByteArray? = null,
+    /**
+     * 竞态回归钩子（仅测试用）：在五条静态流的读线程 `start()` 之后、
+     * `hasActiveSession` 置位之前执行一次，用来把「全局标志尚未置位」的窗口
+     * 撑成确定性时序。生产恒为 null，零开销。见 `LabLinkClientTest` 重建用例。
+     */
+    private val attachGate: (() -> Unit)? = null,
+    /**
+     * 锁竞争回归钩子（仅测试用）：在「会话已从 [sessionLock] 摘下、close 尚未执行」
+     * 时调用一次，把清理窗口撑成确定性时序，用于断言 snapshot()/send() 不被
+     * [ActiveSession.close] 阻塞。生产恒为 null，零开销。见 `LabLinkClientTest`。
+     */
+    private val closeGate: (() -> Unit)? = null,
+    /**
+     * 引导失败原因（仅观测用）：[provisionSession] 返回 false 时取一次，
+     * 让 `ll_discover not delivered` 能区分「链路为空 / 未连接 / 客户端没起来 /
+     * sendCustomCmd 被拒」。默认 null = 旧实现，日志打 [DiscoverReasons.UNKNOWN]。
+     */
+    private val provisionFailureReason: () -> String? = { null },
 ) {
     companion object {
         /** 眼镜端 LabLinkServer 监听端口（与其 LabLinkServer.DEFAULT_PORT 一致） */
@@ -79,16 +100,24 @@ class LabLinkClient(
 
     private var lastRouteDesc: String = ""
 
+    /** 引导失败日志：同原因只打一条，避免 headless 下每轮退避都刷同一句 */
+    private val provisionFailureLog = ProvisionFailureLogger(logFn)
+
     // ── 度量 ──
     val sessionsOpened = AtomicLong(0)
     val authFailures = AtomicLong(0)
     private var currentSession: ActiveSession? = null
     private val sessionLock = Any()
 
-    /** 上行写执行器：单线程串行，绝不阻塞调用方线程（半开 socket 的 write 无超时） */
-    private val upstreamWriter = Executors.newSingleThreadExecutor { r ->
-        Thread(r, "lablink-client-writer").apply { isDaemon = true }
-    }
+    /**
+     * 上行写执行器：单线程串行，绝不阻塞调用方线程（半开 socket 的 write 无超时）。
+     * ⚠️ allowCoreThreadTimeOut：stop()/重建客户端时不留常驻 daemon 线程；
+     * 不用 shutdown() 是为了实例可复用、且避免 send() 抛 RejectedExecutionException。
+     */
+    private val upstreamWriter = ThreadPoolExecutor(
+        1, 1, 5L, TimeUnit.SECONDS, LinkedBlockingQueue<Runnable>(),
+        { r -> Thread(r, "lablink-client-writer").apply { isDaemon = true } },
+    ).apply { allowCoreThreadTimeOut(true) }
     private val pendingUpstream = AtomicLong(0)
     private val maxPendingUpstream = 4
 
@@ -104,19 +133,26 @@ class LabLinkClient(
             val framer = StreamFramer.Accumulator()
             val t = Thread({
                 val buf = ByteArray(16 * 1024)
-                try {
-                    while (hasActiveSession && !closed.get()) {
-                        val n = stream.read(buf)
-                        if (n == -1) break
-                        for (msg in framer.feed(buf, 0, n)) {
-                            runCatching { onMessage(stream.id, msg) }
-                                .onFailure { logFn("onMessage(${stream.id}) error: ${it.message}") }
-                        }
+            try {
+                // 🚨 只看**本会话**的 closed 标志，绝不能读全局 hasActiveSession。
+                // 2026-11-06 真机故障：authAndActivate 先 attach() 再置 hasActiveSession=true，
+                // 重建会话时该全局位为 false，读线程 start 后判到 false 立即退出 ⇒ 五条静态流
+                // 全部无消费者；帧照收（rx 上涨）、PING 照回（永不判死），却无任何业务回调，
+                // 表现为「session up 但白名单恒空、下行 100% 回落 CXR」且不再重连。
+                // 会话关闭由 ActiveSession.close() → endpoint.close() → MuxSession.close()
+                // → deliverReset() 唤醒 read() 抛 IOException，读线程据此退出，不会泄漏。
+                while (!closed.get()) {
+                    val n = stream.read(buf)
+                    if (n == -1) break
+                    for (msg in framer.feed(buf, 0, n)) {
+                        runCatching { onMessage(stream.id, msg) }
+                            .onFailure { logFn("onMessage(${stream.id}) error: ${it.message}") }
                     }
-                } catch (_: IOException) {
-                    // catch-ok: 会话关闭/传输断开均为正常退出路径
                 }
-            }, "lablink-client-rx-${Channels.nameOf(stream.id)}").apply { isDaemon = true }
+            } catch (_: IOException) {
+                // catch-ok: 会话关闭/传输断开均为正常退出路径
+            }
+        }, "lablink-client-rx-${Channels.nameOf(stream.id)}").apply { isDaemon = true }
             synchronized(readers) { readers.add(t) }
             t.start()
         }
@@ -126,6 +162,28 @@ class LabLinkClient(
             endpoint.close()
             try { socket.close() } catch (_: Exception) {} // catch-ok: 解除读阻塞，关闭失败无补救
         }
+    }
+
+    /**
+     * 摘下并关闭当前会话：**锁内只做「取出 + 置 null」，close 一律在锁外**。
+     *
+     * 🚨 2026-11-06 真机 13:01:31：`ActiveSession.close()` → `endpoint.close()`
+     * 会 join 读线程 / flush writer，持 [sessionLock] 约 2s，ART 报
+     * `Long monitor contention ... snapshot() for 2.002s`（主线程被卡住）。
+     * 不变式：`synchronized(sessionLock)` 临界区内不许出现任何 IO / join / 回调。
+     *
+     * 并发下 [closeSession] 与 [connectLoop] 的清理可能同时到达，只有一个线程
+     * 能取到非 null 会话，因此 close 仍然只执行一次（[ActiveSession.close] 自身
+     * 也有 CAS 幂等）。清理线程自己被 close 拖住只会推迟本轮重连，不再拖累别人。
+     */
+    private fun releaseSession(reason: String) {
+        val stale = synchronized(sessionLock) {
+            val s = currentSession
+            currentSession = null
+            s
+        } ?: return
+        closeGate?.invoke()
+        stale.close(reason)
     }
 
     // ── 生命周期 ──
@@ -155,8 +213,9 @@ class LabLinkClient(
             try {
                 // 令牌引导前置：眼镜端没拿到令牌时 AUTH 必败（还会白吃 3 次拉黑）
                 if (!provisionSession()) {
-                    logFn("ll_discover not delivered, skip connect this round")
+                    provisionFailureLog.onFailure(provisionFailureReason() ?: DiscoverReasons.UNKNOWN)
                 } else {
+                    provisionFailureLog.onSuccess()
                     connectOne()
                     established = true
                     connectFailures = 0
@@ -178,11 +237,9 @@ class LabLinkClient(
                     }
                 }
             }
-            // 清理本轮残留（连接失败的半开 socket / 死亡会话的 endpoint）
-            synchronized(sessionLock) {
-                currentSession?.close("reconnect")
-                currentSession = null
-            }
+            // 清理本轮残留（连接失败的半开 socket / 死亡会话的 endpoint）。
+            // ⚠️ 必须走 releaseSession：close 不能留在 sessionLock 临界区里（见其 KDoc）。
+            releaseSession("reconnect")
             // 死亡通知已由 closeSession 发出（hasActiveSession 已复位）；仅竞态残留时在此补发
             if (established && hasActiveSession) {
                 hasActiveSession = false
@@ -233,7 +290,11 @@ class LabLinkClient(
         socket.tcpNoDelay = true
         // AUTH 阶段读超时：半开连接只拖死本轮建连
         socket.soTimeout = LinkTiming.AUTH_TIMEOUT_MS.toInt()
-        val endpoint = LinkEndpoint(isClient = true, listener = endpointListener)
+        val endpoint = LinkEndpoint(
+            isClient = true,
+            listener = endpointListener,
+            onKeepaliveWarning = { detail -> logFn("keepalive warning: $detail ${snapshot()}") },
+        )
         endpoint.start(
             socket.getInputStream(),
             socket.getOutputStream(),
@@ -250,6 +311,9 @@ class LabLinkClient(
         conn = socket
         // 手机端开五条静态流（眼镜端为对端角色，静态流奇数 id 由客户端方向开）
         endpoint.openStaticChannels().values.forEach { session.attach(it) }
+        // 竞态回归钩子：仅测试注入，用来把「五条读线程已 start、全局标志尚未置位」
+        // 这段窗口撑成确定性时序；生产恒为 null。读线程不依赖该标志（见 attach）。
+        attachGate?.invoke()
         hasActiveSession = true
         sessionsOpened.incrementAndGet()
         logFn("session up via $routeDesc")
@@ -265,18 +329,28 @@ class LabLinkClient(
             closeSession("fatal: $message")
         }
 
+        override fun onTransportDied(direction: String, cause: String) {
+            // 半开传输：立刻回收会话并触发 1s 快速重连，不等 30s keepalive。
+            // 白名单由 closeSession → onSessionDown 清空，期间下行全部回落 CXR。
+            logFn("transport half-open ($direction): $cause ${snapshot()}")
+            closeSession("transport-$direction: $cause")
+        }
+
         override fun onDead() {
             closeSession("dead-after-${LinkTiming.DEAD_AFTER_MS}ms")
         }
     }
 
     private fun closeSession(reason: String) {
-        synchronized(sessionLock) {
-            currentSession?.close(reason)
-            currentSession = null
-        }
+        // 快照必须在 currentSession 置 null 之前取，否则 tx/rx 帧计数全变 0，
+        // 判死定位（tx 涨 rx 不涨 vs tx 不涨）就失去唯一硬证据。
+        val snap = snapshot()
+        // 锁外 close：会话指针会先于 endpoint 关闭被置 null，期间 snapshot() 看到
+        // tx/rx=0 属预期；本次判死的硬证据已经保存在上面的 snap 里。
+        releaseSession(reason)
         if (hasActiveSession) {
             hasActiveSession = false
+            logFn("session down ($reason) $snap")
             runCatching { onSessionDown?.invoke(reason) }
         }
     }
@@ -295,13 +369,15 @@ class LabLinkClient(
         upstreamWriter.execute {
             try {
                 val stream = session.endpoint.session?.stream(streamId)
-                if (stream != null && hasActiveSession) {
-                    stream.write(StreamFramer.frame(payload), latest = latest)
+                when {
+                    !hasActiveSession -> Unit // 会话刚断：closeSession 已带快照日志
+                    stream == null -> logFn("send dropped: stream $streamId not open ${snapshot()}")
+                    else -> stream.write(StreamFramer.frame(payload), latest = latest)
                 }
-            } catch (_: IOException) {
-                // catch-ok: 写失败由判死/读循环感知并收尾
-            } catch (_: IllegalStateException) {
-                // stream 未开/会话已关：丢弃
+            } catch (e: IOException) {
+                logFn("send write failed (stream=$streamId): ${e.message} ${snapshot()}")
+            } catch (e: IllegalStateException) {
+                logFn("send rejected (stream=$streamId): ${e.message} ${snapshot()}")
             } finally {
                 pendingUpstream.decrementAndGet()
             }

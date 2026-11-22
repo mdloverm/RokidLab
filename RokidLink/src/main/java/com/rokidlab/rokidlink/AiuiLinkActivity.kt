@@ -13,6 +13,7 @@ import android.hardware.SensorManager
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.speech.tts.TextToSpeech
 import android.util.Log
 import android.view.KeyEvent
 import android.view.View
@@ -27,9 +28,11 @@ import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.FrameLayout
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
 import java.io.File
+import java.util.Locale
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
@@ -56,6 +59,14 @@ class AiuiLinkActivity : Activity() {
     /** boot 后双击 BACK 逃生计时（页面若不响应 Backspace 可强制退出宿主） */
     private var lastBackMs = 0L
 
+    // ── 流式预览看门狗（2026-11-17 体验审计）：手机端中途断链/agent 失败未发 finish/abort
+    //    时，宿主会永远停在「AIUI ...」加载页且无任何提示 ⇒ 超时自动退出并给出原因。
+    private var streamWatchdog: Runnable? = null
+    /** 已收到 sourceStream start（进入分片接收阶段） */
+    private var streamStarted = false
+    /** 已收到 finish / abort（流已收尾，看门狗使命完成） */
+    private var streamEnded = false
+
     /** 传给 ink 的画布宽度 = 眼镜整屏宽；高度在 auto-height 布局下随内容自适应并垂直居中 */
     private var contentW = 0
     private var contentH = 0
@@ -70,6 +81,15 @@ class AiuiLinkActivity : Activity() {
     /** 自动注入到每个 AIUI 页面的 Lab 桥（页面 realm 可见，解决 host.js 主 realm Lab 隔离问题）。
      *  从 assets 读取一次缓存，避免每次装配都 IO。 */
     private var pageBridgeJs: String? = null
+
+    // ── ink 0.20 配套：页面 TTS 播报（hostCapabilities.speech.speak 的 Java 后端）──
+    // 眼镜端系统 TTS。TextToSpeech 构造是异步初始化（回调里才有 status），
+    // 初始化完成前的 speak 请求先进 pendingSpeak 队列，ready 后统一冲播。
+    private var tts: TextToSpeech? = null
+    @Volatile
+    private var ttsReady = false
+    private val ttsLock = Any()
+    private val pendingSpeak = mutableListOf<Array<Any?>>()
 
     private val bridge = object {
         @JavascriptInterface
@@ -142,6 +162,75 @@ class AiuiLinkActivity : Activity() {
         @JavascriptInterface
         fun callTool(name: String, argsJson: String, cbId: String) {
             invokeToolCall(name, argsJson, cbId)
+        }
+
+        // ── ink 0.20 配套桥（host.js hostCapabilities.speech / permissions / modelContext）──
+
+        /**
+         * 页面 TTS 播报：hostCapabilities.speech.speak 的 Java 后端。
+         * mode='immediate' 打断当前播报（QUEUE_FLUSH），'enqueue' 排队（QUEUE_ADD）。
+         * 运行在 JS 线程，TextToSpeech 操作须切主线程。
+         */
+        @JavascriptInterface
+        fun speak(text: String, lang: String, rate: Double, pitch: Double, volume: Double, mode: String) {
+            Log.i(TAG, "tts speak: mode=$mode lang=$lang rate=$rate pitch=$pitch vol=$volume len=${text.length}")
+            mainHandler.post { ttsSpeak(text, lang, rate, pitch, volume, mode) }
+        }
+
+        /** 打断并清空当前播报（hostCapabilities.speech.cancelSpeak） */
+        @JavascriptInterface
+        fun cancelSpeak() {
+            Log.i(TAG, "tts cancel")
+            mainHandler.post {
+                synchronized(ttsLock) { pendingSpeak.clear() }
+                runCatching { tts?.stop() }
+            }
+        }
+
+        /**
+         * 页面权限裁决入口：hostCapabilities.permissions.request 的 Java 后端。
+         * host.js 已把权限列表序列化成 JSON（["microphone",...]）；
+         * 裁决是本地纯策略（[decidePermissions]），直接回注 host.js.permissionResult。
+         */
+        @JavascriptInterface
+        fun requestPermissions(targetId: String, permsJson: String, cbId: String) {
+            Log.i(TAG, "permission request: target=$targetId perms=$permsJson cbId=$cbId")
+            val decisions = decidePermissions(permsJson)
+            val js = "window.__aiuiHost && window.__aiuiHost.permissionResult(" +
+                "${jsonStr(cbId)},${jsonStr(decisions)})"
+            mainHandler.post { runCatching { webView?.evaluateJavascript(js, null) } }
+        }
+
+        /**
+         * 诊断：枚举页面经 view.modelContext 注册的工具（0.20 新通道，方向与
+         * setAgentProvider 相反：页面→宿主）。结果走 [pageToolsResult] 回 logcat；
+         * 「手机端调用页面工具」需要新增 LinkProtocol marker 与 phone-app 解析，留待下一步。
+         */
+        @JavascriptInterface
+        fun listPageTools(cbId: String) {
+            Log.i(TAG, "listPageTools cbId=$cbId")
+            val js = "window.__aiuiHost && window.__aiuiHost.pageTools(${jsonStr(cbId)})"
+            mainHandler.post { runCatching { webView?.evaluateJavascript(js, null) } }
+        }
+
+        /**
+         * host.js 把页面工具结果回传（ink 0.20 配套统一上行口）：
+         *  - executePageTool 的执行结果（ok=false 时 json 为错误信息）
+         *  - pageTools 的清单诊断结果
+         * 统一组装 {cbId, ok, result|error} 后经 [pushPageToolResultToPhone] 上行。
+         */
+        @JavascriptInterface
+        fun pageToolResult(cbId: String, ok: Boolean, json: String) {
+            Log.i(TAG, "pageToolResult cbId=$cbId ok=$ok: ${json.take(300)}")
+            mainHandler.post {
+                runCatching {
+                    val payload = JSONObject()
+                        .put("cbId", cbId)
+                        .put("ok", ok)
+                    if (ok) payload.put("result", json) else payload.put("error", json)
+                    pushPageToolResultToPhone(payload.toString())
+                }
+            }
         }
     }
 
@@ -251,6 +340,66 @@ class AiuiLinkActivity : Activity() {
         }
     }
 
+    // ── ink 0.20 配套：页面 TTS 播报后端（hostCapabilities.speech）───────────────
+    // 0.18 时代页面的 speechSynthesis 无 Web 宿主后端 → 播报无声（旧 TODO）；
+    // 0.20 提供官方 speech 钩子，这里用眼镜端系统 TTS 兜住。
+    // TextToSpeech 构造是异步初始化：ready 之前的 speak 请求进 pendingSpeak 排队，
+    // 初始化回调里统一冲播 —— 不丢首句（导航/提醒类页面第一条播报恰恰最重要）。
+
+    private fun ensureTts() {
+        if (tts != null) return
+        tts = TextToSpeech(applicationContext) { status ->
+            val ok = status == TextToSpeech.SUCCESS
+            Log.i(TAG, "tts init status=$status ready=$ok")
+            val queued = synchronized(ttsLock) {
+                ttsReady = ok
+                val copy = pendingSpeak.toList()
+                pendingSpeak.clear()
+                copy
+            }
+            if (ok) {
+                for (args in queued) {
+                    @Suppress("UNCHECKED_CAST")
+                    speakNow(
+                        args[0] as String, args[1] as String, args[2] as Double,
+                        args[3] as Double, args[4] as Double, args[5] as String,
+                    )
+                }
+            }
+        }
+    }
+
+    private fun ttsSpeak(text: String, lang: String, rate: Double, pitch: Double, volume: Double, mode: String) {
+        if (text.isBlank()) return
+        ensureTts()
+        val engine = tts ?: return
+        if (!ttsReady) {
+            synchronized(ttsLock) {
+                pendingSpeak.add(arrayOf(text, lang, rate, pitch, volume, mode))
+                Log.i(TAG, "tts not ready, queued (pending=${pendingSpeak.size})")
+            }
+            return
+        }
+        speakNow(text, lang, rate, pitch, volume, mode)
+    }
+
+    private fun speakNow(text: String, lang: String, rate: Double, pitch: Double, volume: Double, mode: String) {
+        val engine = tts ?: return
+        runCatching {
+            engine.language = Locale.forLanguageTag(lang.ifBlank { "zh-CN" })
+            engine.setSpeechRate(clampTtsRate(rate).toFloat())
+            engine.setPitch(clampTtsPitch(pitch).toFloat())
+            val params = Bundle().apply {
+                putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, volume.toFloat().coerceIn(0f, 1f))
+            }
+            // immediate = 打断当前（QUEUE_FLUSH），enqueue = 排队（QUEUE_ADD）；
+            // 官方 speech 协议里 immediate 语义即"打断已有播报立刻说这条"。
+            val queue = if (mode == "immediate") TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
+            val res = engine.speak(text, queue, params, "aiui_${System.currentTimeMillis()}")
+            if (res != TextToSpeech.SUCCESS) Log.w(TAG, "tts speak rejected: $res")
+        }.onFailure { Log.w(TAG, "tts speak failed: ${it.message}") }
+    }
+
     /**
      * .aix 路径白名单：只接受本应用 `filesDir/aiui_host/` 目录下的真实文件，
      * 该目录的唯一写入方是 [AiuiPackageServer]（手机端推送落盘）。
@@ -295,10 +444,17 @@ class AiuiLinkActivity : Activity() {
         )
 
         val aixPath = intent?.getStringExtra(EXTRA_AIX_PATH)
+        val streamMode = intent?.getBooleanExtra(EXTRA_STREAM_MODE, false) == true
         if (aixPath == null || !isAllowedAixPath(aixPath)) {
-            Log.e(TAG, "aix path rejected: $aixPath")
-            finish()
-            return
+            if (streamMode) {
+                // 流式预览：无 .aix 是预期状态，宿主等手机端 sourceStream 分片
+                Log.i(TAG, "stream mode: no aix, waiting for sourceStream chunks")
+                armStreamWatchdog(STREAM_START_TIMEOUT_MS, "迟迟未收到源码（手机端可能已中断）")
+            } else {
+                Log.e(TAG, "aix path rejected: $aixPath")
+                finish()
+                return
+            }
         }
         currentAixPath = aixPath
         launchParamsJson = intent?.getStringExtra(EXTRA_LAUNCH_PARAMS)?.takeIf { it.isNotBlank() }
@@ -311,16 +467,19 @@ class AiuiLinkActivity : Activity() {
         contentH = dm.heightPixels
         Log.i(TAG, "screen ${contentW}x${contentH} density=${dm.density}")
 
-        // 后台解包 .aix；完成后通知 JS boot
-        Thread {
-            val bundle = AixBundleReader.read(File(aixPath))
-            currentAppId = bundle.appId
-            bundleJson = buildBundleJson(bundle, contentW, contentH)
-            Log.i(TAG, "bundleJson ready: ${bundle.files.size} files")
-            mainHandler.post {
-                if (!isFinishing) maybeBoot()
-            }
-        }.apply { name = "aix-unpack"; start() }
+        // 后台解包 .aix；完成后通知 JS boot（流式预览模式无 .aix，跳过解包，
+        // bundleJson 保持 null ⇒ maybeBoot 永不触发，host.js 等 sourceStream 消息）
+        if (aixPath != null) {
+            Thread {
+                val bundle = AixBundleReader.read(File(aixPath))
+                currentAppId = bundle.appId
+                bundleJson = buildBundleJson(bundle, contentW, contentH)
+                Log.i(TAG, "bundleJson ready: ${bundle.files.size} files")
+                mainHandler.post {
+                    if (!isFinishing) maybeBoot()
+                }
+            }.apply { name = "aix-unpack"; start() }
+        }
 
         createWebView()
         activeWebView = java.lang.ref.WeakReference(webView)
@@ -645,6 +804,35 @@ class AiuiLinkActivity : Activity() {
      * boot 前提：bundle 解包完成 + host.js 已就绪（hostReady 回传）。
      * 任一条件未满足就静默等待，由解包线程 / onPageFinished / hostReady 各自触发补调。
      */
+    // ── 流式预览看门狗 ──────────────────────────────────────────────
+
+    /**
+     * 布防/重置看门狗：[delayMs] 内没有再布防或收尾（finish/abort）就按超时处理。
+     * 调用方：onCreate（等 start）、每收到一条 sourceStream 消息（滑窗续期）、
+     * finish/abort（撤销）。所有实例字段只在主线程碰（消息观察经 mainHandler.post）。
+     */
+    private fun armStreamWatchdog(delayMs: Long, reason: String) {
+        streamWatchdog?.let { mainHandler.removeCallbacks(it) }
+        val task = Runnable {
+            streamWatchdog = null
+            if (isFinishing || streamEnded) return@Runnable
+            Log.w(TAG, "stream watchdog fired: $reason (started=$streamStarted)")
+            // 加载页给出可读原因，再给 3s 读清楚后自动退出，回到之前的眼镜画面
+            dispatchJsToActive(
+                "var el=document.getElementById('loading');" +
+                    "if(el){el.style.display='block';el.textContent='源码接收中断，已退出（$reason）';}",
+            )
+            mainHandler.postDelayed({ finish() }, 3_000)
+        }
+        streamWatchdog = task
+        mainHandler.postDelayed(task, delayMs)
+    }
+
+    private fun cancelStreamWatchdog() {
+        streamWatchdog?.let { mainHandler.removeCallbacks(it) }
+        streamWatchdog = null
+    }
+
     private fun maybeBoot() {
         if (booted || bundleJson == null || !jsHostReady || isFinishing) return
         booted = true
@@ -756,7 +944,14 @@ class AiuiLinkActivity : Activity() {
             webView?.loadUrl("about:blank")
             webView?.stopLoading()
         }
+        // 释放系统 TTS（0.20 页面播报后端）：先停当前播报再 shutdown，避免回调泄漏
+        synchronized(ttsLock) { pendingSpeak.clear() }
+        runCatching { tts?.stop() }
+        runCatching { tts?.shutdown() }
+        tts = null
+        ttsReady = false
         val destroyed = webView
+        cancelStreamWatchdog()
         webView?.destroy()
         webView = null
         // 只清掉本实例登记的那一个（避免旧实例销毁时误清新实例的引用）
@@ -780,6 +975,18 @@ class AiuiLinkActivity : Activity() {
         const val EXTRA_AIX_PATH = "aix_path"
         /** 启动参数（JSON 对象字符串）：由手机端 open 命令携带，页面 boot 后作为首条 hostMessage 下发 */
         const val EXTRA_LAUNCH_PARAMS = "launch_params"
+
+        /**
+         * 流式预览模式（ink 0.20 配套）：不携带 .aix、不解包、不 boot bundle ——
+         * WebView 就绪后由手机端经 CMD_AIUI_MSG 下发 sourceStream 分片（host.js 拦截，
+         * startSourceStream 边收边渲染）。与 [open] 互斥。
+         */
+        const val EXTRA_STREAM_MODE = "stream_mode"
+
+        /** 流式预览：等第一条 sourceStream start 的最长时间（agent 生成代码可能数十秒） */
+        private const val STREAM_START_TIMEOUT_MS = 120_000L
+        /** start 之后分片间滑窗超时（正常分片间隔为亚秒级，这是极宽兜底） */
+        private const val STREAM_SLIDING_TIMEOUT_MS = 45_000L
 
         /**
          * 换包重开专用：companion 级 Handler 不随实例 onDestroy 的
@@ -811,6 +1018,20 @@ class AiuiLinkActivity : Activity() {
                             )
                         }
                     }
+                }
+            }
+
+            // ink 0.20 配套：手机推送链路建立/断开 → 页面网络状态快照。
+            // 复用既有 CMD_AIUI_MSG 下行（type=networkState 由 host.js hostMessage 拦截，
+            // 不进页面 realm）；链路断 = 页面离线（fetch 全经蓝牙代理到手机）。
+            AsrPushServer.onLinkStateChanged = { connected ->
+                runCatching {
+                    dispatchMessageToActive(
+                        JSONObject()
+                            .put("type", "networkState")
+                            .put("online", connected)
+                            .toString(),
+                    )
                 }
             }
         }
@@ -856,6 +1077,19 @@ class AiuiLinkActivity : Activity() {
         }
 
         /**
+         * 以流式预览模式打开宿主（ink 0.20 配套）：不解包 .aix，等手机端
+         * CMD_AIUI_MSG 下发 sourceStream 分片（host.js handleSourceStream 创建视图）。
+         * 手机端入口：AiuiFrontendController.openAiuiHostStream() → AiuiHostController CMD_AIUI_OPENSTREAM。
+         */
+        @JvmStatic
+        fun openStream(context: Context) {
+            val i = Intent(context, AiuiLinkActivity::class.java)
+                .putExtra(EXTRA_STREAM_MODE, true)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            context.startActivity(i)
+        }
+
+        /**
          * 注入 JS 源码前的 JSON 消毒：转义 U+2028 / U+2029。
          *
          * 这两个字符是**合法 JSON 字符**（`JSONObject.toString()` 不转义它们），但在 JS 源码里
@@ -874,6 +1108,37 @@ class AiuiLinkActivity : Activity() {
         internal fun sanitizeForJs(json: String): String =
             json.replace("\u2028", "\\u2028").replace("\u2029", "\\u2029")
 
+        // ── ink 0.20 配套纯函数（internal 供单测，见 AiuiHostNewCapsTest）─────────
+
+        /** TTS 语速夹取：合法区间 0.5~3.0；非法（≤0/NaN）回 1.0（宿主默认） */
+        internal fun clampTtsRate(rate: Double): Double =
+            if (rate.isNaN() || rate <= 0.0) 1.0 else rate.coerceIn(0.5, 3.0)
+
+        /** TTS 音调夹取：合法区间 0.5~2.0；非法（≤0/NaN）回 1.0（宿主默认） */
+        internal fun clampTtsPitch(pitch: Double): Double =
+            if (pitch.isNaN() || pitch <= 0.0) 1.0 else pitch.coerceIn(0.5, 2.0)
+
+        /**
+         * 页面权限本地裁决（hostCapabilities.permissions.request 的策略层，fail-closed）。
+         *
+         * - `microphone` 放行：眼镜 ASR 语音链路本来就在用麦克风，页面级语音指令是既有场景；
+         * - `geolocation` 拒绝：眼镜无任何定位源，放行只会让页面拿到假位置或永久 pending；
+         * - `camera` 拒绝：眼镜相机走 CXR 拍照管线，页面级 capture 后端尚未接通，
+         *   放行等于让页面拿着"已授权"的假象卡死在无结果的 capture 上。
+         *
+         * 入参是 host.js 序列化的权限名数组 JSON（如 `["microphone","camera"]`）；
+         * 解析失败返回 `[]` = 全拒（无浏览器默认值，宿主不给决定 = 引擎侧拒绝）。
+         */
+        internal fun decidePermissions(permsJson: String): String {
+            val perms = runCatching { JSONArray(permsJson) }.getOrElse { return "[]" }
+            val out = JSONArray()
+            for (i in 0 until perms.length()) {
+                val name = perms.optString(i)
+                out.put(JSONObject().put("name", name).put("granted", name == "microphone"))
+            }
+            return out.toString()
+        }
+
         /** 仅供单测探针：把 json 按真实投递路径消毒（与 [sanitizeForJs] 同一实现，不复制逻辑） */
         internal fun sanitizeForJsForTest(json: String): String = sanitizeForJs(json)
 
@@ -890,11 +1155,45 @@ class AiuiLinkActivity : Activity() {
 
         /** 若宿主在前台，向其转发手机侧 host 消息（页面 onMessage 协议） */
         @JvmStatic
-        fun dispatchMessageToActive(json: String) {
-            // 先无条件缓存 + 唤醒同步等待队列，再尝试投递给前台宿主。
+        /**
+         * 流式预览看门狗的消息观察（零协议改动，纯嗅探）：
+         * 手机端 CMD_AIUI_MSG 下发的 sourceStream 每一条都会路过这里，
+         * 借此推进状态机——start 布防/续期、write 续期、finish/abort 撤销。
+         * 注意 agent 生成代码可能耗时数十秒才有 start ⇒ 等 start 的窗口放宽到
+         * [STREAM_START_TIMEOUT_MS]；start 之后分片间隔短，滑窗收紧到
+         * [STREAM_SLIDING_TIMEOUT_MS]。
+         */
+        private fun observeSourceStreamForWatchdog(json: String) {
+            val type = runCatching { JSONObject(json).optString("type") }.getOrNull()
+            if (type != "sourceStream") return
+            val action = runCatching { JSONObject(json).optString("action") }.getOrNull() ?: return
+            val a = synchronized(lock) { activeActivity } ?: return
+            a.mainHandler.post {
+                when (action) {
+                    "start" -> {
+                        a.streamStarted = true
+                        a.armStreamWatchdog(STREAM_SLIDING_TIMEOUT_MS, "源码分片中断")
+                    }
+                    "write" -> if (a.streamStarted) a.armStreamWatchdog(STREAM_SLIDING_TIMEOUT_MS, "源码分片中断")
+                    "finish" -> {
+                        a.streamEnded = true
+                        a.cancelStreamWatchdog()
+                    }
+                    "abort" -> {
+                        a.streamEnded = true
+                        a.cancelStreamWatchdog()
+                        // 手机端明确取消 ⇒ 2s 后退出宿主，回到之前的眼镜画面
+                        a.mainHandler.postDelayed({ if (!a.isFinishing) a.finish() }, 2_000)
+                    }
+                }
+            }
+        }
+
+        fun dispatchMessageToActive(json: String) {            // 先无条件缓存 + 唤醒同步等待队列，再尝试投递给前台宿主。
             // 顺序与解耦都很关键：宿主不在前台（activeActivity=null）时投递必然失败，
             // 但发起 fetch 的 WebView 拦截线程仍在阻塞等待 —— 不在这里唤醒，页面只能等到超时。
             deliverToolResultIfAny(json)
+            observeSourceStreamForWatchdog(json)
             val a = synchronized(lock) { activeActivity }
             // 第二通道：直接投给 WebView。
             // ⚠️ 真机实测（2026-09-17）：页面明明在正常渲染（onLoad 已跑、view focused），
@@ -919,6 +1218,56 @@ class AiuiLinkActivity : Activity() {
         /** 当前宿主的 WebView 弱引用（见 [dispatchMessageToActive] 第二通道）。主线程写，任意线程读。 */
         @Volatile
         private var activeWebView: java.lang.ref.WeakReference<WebView>? = null
+
+        /**
+         * 向活跃宿主的 WebView evaluate 任意 JS（ink 0.20 配套通道）。
+         * 与 [dispatchMessageToActive] 的区别：hostMessage 会进**页面 realm**（onMessage 协议），
+         * 本通道执行的是**宿主主 realm** 的 `__aiuiHost` 出口（executePageTool / pageTools）——
+         * 页面工具的枚举与执行是宿主职责，不能漏进页面沙箱。
+         * WebView 兜底语义与 [dispatchMessageToActive] 第二通道一致（activeActivity 可能为 null）。
+         */
+        @JvmStatic
+        fun dispatchJsToActive(js: String) {
+            val wv = activeWebView?.get() ?: run {
+                Log.w(TAG, "dispatchJsToActive: no active webview, dropped")
+                return
+            }
+            wv.post { runCatching { wv.evaluateJavascript(js, null) } }
+        }
+
+        /**
+         * 手机端（call_page_tool 工具）→ 页面注册工具执行入口：
+         * caps[1]=cbId caps[2]=name caps[3]=argsJson。结果经
+         * [pushPageToolResultToPhone] 上行（MARKER_PAGE_TOOL_RESULT 前缀）。
+         */
+        @JvmStatic
+        fun dispatchPageToolToActive(cbId: String, name: String, argsJson: String) {
+            Log.i(TAG, "dispatchPageTool cbId=$cbId name=$name len=${argsJson.length}")
+            val js = "window.__aiuiHost && window.__aiuiHost.executePageTool(" +
+                "\"${sanitizeForJs(cbId)}\",\"${sanitizeForJs(name)}\",\"${sanitizeForJs(argsJson)}\")"
+            dispatchJsToActive(js)
+        }
+
+        /** 手机端（list_page_tools 工具）→ 枚举页面注册工具（结果同样经 pageToolResult 上行） */
+        @JvmStatic
+        fun dispatchPageToolsListToActive(cbId: String) {
+            Log.i(TAG, "dispatchPageToolsList cbId=$cbId")
+            dispatchJsToActive("window.__aiuiHost && window.__aiuiHost.pageTools(\"${sanitizeForJs(cbId)}\")")
+        }
+
+        /**
+         * 页面工具结果/清单上行到手机端（MARKER_PAGE_TOOL_RESULT 前缀 + JSON 载荷）。
+         * 手机端 AsrBridgeCoordinator 解析后唤醒 AiuiPageToolBridge 的等待者；
+         * 无链路（手机预览/未连接）时 pushControlDetailed 返回失败码，静默忽略 ——
+         * 诊断类结果丢得起，执行结果手机端有超时兜底。
+         */
+        @JvmStatic
+        fun pushPageToolResultToPhone(json: String) {
+            val outcome = AsrPushServer.pushControlDetailed(
+                LinkProtocol.MARKER_PAGE_TOOL_RESULT + json,
+            )
+            Log.i(TAG, "pageToolResult uplink: $outcome len=${json.length}")
+        }
 
         /**
          * 若 [json] 是工具结果（type=toolResult），写入轮询缓存并唤醒同步等待队列。

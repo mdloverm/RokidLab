@@ -26,7 +26,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.OutlinedTextField
@@ -60,6 +59,10 @@ import com.rokidlab.phone.app.LabApplication
 import com.rokidlab.phone.design.BrewBg
 import com.rokidlab.phone.design.BrewBorder
 import com.rokidlab.phone.design.BrewChat
+import com.rokidlab.phone.design.BrewDialog
+import com.rokidlab.phone.design.BrewDialogActions
+import com.rokidlab.phone.design.BrewDialogButton
+import com.rokidlab.phone.design.BrewDialogContent
 import com.rokidlab.phone.design.BrewMuted
 import com.rokidlab.phone.design.BrewPanel
 import com.rokidlab.phone.design.BrewPanelHi
@@ -824,17 +827,13 @@ internal fun LocalModelPage(
     // 删除模型确认弹窗
     pendingDelete?.let { m ->
         val sizeLabel = LocalOllamaManager.humanSize(m.size)
-        AlertDialog(
-            onDismissRequest = { pendingDelete = null },
-            containerColor = BrewPanel,
-            title = {
-                Text(
-                    stringResource(R.string.local_model_delete_title),
-                    color = BrewTextBright,
-                    fontWeight = FontWeight.Bold,
-                )
-            },
-            text = {
+        BrewDialog(
+            onDismiss = { pendingDelete = null },
+            title = stringResource(R.string.local_model_delete_title),
+            icon = "🤖",
+            color = BrewRed,
+        ) {
+            BrewDialogContent {
                 Text(
                     stringResource(
                         R.string.local_model_delete_msg,
@@ -844,38 +843,37 @@ internal fun LocalModelPage(
                     color = BrewMuted,
                     fontSize = 14.sp,
                 )
-            },
-            confirmButton = {
-                TextButton(onClick = {
-                    val target = m
-                    pendingDelete = null
-                    scope.launch {
-                        val msg = withContext(Dispatchers.IO) {
-                            runCatching { LocalOllamaManager.deleteModel(target.name) }
-                                .fold(
-                                    onSuccess = { ctx.getString(R.string.local_model_delete_ok, target.name) },
-                                    onFailure = { e ->
-                                        ctx.getString(R.string.local_model_delete_fail, e.message ?: "error")
-                                    },
-                                )
+            }
+            BrewDialogActions {
+                BrewDialogButton(
+                    text = stringResource(R.string.chat_key_dialog_cancel),
+                    onClick = { pendingDelete = null },
+                    color = BrewMuted,
+                )
+                Spacer(Modifier.width(8.dp))
+                BrewDialogButton(
+                    text = stringResource(R.string.local_model_delete),
+                    onClick = {
+                        val target = m
+                        pendingDelete = null
+                        scope.launch {
+                            val msg = withContext(Dispatchers.IO) {
+                                runCatching { LocalOllamaManager.deleteModel(target.name) }
+                                    .fold(
+                                        onSuccess = { ctx.getString(R.string.local_model_delete_ok, target.name) },
+                                        onFailure = { e ->
+                                            ctx.getString(R.string.local_model_delete_fail, e.message ?: "error")
+                                        },
+                                    )
+                            }
+                            toast(msg)
+                            checkServer()
                         }
-                        toast(msg)
-                        checkServer()
-                    }
-                }) {
-                    Text(
-                        stringResource(R.string.local_model_delete),
-                        color = BrewRed,
-                        fontWeight = FontWeight.Bold,
-                    )
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { pendingDelete = null }) {
-                    Text(stringResource(R.string.chat_key_dialog_cancel), color = BrewMuted)
-                }
-            },
-        )
+                    },
+                    color = BrewRed,
+                )
+            }
+        }
     }
 }
 

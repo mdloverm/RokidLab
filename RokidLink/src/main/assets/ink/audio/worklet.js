@@ -26,10 +26,18 @@ class InkAudioGraph extends AudioWorkletProcessor {
           this.engine.buffer(data.index, data.generation, data.rate, data.channels, data.buffer);
         if (data.running !== undefined) this.running = data.running;
         if (data.history) {
-          const pointer = this.engine.history(data.index, data.generation);
-          const history = new Float32Array(this.memory.buffer, pointer, 32768).slice();
+          // Refill the transferred spare; never transfer the Wasm memory buffer.
+          const history = data.history;
+          const pointer = this.engine.history(data.index, data.generation, history.length);
+          history.set(new Float32Array(this.memory.buffer, pointer, history.length));
           this.port.postMessage(
-            { history, index: data.index, generation: data.generation, frame: this.engine.frame() },
+            {
+              history,
+              index: data.index,
+              generation: data.generation,
+              request: data.request,
+              frame: this.engine.frame(),
+            },
             [history.buffer],
           );
         }

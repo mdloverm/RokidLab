@@ -42,6 +42,8 @@ internal object AiuiToolProvider : ToolProvider {
         "install_aiui_project",
         "list_my_aiui_apps",
         "pull_official_aiui",
+        "list_page_tools",
+        "call_page_tool",
     )
 
     override fun tools(): List<ToolEntry> = listOf(
@@ -169,6 +171,46 @@ internal object AiuiToolProvider : ToolProvider {
                 ),
             ),
         ),
+        ToolEntry(
+            name = "list_page_tools",
+            group = ToolRegistry.DOMAIN_AIUI,
+            displayNameRes = R.string.ai_tool_list_page_tools_name,
+            descriptionRes = R.string.ai_tool_list_page_tools_desc,
+            risk = ToolRisk.READ_ONLY,
+            requiresGlasses = true,
+            statusText = "正在读取页面工具清单…",
+            schema = toolSchema(
+                name = "list_page_tools",
+                description = "列出眼镜上当前正在运行的 AIUI 页面经 view.modelContext 注册的工具（名称/描述/参数 schema）。调用前提：眼镜上正有 AIUI 页面在跑（刚用 open_aiui_app target=glasses 打开过）。拿到清单后用 call_page_tool 调用其中某个工具。页面没有注册任何工具时返回空清单——这不代表页面坏了。",
+                parameters = mapOf(
+                    "type" to "object",
+                    "properties" to mapOf<String, Any>(),
+                ),
+            ),
+        ),
+        ToolEntry(
+            name = "call_page_tool",
+            group = ToolRegistry.DOMAIN_AIUI,
+            displayNameRes = R.string.ai_tool_call_page_tool_name,
+            descriptionRes = R.string.ai_tool_call_page_tool_desc,
+            risk = ToolRisk.LOCAL_SIDE_EFFECT,
+            sideEffect = true,
+            requiresGlasses = true,
+            statusText = "正在调用页面工具…",
+            summarize = { args -> "调用页面工具 ${args.optString("name").ifEmpty { "…" }}" },
+            schema = toolSchema(
+                name = "call_page_tool",
+                description = "调用眼镜上正在运行的 AIUI 页面注册的工具。典型场景：页面把自己的交互能力（如切换视图/查询页面内部状态/触发页面动画）注册成工具，agent 可经本工具驱动页面。先调 list_page_tools 拿到工具名与参数 schema，再按 schema 传参。调用前提：眼镜上正有 AIUI 页面在跑。",
+                parameters = mapOf(
+                    "type" to "object",
+                    "properties" to mapOf(
+                        "name" to mapOf("type" to "string", "description" to "页面注册的工具名（来自 list_page_tools 的返回，原样转述）"),
+                        "args" to mapOf("type" to "string", "description" to "参数 JSON 对象字符串（按页面工具的 inputSchema 给；无参工具传 {} 或不传）"),
+                    ),
+                    "required" to listOf("name"),
+                ),
+            ),
+        ),
     )
 
     override fun execute(context: Context, name: String, args: JSONObject): String {
@@ -226,8 +268,15 @@ internal object AiuiToolProvider : ToolProvider {
                 }
                 val app = context.applicationContext as? LabApplication ?: return "应用上下文异常"
                 // 启动参数：模型从用户话里抽取（如“用 AIUI 播放西厢” → {"songName":"西厢"}）。
-                // 非法 JSON 直接丢弃，绝不把脏串下发给页面（页面侧无法容错）。
-                val launchParams = ToolRegistry.parseLaunchParams(args.optString("params"))
+                // 非法 JSON 不能静默丢弃：模型以为传成功了、页面却收不到（用户会看到
+                // 「应用开了但没放西厢」）。继续打开（用默认参数），但在结果里明确告知模型，
+                // 让它在同一轮里自查纠正（通常就是单引号/未转义问题）。
+                val rawParams = args.optString("params")
+                val launchParams = ToolRegistry.parseLaunchParams(rawParams)
+                val paramsNote = if (rawParams.isNotBlank() && launchParams == null) {
+                    "（注意：启动参数「${rawParams.take(80)}」不是合法 JSON——键和字符串值必须用双引号，" +
+                        "已忽略参数并按应用默认配置打开。如需带参可修正后重新调用）"
+                } else ""
                 if (launchParams != null) {
                     Log.i(TAG, "open_aiui_app(${agent.name}) with launch params: $launchParams")
                 }
@@ -267,7 +316,7 @@ internal object AiuiToolProvider : ToolProvider {
                         ),
                     )
                     val colorNote = if (colorRequested) "彩色版，" else ""
-                    return "好的，已在手机上演示「${agent.name}」（${colorNote}对话里的卡片，点「全屏操作」可用触摸滑动与点击）" +
+                    return "好的，已在手机上演示「${agent.name}」（${colorNote}对话里的卡片，点「全屏操作」可用触摸滑动与点击）$paramsNote" +
                         withPageLogs(demoAix.nameWithoutExtension)
                 }
 
@@ -282,7 +331,7 @@ internal object AiuiToolProvider : ToolProvider {
                     if (ack?.trim() == "OK") ToolRegistry.lastStartedAiuiHost = ToolRegistry.AiuiHost.LOCAL_HOST
                     return when (ack?.trim()) {
                         "OK" ->
-                            "好的，正在眼镜上演示「${agent.name}」（手柄可控宿主），可用 Lab 蓝牙手柄操作"
+                            "好的，正在眼镜上演示「${agent.name}」（手柄可控宿主），可用 Lab 蓝牙手柄操作$paramsNote"
                         AiuiFrontendController.PUSHED_OPEN_FAILED ->
                             "「${agent.name}」已推送到眼镜，但宿主未能拉起（可能被系统后台启动限制拦截）。" +
                                 "请在眼镜上重试，或检查 RokidLink 的悬浮窗权限"
@@ -558,6 +607,45 @@ internal object AiuiToolProvider : ToolProvider {
                 "已获取官方 AIUI 应用（${parts.joinToString("；")}）。\n" +
                     "源码已保存在手机上并标记为「官方」：说“打开 <名字>”可在 Lab ink 宿主演示，" +
                     "说“修改 <名字>”我会读取它的源码按要求修改。删除这条记录只会删手机端副本，不会动眼镜上的官方包。"
+            }
+
+            "list_page_tools" -> {
+                val app = context.applicationContext as? LabApplication ?: return "应用上下文异常"
+                val raw = app.cxrL.listPageToolsFromGlasses()
+                    ?: return "读取页面工具清单失败：眼镜上可能没有正在运行的 AIUI 页面，或链路已断开。" +
+                        "先用 open_aiui_app（target=glasses）打开一个应用再试"
+                val tools = runCatching { org.json.JSONArray(raw) }.getOrElse { org.json.JSONArray() }
+                if (tools.length() == 0) {
+                    return "当前页面没有注册任何工具（页面可用 view.modelContext.registerTool 注册，注册后即可用 call_page_tool 调用）"
+                }
+                val lines = (0 until tools.length()).mapNotNull { i ->
+                    val t = tools.optJSONObject(i) ?: return@mapNotNull null
+                    val name = t.optString("name")
+                    val desc = t.optString("description").take(80)
+                    "[$i] $name${if (desc.isNotBlank()) "：$desc" else ""}"
+                }
+                "页面注册了 ${tools.length()} 个工具：\n" + lines.joinToString("\n") +
+                    "\n用 call_page_tool 传入工具名 name（原样）与参数 args（JSON 对象字符串）即可调用。"
+            }
+
+            "call_page_tool" -> {
+                val app = context.applicationContext as? LabApplication ?: return "应用上下文异常"
+                val name = args.optString("name").trim()
+                if (name.isEmpty()) return "请提供要调用的页面工具名（先用 list_page_tools 查看）"
+                val argsJson = args.optString("args").trim().ifEmpty { "{}" }
+                // 参数必须是 JSON 对象字符串；脏串直接拒（眼镜端 host.js 会按 {} 兜底，但如实报错更好排查）
+                if (!argsJson.startsWith("{")) {
+                    return "args 必须是 JSON 对象字符串（如 {\"city\":\"杭州\"}），收到的是：${argsJson.take(60)}"
+                }
+                val frame = app.cxrL.callPageTool(name, argsJson)
+                    ?: return "调用页面工具「$name」超时或下发失败。请确认眼镜上有 AIUI 页面在跑且链路正常"
+                val o = runCatching { JSONObject(frame) }.getOrElse { JSONObject() }
+                return if (o.optBoolean("ok", false)) {
+                    val result = o.optString("result")
+                    "页面工具「$name」执行成功，结果：${result.ifEmpty { "（无返回内容）" }}"
+                } else {
+                    "页面工具「$name」执行失败：${o.optString("error").ifEmpty { "未知错误" }}"
+                }
             }
 
         else -> throw IllegalArgumentException("未知工具: $name")

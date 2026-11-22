@@ -6,7 +6,7 @@
 
 1. 本须知全文已在 load_skill 返回中，优先级最高。
 2. 写代码前用 load_skill_section(name="aiui-dev", section=…) 读官方章节，不要凭印象写 SFC：写 .ink 读 framework.md 的 SFC 章节，按键/生命周期查 events.md，组件查 components.md，样式查 wxss.md，API 先查 apis.md 索引再进对应域（wx.* → apis-wx.md），交付前过一遍 checklist.md。
-3. 本技能快照基于官方 main（2026-09-23，对应运行时 ink v0.18.0，RokidLink 内嵌运行时已同步升级）。可用新能力：`<streamdown>` / `<table>` / `<video>` 流式渲染、自定义组件、OPFS 持久化、流式 fetch（TextDecoder stream:true）、Web Audio、Widgets、后台 Agent Workers（app.json 用 `agentWorkers`，**`workers` 字段已废弃**）。⚠️ 新能力按需使用：页面若用了 0.16+ 的 API，在老固件眼镜的官方通道（AiuiActivity）可能渲染不出，不确定时优先用基础档（0.14）能力。
+3. 本技能快照基于官方 main（2026-11-17 同步，对应运行时 ink v0.20.0，双端共用同一份 assets/ink）。可用新能力：`<streamdown>` / `<table>` / `<video>` 流式渲染、自定义组件、OPFS 持久化、流式 fetch（TextDecoder stream:true）、Web Audio、Widgets、后台 Agent Workers（app.json 用 `agentWorkers`，**`workers` 字段已废弃**）。⚠️ 新能力按需使用：页面若用了 0.16+ 的 API，在老固件眼镜的官方通道（AiuiActivity）可能渲染不出，不确定时优先用基础档（0.14）能力。⚠️ 官方文档可能**超前**于本 runtime：文档写了但宿主未配置的能力（如 `navigator.maps` / `navigator.geolocation`，见 §9.01）调用即抛 `Host capability … not configured`，页面级报错不崩宿主——API 存疑时以本文为准，定位/导航走 §9 的工具口。
 4. ⚠️ **同步覆盖边界（改技能前必读）**：官方文件（SKILL.md / checklist.md / framework / components / wxss / design-system-green / apis*）会被官方同步**整文件覆盖**（SkillFetcher.OFFICIAL_AIUI_DEV_FILES），**Lab 特有规则只准写在本文**（LOCAL_COMPANION_SKILL_FILES 管辖、同步天然保留，冲突以本文为准）——需要改官方行为时写在本文并声明覆盖，**禁止直接改官方文件**（改了会在下次同步时静默丢失）。由此派生两条无条件规则，不依赖官方文件是否提及：
    - 用户明确说"彩色/全彩/带颜色" ⇒ 直接按 §2.4 走（页面写全彩 + open_aiui_app(target=phone,color=true)，两步缺一不可）；
    - 彩色项目交付自检 ⇒ §8 的彩色项。
@@ -42,7 +42,7 @@
   - `.board { display: grid; grid-template-columns: 72px 72px 72px 72px; grid-template-rows: 72px 72px 72px 72px; gap: 6px; }`，16 个 `<view>` 作**直接子节点**（顺序即行列，不要嵌套 4 个 row）。
   - 每格：`<view class="{{ c00 }}"><text class="num">{{ v00 }}</text></view>`；`data` 里为每格声明 `cNN`（class 串）与 `vNN`（文字）两字段，onLoad 里先初始化。
   - 配色靠 class，用官方透明度阶梯（**仅单色绿屏**；彩色项目改用 §2.4 的全彩 token）：空 `rgba(64,255,94,.06)` → `.24` → `.48` → `.72` → 最大 `#40ff5e`（如 2048 瓦片）；一格一个 class，**不要用 style 内联绑定**。
-  - 刷新：全部格子一次 `setData`（32 个字段无压力）；Lab 自托管宿主上**状态变化一律按键驱动**（该宿主定时器不执行，见 §9.0）；手机预览/官方宿主可用 `setInterval` 做动画（见 §9.0.1）。
+  - 刷新：全部格子一次 `setData`（32 个字段无压力）；状态变化既可按键驱动，也可 `setInterval` 帧循环 + 异步 `setData` 自动刷新（ink 0.18 真机复测已证实，见 §9.0）；**页面工具调用仍须回调式**。
 
 ### 2.4 彩色显示（yodaos-sprite-full）★仅手机预览可用
 - 眼镜屏是**单色绿光波导**，物理上没有彩色通道，**永远不支持彩色**；彩色只对手机预览有意义。
@@ -166,20 +166,22 @@ page { width: 450px; height: 360px; background-color: #000000FF; overflow: hidde
 
 页面可调用端侧绝大部分工具（音乐/天气/搜索/提醒/设备信息等），这是页面与外部世界交互的唯一通道——不要在页面里 fetch 外网。
 
-### 9.00 ★ 端能力归属：**三类，不是"手机端/眼镜端"两类**（2026-10-09 补，最高频误判来源）
+### 9.00 ★ 端能力归属：**四类，不是"手机端/眼镜端"两类**（2026-10-09 补，2026-11-12 补第 ④ 类）
 
-⚠️ **页面只有这一个调用口，没有第二种通道**。所谓"双端调用"**不是两条通道**，而是**同一个调用口 + 不同工具组合**。三类要分清：
+⚠️ **页面只有这一个调用口，没有第二种通道**。所谓"双端调用"**不是两条通道**，而是**同一个调用口 + 不同工具组合**。四类要分清：
 
 | 类别 | 例子 | **实际跑在哪** |
 | --- | --- | --- |
 | ① **宿主侧能力** | IMU 传感器、画布、按键/触摸、音频播放 | **跟着页面所在的宿主走**：眼镜页用眼镜 IMU；手机预览用手机 IMU |
 | ② **普通工具**（`Lab.callTool` 的绝大多数） | 位置/天气/音乐/文件/搜索/提醒/知识库… | **永远在手机执行** |
 | ③ **眼镜专属工具**（下表 20 个） | 眼镜状态/应用/文件/相机/麦克风/头姿/歌词/投屏 | 执行体仍在**手机**，**动作代理到眼镜**；眼镜离线即失败（`stop_aiui_app` 除外，见下） |
+| ④ **手机 IMU 下行流**（`control_phone_motion`，见 §9.03） | 手机加速度 / 陀螺 / 四元数数值帧 | 采样在**手机**，经 hostMessage 推给页面所在宿主 —— **眼镜页也能拿手机数据** |
 
-**两条推论（务必记住）**：
+**三条推论（务必记住）**：
 1. **页面里不存在"调用眼镜端能力"这种调用方式** ——"双端"只是工具选择不同。
 2. ⚠️ **眼镜页面调 `get_location`，拿到的也是手机的 GPS**（没有"眼镜侧定位工具"）。
    所以**不要**写「手机预览读手机 GPS、推到眼镜后读眼镜定位」这类话 —— 两端拿的都是手机的位置。
+3. ⚠️ **④ 是①的唯一例外**：`sensorStart` 永远读页面所在宿主的传感器，想要「眼镜看画面 + 手机当输入」只能用 ④ 订阅（§9.03）。别把这两类写混。
 
 **③ 眼镜专属工具全清单（20 个，页面同样可调）**：
 - 眼镜状态/应用/文件（7）：`get_glasses_status`、`list_glasses_apps`、`launch_glasses_app`、`manage_glasses_app`、`list_glasses_files`、`read_glasses_file`、`download_glasses_file`
@@ -208,8 +210,12 @@ page { width: 450px; height: 360px; background-color: #000000FF; overflow: hidde
   （`当前位置：地址（纬度 x，经度 y，精度 ±n 米，来源 gps）`），要把它落进页面真正显示的字段；
   ⚠️ **只 setData 到一个底部提示行 = 用户仍看到"拿不到位置"**（踩过：主界面数值全由 applyFix 填，
   回退只写了 note，结果 GPS 早在手里而屏幕上仍是空的）。
-- ⚠️ **"实时"受限**：眼镜宿主 `setInterval` **零执行**（见 §9.0）⇒ 眼镜端只能**按键触发单次定位**；
-  手机预览可尝试轮询近似，但须先自测定时器是否可用。
+- ⚠️ **"实时"的限制不在定时器**：ink 0.18 上 `setInterval` 与异步 `setData` 均可用（见 §9.0），
+  用定时器刷新界面是成立的；但**页面工具调用限 30 次/分钟**，靠定时器反复调 `get_location`
+  会很快耗尽额度 ⇒ 高频刷新用本地时钟/上次结果推进，工具调用按需触发，别拿定时器当轮询器。
+- ⚠️ 官方 2026-11 新增 geo 分册（`apis-geo-maps` 系统导航 / `apis-geo-geolocation`）：
+  `navigator.maps` 同样**未在本宿主配置**（同 geolocation，调用即抛错），
+  导航/定位一律走 `Lab.callTool` 工具口；官方样例 `assets/*.ink/.js` 本地未同步。
 - 📌 官方 `apis.md` / `apis-navigator.md` 里指向 `./geo/geolocation.md` 的链接是**死链**（该文件不存在）
   —— 别再按那条链去找文档，以本节的结论为准。
 
@@ -223,17 +229,48 @@ page { width: 450px; height: 360px; background-color: #000000FF; overflow: hidde
 　　（按域表述而非逐个点名，是为了以后新增工具时不会再漂——逐个列举的那一版已经漏过6 个。）
 　　⚠️ `delete_knowledge_doc`、`manage_glasses_app` 是**确认闸门 BLOCK 级**工具：它们出现在清单里，但页面路径必然被拒（不可恢复的操作只对对话中本人在场开放）。不确定现在能调什么，调 `list_tools` 拿一份实时清单。
 
-### 9.0 ⚠️ 宿主差异：定时器与事件循环（2026-10-02 修正）
+### 9.03 页面订阅手机 IMU 数值帧（2026-11-12 新增，§9.00 第 ④ 类）
+
+想让**眼镜上的页面**用手机 IMU（走路、摇一摇、静止判定），`sensorStart` 不行——它读的是页面所在宿主的传感器。唯一正确写法是订阅 `control_phone_motion`，数据以 `onMessage` 推送。工具是回调式，**禁止 `await` / `.then`**（见 §9.0）。
+
+```js
+// onLoad：订阅（owner 自己定，start/stop 必须用同一个）
+globalThis.Lab.callTool('control_phone_motion', {action:'start', rateHz:5, owner:'game'}, function (r, e) { if (e) this.setData({note:String(e)}); });
+// onMessage：先转工具结果，再收数值帧
+onMessage(e) {
+  var m = (e && e.data) ? e.data : e;
+  if (typeof m === 'string') { try { m = JSON.parse(m); } catch (err) { return; } }
+  if (globalThis.Lab && globalThis.Lab.onHostMessage(e)) return;
+  if (m && m.type === 'phoneMotion') this.onFrames(m.frames, m.caps);
+}
+// onHide：必须退订
+globalThis.Lab.callTool('control_phone_motion', {action:'stop', owner:'game'}, function () {});
+```
+
+帧字段：`{t:墙钟ms, ax,ay,az, hasGyro, gx,gy,gz?, hasRotation, qw,qx,qy,qz?}`；包里的 `caps` 逐项报有无传感器，**缺的字段不要当 0 读数用**。默认 5Hz ⇒ 每 200ms 一包（`rateHz=1` 时每秒一包），每包 1 帧最新值抽样、不是完整波形 ⇒ 适合步频 / 静止，不适合快速挥击的峰值检测。租约 60 秒，忘记退订会自动停；长时间使用要周期性 `action:'start'` 续租。
+
+⚠️ 戴眼镜时手机多在口袋里息屏：宿主已给该订阅开息屏豁免，但仍依赖手机保活 / 电池白名单放行。收不到帧时先调 `action:'status'` 看「收到帧 / 发出包 / 丢弃包」计数，**别编造动作判定**。走路步频、摇一摇、静止的可复用算法见 `apis-phone-motion.md`（用 `load_skill_section` 读）。
+
+### 9.0 ⚠️ 宿主差异：定时器与工具调用（2026-11-07 ink 0.18 真机复测修正）
 **官方宿主（assistserver / AiuiInkRenderEngine）定时器完全可用**：官方《闪电战机》实机以 `setInterval(() => this.tick(), FRAME_MS)` 驱动弹幕射击主循环、全页数十处 `setTimeout`（aix 实包解析验证）。**Canvas 2D（`getContext('2d')` + `fillRect`/`drawImage`）+ `setInterval` 帧循环就是官方实时游戏的标准范式**（见 §9.0.1）。
-**Lab 自托管宿主（AiuiLinkActivity）**：此前真机实测 `setTimeout`/`setInterval`/`Promise.then` 回调零执行——在该宿主上工具调用**必须回调式**：
-- ✅ 唯一正确写法：`globalThis.Lab.callTool(名字, 参数对象, function (结果, 错误) { … })`
-- ❌ 禁止 `await globalThis.Lab.callTool(...)` / `.then(...)` / `Promise.all` —— **永不返回，页面当场卡死**。
-- 必须写 `globalThis.Lab` 或 `window.Lab`（裸 `Lab` 在页面 realm 不可用）。
-**手机预览（AiuiDemoActivity）**：同款 wasm ink 跑在普通 WebView，定时器大概率可用；用 `open_aiui_app(target=phone)` 装一个 `setInterval` 探针页即可一测定论。
+
+**Lab 自托管宿主（AiuiLinkActivity，内置 ink 0.18.0）**：2026-11-07 推 `ink-loop-probe.aix` 三态探针真机复测——
+- ✅ `setInterval` 回调**确实执行**，且回调里的**异步 `setData` 会触发重绘**：屏幕上 `LIVE`/`MS` 静置自涨，不需要按键；`setTimeout` 亦生效（按 Enter 重新 arm 后 WAIT→FIRED）；`Gyroscope.reading` 转动有值、静止归零。
+- ✅ 帧循环可用：`setInterval(tick, 33)` + `canvas` 逐帧重绘，`onHide` 里 `clearInterval` 防重复 tick（FPS 类页面四版实跑）。
+- ⚠️ **仍未单独确证**：`Promise.resolve().then` / `requestAnimationFrame` 在页面 realm 的结算，以及 **`fetch(...).then` / `await` 的 Promise 结算**。探针只证明「定时器这一条通路通了」，**不等于**工具桥可以改成 Promise 版。
+- 🚨 **因此工具调用规则不变，仍必须回调式**（旧的「零执行」论据已被证伪，但结论独立成立）：
+  工具桥上行是 fire-and-forget `fetch(__lab/tool_call?...)`，下行结果只能由宿主 `dispatchHostMessage` → 页面 `onMessage` → `globalThis.Lab.onHostMessage(e)` **同步派发**；页面 realm 没有已验证的 `await`/`.then` 结算路径，赌它会挂起且零报错。
+  - ✅ 唯一正确写法：`globalThis.Lab.callTool(名字, 参数对象, function (结果, 错误) { … })`
+  - ❌ 禁止 `await globalThis.Lab.callTool(...)` / `.then(...)` / `Promise.all` —— 未验证，页面会卡死。
+  - 必须写 `globalThis.Lab` 或 `window.Lab`（裸 `Lab` 在页面 realm 不可用）。
+  - 页面**必须**在 `onMessage` 里调 `globalThis.Lab.onHostMessage(e)`，否则永远收不到结果。
+- 📌 旧结论「QuickJS 沙箱不驱动事件循环、定时器回调零执行」来自 **2026-09-17 的 ink 0.13** 实测；2026-09-24 升级到 0.18 后从未复测，2026-10-02 那次「修正」只补了官方宿主、把旧结论原样沿用。**别再把 0.13 的结论套到 0.18。**
+
+**手机预览（AiuiDemoActivity）**：同款 wasm ink 跑在普通 WebView，定时器可用（未单独复测，与自托管宿主同引擎）；拿不准就用 `open_aiui_app(target=phone)` 装 `ink-loop-probe.aix` 跑一次三态判据。
 
 ### 9.0.1 官方实时游戏范式（《闪电战机》2026-10 实包解析）
 - 主循环：页面主 realm `setInterval(tick, FRAME_MS)`，`onHide` 时 `clearInterval` 防重复 tick。
-- 渲染：`<canvas>` + `getContext('2d')` 逐帧重绘（星空/弹幕/飞机全用 `fillRect`/`drawImage`）；`setData` 只管 level、statusText 等 UI 状态，**不进帧循环**。
+- 渲染：`<canvas>` + `getContext('2d')` 逐帧重绘（星空/弹幕/飞机全用 `fillRect`/`drawImage`）；`setData` 只管 level、statusText 等 UI 状态，官方实包**不把它放进帧循环**（但 Lab 0.18 宿主上帧循环里调 `setData` 同样会重绘，见 §9.0）。
 - 结构：单页 `index.ink` 实测 **144KB** + 逻辑拆 `assets/*.js`（弹幕模式库 53KB、常量 25KB）——运行时无体积上限，§1 的 8000 字符是**生成可靠性软规则**（大型游戏按模块分文件即可）。
 - 输入：`onKeyDown`/长按 + `absolute-orientation`（头部姿态传感器控制飞机移动）。
 - 音频：BGM/SFX 走 Web Audio（mp3/wav/ogg 放 assets）。
@@ -259,7 +296,8 @@ onLaunch(p) {
 
 ### 9.2 调用范式
 ```js
-// 在按键处理里发起；回调里同步刷新界面（不要 await、不要 setTimeout）
+// 发起后结果由 onMessage → Lab.onHostMessage 同步派发；回调里刷新界面
+// （不要 await / .then；也不要用 setTimeout 做工具调用的重试或超时——超时保护在宿主/手机侧）
 globalThis.Lab.callTool('control_music', { action: 'play', songName: '西厢' }, function (res, err) {
   self.setData({ tip: err ? ('失败: ' + err) : String(res).substring(0, 30) });
 });

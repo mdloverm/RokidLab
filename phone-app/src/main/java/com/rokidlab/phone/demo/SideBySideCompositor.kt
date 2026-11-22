@@ -1,5 +1,7 @@
 package com.rokidlab.phone.demo
 
+import com.rokidlab.phone.glasses.GlassesDisplaySpec
+
 import android.graphics.SurfaceTexture
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
@@ -59,8 +61,9 @@ import java.util.concurrent.atomic.AtomicLong
 object SideBySideCompositor {
     private const val TAG = "SideBySideCompositor"
 
-    /** 拼屏画布高：取眼镜原生高，两侧均不放大（眼镜 480x640 原样，手机等比缩小） */
-    private const val CANVAS_H = 640
+    /** 拼屏画布高：取眼镜实际显示高（GlassesDisplaySpec，二代光机适配 2026-11-18；
+     *  未上报回退 640），两侧均不放大（眼镜按实际分辨率原样，手机等比缩小） */
+    private val CANVAS_H get() = GlassesDisplaySpec.height
 
     /** 输出码率：演示视频足够（175s ≈ 66MB） */
     private const val BIT_RATE = 3_000_000

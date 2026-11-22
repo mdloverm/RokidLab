@@ -4,12 +4,24 @@
 // 本模块负责 createInkView → openBundle → startRendering，
 // 并把眼镜系统按键（含 Lab 蓝牙手柄转成的 KeyEvent）注入为 DOM 键盘事件，
 // 同时支持 hostMessage 以 dispatchMessageEvent 方式驱动页面（onMessage 协议）。
+//
+// 【2026-11-17 runtime 升级 0.18.0 → 0.20.0】配套新增：
+//   ① scriptExecution.timeoutMs   0.20 起默认 2000ms 同步执行上限，存量页面放宽到 5s
+//   ② hostCapabilities.speech     页面 speechSynthesis → 眼镜端 TTS 播报（旧 TODO 正式补齐）
+//   ③ hostCapabilities.permissions.request  geolocation/camera/microphone 由宿主裁决
+//   ④ view.setAgentProvider       官方 tools.call 桥（页面 agent 可直调 Lab 工具）
+//   ⑤ hostMessage 拦截 sourceStream / networkState / voiceWakeup  三类宿主级消息
+//     （不经页面 realm，走既有 CMD_AIUI_MSG 下行，零协议改动；见各函数注释）
 import { createInkView } from './index.js';
 
 const canvas = document.getElementById('ink-root');
 const loading = document.getElementById('loading');
 let view = null;
 let openStarted = false;
+/** 最近一次网络状态（view 未就绪时先记住，boot/stream finish 后补推） */
+let lastNetworkState = null;
+/** 0.20 流式加载句柄（startSourceStream 返回的 InkSourceStream） */
+let streamHandle = null;
 
 function notify(fn, ...args) {
   try {
@@ -85,6 +97,22 @@ function hostMessage(jsonOrPayload) {
   // 诊断：确认 Java 侧确实把消息投进来了（toolResult 收不到时先看这一行有没有）
   log('[aiui-host] hostMessage type=' + (payload && payload.type) +
     ' cbId=' + (payload && payload.cbId) + ' viewReady=' + !!view);
+
+  // ── 宿主级消息拦截（0.20 配套，0.19 起 dispatchMessageEvent 仍是页面通道，
+  //    但这三类消息属于宿主自身职责，绝不能漏进页面 realm）──────────────
+  if (payload && payload.type === 'sourceStream') {
+    handleSourceStream(payload);
+    return;
+  }
+  if (payload && payload.type === 'networkState') {
+    pushNetworkState(!!payload.online);
+    return;
+  }
+  if (payload && payload.type === 'voiceWakeup') {
+    pushVoiceWakeup(payload.keyword);
+    return;
+  }
+
   // 工具调用结果：优先尝试兑现外层 window.Lab.callTool 的 Promise（若页面能访问到 Lab），
   // 同时把结果作为 onMessage 派发给 ink 页面。ink 沙箱内 Lab 不可见，页面必须靠 onMessage 接收。
   if (payload && payload.type === 'toolResult') {
@@ -97,7 +125,7 @@ function hostMessage(jsonOrPayload) {
     return;
   }
   try {
-    view.dispatchMessageEvent(payload, 'rokidlink-host');
+    view.dispatchMessageEvent(payload, 'rokidlab-host');
   } catch (e) {
     log('[aiui-host] hostMessage fail (engine may not support dispatchMessageEvent): ' + e);
   }
@@ -105,7 +133,7 @@ function hostMessage(jsonOrPayload) {
 
 /**
  * 启动参数下发：手机端 open 命令携带的 launchParams，在页面渲染完成后作为首条消息投递。
- * 时序要求：必须在 boot 内 view 就绪之后调用 —— hostMessage 首行 `if (!view) return`，
+ * 时序要求：必须在 view 就绪之后调用 —— hostMessage 首行 `if (!view) return`，
  * 早于此处调用会被静默丢弃（页面永远收不到启动参数）。
  */
 function deliverLaunchParams(config) {
@@ -240,18 +268,6 @@ function sensorControl(cap, method, request) {
   }
 }
 
-/** hostCapabilities：四传感器 start/stop 钩子（默认 serializer 把结果转成功响应） */
-function buildHostCapabilities() {
-  const caps = {};
-  for (const cap of SENSOR_CAPS) {
-    caps[cap] = {
-      start: function (req) { sensorControl(cap, 'start', req); },
-      stop: function (req) { sensorControl(cap, 'stop', req); },
-    };
-  }
-  return caps;
-}
-
 /** Java 侧传感器读数入口：路由到活动会话并派发 reading 事件（w 仅 absoluteOrientation 有效） */
 function pushSensor(cap, x, y, z, w, ts) {
   const s = sensorSessions[cap];
@@ -269,14 +285,423 @@ function pushSensor(cap, x, y, z, w, ts) {
 
 // TODO(音乐无声)：ink 的 AudioPlayer/Sound 是 runtime 内建组件，官方原生宿主有
 // 对应实现，Web 宿主（browser-integration）无默认 AudioPlayer 后端 → 页面播放无声。
-// 待办：确认能否经 hostCapabilities 或自定义 media 组件补齐（官方文档
-// jsar-project.github.io/ink/zh/api/media/ 未提供 browser 侧播放 hook）。
 // ✅【2026-10-05 已定位并修复，勿再按"缺后端"方向排查】
 //   wasm 里的后端**齐全**（`__wbg_createAudioContext` / `__wbg_audioDecode` /
 //   `"Web audio playback started for id="`）。真凶是宿主解包器把大音频**丢掉了**：
 //   `AixBundleReader.MAX_BINARY_B64 = 1.5MB` ⇒ `assets/bgm.wav`(1.84MB) 被跳过
 //   ⇒ wasm 打 `Web audio bundle lookup miss for src=`。
 //   已改成音频走 8MB 上限（`MAX_AUDIO_B64`）。若又无声，先查 `skipped=` 是否为 0。
+// ✅【2026-11-17 ink 0.20 补齐另一半】：页面 *TTS 播报*（speechSynthesis）此前同样
+//   无后端，现在走 hostCapabilities.speech.speak → Android.speak → 眼镜端系统 TTS
+//   （见下方 buildHostCapabilities / AiuiLinkActivity.ttsSpeak）。
+
+// ── 0.20 配套：宿主权限裁决 ─────────────────────────────────────
+// createInkView({ permissionRequests: true }) 后，页面请求未决权限时引擎回调
+// hostCapabilities.permissions.request（InkHostPermissionRequest{targetId, permissions}），
+// 宿主返回 [{name, granted}]。不挂这个钩子 = 一律拒绝（d.ts：No browser default）。
+// 决策在 Java 侧（AiuiLinkActivity.decidePermissions）：microphone 放行（眼镜 ASR 本身
+// 就在用麦克风），geolocation/camera 拒绝（眼镜无定位源；相机走 CXR 拍照管线，页面级
+// capture 后端尚未接通）。本侧只负责异步桥接。
+const permissionPending = new Map();
+let permissionSeq = 0;
+
+function requestHostPermissions(req) {
+  return new Promise(function (resolve) {
+    const targetId = String((req && (req.targetId || req.target_id)) || '');
+    const perms = (req && req.permissions) || [];
+    const cbId = 'perm' + (++permissionSeq) + '_' + Date.now();
+    permissionPending.set(cbId, resolve);
+    try {
+      if (!window.Android || typeof window.Android.requestPermissions !== 'function') {
+        throw new Error('perm bridge unavailable');
+      }
+      window.Android.requestPermissions(targetId, JSON.stringify(perms), cbId);
+      log('[aiui-host] permission request: target=' + targetId + ' perms=' + JSON.stringify(perms));
+    } catch (e) {
+      log('[aiui-host] permission request fail (deny all): ' + e);
+      permissionPending.delete(cbId);
+      resolve(perms.map(function (p) { return { name: p, granted: false }; }));
+    }
+  });
+}
+
+/** Java 侧裁决结果回注：cbId → 兑现对应 Promise；未知 cbId 忽略 */
+function permissionResult(cbId, decisionsJson) {
+  const resolve = permissionPending.get(String(cbId || ''));
+  if (!resolve) {
+    log('[aiui-host] permissionResult: unknown cbId=' + cbId);
+    return false;
+  }
+  permissionPending.delete(String(cbId || ''));
+  let decisions = null;
+  try { decisions = JSON.parse(decisionsJson); } catch (e) { /* fallthrough */ }
+  resolve(Array.isArray(decisions) ? decisions : []);
+  return true;
+}
+
+// ── 0.20 配套：Lab Agent 工具官方桥（setAgentProvider）────────────
+// 官方协议：宿主 setAgentProvider 后，页面 agent 可经 capability 协议调用宿主能力。
+// 我们只开放 tools.call：页面发 {operation:'tools.call', payload:{name, input}} →
+// 复用既有 window.Lab.callTool → Android.callTool → CTRL_TOOL_CALL 上行链路。
+// 价值：页面从此可以用**官方** modelContext/agent 协议调 Lab 工具，不再依赖
+// 非标准的 window.Lab 回调桥（后者保留，向后兼容；0.18 旧页面不受影响）。
+function setupAgentProvider(v) {
+  if (!v || typeof v.setAgentProvider !== 'function') {
+    log('[aiui-host] setAgentProvider unavailable, skip (legacy bridge still works)');
+    return;
+  }
+  const snapshot = {
+    capabilities: {
+      operations: ['tools.call'],
+      contentTypes: ['text'],
+      toolListChanged: false,
+    },
+    context: {
+      theme: 'dark',
+      displayMode: 'fullscreen',
+    },
+  };
+  v.setAgentProvider({
+    connect: function (observer) {
+      log('[aiui-host] agent provider connected');
+      try { observer.update(snapshot); } catch (e) { /* ignore */ }
+    },
+    request: function (request, context) {
+      const op = request && request.operation;
+      log('[aiui-host] agent request op=' + op + ' id=' + (request && request.id));
+      if (op === 'tools.call') {
+        const p = (request && request.payload) || {};
+        return window.Lab.callTool(String(p.name || ''), p.input || {})
+          .then(function (result) {
+            return { type: 'text', text: String(result == null ? '' : result) };
+          })
+          .catch(function (e) {
+            log('[aiui-host] agent tools.call fail: ' + e);
+            throw e;
+          });
+      }
+      return Promise.reject(new Error('unsupported operation: ' + op));
+    },
+  }).then(function () {
+    log('[aiui-host] agent provider registered');
+  }).catch(function (e) {
+    log('[aiui-host] setAgentProvider fail: ' + e);
+  });
+}
+
+// ── 0.20 配套：网络状态推送 ─────────────────────────────────────
+// 眼镜无直接网络，页面的 fetch 全部经蓝牙代理到手机。0.20 的
+// dispatchConnectivityState({online, validated, type, ...}) 是官方快照通道
+// （旧 dispatchConnectivityEvent 已废弃）。Java 侧在 AsrPushServer 链路
+// 连接/断开时经 hostMessage(type=networkState) 通知到这里。
+// view 未就绪时先记状态，boot / stream finish 后立即补推（消息不丢）。
+function pushNetworkState(online) {
+  lastNetworkState = !!online;
+  if (!view) {
+    log('[aiui-host] networkState cached (view not ready): online=' + online);
+    return false;
+  }
+  try {
+    if (typeof view.dispatchConnectivityState === 'function') {
+      view.dispatchConnectivityState({
+        online: !!online,
+        validated: !!online,
+        type: online ? 'bluetooth' : 'none',
+        effectiveType: 'unknown',
+      });
+    } else if (typeof view.dispatchConnectivityEvent === 'function') {
+      view.dispatchConnectivityEvent(online ? 'online' : 'offline');
+    } else {
+      return false;
+    }
+    log('[aiui-host] networkState pushed: online=' + online);
+    return true;
+  } catch (e) {
+    log('[aiui-host] networkState push fail: ' + e);
+    return false;
+  }
+}
+
+// ── 0.20 配套：语音唤醒透传 ─────────────────────────────────────
+// dispatchVoiceWakeup(keyword) 是官方唤醒事件通道：宿主在用户语音唤醒时通知页面
+// （页面可做"抬头听"类交互动画）。眼镜端唤醒事件源（AssistServer 链路）目前未接，
+// 先把通道铺好，Java 侧经 hostMessage(type=voiceWakeup) 触发即可。
+function pushVoiceWakeup(keyword) {
+  if (!view || typeof view.dispatchVoiceWakeup !== 'function') {
+    log('[aiui-host] voiceWakeup dropped: view=' + !!view);
+    return false;
+  }
+  try {
+    const consumed = view.dispatchVoiceWakeup(String(keyword || ''), Date.now());
+    log('[aiui-host] voiceWakeup keyword=' + keyword + ' consumed=' + consumed);
+    return consumed;
+  } catch (e) {
+    log('[aiui-host] voiceWakeup fail: ' + e);
+    return false;
+  }
+}
+
+// ── 0.20 配套：单文件页面流式加载（打字机预览）───────────────────
+// openSource/startSourceStream 是 0.20 新增的**单页源码**通道：宿主把 .ink 源码
+// 分片 write 进去，引擎边收边渲染静态预览（不执行脚本），finish() 校验并激活。
+// 场景：手机端 LLM 生成 AIUI 页面时**边生成边推**到眼镜，用户立刻看到页面成型，
+// 不必等整包 .aix 打包推送（大 bundle 的 openBundle 慢问题也顺带绕开）。
+//
+// 下行协议（复用既有 CMD_AIUI_MSG → dispatchMessageToActive → hostMessage，零 Java 改动）：
+//   {"type":"sourceStream","action":"start","appId":"...","sourceName":"app.js"}
+//   {"type":"sourceStream","action":"write","chunk":"<源码片段>"}   ← 每片 ≤64KB（RFCOMM 帧上限）
+//   {"type":"sourceStream","action":"finish"}                       ← 校验并激活
+//   {"type":"sourceStream","action":"abort"}                        ← 取消（生成失败/用户打断）
+// ⚠️ 只覆盖**单文件源码**页面；多文件 .aix 仍走 openBundle（流式接口不吃 bundle.json）。
+let streamActive = false;
+
+function buildStreamInkViewOptions(width, height) {
+  return {
+    width: width,
+    height: height,
+    layoutMode: 'width-constrained-auto-height',
+    scaleFactor: 1,
+    appFps: 30,
+    surface: { type: 'html-canvas', canvas },
+    hostCapabilities: buildHostCapabilities(),
+    scriptExecution: { timeoutMs: 5000, instantWorkerTimeoutMs: 30000 },
+    onContentSizeChanged: function (size) {
+      // 与 boot() 同一套垂直居中逻辑（JS 显式 px，勿用 CSS 百分比，见 boot 内注释）
+      try {
+        const top = Math.max(0, Math.round((window.innerHeight - size.height) / 2));
+        canvas.style.top = top + 'px';
+        canvas.style.transform = 'none';
+        log('[aiui-host] stream content size ' + JSON.stringify(size));
+      } catch (e) { /* 布局失败不影响渲染 */ }
+    },
+  };
+}
+
+/** 激活一个刚创建的 view：按键/焦点/关闭钩子（boot 与 stream 两条路径共用） */
+function activateView(v) {
+  v.setInteractive(true);
+  canvas.setAttribute('tabindex', '0');
+  v.bindDomEvents({ canvas, keyboardTarget: window, focusTarget: canvas, syncFocus: true });
+  v.setOnCloseRequested(function () {
+    notify('closeRequested');
+    return true;
+  });
+  v.setOnClosed(function () {
+    view = null;
+    streamActive = false;
+    notify('closed');
+  });
+  setupAgentProvider(v);
+}
+
+async function handleSourceStream(payload) {
+  const action = payload && payload.action;
+  log('[aiui-host] sourceStream action=' + action);
+  try {
+    if (action === 'start') {
+      if (streamHandle) {
+        // 上一次流还没收尾就来新流：先 abort 旧的，防句柄泄漏
+        try { streamHandle.abort(); } catch (e) { /* ignore */ }
+        streamHandle = null;
+      }
+      if (view) {
+        // bundle 页面在跑时收到流式开始：直接释放旧视图换流式页面
+        try { view.destroy(); } catch (e) { /* ignore */ }
+        view = null;
+        openStarted = false; // 允许之后再次 boot 新 bundle
+      }
+      const width = canvas.clientWidth || window.innerWidth || 480;
+      const height = canvas.clientHeight || window.innerHeight || 400;
+      canvas.width = width;
+      canvas.height = height;
+      autoHeightMode = true;
+      fixCollapsedViewport();
+      const v = await createInkView(buildStreamInkViewOptions(width, height));
+      view = v;
+      activateView(v);
+      streamHandle = v.startSourceStream(
+        {
+          appId: String(payload.appId || 'rokidlab.aiui.stream'),
+          sourceName: String(payload.sourceName || 'app.js'),
+        },
+        null,
+        { initialFocus: 'focus', initialTarget: '_blank', openBlurTimeoutMs: 5000 },
+      );
+      streamActive = true;
+      v.startRendering();
+      fixCollapsedViewport();
+      canvas.focus();
+      v.focus();
+      // 流式预览阶段 loading 就该消失：引擎已经在渲染静态预览
+      loading.style.display = 'none';
+      if (lastNetworkState !== null) pushNetworkState(lastNetworkState);
+      notify('ready');
+      notify('streamStarted');
+      log('[aiui-host] sourceStream started: appId=' + payload.appId);
+    } else if (action === 'write') {
+      if (!streamHandle || !streamActive) {
+        log('[aiui-host] sourceStream write dropped: no active stream');
+        return;
+      }
+      streamHandle.write(String(payload.chunk || ''));
+    } else if (action === 'finish') {
+      if (!streamHandle) {
+        log('[aiui-host] sourceStream finish dropped: no stream');
+        return;
+      }
+      view = streamHandle.finish(); // 校验 + 激活；非法源码会 throw
+      streamHandle = null;
+      streamActive = false;
+      fixCollapsedViewport();
+      canvas.focus();
+      view.focus();
+      log('[aiui-host] sourceStream finished (program active)');
+      notify('streamFinished');
+      deliverLaunchParams(payload);
+    } else if (action === 'abort') {
+      if (streamHandle) {
+        try { streamHandle.abort(); } catch (e) { /* ignore */ }
+        streamHandle = null;
+      }
+      streamActive = false;
+      log('[aiui-host] sourceStream aborted');
+      // 手机端明确取消：加载页给出提示（Java 侧看门狗 2s 后自动退出宿主）
+      loading.textContent = '预览已取消';
+      loading.style.display = 'block';
+      notify('streamAborted');
+    } else {
+      log('[aiui-host] sourceStream unknown action: ' + action);
+    }
+  } catch (e) {
+    streamHandle = null;
+    streamActive = false;
+    const msg = String((e && e.message) || e);
+    log('[aiui-host] sourceStream fail: ' + msg);
+    // 流式失败不能无声：加载页展示失败原因（源码校验失败/引擎异常都走这里），
+    // 否则用户只看到黑屏或上一帧画面，不知道生成出了问题
+    loading.textContent = '源码加载失败：' + msg;
+    loading.style.display = 'block';
+    notify('error', String((e && e.message) || e));
+  }
+}
+
+// ── 0.20 配套：页面工具清单/执行（view.modelContext）──────────────
+// 方向与 setAgentProvider 相反：页面**注册**工具，宿主可枚举/执行。
+// 清单：Java 侧 dispatchPageToolsListToActive → pageTools(cbId) → 结果经
+//       Android.pageToolResult(cbId, true, toolsJson) 上行手机端（AsrPushServer）。
+// 执行：Java 侧 dispatchPageToolToActive → executePageTool(cbId, name, argsJson)
+//       → modelContext.executeTool → 结果同路回传。手机端 call_page_tool/list_page_tools
+//       工具是这两个入口的发起方（双端同源协议，勿单侧改动）。
+// ⚠️ 手机预览宿主（AiuiWebHost）没有 pageToolResult 桥方法 ⇒ 全部调用静默降级
+//    （typeof 防护），与手机预览"页面工具"能力缺失一致，不影响渲染。
+function emitPageToolResult(cbId, ok, json) {
+  try {
+    if (window.Android && typeof window.Android.pageToolResult === 'function') {
+      window.Android.pageToolResult(String(cbId || ''), !!ok, String(json == null ? '' : json));
+      return true;
+    }
+  } catch (e) { /* ignore */ }
+  log('[aiui-host] pageToolResult dropped (no bridge): cbId=' + cbId);
+  return false;
+}
+
+// ── 0.20 配套：宿主调用提示浮层（2026-11-17 体验补齐 ④）──────────
+// 手机 agent 经 call_page_tool/list_page_tools 驱动页面时，执行可能长达 20s+，
+// 此前页面毫无动静、用户不知道发生了什么。用一个小 toast 浮层给即时反馈。
+// （页面自身 UI 之外，随宿主生命周期走，不进 ink 场景树。）
+let hostToastTimer = null;
+function showHostToast(text) {
+  let el = document.getElementById('hostToast');
+  if (!el) {
+    el = document.createElement('div');
+    el.id = 'hostToast';
+    el.style.cssText = 'position:fixed;left:50%;bottom:24px;transform:translateX(-50%);' +
+      'max-width:80%;padding:6px 14px;border-radius:14px;' +
+      'background:rgba(0,0,0,0.55);color:#9fdc9f;font-size:14px;' +
+      'z-index:99999;pointer-events:none;transition:opacity .3s;opacity:0;';
+    document.body.appendChild(el);
+  }
+  el.textContent = text;
+  el.style.opacity = '1';
+  if (hostToastTimer) clearTimeout(hostToastTimer);
+  hostToastTimer = setTimeout(function () { el.style.opacity = '0'; }, 2600);
+}
+
+function pageTools(cbId) {
+  if (!view || !view.modelContext || typeof view.modelContext.getTools !== 'function') {
+    emitPageToolResult(cbId, false, 'modelContext unavailable');
+    return;
+  }
+  view.modelContext.getTools().then(function (tools) {
+    showHostToast('页面工具清单已读取（' + (tools || []).length + ' 个）');
+    emitPageToolResult(cbId, true, JSON.stringify(tools || []));
+  }).catch(function (e) {
+    log('[aiui-host] pageTools fail: ' + e);
+    emitPageToolResult(cbId, false, String((e && e.message) || e));
+  });
+}
+
+/** 手机端发起的页面工具执行：cbId 对齐手机端等待表；找不到工具/执行失败都如实回传 */
+function executePageTool(cbId, name, argsJson) {
+  if (!view || !view.modelContext || typeof view.modelContext.executeTool !== 'function') {
+    emitPageToolResult(cbId, false, 'modelContext unavailable');
+    return;
+  }
+  let input = {};
+  try { input = JSON.parse(argsJson || '{}') || {}; } catch (e) { input = {}; }
+  showHostToast('正在执行页面工具：' + name);
+  view.modelContext.getTools().then(function (tools) {
+    const tool = (tools || []).find(function (t) { return t && t.name === name; });
+    if (!tool) throw new Error('tool "' + name + '" not registered by page');
+    return view.modelContext.executeTool(tool, input, { timeoutMs: 20000 });
+  }).then(function (result) {
+    emitPageToolResult(cbId, true, String(result == null ? '' : result));
+  }).catch(function (e) {
+    log('[aiui-host] executePageTool fail: ' + e);
+    emitPageToolResult(cbId, false, String((e && e.message) || e));
+  });
+}
+
+// ── 传感器 hostCapabilities + TTS + permissions ────────────────
+/** hostCapabilities：四传感器 start/stop + speech（TTS 播报）+ permissions（宿主裁决） */
+function buildHostCapabilities() {
+  const caps = {};
+  for (const cap of SENSOR_CAPS) {
+    caps[cap] = {
+      start: function (req) { sensorControl(cap, 'start', req); },
+      stop: function (req) { sensorControl(cap, 'stop', req); },
+    };
+  }
+  // 0.20 speech 钩子：页面 speechSynthesis.speak → 眼镜端系统 TTS。
+  // speak 为 fire-and-forget（void|Promise<void>），'immediate' 由 Java 侧 QUEUE_FLUSH 实现。
+  caps.speech = {
+    speak: function (req) {
+      if (!window.Android || typeof window.Android.speak !== 'function') {
+        throw new Error('tts bridge unavailable');
+      }
+      window.Android.speak(
+        String((req && req.text) || ''),
+        String((req && req.lang) || 'zh-CN'),
+        Number((req && req.rate) || 1),
+        Number((req && req.pitch) || 1),
+        Number((req && req.volume) || 1),
+        String((req && req.mode) || 'enqueue'),
+      );
+    },
+    cancelSpeak: function () {
+      try {
+        if (window.Android && typeof window.Android.cancelSpeak === 'function') {
+          window.Android.cancelSpeak();
+        }
+      } catch (e) { /* ignore */ }
+    },
+  };
+  // 0.20 permissions 钩子：宿主裁决（无钩子 = 全拒，见 d.ts "No browser default"）
+  caps.permissions = {
+    request: function (req) { return requestHostPermissions(req); },
+  };
+  return caps;
+}
 
 /** Java 侧解包完成后调用 */
 async function boot(config) {
@@ -289,62 +714,44 @@ async function boot(config) {
   autoHeightMode = true;
   fixCollapsedViewport();
   try {
-    view = await createInkView({
-      width,
-      height,
-      // 官方机制：宽度约束、高度随内容自适应（引擎自调 canvas 高度并对内容居中
-      // 由 CSS 承担，见 index.html #ink-root 的 absolute + 定位）。
-      // 对齐官方 AssistServer 的 AiuiInkViewportResolver / AutoHeight 行为。
-      // ⚠️ `scaleFactor: 1` 是**刻意的**，勿改成 devicePixelRatio（引擎的缺省值就是 dpr）：
-      // 引擎按 `canvas.width = nextWidth × scaleFactor` 分配**位图**，而 CSS 尺寸固定
-      // `nextWidth px`（见 index.js #syncHtmlCanvasBindingSize）。眼镜端 1 CSS px = 1 物理 px
-      // （index.html 的 viewport width=480），所以只有 scaleFactor=1 时**位图与 CSS 1:1**、
-      // 浏览器无需重采样；一旦取 dpr=1.5，位图变成 CSS 的 1.5 倍就必须重采样，
-      // 位图最外圈会被双线性插值出混色边。此处保持 1 才是 1:1 无重采样。
-      layoutMode: 'width-constrained-auto-height',
-      scaleFactor: 1,
-      appFps: 30,
-      surface: { type: 'html-canvas', canvas },
-      hostCapabilities: buildHostCapabilities(),
-      onContentSizeChanged: function (size) {
-        log('[aiui-host] content size ' + JSON.stringify(size));
-        // JS 显式垂直居中（px）：新 Chromium 把 abspos 的 top:50% 按 auto→0px 解析
-        // （旧版才相对视口解析），CSS 百分比定位在两代 WebView 间行为不一致，
-        // 必须用 innerHeight 与内容高的显式像素计算——两端（手机/眼镜）统一走这里。
-        // 语义：**窗口 = 整个屏幕**，页面是窗口里居中的内容（窗口本身已由
-        // FLAG_FULLSCREEN 铺满整屏，见 AiuiLinkActivity.onCreate）。
-        try {
-          const top = Math.max(0, Math.round((window.innerHeight - size.height) / 2));
-          canvas.style.top = top + 'px';
-          canvas.style.transform = 'none';
-          // 这里**不要**加边缘遮罩 / clip-path / 负边距（都试过并否决）：
-          // 会改变 AIUI 的可见尺寸（480x360 -> 478x358），违反"保持原有尺寸"硬要求；
-          // 且遮罩必须逐页跟随内容宽高同步，页面尺寸一变就错位。
-          //
-          // 【2026-10-04】卡片上下那两条横贯 480px 的亮线**不在本层**，已定位为
-          // Chromium 给「获得焦点的 canvas」画的**默认焦点环**：
-          // `getComputedStyle(canvas).outline` = `rgb(229,151,0) auto 1px`，
-          // 与截图中线色 `rgb(229,151,0)` 逐通道吻合、位置正在盒外 1px。
-          // 已由 index.html 的 `#ink-root { outline: none }` 消除。
-          // 本层（JS/CSS/页面）无需再为它做任何补偿。
-          log('[aiui-host] center canvas: top=' + top + 'px (innerH=' + window.innerHeight + ')');
+    const opts = buildStreamInkViewOptions(width, height);
+    // 0.20 起每个实例默认 2000ms 同步 JS 执行上限：存量页面里长帧循环/大 JSON
+    // 解析有被掐风险，放宽到 5s（instantWorker 上限保持默认 30s 不动）。
+    opts.onContentSizeChanged = function (size) {
+      log('[aiui-host] content size ' + JSON.stringify(size));
+      // JS 显式垂直居中（px）：新 Chromium 把 abspos 的 top:50% 按 auto→0px 解析
+      // （旧版才相对视口解析），CSS 百分比定位在两代 WebView 间行为不一致，
+      // 必须用 innerHeight 与内容高的显式像素计算——两端（手机/眼镜）统一走这里。
+      // 语义：**窗口 = 整个屏幕**，页面是窗口里居中的内容（窗口本身已由
+      // FLAG_FULLSCREEN 铺满整屏，见 AiuiLinkActivity.onCreate）。
+      try {
+        const top = Math.max(0, Math.round((window.innerHeight - size.height) / 2));
+        canvas.style.top = top + 'px';
+        canvas.style.transform = 'none';
+        // 这里**不要**加边缘遮罩 / clip-path / 负边距（都试过并否决）：
+        // 会改变 AIUI 的可见尺寸（480x360 -> 478x358），违反"保持原有尺寸"硬要求；
+        // 且遮罩必须逐页跟随内容宽高同步，页面尺寸一变就错位。
+        //
+        // 【2026-10-04】卡片上下那两条横贯 480px 的亮线**不在本层**，已定位为
+        // Chromium 给「获得焦点的 canvas」画的**默认焦点环**：
+        // `getComputedStyle(canvas).outline` = `rgb(229,151,0) auto 1px`，
+        // 与截图中线色 `rgb(229,151,0)` 逐通道吻合、位置正在盒外 1px。
+        // 已由 index.html 的 `#ink-root { outline: none }` 消除。
+        // 本层（JS/CSS/页面）无需再为它做任何补偿。
+        log('[aiui-host] center canvas: top=' + top + 'px (innerH=' + window.innerHeight + ')');
 
-        } catch (e) { /* 布局失败不影响渲染 */ }
-      },
-    });
-    view.setInteractive(true);
-    // syncFocus: 让 canvas 的 DOM focus/blur 与 view.focus()/blur() 联动，
-    // 引擎元素级焦点导航要求实例处于 focus 态（官方 web demo 靠点击 canvas
-    // 聚焦，眼镜上无人点击，必须程序化激活）。
-    canvas.setAttribute('tabindex', '0');
-    view.bindDomEvents({ canvas, keyboardTarget: window, focusTarget: canvas, syncFocus: true });
-    view.setOnCloseRequested((ctx) => {
-      notify('closeRequested');
-      return true;
-    });
-    view.setOnClosed(() => {
-      view = null;
-      notify('closed');
+      } catch (e) { /* 布局失败不影响渲染 */ }
+    };
+    view = await createInkView(opts);
+    activateView(view);
+    // 0.20 新增：宿主代页面向系统要权限（geolocation/camera/microphone）
+    // d.ts: "Ask the host to decide undecided capture/location permissions"
+    // —— permissionChecks 保持默认 false（不强制校验 manifest 声明，行为与 0.18 一致）。
+    view.setOnOpenRequested && view.setOnOpenRequested(function (req) {
+      // 0.20 把 window.open() 回调拆成 url/query/fragment/rawUrl：宿主只放行
+      // https://ink.local 语义的打开请求由 WebView 导航护栏兜底（Java 侧
+      // shouldOverrideUrlLoading 拦外部导航），这里只记录诊断。
+      log('[aiui-host] open requested: ' + JSON.stringify(req));
     });
 
     const resp = await fetch((config && config.bundleUrl) || 'bundle.json');
@@ -369,6 +776,8 @@ async function boot(config) {
     // 双保险：DOM focus 经 syncFocus → view.focus()；再显式补一次引擎 focus。
     canvas.focus();
     view.focus();
+    // boot 前收到的网络状态在这里补推（消息先于 view 到达的场景，见 pushNetworkState）
+    if (lastNetworkState !== null) pushNetworkState(lastNetworkState);
     // ⚠️ loading 必须**等startRendering 之后**再隐藏（2026-10-05 改）。
     // 原先在 boot() 开头就`display:none` ⇒ 音频 bundle 变大后 openBundle 变慢，
     // 那段时间里屏幕上什么都不剩⇒ 表现为「黑屏，要手动按一下才出画面」。
@@ -388,8 +797,13 @@ async function boot(config) {
  *
  * ⚠️ 页面侧用的是**回调式**注入桥（lab-page-bridge，见 lab-runtime.md §9.0）：
  * 正确写法是 globalThis.Lab.callTool('control_music', { action: 'play', ... }, function (结果, 错误) { … })。
- * 注意本宿主**无事件循环**，`await` / `.then` 的回调永不执行 —— 不要照抄 Promise 写法。
+ * 注意：ink 0.18 上页面 realm 的 `setInterval` / `setTimeout` 与异步 `setData` 已实测可用（帧循环没问题）；
+ * 但 `fetch(...).then` / `await` 的 Promise 结算未验证，且工具结果本来就只能由 onMessage 同步派发
+ * ⇒ **不要照抄 Promise 写法**。旧注释的「本宿主无事件循环」是 ink 0.13 结论，2026-11-07 已修正。
  * 工具名为注册表实际名字（音乐是 `control_music`，没有 `play_song`/`stop_music`）。
+ *
+ * 0.20 起页面还有**官方** tools.call 通道（setAgentProvider，见上方）——两者最终都走
+ * Android.callTool 同一条上行链路，页面按自身运行环境任选其一。
  *
  * 无 bridge 时（官方 Sys_AIUI_Start / AgentStore 渲染环境）callTool 会回调报错，
  * 页面必须判错降级，不能让整个页面挂掉。
@@ -443,5 +857,13 @@ async function boot(config) {
   window.Lab = { callTool: callTool, listTools: listTools, onToolResult: onToolResult };
 })();
 
-window.__aiuiHost = { key, hostMessage, boot, pushSensor };
+window.__aiuiHost = {
+  key, hostMessage, boot, pushSensor,
+  // 0.20 配套新增出口（Java 侧 evaluateJavascript 调用）
+  permissionResult,
+  pushNetworkState,
+  pushVoiceWakeup,
+  pageTools,
+  executePageTool,
+};
 notify('hostReady');

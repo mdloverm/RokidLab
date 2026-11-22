@@ -1,0 +1,1464 @@
+package com.rokidlab.phone.store
+
+import android.content.Context
+import android.content.Intent
+import android.graphics.BitmapFactory
+import android.net.Uri
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowLeft
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Extension
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.SmartToy
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.Icon
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.FilterQuality
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.findRootCoordinates
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInRoot
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import com.rokidlab.phone.R
+import com.rokidlab.phone.ai.AgentTaskStore
+import com.rokidlab.phone.ai.SkillRegistry
+import com.rokidlab.phone.ai.ToolRegistry
+import com.rokidlab.phone.adb.ui.TimerSchedule
+import com.rokidlab.phone.adb.ui.TimerTask
+import com.rokidlab.phone.ai.dsh.PetSkin
+import com.rokidlab.phone.ai.dsh.PetSkinStore
+import com.rokidlab.phone.ai.dsh.SidePanelSection
+import com.rokidlab.phone.ai.dsh.SidePanelSectionStore
+import com.rokidlab.phone.app.LabApplication
+import com.rokidlab.phone.design.BrewBg
+import com.rokidlab.phone.design.BrewPanelHi
+import com.rokidlab.phone.design.BrewBorder
+import com.rokidlab.phone.design.BrewChat
+import com.rokidlab.phone.design.BrewInfo
+import com.rokidlab.phone.design.BrewSuccess
+import com.rokidlab.phone.design.BrewText
+import com.rokidlab.phone.design.BrewMuted
+import com.rokidlab.phone.design.BrewPanel
+import com.rokidlab.phone.design.BrewShapeStandard
+import com.rokidlab.phone.design.BrewTextBright
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.tween
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.json.JSONObject
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.roundToInt
+
+/**
+ * 快捷面板（侧边栏）+ 桌宠（2026-11-20）。
+ *
+ * 定位（与 dsh 插件兼容层的关系）：这里做的是 **Lab 原生的呈现层** ——
+ * 不是让 dsh 插件的 UI 跑进来（那需要 Cordis 运行时，见 dsh-plugin-compat-design.md），
+ * 而是把**已经装进 Lab 的能力**（已启用工具 / 技能）给一个常驻快捷入口：
+ *  - 技能行点一下 = 把自然语言使用指引填进输入框（与「/」菜单同款语义，复用同一字符串）；
+ *  - 工具区是只读清单（AI 需要时才会调用工具，UI 没有"手动执行工具"的通道），
+ *    「管理」跳 AI 设置。
+ * 桌宠 = 页内 Compose 组件（**不是**系统悬浮窗，不申请 overlay 权限）：
+ * 可拖动、点击唤起快捷面板；AI 忙时换色提示。
+ */
+
+/** 快捷面板条目。subtitle：工具=分类标签；技能=描述。 */
+internal data class SideEntry(
+    val title: String,
+    val subtitle: String,
+    val kind: Kind,
+) {
+    enum class Kind { TOOL, SKILL }
+}
+
+/** 纯逻辑（单测盯这里）：分组与拖动边界。 */
+internal object SidePanelLogic {
+
+    /** 工具条目按分类标签分组，保持首次出现顺序（LinkedHashMap 保序，不用 groupBy——HashMap 乱序） */
+    fun groupTools(entries: List<SideEntry>): List<Pair<String, List<SideEntry>>> {
+        val order = LinkedHashMap<String, MutableList<SideEntry>>()
+        entries.filter { it.kind == SideEntry.Kind.TOOL }.forEach { e ->
+            order.getOrPut(e.subtitle) { mutableListOf() }.add(e)
+        }
+        return order.map { (k, v) -> k to v.toList() }
+    }
+
+    /**
+     * 拖动偏移夹进「全屏任意位置」（2026-11-20 用户要求：桌宠原来锚在右下只许往左/上拖，
+     * 下半屏（输入区）拖不过去）。改为以**窗内全局坐标**钳制：
+     * [baseX]/[baseY] 是桌宠未拖动时的锚点（窗内坐标），拖后全局位置 coerce 到
+     * [0, 屏幕-边长]，再换算回相对锚点的 offset——四边都可达，不跑出屏幕。
+     */
+    fun clampOffset(
+        dx: Float,
+        dy: Float,
+        baseX: Float,
+        baseY: Float,
+        screenW: Float,
+        screenH: Float,
+        petSize: Float,
+    ): Pair<Float, Float> {
+        if (screenW <= petSize || screenH <= petSize) return 0f to 0f // 屏幕比桌宠还小：不拖
+        val gx = (baseX + dx).coerceIn(0f, screenW - petSize)
+        val gy = (baseY + dy).coerceIn(0f, screenH - petSize)
+        return (gx - baseX) to (gy - baseY)
+    }
+}
+
+/** 历史对话轮次（侧栏「历史对话」区块的行模型）：index 是消息流下标（= LazyColumn item 下标）。 */
+internal data class TurnRef(val index: Int, val preview: String, val time: String)
+
+/** 纯逻辑（单测盯这里）：从消息流抽取用户发言轮次，最近在上。 */
+internal object ChatTurns {
+
+    /**
+     * 只取用户消息（isUser 且非状态条），preview 单行化截 60 字，倒序最近在上。
+     * Lab 是单会话流，没有 dsh 控制台的多会话——这里做的是「轮次跳转」的等价形态。
+     */
+    fun userTurns(messages: List<ChatMsg>, max: Int = 20): List<TurnRef> =
+        messages.withIndex()
+            .filter { it.value.isUser && !it.value.isStatus }
+            .reversed()
+            .take(max)
+            .map { (i, m) ->
+                val oneLine = m.content.replace(Regex("\\s+"), " ").trim()
+                TurnRef(i, oneLine.take(60).ifEmpty { "…" }, m.time)
+            }
+}
+
+/** 纯逻辑（单测盯这里）：定时任务的调度描述与下次触发换算（返回资源 ID / 分钟数，UI 层本地化）。 */
+internal object SidePanelTaskLogic {
+
+    /** 调度描述 = (字符串资源, 格式化参数)，UI 用 stringResource(id, *args) 展开。 */
+    fun describeSchedule(s: TimerSchedule): Pair<Int, Array<Any>> = when (s) {
+        is TimerSchedule.Interval ->
+            R.string.side_task_desc_interval to arrayOf(s.seconds, s.count)
+        is TimerSchedule.FixedTime -> {
+            val hhmm = String.format("%02d:%02d", s.hour, s.minute)
+            if (s.repeatDaily) R.string.side_task_desc_fixed_daily to arrayOf(hhmm)
+            else R.string.side_task_desc_fixed_once to arrayOf(hhmm)
+        }
+        is TimerSchedule.Countdown ->
+            R.string.side_task_desc_countdown to arrayOf(s.seconds)
+    }
+
+    /** Agent 长任务状态徽标文案资源。 */
+    fun statusRes(status: String): Int = when (status) {
+        AgentTaskStore.STATUS_RUNNING -> R.string.side_task_status_running
+        AgentTaskStore.STATUS_INTERRUPTED -> R.string.side_task_status_interrupted
+        AgentTaskStore.STATUS_BUDGET_EXHAUSTED -> R.string.side_task_status_budget
+        else -> R.string.side_task_status_running
+    }
+
+    /** 下次触发剩余分钟（向上取整；null = 未排程；0 = 已到点/已过，UI 显示「马上」）。 */
+    fun nextInMinutes(nextAt: Long, now: Long): Long? {
+        if (nextAt <= 0) return null
+        val ms = nextAt - now
+        return if (ms <= 0) 0L else (ms + 59_999) / 60_000
+    }
+}
+
+/** 纯逻辑（单测）：侧栏区块排序记忆（dsh guideOrder 的等价形态）——长按标题上移/下移，落 prefs。 */
+internal object SidePanelOrder {
+    const val PREFS = "side_panel_order"
+    private const val KEY = "blocks"
+    const val BLOCK_TASKS = "tasks"
+    const val BLOCK_HISTORY = "history"
+    const val BLOCK_PET = "pet"
+    const val BLOCK_SKILLS = "skills"
+    const val BLOCK_TOOLS = "tools"
+    const val BLOCK_PLUGINS = "plugins"
+    val DEFAULT = listOf(BLOCK_TASKS, BLOCK_HISTORY, BLOCK_PET, BLOCK_SKILLS, BLOCK_PLUGINS)
+
+    /** 读记忆顺序：坏键过滤、缺失键按默认序补尾（防老版本 prefs 残键）。 */
+    fun load(prefs: android.content.SharedPreferences): List<String> {
+        val raw = prefs.getString(KEY, null) ?: return DEFAULT
+        val saved = raw.split(',').map { it.trim() }.filter { it in DEFAULT }.distinct()
+        return saved + DEFAULT.filter { it !in saved }
+    }
+
+    fun save(prefs: android.content.SharedPreferences, order: List<String>) {
+        prefs.edit().putString(KEY, order.joinToString(",")).apply()
+    }
+
+    /** 以记忆顺序为骨架排可见区块；未登记的（新出现的）按可见序缀尾。 */
+    fun applyOrder(saved: List<String>, visible: List<String>): List<String> {
+        val known = saved.filter { it in visible }.distinct()
+        return known + visible.filter { it !in known }
+    }
+
+    /** 上移/下移（delta = -1/1），越界原样返回。 */
+    fun move(list: List<String>, key: String, delta: Int): List<String> {
+        val i = list.indexOf(key)
+        if (i < 0) return list
+        val j = (i + delta).coerceIn(0, list.lastIndex)
+        if (j == i) return list
+        return list.toMutableList().apply { add(j, removeAt(i)) }
+    }
+
+    /** 区块标题文案资源。 */
+    fun labelRes(key: String): Int = when (key) {
+        BLOCK_TASKS -> R.string.chat_side_panel_section_tasks
+        BLOCK_HISTORY -> R.string.chat_side_panel_section_history
+        BLOCK_PET -> R.string.chat_side_panel_section_pet
+        BLOCK_SKILLS -> R.string.chat_side_panel_section_skills
+        BLOCK_TOOLS -> R.string.chat_side_panel_section_tools
+        else -> R.string.chat_side_panel_section_plugins
+    }
+}
+
+/** 组装快捷面板条目：已启用工具（可见清单）+ 已启用技能。文件读取走 IO。 */
+internal suspend fun buildSideEntries(ctx: Context): List<SideEntry> = withContext(Dispatchers.IO) {
+    val tools = runCatching {
+        ToolRegistry.visibleTools
+            .filter { ToolRegistry.isEnabled(ctx, it.name) }
+            .map { SideEntry(it.displayName(ctx), ctx.getString(it.category.labelRes), SideEntry.Kind.TOOL) }
+    }.getOrDefault(emptyList())
+    val skills = runCatching {
+        if (SkillRegistry.isEnabled(ctx)) {
+            SkillRegistry.listSkills(ctx).filter { it.enabled }
+        } else {
+            emptyList()
+        }
+    }.getOrDefault(emptyList())
+        .map {
+            SideEntry(
+                it.name,
+                it.description.ifBlank { ctx.getString(R.string.chat_side_panel_skill_no_desc) },
+                SideEntry.Kind.SKILL,
+            )
+        }
+    tools + skills
+}
+
+/**
+ * 快捷面板：全屏 Dialog 承载（不往聊天页布局树里塞大浮层；Dialog 是项目里会话列表等
+ * 已验证的同款模式），左侧面板 + 半透明遮罩点按关闭。
+ *
+ * 2026-11-21 对齐 dsh 控制台侧栏：面板自左滑入 + 遮罩淡入；插件区块若有落盘的
+ * web 客户端（clientPath），点「运行」就地切到 WebView 宿主（DshPluginPanel），
+ * 真实运行插件面板——不再只是静态信息卡。
+ */
+@Composable
+internal fun ChatSidePanel(
+    visible: Boolean,
+    onDismiss: () -> Unit,
+    /** 点技能行：把使用指引填进输入框并关面板 */
+    onUseSkill: (String) -> Unit,
+    /** 「管理」：关面板并打开 AI 设置 */
+    onOpenSettings: () -> Unit,
+    /** 历史对话轮次（最近在上，ChatScreen 侧从消息流抽取） */
+    turns: List<TurnRef> = emptyList(),
+    /** 点历史轮次：关面板并滚动聊天列表到该条消息 */
+    onJumpToMessage: (Int) -> Unit = {},
+) {
+    val ctx = LocalContext.current
+    var entries by remember { mutableStateOf<List<SideEntry>>(emptyList()) }
+    // 侧栏区块（2026-11-20 数据桥）：dsh 侧栏插件提取的信息卡（落盘）+ 原生 provider 登记
+    var sections by remember { mutableStateOf<List<SidePanelSection>>(emptyList()) }
+    // 任务区块（2026-11-22 对齐 dsh）：Agent 长任务快照 + 定时任务清单
+    var taskCard by remember { mutableStateOf<AgentTaskStore.TaskCard?>(null) }
+    var timerTasks by remember { mutableStateOf<List<TimerTask>>(emptyList()) }
+    // 宠物目录（petdex 轻量版 2026-11-22）：已导入皮肤清单，点击切换激活形象
+    var petSkins by remember { mutableStateOf<List<PetSkin>>(emptyList()) }
+    // 正在运行的插件（非空 = 面板内容切到 WebView 宿主）
+    var runningSection by remember { mutableStateOf<SidePanelSection?>(null) }
+    LaunchedEffect(visible) {
+        if (visible) {
+            entries = buildSideEntries(ctx)
+            sections = withContext(Dispatchers.IO) { SidePanelSectionStore.list(ctx) }
+            taskCard = withContext(Dispatchers.IO) { AgentTaskStore.readCard(ctx) }
+            timerTasks = withContext(Dispatchers.IO) {
+                runCatching {
+                    (ctx.applicationContext as LabApplication).timerScheduler.tasks.toList()
+                }.getOrDefault(emptyList())
+            }
+            petSkins = withContext(Dispatchers.IO) {
+                runCatching { PetSkinStore.list(ctx) }.getOrDefault(emptyList())
+            }
+        } else {
+            runningSection = null
+        }
+    }
+    if (!visible) return
+    // 系统返回键：插件面板运行中先退回区块列表（手机手势导航的等价交互）
+    BackHandler(enabled = runningSection != null) { runningSection = null }
+    // 侧栏区块排序记忆（dsh guideOrder 等价形态）：长按区块标题上移/下移，落 prefs
+    val orderPrefs = remember { ctx.getSharedPreferences(SidePanelOrder.PREFS, Context.MODE_PRIVATE) }
+    var blockOrder by remember { mutableStateOf(SidePanelOrder.load(orderPrefs)) }
+    var showNewChatConfirm by remember { mutableStateOf(false) }
+    // 出入场：面板自**左**滑入 + 遮罩淡入（2026-11-22 用户确认侧栏在左；手势仍是全页右滑）
+    val slide = remember { Animatable(-1f) }
+    val scrim = remember { Animatable(0f) }
+    LaunchedEffect(Unit) {
+        launch { slide.animateTo(0f, tween(240, easing = FastOutSlowInEasing)) }
+        launch { scrim.animateTo(1f, tween(240, easing = FastOutSlowInEasing)) }
+    }
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(BrewBg.copy(alpha = 0.55f * scrim.value.coerceIn(0f, 1f)))
+                .clickable(onClick = onDismiss),
+        ) {
+            Column(
+                modifier = Modifier
+                    .align(Alignment.CenterStart)
+                    .fillMaxHeight()
+                    .width(300.dp)
+                    .offset(x = (slide.value * 300).dp)
+                    // 圆角切割正确：clip 必须在 background/border **之前**（此前只有 border
+                    // 是圆角、背景是方形 → 左缘出现"圆角线 + 方角背景"的错切，装机截图证实）
+                    .clip(RoundedCornerShape(topEnd = 16.dp, bottomEnd = 16.dp))
+                    .background(BrewPanel)
+                    .border(
+                        1.dp, BrewBorder,
+                        RoundedCornerShape(topEnd = 16.dp, bottomEnd = 16.dp),
+                    )
+                    // 面板本体消费点击（无动作）：否则点面板空白处会透传给遮罩把面板关掉
+                    .pointerInput(Unit) { detectTapGestures {} },
+            ) {
+                // 头部
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 16.dp, end = 8.dp, top = 16.dp, bottom = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = stringResource(R.string.chat_side_panel_title),
+                        color = BrewTextBright,
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Icon(
+                        imageVector = Icons.Filled.Close,
+                        contentDescription = stringResource(R.string.chat_side_panel_close),
+                        tint = BrewMuted,
+                        modifier = Modifier
+                            .size(36.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable { onDismiss() }
+                            .padding(8.dp),
+                    )
+                }
+                if (runningSection == null) {
+                    // 新对话（dsh 控制台侧栏顶部同位入口）：确认后开新会话，当前会话保留在记录里
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 4.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(BrewChat.copy(alpha = 0.14f))
+                            .clickable { showNewChatConfirm = true }
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Add,
+                            contentDescription = null,
+                            tint = BrewChat,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            text = stringResource(R.string.side_action_new_chat),
+                            color = BrewChat,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Medium,
+                        )
+                    }
+                }
+                if (runningSection != null) {
+                    // 插件面板运行视图（2026-11-21）：返回条 + WebView 宿主，
+                    // 加载落盘的 dsh 插件 client.js 真实渲染插件 UI（零改动运行）
+                    val sec = runningSection!!
+                    val clientPath = requireNotNull(sec.clientPath) { "runnable section missing clientPath" }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { runningSection = null }
+                            .padding(horizontal = 8.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.KeyboardArrowLeft,
+                            contentDescription = stringResource(R.string.dsh_panel_back),
+                            tint = BrewInfo,
+                            modifier = Modifier.size(22.dp),
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        Text(
+                            text = stringResource(R.string.dsh_panel_back),
+                            color = BrewInfo,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Medium,
+                        )
+                    }
+                    DshPluginWebView(
+                        clientPath = clientPath,
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth(),
+                    )
+                } else if (entries.isEmpty() && sections.isEmpty() && taskCard == null &&
+                    timerTasks.isEmpty() && turns.isEmpty() && petSkins.isEmpty()
+                ) {
+                    Text(
+                        text = stringResource(R.string.chat_side_panel_empty),
+                        color = BrewMuted,
+                        fontSize = 13.sp,
+                        modifier = Modifier.padding(16.dp),
+                    )
+                } else {
+                    // 区块顺序（dsh guideOrder 等价形态）：可见区块按记忆排序，长按标题可调
+                    val skills = entries.filter { it.kind == SideEntry.Kind.SKILL }
+                    val visibleBlocks = listOfNotNull(
+                        if (taskCard != null || timerTasks.isNotEmpty()) SidePanelOrder.BLOCK_TASKS else null,
+                        if (turns.isNotEmpty()) SidePanelOrder.BLOCK_HISTORY else null,
+                        if (petSkins.isNotEmpty()) SidePanelOrder.BLOCK_PET else null,
+                        SidePanelOrder.BLOCK_SKILLS,
+                        // 工具区块已去掉（2026-11-22 用户要求：不显示已启用工具）
+                        SidePanelOrder.BLOCK_PLUGINS,
+                    )
+                    val orderedBlocks = remember(blockOrder, visibleBlocks) {
+                        SidePanelOrder.applyOrder(blockOrder, visibleBlocks)
+                    }
+                    val moveBlock: (String, Int) -> Unit = { key, delta ->
+                        blockOrder = SidePanelOrder.move(orderedBlocks, key, delta)
+                        SidePanelOrder.save(orderPrefs, blockOrder)
+                    }
+                    LazyColumn(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth(),
+                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        items(orderedBlocks.size, key = { "blk-${orderedBlocks[it]}" }) { i ->
+                            val blk = orderedBlocks[i]
+                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                SectionHeaderRow(
+                                    label = stringResource(SidePanelOrder.labelRes(blk)),
+                                    onMoveUp = if (i > 0) ({ moveBlock(blk, -1) }) else null,
+                                    onMoveDown = if (i < orderedBlocks.lastIndex) ({ moveBlock(blk, 1) }) else null,
+                                )
+                                when (blk) {
+                                    SidePanelOrder.BLOCK_TASKS -> {
+                                        // 任务区（对齐 dsh 控制台）：Agent 长任务 + 定时任务；
+                                        // 任务卡是全局持久记录（跨会话跟踪），右上角 × 手动清除
+                                        taskCard?.let { card ->
+                                            AgentTaskCard(
+                                                card,
+                                                onClear = {
+                                                    AgentTaskStore.clear(ctx)
+                                                    taskCard = null
+                                                },
+                                            )
+                                        }
+                                        timerTasks.forEach { t -> TimerTaskRow(t) }
+                                    }
+                                    SidePanelOrder.BLOCK_HISTORY -> {
+                                        // 历史对话轮次：点击跳转到该条消息
+                                        turns.forEach { ref ->
+                                            HistoryTurnRow(ref, onClick = { onJumpToMessage(ref.index) })
+                                        }
+                                    }
+                                    SidePanelOrder.BLOCK_PET -> {
+                                        // 插件桌宠开关（2026-11-22）：开启 = 全屏透明 WebView 跑
+                                        // "可点击桌宠"插件（自绘宠物 + 自带点击/拖拽/AI 反应），
+                                        // 原生宠物隐藏；关闭 = 回归原生 ChatPet
+                                        PetOverlaySwitchRow(
+                                            enabled = DshPetOverlayState.liveEnabled,
+                                            pluginName = DshPetOverlayState.clientPath
+                                                ?.let { java.io.File(it).parentFile?.name },
+                                            onToggle = { DshPetOverlayState.setEnabled(ctx, it) },
+                                        )
+                                        // 宠物目录（petdex 轻量版）：形象清单 + 默认图标兜底，点击切换
+                                        PetSkinRow(
+                                            name = stringResource(R.string.side_pet_default),
+                                            source = "",
+                                            active = PetSkinStore.activeSkin == null,
+                                            onPick = { PetSkinStore.setActive(ctx, null) },
+                                        )
+                                        petSkins.forEach { skin ->
+                                            PetSkinRow(
+                                                name = skin.name,
+                                                source = skin.source,
+                                                active = PetSkinStore.activeSkin?.id == skin.id,
+                                                onPick = { PetSkinStore.setActive(ctx, skin.id) },
+                                            )
+                                        }
+                                    }
+                                    SidePanelOrder.BLOCK_SKILLS -> {
+                                        // 技能区（可点）
+                                        skills.forEach { s -> SkillRow(s, onClick = { onUseSkill(s.title) }) }
+                                    }
+                                    SidePanelOrder.BLOCK_PLUGINS -> {
+                                        // 插座区块：dsh 侧栏插件卡片（可运行的进 WebView 宿主）
+                                        sections.forEach { sec ->
+                                            PluginCard(
+                                                section = sec,
+                                                onRemove = {
+                                                    SidePanelSectionStore.remove(ctx, sec.id)
+                                                    sections = SidePanelSectionStore.list(ctx)
+                                                },
+                                                onRun = { runningSection = sec },
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                // 新对话确认：开新会话（生成中被门禁拦截为静默 no-op），当前会话保留在记录里
+                if (showNewChatConfirm) {
+                    AlertDialog(
+                        onDismissRequest = { showNewChatConfirm = false },
+                        title = { Text(stringResource(R.string.side_new_chat_confirm_title), color = BrewTextBright) },
+                        text = { Text(stringResource(R.string.side_new_chat_confirm_msg), color = BrewText) },
+                        confirmButton = {
+                            TextButton(onClick = {
+                                showNewChatConfirm = false
+                                ChatStateHolder.newSession()
+                                onDismiss()
+                            }) { Text(stringResource(R.string.side_new_chat_confirm_ok), color = BrewChat) }
+                        },
+                        dismissButton = {
+                            TextButton(onClick = { showNewChatConfirm = false }) {
+                                Text(stringResource(R.string.side_new_chat_confirm_cancel), color = BrewMuted)
+                            }
+                        },
+                        containerColor = BrewPanel,
+                    )
+                }
+                // 底部管理入口
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(BrewBg.copy(alpha = 0.35f))
+                        .clickable { onOpenSettings() }
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Extension,
+                        contentDescription = null,
+                        tint = BrewChat,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Spacer(Modifier.width(10.dp))
+                    Text(
+                        text = stringResource(R.string.chat_side_panel_manage),
+                        color = BrewChat,
+                        fontSize = 13.sp,
+                    )
+                }
+            }
+        }
+    }
+}
+
+/** 区块标题行（2026-11-22）：长按弹出上移/下移（排序记忆），到尽头方向置灰。 */
+@Composable
+private fun SectionHeaderRow(label: String, onMoveUp: (() -> Unit)?, onMoveDown: (() -> Unit)?) {
+    var menuOpen by remember { mutableStateOf(false) }
+    Box {
+        Box(
+            modifier = Modifier
+                .clip(RoundedCornerShape(6.dp))
+                .pointerInput(label) {
+                    detectTapGestures(onLongPress = { menuOpen = true })
+                },
+        ) {
+            SectionLabel(label)
+        }
+        DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+            DropdownMenuItem(
+                text = { Text(stringResource(R.string.side_block_move_up)) },
+                onClick = { menuOpen = false; onMoveUp?.invoke() },
+                enabled = onMoveUp != null,
+            )
+            DropdownMenuItem(
+                text = { Text(stringResource(R.string.side_block_move_down)) },
+                onClick = { menuOpen = false; onMoveDown?.invoke() },
+                enabled = onMoveDown != null,
+            )
+        }
+    }
+}
+
+@Composable
+private fun SectionLabel(text: String) {
+    Text(
+        text = text,
+        color = BrewChat,
+        fontSize = 12.sp,
+        fontWeight = FontWeight.SemiBold,
+        modifier = Modifier.padding(top = 8.dp, bottom = 2.dp),
+    )
+}
+
+/** 分类折叠卡：dsh 设置卡样式（标题行 + 计数 + 旋转 chevron，展开后列工具）。 */
+@Composable
+private fun ToolCategoryCard(category: String, tools: List<SideEntry>) {
+    var expanded by remember { mutableStateOf(false) }
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(BrewShapeStandard)
+            .background(BrewBg.copy(alpha = 0.45f))
+            .border(1.dp, BrewBorder, BrewShapeStandard),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable { expanded = !expanded }
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = category,
+                color = BrewTextBright,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Medium,
+                modifier = Modifier.weight(1f),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                text = tools.size.toString(),
+                color = BrewMuted,
+                fontSize = 11.sp,
+                modifier = Modifier
+                    .clip(BrewShapeStandard)
+                    .background(BrewPanel)
+                    .padding(horizontal = 8.dp, vertical = 2.dp),
+            )
+            Icon(
+                imageVector = Icons.Filled.KeyboardArrowDown,
+                contentDescription = category,
+                tint = BrewMuted,
+                modifier = Modifier
+                    .size(18.dp)
+                    .rotate(if (expanded) 180f else 0f),
+            )
+        }
+        if (expanded) {
+            tools.forEach { tool ->
+                Text(
+                    text = tool.title,
+                    color = BrewTextBright,
+                    fontSize = 13.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 12.dp, end = 12.dp, bottom = 8.dp),
+                )
+            }
+        }
+    }
+}
+
+/**
+ * dsh 插件卡片：标题 + 来源徽标 + 信息行；clientPath 非空（client.js 已落盘）时
+ * 出现「运行插件面板」入口（进 WebView 宿主真实运行）；可删除 + 主页链接。
+ */
+@Composable
+private fun PluginCard(
+    section: SidePanelSection,
+    onRemove: () -> Unit,
+    onRun: () -> Unit,
+) {
+    val ctx = LocalContext.current
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(BrewShapeStandard)
+            .background(BrewBg.copy(alpha = 0.45f))
+            .border(1.dp, BrewBorder, BrewShapeStandard)
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                text = section.title,
+                color = BrewTextBright,
+                fontSize = 14.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            if (section.installedAt > 0) {
+                Icon(
+                    imageVector = Icons.Filled.Close,
+                    contentDescription = stringResource(R.string.chat_side_panel_remove_section),
+                    tint = BrewMuted,
+                    modifier = Modifier
+                        .size(24.dp)
+                        .clip(RoundedCornerShape(6.dp))
+                        .clickable(onClick = onRemove)
+                        .padding(5.dp),
+                )
+            }
+        }
+        section.source?.let {
+            Text(
+                text = it,
+                color = BrewMuted,
+                fontSize = 11.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.padding(top = 2.dp),
+            )
+        }
+        section.lines.take(3).forEach { line ->
+            Text(
+                text = line,
+                color = BrewMuted,
+                fontSize = 12.sp,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.padding(top = 4.dp),
+            )
+        }
+        // 可运行入口（2026-11-21）：client.js 已落盘 → WebView 宿主内真实运行插件面板
+        if (section.clientPath != null) {
+            Row(
+                modifier = Modifier
+                    .padding(top = 8.dp)
+                    .clip(BrewShapeStandard)
+                    .background(BrewInfo.copy(alpha = 0.15f))
+                    .clickable(onClick = onRun)
+                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.PlayArrow,
+                    contentDescription = null,
+                    tint = BrewInfo,
+                    modifier = Modifier.size(16.dp),
+                )
+                Spacer(Modifier.width(4.dp))
+                Text(
+                    text = stringResource(R.string.dsh_panel_run),
+                    color = BrewInfo,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium,
+                )
+            }
+        }
+        section.homepage?.let { hp ->
+            Text(
+                text = stringResource(R.string.dsh_side_open_homepage),
+                color = BrewInfo,
+                fontSize = 12.sp,
+                modifier = Modifier
+                    .padding(top = 6.dp)
+                    .clickable {
+                        runCatching {
+                            ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(hp)))
+                        }
+                    },
+            )
+        }
+    }
+}
+
+@Composable
+private fun SkillRow(entry: SideEntry, onClick: () -> Unit) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(BrewShapeStandard)
+            .background(BrewBg.copy(alpha = 0.45f))
+            .border(1.dp, BrewBorder, BrewShapeStandard)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+    ) {
+        Text(
+            text = entry.title,
+            color = BrewTextBright,
+            fontSize = 14.sp,
+            fontWeight = FontWeight.Medium,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        Text(
+            text = entry.subtitle,
+            color = BrewMuted,
+            fontSize = 11.sp,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.padding(top = 2.dp),
+        )
+    }
+}
+
+/** 插件桌宠开关行（2026-11-22）：dsh 卡片风 + Switch；副文本显示当前运行的插件名。 */
+@Composable
+private fun PetOverlaySwitchRow(enabled: Boolean, pluginName: String?, onToggle: (Boolean) -> Unit) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(BrewShapeStandard)
+            .background(BrewBg.copy(alpha = 0.45f))
+            .border(1.dp, BrewBorder, BrewShapeStandard)
+            .clickable { onToggle(!enabled) }
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = stringResource(R.string.side_pet_overlay),
+                color = BrewTextBright,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Medium,
+            )
+            Text(
+                text = pluginName?.let { stringResource(R.string.side_pet_overlay_hint, it) }
+                    ?: stringResource(R.string.side_pet_overlay_none),
+                color = BrewMuted,
+                fontSize = 10.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        // 与设置页同款 Brew 配色开关（2026-11-22 用户反馈样式不一致）
+        androidx.compose.material3.Switch(
+            checked = enabled,
+            onCheckedChange = onToggle,
+            colors = androidx.compose.material3.SwitchDefaults.colors(
+                checkedTrackColor = BrewChat,
+                uncheckedTrackColor = BrewPanelHi,
+                checkedThumbColor = BrewBg,
+                uncheckedThumbColor = BrewMuted,
+            ),
+        )
+    }
+}
+
+/** 宠物形象行（petdex 轻量版）：点击切换激活皮肤，当前项打勾。 */
+@Composable
+private fun PetSkinRow(name: String, source: String, active: Boolean, onPick: () -> Unit) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(BrewShapeStandard)
+            .background(BrewBg.copy(alpha = 0.45f))
+            .border(1.dp, BrewBorder, BrewShapeStandard)
+            .clickable(onClick = onPick)
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = name,
+            color = BrewTextBright,
+            fontSize = 13.sp,
+            fontWeight = FontWeight.Medium,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        if (active) {
+            Text(text = "✓", color = BrewSuccess, fontSize = 13.sp)
+        } else if (source.isNotEmpty()) {
+            Text(
+                text = source,
+                color = BrewMuted,
+                fontSize = 10.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+/** Agent 长任务卡片（dsh 卡片风）：goal + 状态徽标 + 计划步骤 + 产物计数；右上角 × 手动清除。 */
+@Composable
+private fun AgentTaskCard(card: AgentTaskStore.TaskCard, onClear: () -> Unit) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(BrewShapeStandard)
+            .background(BrewBg.copy(alpha = 0.45f))
+            .border(1.dp, BrewBorder, BrewShapeStandard)
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                text = card.goal,
+                color = BrewTextBright,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Medium,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            Text(
+                text = stringResource(SidePanelTaskLogic.statusRes(card.status)),
+                color = BrewInfo,
+                fontSize = 10.sp,
+                modifier = Modifier
+                    .padding(start = 8.dp)
+                    .clip(BrewShapeStandard)
+                    .background(BrewInfo.copy(alpha = 0.15f))
+                    .padding(horizontal = 6.dp, vertical = 2.dp),
+            )
+            Icon(
+                imageVector = Icons.Filled.Close,
+                contentDescription = stringResource(R.string.side_task_clear),
+                tint = BrewMuted,
+                modifier = Modifier
+                    .padding(start = 4.dp)
+                    .size(28.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .clickable(onClick = onClear)
+                    .padding(6.dp),
+            )
+        }
+        card.steps.take(5).forEach { (title, mk) ->
+            Text(
+                text = "$mk $title",
+                color = BrewMuted,
+                fontSize = 12.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.padding(top = 4.dp),
+            )
+        }
+        if (card.artifactCount > 0) {
+            Text(
+                text = stringResource(R.string.side_task_artifacts, card.artifactCount),
+                color = BrewMuted,
+                fontSize = 11.sp,
+                modifier = Modifier.padding(top = 4.dp),
+            )
+        }
+    }
+}
+
+/** 定时任务行（dsh 卡片风）：名称 + 调度描述 + 下次触发时间，只展示（编辑入口在工具页）。 */
+@Composable
+private fun TimerTaskRow(task: TimerTask) {
+    val desc = SidePanelTaskLogic.describeSchedule(task.schedule)
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(BrewShapeStandard)
+            .background(BrewBg.copy(alpha = 0.45f))
+            .border(1.dp, BrewBorder, BrewShapeStandard)
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+    ) {
+        Text(
+            text = task.name,
+            color = BrewTextBright,
+            fontSize = 13.sp,
+            fontWeight = FontWeight.Medium,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        Text(
+            text = stringResource(desc.first, *desc.second),
+            color = BrewMuted,
+            fontSize = 11.sp,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.padding(top = 2.dp),
+        )
+        val mins = SidePanelTaskLogic.nextInMinutes(task.nextTriggerAt, System.currentTimeMillis())
+        if (mins != null) {
+            Text(
+                text = stringResource(
+                    if (mins > 0) R.string.side_task_next_in else R.string.side_task_next_soon,
+                    mins,
+                ),
+                color = BrewMuted,
+                fontSize = 11.sp,
+                modifier = Modifier.padding(top = 2.dp),
+            )
+        }
+    }
+}
+
+/** 历史对话轮次行：预览 + 时间，点击跳转到该条消息。 */
+@Composable
+private fun HistoryTurnRow(ref: TurnRef, onClick: () -> Unit) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(BrewShapeStandard)
+            .background(BrewBg.copy(alpha = 0.45f))
+            .border(1.dp, BrewBorder, BrewShapeStandard)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+    ) {
+        Text(
+            text = ref.preview,
+            color = BrewTextBright,
+            fontSize = 13.sp,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+        )
+        Text(
+            text = ref.time,
+            color = BrewMuted,
+            fontSize = 11.sp,
+            modifier = Modifier.padding(top = 2.dp),
+        )
+    }
+}
+
+/**
+ * dsh 桌宠设置（desktop-pet 命名空间）的 Lab 侧消费端（2026-11-22 补全）。
+ * dshpet 设置卡片经宿主 bridge 落盘到 "dsh_plugin_settings"/"desktop-pet"（JSON 对象），
+ * 此前只存不生效——现在宠物渲染直接读这里：缩放/启用/空闲隐藏/启动入睡。
+ */
+internal object DshPetSettings {
+    const val PREFS = "dsh_plugin_settings"
+    const val NAMESPACE = "desktop-pet"
+
+    /** 宿主 bridge 需要发变更信号的字段（petId 仅触发重读，Lab 侧暂无目录映射） */
+    val WATCHED_FIELDS = setOf("enabled", "petScale", "hideWhenIdle", "startSleeping", "petId")
+
+    /** 解析后的宠物渲染设置（全字段带 dsh 官方默认值） */
+    data class Values(
+        val enabled: Boolean = true,
+        val petScale: Float = 1f,
+        val hideWhenIdle: Boolean = false,
+        val startSleeping: Boolean = false,
+    )
+
+    /** 纯解析（单测盯这里）：JSON 对象串 → Values；任何异常/坏输入回落全默认。 */
+    fun parse(json: String?): Values {
+        if (json.isNullOrBlank() || json == "null") return Values()
+        return runCatching {
+            val obj = JSONObject(json)
+            Values(
+                enabled = obj.optBoolean("enabled", true),
+                petScale = obj.optDouble("petScale", 1.0).toFloat().coerceIn(0.5f, 4f),
+                hideWhenIdle = obj.optBoolean("hideWhenIdle", false),
+                startSleeping = obj.optBoolean("startSleeping", false),
+            )
+        }.getOrDefault(Values())
+    }
+
+    fun read(context: android.content.Context): Values = parse(
+        context.getSharedPreferences(PREFS, android.content.Context.MODE_PRIVATE)
+            .getString(NAMESPACE, null),
+    )
+}
+
+/** 桌宠设置变更信号：dshpet 卡片每写一次 desktop-pet 命名空间就 +1，ChatPet 据此重读 prefs。 */
+internal object PetSettingsSignal {
+    var version by mutableStateOf(0)
+    fun bump() { version++ }
+}
+
+/** 纯逻辑（单测）：入睡判定——最后一次活动静默超过阈值即睡（dsh sleepAfterMs 默认 60s）。 */
+internal object PetSleepLogic {
+    const val DEFAULT_SLEEP_AFTER_MS = 60_000L
+
+    fun shouldSleep(lastActivityAt: Long, now: Long, sleepAfterMs: Long = DEFAULT_SLEEP_AFTER_MS): Boolean =
+        now - lastActivityAt >= sleepAfterMs
+}
+
+/**
+ * 桌宠 dsh 行为状态机（2026-11-22，从 dsh-desktop-pet 源码逐字复刻的语义）：
+ * dsh 官方映射 STARTING→waving / IDLE→idle / THINKING|WORKING→running / SUCCESS→review /
+ * ERROR→failed；瞬态 playTransient 播完回基态（IDLE_PROTECTED 语义）。
+ * 纯函数解析（无内部状态），单测盯优先级矩阵。
+ */
+internal object PetStateMachine {
+
+    /**
+     * 姿态解析优先级（对齐 dsh）：拖拽方向跑 > 瞬态（一次性动画）> 等待用户 > 忙碌跑动 > 待机。
+     * [transient] 只认 CodexPetAnim 里登记过的合法状态名，未知名忽略（防脏字符串卡死姿态）。
+     */
+    fun resolve(
+        transient: String?,
+        dragging: Boolean,
+        dragDir: Int,
+        busy: Boolean,
+        waitingForUser: Boolean = false,
+    ): String = when {
+        dragging -> if (dragDir < 0) "running-left" else "running-right"
+        transient != null && transientDurationMs(transient) > 0 -> transient
+        waitingForUser -> "waiting"
+        busy -> "running"
+        else -> "idle"
+    }
+
+    /**
+     * 瞬态展示时长：动画一轮的帧时长求和；failed/review 停留加倍——
+     * 结果姿态如果只闪一下就走，用户根本看不到出了什么事。
+     */
+    fun transientDurationMs(name: String): Long {
+        val row = CodexPetAnim.ROWS.firstOrNull { it.state == name } ?: return 0
+        val sum = row.durations.sum().toLong()
+        return if (name == "failed" || name == "review") sum * 2 else sum
+    }
+}
+
+/**
+ * 发送结果信号（ChatScreen → 宠物的最轻接线）：全局单例 + 序号去重，
+ * 成功→review、失败→failed。ChatPet 用 LaunchedEffect(last) 消费。
+ */
+internal object PetTurnSignal {
+    var last by mutableStateOf<Pair<Int, Boolean>?>(null)
+    private var seq = 0
+
+    /**
+     * 「等用户确认」信号（dsh WAITING_FOR_USER→waiting 举手姿态）：当前轮最新过程步骤
+     * 是否处于 [AgentStep.State.AWAITING_CONFIRM]。由 [LabApplication] 的全局 trace sink
+     * 写入（覆盖打字 / 眼镜语音 / 拍照答题 / 定时自主任务全部 4 条入口）——
+     * 每个步骤事件都覆盖写，确认放行后的 OK/FAILED 步骤与 onFinish 收尾自然清 false。
+     */
+    var waitingConfirm by mutableStateOf(false)
+
+    fun report(ok: Boolean) {
+        last = (++seq) to ok
+        // 同步给插件宠物覆盖层（host.js 灌 sessions 快照 → 插件播 failed/得意 动画）
+        DshPetOverlayState.labOk = ok
+    }
+
+    /** 等确认信号写入（唯一调用点：LabApplication trace sink），同步插件覆盖层 */
+    fun reportWaiting(waiting: Boolean) {
+        waitingConfirm = waiting
+        DshPetOverlayState.labWaiting = waiting
+    }
+}
+
+/**
+ * 桌宠：右下角可拖动的小圆钮，点击唤起快捷面板；AI 忙时换色提示。
+ * offset 用 `Modifier.offset {}`（布局层平移，不改自身布局尺寸、不触发重测量）。
+ * 皮肤（2026-11-20）：优先渲染激活的 [PetSkin] 两态素材（dsh 桌宠插件提取 / 原生登记），
+ * 无皮肤或素材解码失败回落内置 SmartToy 图标——皮肤是纯展示，坏了就当没有。
+ *
+ * dsh 交互对齐（2026-11-22）：按下即 jumping 瞬态（模拟 dsh hover）、拖拽按方向跑动、
+ * 点击 waving、一轮回答收尾 review/failed——全部走 [PetStateMachine] 解析。
+ */
+@Composable
+internal fun ChatPet(
+    busy: Boolean,
+    /** 等待用户确认姿态（dsh WAITING_FOR_USER→waiting）：PetTurnSignal.waitingConfirm（AWAITING_CONFIRM 步骤） */
+    waitingForUser: Boolean = false,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val ctx = LocalContext.current
+    LaunchedEffect(Unit) { PetSkinStore.loadActive(ctx) }
+    val skin = PetSkinStore.activeSkin
+    // dsh 桌宠设置消费端（2026-11-22）：设置卡片写入（bridge bump）时重读 prefs
+    var petVals by remember { mutableStateOf(DshPetSettings.read(ctx)) }
+    LaunchedEffect(PetSettingsSignal.version) { petVals = DshPetSettings.read(ctx) }
+    val view = LocalView.current
+    val petSizePx = with(LocalDensity.current) { (96.dp * petVals.petScale).toPx() }
+    // 位置记忆（官方 pet 同款行为）：拖完落 prefs，冷启动恢复
+    val prefs = remember { ctx.getSharedPreferences("chat_pet", Context.MODE_PRIVATE) }
+    var offset by remember {
+        mutableStateOf(Offset(prefs.getFloat("offset_x", 0f), prefs.getFloat("offset_y", 0f)))
+    }
+    // 锚点几何：桌宠未拖动时的窗内坐标 + 窗口尺寸——全屏拖动的钳制依据。
+    // positionInRoot 已包含 offset，减掉即得基准锚点；窗口尺寸取 root 坐标系。
+    var geo by remember { mutableStateOf(PetGeo()) }
+    // 瞬态与拖拽（dsh playTransient 同款）：transient 非空时播一轮自动清 null 回基态
+    var transient by remember { mutableStateOf<String?>(null) }
+    var dragging by remember { mutableStateOf(false) }
+    var dragDir by remember { mutableStateOf(1) }
+    // 睡觉状态（dsh sleepAfterMs 默认 60s）：最后一次活动静默超时即睡；触摸/忙碌/收尾信号唤醒
+    var sleeping by remember { mutableStateOf(false) }
+    var lastActivityAt by remember { mutableStateOf(System.currentTimeMillis()) }
+    val wake = {
+        lastActivityAt = System.currentTimeMillis()
+        sleeping = false
+    }
+    val playTransient: (String) -> Unit = { transient = it }
+    LaunchedEffect(transient) {
+        val t = transient ?: return@LaunchedEffect
+        delay(PetStateMachine.transientDurationMs(t))
+        transient = null
+    }
+    // 一轮回答收尾（dsh SUCCESS→review / ERROR→failed）：last 变化即重播并唤醒
+    LaunchedEffect(PetTurnSignal.last) {
+        val sig = PetTurnSignal.last ?: return@LaunchedEffect
+        wake()
+        playTransient(if (sig.second) "review" else "failed")
+    }
+    // 等用户确认（AWAITING_CONFIRM）：进入 waiting 姿态前先唤醒（别让宠物举着手睡觉）
+    LaunchedEffect(waitingForUser) { if (waitingForUser) wake() }
+    // AI 忙碌即唤醒（dsh WORKING→running 语义）
+    LaunchedEffect(busy) {
+        if (busy) wake()
+        while (true) {
+            delay(5000)
+            if (!busy && PetSleepLogic.shouldSleep(lastActivityAt, System.currentTimeMillis())) {
+                sleeping = true
+            }
+        }
+    }
+    // dsh enabled=false 或 hideWhenIdle 且空闲：宠物整个不渲染（隐藏期间侧栏走边缘右滑）
+    if (!petVals.enabled ||
+        (petVals.hideWhenIdle && !busy && !waitingForUser && transient == null && !dragging)
+    ) {
+        return
+    }
+    Box(
+        modifier = modifier
+            .offset { IntOffset(offset.x.roundToInt(), offset.y.roundToInt()) }
+            .size(96.dp * petVals.petScale)
+            .alpha(if (sleeping && !busy) 0.4f else 1f)
+            .onGloballyPositioned { coords ->
+                val root = coords.findRootCoordinates()
+                geo = PetGeo(
+                    baseX = coords.positionInRoot().x - offset.x,
+                    baseY = coords.positionInRoot().y - offset.y,
+                    rootW = root.size.width.toFloat(),
+                    rootH = root.size.height.toFloat(),
+                )
+            }
+            // 2026-11-20 用户要求：去掉圆形底（那圈底板挡形象），裸图渲染；
+            // 忙闲状态改用右下角小圆点表达（原来靠底板变色）。
+            .pointerInput(view.width, view.height) {
+                detectDragGestures(
+                    // 按下即跳一下（dsh hover→jumping 的触摸等价物）并唤醒；拖拽中按方向跑
+                    onDragStart = {
+                        wake()
+                        dragging = true
+                        playTransient("jumping")
+                    },
+                    onDragEnd = {
+                        dragging = false
+                        wake()
+                        prefs.edit()
+                            .putFloat("offset_x", offset.x)
+                            .putFloat("offset_y", offset.y)
+                            .apply()
+                    },
+                    onDragCancel = { dragging = false },
+                ) { change, drag ->
+                    change.consume()
+                    if (drag.x != 0f) dragDir = if (drag.x < 0f) -1 else 1
+                    val (x, y) = SidePanelLogic.clampOffset(
+                        offset.x + drag.x, offset.y + drag.y,
+                        geo.baseX, geo.baseY, geo.rootW, geo.rootH, petSizePx,
+                    )
+                    offset = Offset(x, y)
+                }
+            }
+            .clickable {
+                wake()
+                playTransient("waving")
+                onClick()
+            },
+        contentAlignment = Alignment.Center,
+    ) {
+        when {
+            // dsh 官方 Codex 精灵图皮肤：逐帧动画（复刻官方 9 行帧表与每帧时长）
+            skin?.spriteSheetPath != null -> CodexPetView(
+                sheetPath = skin.spriteSheetPath,
+                state = PetStateMachine.resolve(transient, dragging, dragDir, busy, waitingForUser),
+                scale = petVals.petScale,
+            )
+            skin != null -> StaticPetImage(skin = skin, busy = busy)
+            else -> Icon(
+                imageVector = Icons.Filled.SmartToy,
+                contentDescription = stringResource(R.string.chat_pet_desc),
+                tint = BrewChat,
+                modifier = Modifier.size(48.dp),
+            )
+        }
+    }
+}
+
+/**
+ * dsh 官方 Codex 精灵图协议（2026-11-21，从 dsh-desktop-pet@0.2.0 源码逐字复刻）：
+ * 192×208 单元格，行优先从左到右排帧，9 行动画各帧独立时长（ms）。
+ * 行序即图集行序：row 0 = idle … row 8 = review（官方 ANIMATION_ROWS）。
+ */
+internal object CodexPetAnim {
+    const val CELL_W = 192
+    const val CELL_H = 208
+
+    data class Row(val state: String, val durations: List<Int>)
+
+    val ROWS = listOf(
+        Row("idle", listOf(280, 110, 110, 140, 140, 320)),
+        Row("running-right", listOf(120, 120, 120, 120, 120, 120, 120, 220)),
+        Row("running-left", listOf(120, 120, 120, 120, 120, 120, 120, 220)),
+        Row("waving", listOf(140, 140, 140, 280)),
+        Row("jumping", listOf(140, 140, 140, 140, 280)),
+        // failed 行（官方 row 5，8 帧）：行序必须与图集一致，waiting 起的行号才会对齐
+        Row("failed", listOf(140, 140, 140, 140, 140, 140, 140, 240)),
+        Row("waiting", listOf(150, 150, 150, 150, 150, 260)),
+        Row("running", listOf(120, 120, 120, 120, 120, 220)),
+        Row("review", listOf(150, 150, 150, 150, 150, 280)),
+    )
+
+    private val INDEX = ROWS.withIndex().associate { (i, r) -> r.state to i }
+
+    fun rowIndexOf(state: String): Int = INDEX[state] ?: 0
+    fun frameCount(state: String): Int = ROWS[rowIndexOf(state)].durations.size
+    fun durationMs(state: String, frame: Int): Int =
+        ROWS[rowIndexOf(state)].durations[frame % frameCount(state)]
+
+    /** 帧的图集源矩形（官方 frameRect：行优先，x = 帧号×192，y = 行号×208） */
+    fun frameX(state: String, frame: Int): Int = (frame % frameCount(state)) * CELL_W
+    fun frameY(state: String): Int = rowIndexOf(state) * CELL_H
+}
+
+/** 精灵图逐帧渲染：图集解码一次（降采样 2×→96×104 单元格），按官方帧时长循环。 */
+@Composable
+private fun CodexPetView(sheetPath: String, state: String, scale: Float = 1f) {
+    val sheet = remember(sheetPath) { decodeSpriteSheet(sheetPath) }
+    if (sheet == null) {
+        Icon(
+            imageVector = Icons.Filled.SmartToy,
+            contentDescription = stringResource(R.string.chat_pet_desc),
+            tint = BrewChat,
+            modifier = Modifier.size(48.dp),
+        )
+        return
+    }
+    var frame by remember(state) { mutableStateOf(0) }
+    // 采样系数：全分辨率图集宽 = 192×8=1536；解码已降采样时宽减半，系数 2
+    val factor = max(1, (CodexPetAnim.CELL_W * 8) / sheet.width)
+    val srcCellW = sheet.width / 8
+    val srcCellH = sheet.height / 9
+    // 越界防护：非标准图集列数不足时按实际列数截断帧循环
+    val effFrameCount = min(CodexPetAnim.frameCount(state), (sheet.width / srcCellW).coerceAtLeast(1))
+    LaunchedEffect(state, effFrameCount) {
+        while (true) {
+            delay(CodexPetAnim.durationMs(state, frame).toLong())
+            frame = (frame + 1) % effFrameCount
+        }
+    }
+    // petScale（dsh 0.5×~4×）：Canvas 尺寸乘系数，dstSize 随 size 走、图集分帧不受影响
+    Canvas(modifier = Modifier.size(96.dp * scale, 104.dp * scale)) { // 单元格 192:208 比例（96×104dp），不压扁
+        drawImage(
+            image = sheet.asImageBitmap(),
+            srcOffset = IntOffset(
+                CodexPetAnim.frameX(state, frame) / factor,
+                CodexPetAnim.frameY(state) / factor,
+            ),
+            srcSize = IntSize(srcCellW, srcCellH),
+            dstSize = IntSize(size.width.roundToInt(), size.height.roundToInt()),
+            filterQuality = FilterQuality.High,
+        )
+    }
+}
+
+/** 解码精灵图集：降采样到长边 ≤1024（单元 96×104），失败返回 null 回落默认图标。 */
+private fun decodeSpriteSheet(path: String): android.graphics.Bitmap? = runCatching {
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeFile(path, bounds)
+    if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+    var sample = 1
+    while (maxOf(bounds.outWidth, bounds.outHeight) / (sample * 2) >= 1024) sample *= 2
+    BitmapFactory.decodeFile(path, BitmapFactory.Options().apply { inSampleSize = sample })
+}.getOrNull()
+
+/** 静态两态皮肤渲染（旧协议皮肤保留兼容）。 */
+@Composable
+private fun StaticPetImage(skin: PetSkin, busy: Boolean) {
+    var idleBmp by remember(skin.id) { mutableStateOf<android.graphics.Bitmap?>(null) }
+    LaunchedEffect(skin.id) { idleBmp = decodeSkinImage(skin.idlePath) }
+    var busyBmp by remember(skin.id) { mutableStateOf<android.graphics.Bitmap?>(null) }
+    LaunchedEffect(skin.id) { busyBmp = decodeSkinImage(skin.busyPath) }
+    val face = if (busy) busyBmp ?: idleBmp else idleBmp
+    if (face != null) {
+        Image(
+            bitmap = face.asImageBitmap(),
+            contentDescription = stringResource(R.string.chat_pet_desc),
+            contentScale = ContentScale.Fit,
+            modifier = Modifier.size(96.dp),
+        )
+    } else {
+        Icon(
+            imageVector = Icons.Filled.SmartToy,
+            contentDescription = stringResource(R.string.chat_pet_desc),
+            tint = BrewChat,
+            modifier = Modifier.size(48.dp),
+        )
+    }
+}
+
+/** 桌宠拖动钳制的几何快照（锚点 + 窗口尺寸）。 */
+private data class PetGeo(val baseX: Float = 0f, val baseY: Float = 0f, val rootW: Float = 0f, val rootH: Float = 0f)
+
+/** 解码皮肤素材：压到 384px 长边（96dp 渲染足够），失败静默回落默认图标。 */
+private suspend fun decodeSkinImage(path: String?): android.graphics.Bitmap? = path?.let {
+    withContext(Dispatchers.IO) {
+        runCatching {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeFile(it, bounds)
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@runCatching null
+            var sample = 1
+            while (maxOf(bounds.outWidth, bounds.outHeight) / (sample * 2) >= 384) sample *= 2
+            BitmapFactory.decodeFile(it, BitmapFactory.Options().apply { inSampleSize = sample })
+        }.getOrNull()
+    }
+}

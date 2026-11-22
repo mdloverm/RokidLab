@@ -50,6 +50,32 @@ class AiuiHostService(private val session: com.rokidlab.phone.glasses.CxrLHiRoki
     /** 以 onMessage 协议向宿主页面注入消息 */
     fun sendAiuiHostMessage(json: String): Int = controller.sendAiuiHostMessage(json)
 
+    // ── ink 0.20 配套：流式预览 + 页面工具（双端同源协议）──
+
+    /** 以流式预览模式拉起宿主（不解包 .aix，等 sourceStream 分片） */
+    fun openAiuiHostStream(): Int = controller.openAiuiHostStream()
+
+    /** 流式预览开始（随后逐片 [sendAiuiSourceChunk]，最后 [sendAiuiSourceFinish]） */
+    fun sendAiuiSourceStart(appId: String, sourceName: String = "app.js"): Int =
+        controller.sendAiuiSourceStart(appId, sourceName)
+
+    /** 流式预览追加源码（内部按 ≤6KB 自动分块） */
+    fun sendAiuiSourceChunk(chunk: String): Int = controller.sendAiuiSourceChunk(chunk)
+
+    /** 流式预览收尾：校验并激活 */
+    fun sendAiuiSourceFinish(launchParams: String? = null): Int = controller.sendAiuiSourceFinish(launchParams)
+
+    /** 取消流式预览 */
+    fun sendAiuiSourceAbort(): Int = controller.sendAiuiSourceAbort()
+
+    /** 调用眼镜页面注册的工具（阻塞等待结果；null = 超时/下发失败） */
+    fun callPageTool(name: String, argsJson: String, timeoutMs: Long = 25_000L): String? =
+        controller.callPageTool(name, argsJson, timeoutMs)
+
+    /** 枚举眼镜页面注册的工具清单（null = 超时/下发失败/页面无 modelContext） */
+    fun listPageToolsFromGlasses(timeoutMs: Long = 15_000L): String? =
+        controller.listPageToolsFromGlasses(timeoutMs)
+
     /** 把本地 .aix 推到 RokidLink aiui_host 目录并自动拉起宿主渲染 */
     fun pushAixToRokidLinkHost(
         aixFile: File,

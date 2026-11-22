@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -48,9 +49,14 @@ import com.rokidlab.phone.app.LabApplication
 import com.rokidlab.phone.design.BrewBg
 import com.rokidlab.phone.design.BrewBorder
 import com.rokidlab.phone.design.BrewChat
+import com.rokidlab.phone.design.BrewDialog
+import com.rokidlab.phone.design.BrewDialogActions
+import com.rokidlab.phone.design.BrewDialogButton
+import com.rokidlab.phone.design.BrewDialogContent
 import com.rokidlab.phone.design.BrewMuted
 import com.rokidlab.phone.design.BrewPanel
 import com.rokidlab.phone.design.BrewPanelHi
+import com.rokidlab.phone.design.BrewRed
 import com.rokidlab.phone.design.BrewTextBright
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -291,27 +297,38 @@ internal fun SkillsManagePage(
     // 删除确认
     val target = deleteTarget
     if (target != null) {
-        AlertDialog(
-            onDismissRequest = { deleteTarget = null },
-            title = { Text(stringResource(R.string.skills_delete_confirm_title), color = BrewTextBright, fontWeight = FontWeight.Bold) },
-            text = { Text(stringResource(R.string.skills_delete_confirm, target), color = BrewMuted, fontSize = 14.sp) },
-            confirmButton = {
-                TextButton(onClick = {
-                    SkillRegistry.delete(ctx, target)
-                    deleteTarget = null
-                    refresh()
-                    Toast.makeText(ctx, ctx.getString(R.string.skills_deleted), Toast.LENGTH_SHORT).show()
-                }) {
-                    Text(stringResource(R.string.confirm), color = BrewChat, fontWeight = FontWeight.Bold)
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { deleteTarget = null }) {
-                    Text(stringResource(R.string.chat_key_dialog_cancel), color = BrewMuted)
-                }
-            },
-            containerColor = BrewPanel,
-        )
+        BrewDialog(
+            onDismiss = { deleteTarget = null },
+            title = stringResource(R.string.skills_delete_confirm_title),
+            icon = "⚡",
+            color = BrewRed,
+        ) {
+            BrewDialogContent {
+                androidx.compose.material3.Text(
+                    stringResource(R.string.skills_delete_confirm, target),
+                    color = BrewMuted,
+                    fontSize = 14.sp,
+                )
+            }
+            BrewDialogActions {
+                BrewDialogButton(
+                    text = stringResource(R.string.chat_key_dialog_cancel),
+                    onClick = { deleteTarget = null },
+                    color = BrewMuted,
+                )
+                Spacer(Modifier.width(8.dp))
+                BrewDialogButton(
+                    text = stringResource(R.string.confirm),
+                    onClick = {
+                        SkillRegistry.delete(ctx, target)
+                        deleteTarget = null
+                        refresh()
+                        Toast.makeText(ctx, ctx.getString(R.string.skills_deleted), Toast.LENGTH_SHORT).show()
+                    },
+                    color = BrewRed,
+                )
+            }
+        }
     }
 }
 

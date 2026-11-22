@@ -47,7 +47,8 @@ internal class RokidLinkController(private val activity: MainActivity) {
     private var rokidLinkAutoRunning = false
     /** 新启动会话只做一次 ADB 探活 */
     private var rokidLinkAdbTested = false
-    /** 安装查询去重 */
+    /** 安装查询去重（@Volatile：主线程置位 / IO 线程检查） */
+    @Volatile
     private var isCheckingRokidLink = false
     /** 启动去重 */
     private var isOpeningRokidLink = false
@@ -55,12 +56,20 @@ internal class RokidLinkController(private val activity: MainActivity) {
     // ════════════════════════════════════════════════════════════════
     //  RokidLink 运维（探测 / 安装 / 重装 / 启停）
     // ════════════════════════════════════════════════════════════════
-    internal fun checkRokidLinkInstallation() {
+    internal fun checkRokidLinkInstallation(force: Boolean = false) {
         val app = activity.application as LabApplication
-        // 跳过持久化缓存兜底——每次都等 SDK 查询结果，避免卸载后仍显示"已安装"
+        // 2026-11-17 续 19：v5.8 实测「仍然未安装」且全缓冲区零 RokidLinkInstall 日志——
+        // 唯一零日志路径 = hasAuthorization 通过 → SDK queryInstalledApps 回调丢失
+        // （与 Wifi_Connect_Status / 安装回执丢失同类，CXR SDK 通道不可靠），
+        // 或 hasGlassesOperationPrerequisites=false 只回 onComplete 不回 onResult。
+        // ⇒ 重构：ADB pm 直查升为主路径（shell uid 权威、不拆链，WiFi 真名抓取已验证可用），
+        //   SDK 查询降为 ADB 不可用时的兜底；全路径日志 + 15s 看门狗防去重标志卡死。
+        android.util.Log.i("RokidLinkInstall", "checkRokidLinkInstallation(force=$force, cache=${app.rokidLinkInstalled})")
+        // 跳过持久化缓存兜底——每次都等查询结果，避免卸载后仍显示"已安装"
 
-        // 运行时缓存：有结果直接用
-        if (app.rokidLinkInstalled != null) {
+        // 运行时缓存：有结果直接用（force=true 绕过——设置页「未安装」显示时强制重查，
+        // 进程重启后查询可能因静默早退从未跑过，缓存 null 卡死在未安装显示）
+        if (!force && app.rokidLinkInstalled != null) {
             activity.screenMirrorState = activity.screenMirrorState.copy(rokidLinkInstalled = app.rokidLinkInstalled)
             activity.phoneMirrorState = activity.phoneMirrorState.copy(rokidLinkInstalled = app.rokidLinkInstalled)
             activity.fileManagerState = activity.fileManagerState.copy(rokidLinkInstalled = app.rokidLinkInstalled)
@@ -68,38 +77,79 @@ internal class RokidLinkController(private val activity: MainActivity) {
             return
         }
 
-        // SDK 查询
-        if (!activity.cxrL.hasAuthorization()) return
-
-        if (isCheckingRokidLink) return
+        if (isCheckingRokidLink) {
+            android.util.Log.i("RokidLinkInstall", "already checking, skip (dedup)")
+            return
+        }
         isCheckingRokidLink = true
 
-        // 放 IO：queryInstalledApps 首段是 session.cleanup()，眼镜离线时会阻塞主线程 → ANR
+        // 放 IO：ADB 直查与 SDK 查询首段都可能阻塞（眼镜离线时建链等超时）→ 不能占主线程
         runCxrOperation {
+            // ── 主路径：共享 ADB 会话 pm 直读（眼镜端 ADB 可达即可查，无需 CXR 授权）──
+            val adbSeen = runCatching { activity.cxrL.adbPackageInstalled("com.rokidlab.rokidlink") }.getOrNull()
+            if (adbSeen != null) {
+                android.util.Log.i("RokidLinkInstall", "ADB pm primary → installed=$adbSeen")
+                finalizeInstallState(adbSeen)
+                isCheckingRokidLink = false
+                return@runCxrOperation
+            }
+
+            // ── 兜底：SDK 查询（ADB 不可用才走；回调丢失风险已知，配看门狗）──
+            android.util.Log.i("RokidLinkInstall", "ADB unavailable → SDK query fallback")
+            if (!activity.cxrL.hasAuthorization()) {
+                android.util.Log.i("RokidLinkInstall", "not authorized yet, skip SDK query")
+                isCheckingRokidLink = false
+                return@runCxrOperation
+            }
             activity.cxrL.queryInstalledApps(
                 packageNames = listOf("com.rokidlab.rokidlink"),
                 onResult = { _, installed ->
                     if (installed == null) {
                         // 查询失败：状态未知，保持既有状态，不误判为"未安装"
-                        android.util.Log.w("RokidLinkInstall", "查询 RokidLink 安装状态失败，保持既有状态")
+                        android.util.Log.w("RokidLinkInstall", "SDK query failed (null result), keep existing state")
                         return@queryInstalledApps
                     }
-                    app.setRokidLinkInstalled(installed)
-                    activity.screenMirrorState = activity.screenMirrorState.copy(rokidLinkInstalled = installed)
-                    activity.phoneMirrorState = activity.phoneMirrorState.copy(rokidLinkInstalled = installed)
-                    activity.fileManagerState = activity.fileManagerState.copy(rokidLinkInstalled = installed)
-                    syncPrerequisitesRokidLink(installed)
+                    android.util.Log.i("RokidLinkInstall", "SDK query → installed=$installed")
+                    // 2026-11-17 交叉核验：SDK 报 false 而 pm 有包（adb 直装场景）以 ADB 为准
+                    var resolved = installed
                     if (!installed) {
-                        // 未安装时重置 running 状态
-                        activity.screenMirrorState = activity.screenMirrorState.copy(rokidLinkRunning = false)
-                        activity.phoneMirrorState = activity.phoneMirrorState.copy(rokidLinkRunning = false)
-                        activity.fileManagerState = activity.fileManagerState.copy(rokidLinkRunning = false)
+                        val adbSeen2 = runCatching { activity.cxrL.adbPackageInstalled("com.rokidlab.rokidlink") }.getOrNull()
+                        if (adbSeen2 == true) {
+                            android.util.Log.w(
+                                "RokidLinkInstall",
+                                "SDK query=false but ADB pm sees the package → treat as installed (adb-direct-install case)",
+                            )
+                            resolved = true
+                        }
                     }
+                    finalizeInstallState(resolved)
                 },
                 onComplete = {
                     isCheckingRokidLink = false
                 }
             )
+            // 看门狗：SDK 回调丢失时 15s 后解除去重标志（否则后续点击全部静默早退）
+            android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
+                if (isCheckingRokidLink) {
+                    android.util.Log.w("RokidLinkInstall", "SDK query watchdog: no callback in 15s, release dedup flag")
+                    isCheckingRokidLink = false
+                }
+            }, 15_000)
+        }
+    }
+
+    /** 查询结果落地：写运行时缓存 + 三个镜像状态 + 引导前置条件（未安装时重置运行态） */
+    private fun finalizeInstallState(installed: Boolean) {
+        val app = activity.application as LabApplication
+        app.setRokidLinkInstalled(installed)
+        activity.screenMirrorState = activity.screenMirrorState.copy(rokidLinkInstalled = installed)
+        activity.phoneMirrorState = activity.phoneMirrorState.copy(rokidLinkInstalled = installed)
+        activity.fileManagerState = activity.fileManagerState.copy(rokidLinkInstalled = installed)
+        syncPrerequisitesRokidLink(installed)
+        if (!installed) {
+            activity.screenMirrorState = activity.screenMirrorState.copy(rokidLinkRunning = false)
+            activity.phoneMirrorState = activity.phoneMirrorState.copy(rokidLinkRunning = false)
+            activity.fileManagerState = activity.fileManagerState.copy(rokidLinkRunning = false)
         }
     }
 
@@ -166,16 +216,60 @@ internal class RokidLinkController(private val activity: MainActivity) {
                 // Defense-in-depth 超时安全网：SDK 回调若彻底丢失（眼镜断连/协议异常），
                 // 120s 后强制重置 isInstallingRokidLink，避免 UI 永远卡在"正在安装中"。
                 // 正常回调先到时，isInstalling 已是 false，这次重置幂等无副作用。
+                //
+                // ⚠️ 2026-11-17 修「重装没成功」误报（真机日志实锤：卸载→重装场景下眼镜端
+                // 13:13:20 实际已装上、手机端却 120s 超时报失败）：安装回调经 CXR 链路送达，
+                // 卸载引发的 assistserver 重连期间回调可能丢失。超时**不再直接报失败**——
+                // 先主动查询安装状态定性：已装上 = 按成功收尾；查询本身也失败/未装上才报失败。
                 activity.lifecycleScope.launch(Dispatchers.IO) {
                     delay(120_000)
-                    val stillInstalling = activity.screenMirrorState.isInstallingRokidLink
-                    if (stillInstalling) {
-                        android.util.Log.w("RokidLinkInstall", "installRokidLinkToGlasses: timeout after 120s, force reset isInstallingRokidLink")
-                        activity.runOnUiThread {
-                            activity.screenMirrorState = activity.screenMirrorState.copy(isInstallingRokidLink = false)
-                            activity.phoneMirrorState = activity.phoneMirrorState.copy(isInstallingRokidLink = false)
-                            activity.fileManagerState = activity.fileManagerState.copy(isInstallingRokidLink = false)
-                            activity.updateBusy(false)
+                    if (!activity.screenMirrorState.isInstallingRokidLink) return@launch
+                    android.util.Log.w("RokidLinkInstall", "installRokidLinkToGlasses: callback lost after 120s, verifying via queryInstalledApps")
+                    // SDK 回调线程写 → 本协程读：跨线程必须用原子类型（局部闭包变量无 happens-before 保证）
+                    val resultRef = java.util.concurrent.atomic.AtomicReference<Boolean?>()
+                    val doneRef = java.util.concurrent.atomic.AtomicBoolean(false)
+                    activity.cxrL.queryInstalledApps(
+                        packageNames = listOf("com.rokidlab.rokidlink"),
+                        onResult = { _, installed -> resultRef.set(installed) },
+                        onComplete = { doneRef.set(true) },
+                    )
+                    // 查询兜底窗：30s 内没拿到结论（链路彻底挂死）按失败重置，不让 UI 卡死
+                    delay(30_000)
+                    val installed = when {
+                        doneRef.get() -> resultRef.get() == true
+                        else -> {
+                            android.util.Log.w("RokidLinkInstall", "verify query also lost after 30s, report failure")
+                            false
+                        }
+                    }
+                    activity.runOnUiThread {
+                        // 正常回调可能在查询期间姗姗来迟：已收尾则本次幂等跳过
+                        if (!activity.screenMirrorState.isInstallingRokidLink) return@runOnUiThread
+                        activity.screenMirrorState = activity.screenMirrorState.copy(
+                            rokidLinkInstalled = installed,
+                            isInstallingRokidLink = false,
+                        )
+                        activity.phoneMirrorState = activity.phoneMirrorState.copy(
+                            rokidLinkInstalled = installed,
+                            isInstallingRokidLink = false,
+                        )
+                        activity.fileManagerState = activity.fileManagerState.copy(
+                            rokidLinkInstalled = installed,
+                            isInstallingRokidLink = false,
+                        )
+                        (activity.application as LabApplication).setRokidLinkInstalled(installed)
+                        activity.updateBusy(false)
+                        if (installed) {
+                            // 装的是内置 APK ⇒ 眼镜端即最新：清落后横幅（同 installApk 成功路径）
+                            activity.linkUpdateAvailable = false
+                            activity.settingsReinstallError = null
+                            activity.log(activity.getString(R.string.log_rokidlink_installed))
+                            Toast.makeText(activity, activity.getString(R.string.toast_rokidlink_installed), Toast.LENGTH_SHORT).show()
+                        } else {
+                            val reinstallError = activity.getString(R.string.log_rokidlink_install_failed)
+                            activity.settingsReinstallError = reinstallError
+                            activity.log(reinstallError)
+                            Toast.makeText(activity, activity.getString(R.string.toast_rokidlink_install_failed), Toast.LENGTH_SHORT).show()
                         }
                     }
                 }
@@ -535,9 +629,26 @@ internal class RokidLinkController(private val activity: MainActivity) {
      *   授权页是用户没预期的行为；未授权场景交给引导流程处理。
      */
     internal fun ensureRokidLinkRunning() {
-        if (activity.prerequisitesState.currentGuideStep != GuideStep.READY) return
-        if (rokidLinkAutoRunning || rokidLinkUserStarted || rokidLinkUserStopped) return
-        if (!activity.cxrL.hasAuthorization()) return
+        val step = activity.prerequisitesState.currentGuideStep
+        if (step != GuideStep.READY) {
+            logAutoSkip("引导未完成 guideStep=$step (hostApp=${activity.prerequisitesState.hostApp?.id}, " +
+                "authorized=${activity.prerequisitesState.authorized}, permissionsReady=${activity.prerequisitesState.permissionsReady}, " +
+                "rokidLinkInstalled=${activity.prerequisitesState.rokidLinkInstalled})")
+            return
+        }
+        if (rokidLinkAutoRunning || rokidLinkUserStarted) {
+            logAutoSkip("已运行/已手动启动 (auto=$rokidLinkAutoRunning, user=$rokidLinkUserStarted)")
+            return
+        }
+        if (rokidLinkUserStopped) {
+            logAutoSkip("用户本会话点过停止，尊重意图不拉起")
+            return
+        }
+        if (!activity.cxrL.hasAuthorization()) {
+            logAutoSkip("CXR token 未就绪（授权回调未到）")
+            return
+        }
+        android.util.Log.i(AUTO_TAG, "尝试自动拉起眼镜端 RokidLink...")
         // 放 IO：见 runCxrOperation（主页/商店一进来就走这里，眼镜离线时会阻塞主线程 → ANR）
         runCxrOperation {
             activity.cxrL.launchApp("com.rokidlab.rokidlink", onLaunchResult = { launched ->
@@ -550,11 +661,25 @@ internal class RokidLinkController(private val activity: MainActivity) {
                         activity.phoneMirrorState = activity.phoneMirrorState.copy(rokidLinkRunning = true)
                         activity.fileManagerState = activity.fileManagerState.copy(rokidLinkRunning = true)
                     }
+                    android.util.Log.i(AUTO_TAG, "自动拉起成功")
                 } else {
-                    android.util.Log.w("RokidLab", "ensureRokidLinkRunning: launch failed")
+                    android.util.Log.w(AUTO_TAG, "自动拉起失败（launchApp returned false）")
                 }
             })
         }
+    }
+
+    /** 自动拉起静默早退原因日志（同原因去重：onResume 每次前台过渡都触发，不节流会刷屏）
+     *  （2026-11-06 教训：静默早退分支要带原因；此前本方法四道护栏零日志，拉不起时无从排查） */
+    private var lastAutoSkipLog: String? = null
+    private fun logAutoSkip(reason: String) {
+        if (reason == lastAutoSkipLog) return
+        lastAutoSkipLog = reason
+        android.util.Log.i(AUTO_TAG, "skip: $reason")
+    }
+
+    internal companion object {
+        private const val AUTO_TAG = "RokidLinkAuto"
     }
 
     /**

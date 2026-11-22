@@ -1,7 +1,8 @@
 # LabLink 协议设计 v3.1 —— 双端连接的长期架构（对齐业界先行研究）
 
-> 状态：设计稿 v3.1（v3 → v3.1 的修正依据见 §3 先行研究）
-> 日期：2026-11-05
+> 状态：**v3.1 已实现**（2026-11-15 落地于工作区：半开检测、owner 槽、会话生命周期对齐等，
+> 见 `LinkEndpoint` / `LabLinkServer` / `LabLinkClient`；真机对账验证待做，见 v6 路线图 B1）
+> 日期：2026-11-05（设计）；2026-11-16（状态更新）
 > 范围：phone-app ↔ RokidLink 全部数据面与控制面通信的完全重构设计
 > 约束：**现有功能与稳定性优先**——迁移全程 caps 灰度、新旧通道并行、每阶段可独立编译验证与回滚
 
@@ -359,11 +360,328 @@ RokidLink/src/main/java/com/rokidlab/rokidlink/link/
 
 ### 14.6 真机验证步骤（由用户执行）
 
-1. 自行构建安装后，`logcat` 过滤 `LabLinkServer|LabLinkClient|LabDownlinkRouter|LabDownlinkDispatcher`。
-2. 期望序列：`lab_discover: token provisioned` → `session up` → `LabLink topics request sent: true` → `LabLink topics announced (N migratable)` → `topics announced: N, routable=M`。
-3. 触发图片下发 / HUD / 工具确认，确认眼镜端到达；`LabLink downlink caps decode failed` 与 `no handler` 应恒为 0。
-4. 关 WiFi 只留蓝牙，确认回落 `BT-tunnel` 后通告重新到达、下行恢复。
-5. 任何异常时把 `LabDownlinkRouter.enabled` 置 `false`（一行）即全量回落 CXR，无需回滚代码。
+1. 自行构建安装后**分端**过滤日志（两端 TAG 不同）：手机端 `LabLinkClient|LabDownlinkRouter|BtTunnel|AsrBridgeCoordinator`，眼镜端 `LabLinkServer|LabLinkBootstrap|BtTunnelServer|KeyButtonService`。
+2. **先确认服务端真的在监听**：眼镜端应见 `LabLinkBootstrap: LabLinkServer started: port=7700 (reason=...)`，或 `adb shell ss -ltn | grep 7700`。没有这条后面全是「假绿」——白名单为空会让业务 100% 回落 CXR，功能表现完全正常，但新链路一次都没被用到（§14.7 实测）。
+3. **确认走的是 LabLink 专用 SCN**（§14.9）：眼镜端 `LabLink dedicated SCN listening`，手机端 `Tunnel :7701 → :7700 listening (dedicated-LabLink)`。若出现 `LabLink dedicated SCN failed, fallback to shared SPP`，说明眼镜端仍是旧包或蓝牙栈拒绝注册第二个 SDP 服务，此时会退回 §14.9 根因 B 的通道争抢，**不能算通过**。
+4. 期望序列（⚠️ **`session up` 不是通过判据**，见 §14.8）：
+   `lab_discover: token provisioned` → `session up` → `LabLink topics request sent: true` →
+   眼镜端 `LabLink topics announced (N migratable, accepted=true, lablink{tx=… rx=…})` →
+   **手机端 `topics announced: N, routable=M` 且 M>0** —— 只有这条出现，下行才算真正改道。
+5. **会话重建后必须再次出现第 4 步**：断蓝牙 / 杀眼镜端服务 / 关 WiFi 只留蓝牙，重连后应重新 `topics announced: N, routable=M`。只 `session up` 而白名单恒空、且此后 `ll_discover` 与 `:7701` 日志彻底静默，即为 §14.9 根因 A 复发。
+6. 触发图片下发 / HUD / 工具确认，确认眼镜端到达；`LabLink downlink caps decode failed` / `no handler` / `malformed` 应恒为 0（**前提是先满足第 4 步**，否则零覆盖下这个指标不作数）。
+7. 杀眼镜端服务 / 重装后观察自愈：应见 `reason=lab_discover` 或 `reason=watchdog` 重建，并在 30s 内重新 `session up`；半开断链应见 `transport half-open (reader|writer)` 并**立即**重连，不再等 30s 判死。
+8. 长稳：静置 5–10 分钟确认无 `dead-after`、无反复 `session down`；随后 WiFi↔BT 切换多次与 24h 双路径长稳。
+9. 任何异常时把 `LabDownlinkRouter.enabled` 置 `false` 即全量回落 CXR —— ⚠️ 它是**代码里的 var**，需重新编译打包才生效，不能即时止损；运行时回滚开关尚未实现（待办）。
+
+---
+
+### 14.7 真机首轮验证（2026-11-06 09:47–09:55）：全量假绿与启动根因
+
+**现象**：用户测试若干功能均正常，但双端日志显示新链路一次都没建立。手机端每轮
+`ll_discover sent` → `WiFi … unavailable` → `fallback RFCOMM tunnel` →
+`connect error: AUTH io error: null`；眼镜端 15 次
+`lab_discover received but LabLinkServer not running`，`ss -ltn` 只有 7660/5555 无 7700，
+`BtTunnelServer: Target port: 7700 → ECONNREFUSED`。设备上眼镜端 base.apk 的 SHA256
+与 09:33 构建产物一致，排除装错包。
+
+**假绿机理**：会话未建立 ⇒ ctl 通告不到 ⇒ `LabDownlinkRouter` 白名单为空 ⇒ 下行 100% 回落
+CXR、上行 100% 回落 AsrPush。因此 `caps decode failed` / `no handler` 为 0 并不代表解码正确，
+而是「一条 LabLink 消息都没到过」。**今后判通过必须先看到 `session up` + 7700 监听。**
+
+**根因（更正此前「服务重启时序」的误判）**：`BtTunnelService.startLabLink()` 首行
+`if (labLinkServer?.boundPort != -1) return` —— 字段初值 `null`，Kotlin 中 `null != -1`
+恒为 `true`，方法首次调用即 return，`LabLinkServer` 从未被创建。这是必现 bug，与
+崩溃/重启无关。`:protocol` 51 + RokidLink 39 项单测全绿却没抓到：所有测试都直接
+`new LabLinkServer()` 并手动 `start()`，**没人测「谁把它启动」这一层宿主语义**。
+
+**修复（不碰协议线格式、不碰任何业务 handler）**：
+
+1. 新增 `LabLinkBootstrap`（进程级单例、同一把锁）：幂等判据改为
+   `active?.isListening == true`；只有 `start()` 成功才 `setActive`，绑定失败不留死实例。
+2. 四个入口共用自愈：`BtTunnelService.onCreate` / `onStartCommand` / 30s `checkHealth` 巡检 /
+   CXR `ll_discover` 回调懒启动。服务被停、进程重启、listen 意外死亡都不依赖启动时即可恢复；
+   `ll_discover` 本轮即可就地起服务并引导令牌，无需等下一轮。
+3. `LabLinkServer` 新增 `isListening`（运行标志 + listen socket 存活 + accept 线程存活）与
+   `lastStartError`；`start()` 失败记录原因并关闭半开 socket；`acceptLoop` 异常退出清运行标志，
+   使巡检能识别并重建。
+4. 下行接线（ctl 通告 / Caps 还原 / dispatch）从 Service 原样搬到
+   `LabLinkBootstrap.DownlinkListener`，日志 TAG 统一为 `LabLinkBootstrap`。
+
+**验证**：新增 `LabLinkBootstrapTest` 5 项（冷启动真 bind + TCP 握手、幂等、stop 后重建、
+半死实例重建、绑定失败不留 active 且可恢复）；`:RokidLink:testDebugUnitTest` 45 项全绿，
+`:protocol:test` 51 / `:phone-app:testDebugUnitTest` 1712 保持不变，四道 preBuild 门禁与
+双端 `compileDebugKotlin` 通过。按约定未打包、未装机、未做设备实测。
+
+**教训（补入审计判据）**：「组件自身测试全绿」≠「组件被正确启动」。旁路新建的组件必须有
+一条从冷启动到真监听的宿主级断言；否则回落路径会把故障伪装成全绿。
+
+---
+
+### 14.8 真机第二轮验证（2026-11-06 10:28–10:29）：会话建起来了，业务仍在 CXR
+
+**进展**：§14.7 的启动修复生效。眼镜端新进程 `pid 10414` 于 10:28:14.669 加载新包，
+`LabLinkBootstrap: LabLinkServer started: port=7700 (reason=service-onCreate)`；
+随后 `token provisioned`、`session up (127.0.0.1)` ×3、手机端 `session up via BT-tunnel(:7701→:7700)`、
+`LabLink topics request sent: true`。7700 无监听 / `ECONNREFUSED` / `not running` 全部消失。
+
+**两个阻断现象**：
+
+1. **能力通告单向丢失**：眼镜端 `LabLink topics announced (25 migratable)` 三次，
+   手机端 `topics announced: N, routable=M` **零次**，连 `topics announce ignored` 都没有。
+   白名单为空 ⇒ 下行仍 100% 回落 CXR ⇒ 功能正常依然是假绿，且这次更隐蔽（`session up` 有了）。
+2. **会话每 ~40s 判死重建**：`10:28:43 session up` → `10:29:23 dead-after-30000ms` →
+   `10:29:26 session up`。40s ≈ 10s 首轮 PING + 30s 判死窗口，说明 keepalive PING 双向都没到达。
+
+**方向判定**：手机→眼镜正常（AUTH 成功、`TOPICS?` 被收到并回复）；眼镜→手机方向在会话
+建立后一个字节都没到（ctl 通告与 PING 同源）。不是握手/协议/端口问题。
+
+**隧道层证据（本轮补查）**：`BtTunnel(17314)` 为 5556→5555、7660、7701→7700、8849→8848
+等端口各自建立独立 RFCOMM 连接，但**全部共用同一个 SPP UUID**
+`00001101-0000-1000-8000-00805F9B34FB`（`ConnectionRouteManager.TUNNEL_UUID` /
+`BtTunnelServer.TUNNEL_UUID`），眼镜端单个 `BluetoothServerSocket` 并发 accept。10:28:42–47
+日志中反复出现 `RFCOMM create rejected (channel busy)`、`already at opened state`、
+`RFCOMM slot_id 863/866/867 not found`、`port_rfc_closed reason=Closed[19]`、
+`Tunnel connection closed` —— 多条隧道在同一 SCN 上互相挤占。LabLink 新增的 7701 是
+**常驻长连接**（旧 ADB/推送多为短连接或按需重建），把既有争抢进一步放大。
+
+**协议层根因（本轮修复对象）**：`MuxSession.readerLoop()` / `writerLoop()` 在读到 EOF 或写抛
+`IOException` 时**静默 return**：会话状态仍是 `ACTIVE`，另一端还能继续把帧写进队列，
+keepalive 只能靠 30s 无帧判死。这段空窗里白名单为空、下行全回落，而日志不留任何痕迹。
+这是「反向已断、正向还通、40s 后重建」的直接成因，也是 §9 可观测性设计的漏项。
+
+**修复（线格式与 33 个业务 handler 零改动）**：
+
+| 层 | 改动 |
+|---|---|
+| `:protocol/MuxSession.kt` | `Listener.onTransportDied(direction, cause)`；reader EOF/IOException 与 writer IOException 各自**立即**通知一次（`AtomicBoolean` 去重 + `teardownLocal()`），主动 `close()`/GO_AWAY 不误报 |
+| `:protocol/LinkEndpoint.kt` | 新增 `onKeepaliveWarning` 出口：仅 idle > 判死窗口一半或判死当刻回调，带 `tx/rx/pending` 帧计数 —— 正常链路零日志，异常前约 15s 起可区分「PING 没发出」与「发了没收到」 |
+| 眼镜端 `LabLinkServer.kt` | 接线 `onTransportDied` → 立即 `closeCurrentSession("transport-reader|writer: …")` + 快照日志；`sendUp` 的 stream 未开 / 写失败 / 拒绝不再静默吞掉，全部留痕；`session down` 日志带 `snapshot()` |
+| 眼镜端 `LabLinkBootstrap.kt` | 通告日志改为 `topics announced (N migratable, accepted=<bool>, lablink{tx=… rx=…})` —— 旧版无条件打「已通告」，无法区分「没发」与「发了没到」 |
+| 手机端 `LabLinkClient.kt` | 接线 `onTransportDied` → 立即 `closeSession` 触发 1s 快速重连；`session down` 日志带**关闭前**抓取的帧计数快照；`send` 失败留痕 |
+| 手机端 `AsrBridgeCoordinator.kt` / `LabDownlinkRouter.kt` | `scheduleTopicsRetry()`：会话建立后白名单为空每 2s 重发 `TOPICS?`（最多 3 次），到达即停；三轮仍空打 W 级告警 `topics announce missing after 3 retries`，把静默假绿变成显式告警 |
+
+**验证（本轮）**：新增 `TransportHalfOpenTest` 4 项（单向 read 死亡即时通知、单向 write 死亡
+即时通知、健康空闲 24 个 PING 周期不误报、服务端主动 ctl 通告经 `StreamFramer` 到达客户端），
+`LabLinkServerTest` +1（宿主收到 `transport-reader` 并拆会话），`LabLinkClientTest` +1
+（眼镜端 ctl 通告到达手机 `onMessage(CTL)`）。前两条半开用例在实现前**确实为红**，修复后转绿。
+`:protocol:test` **55** / `:RokidLink:testDebugUnitTest` **46** / `:phone-app:testDebugUnitTest` **1713**
+全绿；`checkProtocolSynced` + `checkToolWiring` + 双端 `compileDebugKotlin` 通过。
+按约定**未打包、未装机、未做设备实测**。
+
+**后续已在 §14.9 解决**：本轮把「RFCOMM 通道争抢」归为需等 24h 长稳再动的既有架构缺陷，
+但第三轮真机证明它会**直接阻断建连**（不是长稳问题）——`Client connected on :5556` 1ms 后
+LabLink 侧即 EOF。故 §14.9 已按「LabLink 专用 UUID + 第二个 `ServerSocket`」落地，
+既有四条通道零改动。彻底统一成「一条 RFCOMM 承载多目标端口」的隧道层多路复用仍归入 #5
+（改动面覆盖 ADB/投屏/推送，需 24h 长稳数据后再动）。
+
+**教训（补入审计判据）**：可靠字节流之上的「会话还活着」不能只看状态机 —— 必须让
+**传输层单方向死亡成为一等事件**。回落路径越完善，静默半开越难被发现；
+因此可观测性的判据不是「有没有日志」，而是「故障时能不能区分『没发』与『发了没到』」。
+
+### 14.9 真机第三轮验证（2026-11-06 11:10–11:13）：首次真通，暴露两个独立根因
+
+**首次真通（帧层结论：协议修复方向正确）**
+
+```
+11:11:24.234  session up via BT-tunnel(:7701→:7700)
+11:11:24.341  topics announced: 25, routable=25 (lablink-route{enabled=true up=true topics=25 alwaysCxr=12})
+```
+
+AUTH、双向帧、ctl 通告、白名单往返全部成立 —— 前三轮的协议层修复无需再改。
+但会话只活了 2.5s，之后功能全部回落 CXR，故本轮**仍不通过**。
+
+**根因 A：静态流读线程依赖全局存活标志（代码 bug）**
+
+`LabLinkClient.authAndActivate()` 先 `openStaticChannels().forEach { attach(it) }`、再置
+`hasActiveSession = true`；而 `ActiveSession.attach()` 的读线程条件是
+`while (hasActiveSession && !closed)` —— 用的是**全局位**，重建会话时为 false，读线程
+`start()` 后判到 false 立即退出，五条静态流全部无消费者。
+
+证据：11:11:30 重连后眼镜端 4 次 `topics announced (25, accepted=true)`、手机端 `rx`
+2→6→8（帧确实到达），`onTopics` 却零次；`topics request retry #1..3` 全失败 →
+`topics announce missing after 3 retries — downlink stays on CXR`。更隐蔽的次生效应：
+PING/PONG 仍刷新 `lastActivityAt`（`activityHook` 挂在 `MuxSession.readerLoop`，收到任意帧即
+touch）⇒ 永不判死、`up=true` 永久挂起、`connectLoop` 卡在 `while (hasActiveSession)` ⇒
+11:11:36 后 `ll_discover sent`=0、`:7701` 隧道=0，只剩 CXR `downlink ping`。
+
+修复：读线程只看**本会话** `closed`；`ActiveSession.close()` → `endpoint.close()` →
+`MuxSession.close()` → `deliverReset()` 会唤醒 `read()` 抛 `IOException`，读线程据此退出，不泄漏。
+新增 `attachGate` 测试钩子把「读线程已 start、全局位尚未置位」的窗口撑成确定性时序；
+`LabLinkClientTest.static stream readers consume messages before global active flag is set`
+在实现前**确实为红**（6 条中仅此条失败，`AssertionError:245`），修复后转绿。
+
+> 判据：**跨会话不得共享全局存活标志**。子组件生命周期必须锚在自己的会话对象上；
+> 保活只看「有没有收到任意帧」时，业务通道全死也会被判为健康 —— 完善的回落路径会把这种
+> 「假活会话」伪装成功能正常。
+
+**根因 B：RFCOMM 同一 SCN 只允许一条客户端通道（架构）**
+
+5556(adbd) / 7660(推送) / 7701(LabLink) / 8849(WebServer) 共用标准 SPP UUID
+`00001101-…`、同一 scn=5 / dlci=10。`BtTunnelClient` 的短退避重试能消化「短连接互相错开」，
+但 LabLink 是**常驻长连接**：11:11:26.794 `Client connected on :5556` → 蓝牙栈
+`RFCOMM_CreateConnectionWithSecurity: already at opened state 2 … port=14` →
+`bta_jv_rfcomm_connect: RFCOMM_CreateConnection failed` → 连带 CLOSE 已存在的
+slot 1018（LabLink 那条）`Closed[19]` → 1ms 后 `transport half-open (reader): EOF`。
+眼镜端 11:10:06–11:11:36 因此 `session up` → 1~2s `EOF` → `session down` 循环 10+ 次。
+
+修复（**线格式零改动、既有四条通道零改动**）：
+- 新增 `:protocol/LinkTransport` 作为双端唯一真值，含 `TUNNEL_UUID`（历史 SPP）、
+  `LABLINK_UUID`（专用）、`LABLINK_PORT=7700`、`LABLINK_LOCAL_PORT=7701`。
+- 眼镜端 `BtTunnelServer` 用 `LABLINK_UUID` 再起一个 `BluetoothServerSocket`，accept 后
+  **复用同一个 `handleConnection()`**（仍读 4B 目标端口）⇒ 无需新协议。注册失败只记日志，
+  既有 SPP 隧道照常工作。
+- 手机端 `BtTunnelClient.start/handleConnection/openRfcomm` 支持注入 UUID；
+  `ConnectionRouteManager.tunnelToLabLink()` 走专用 SCN，`AsrBridgeCoordinator` 改调它。
+  专用 SCN 建链失败（眼镜端仍是旧包）时自动回落共享 SPP，并打 W 级日志标记降级。
+- `LinkTransportTest` 两条结构性护栏：两个 UUID 不得相同、本地端口须符合既有分配规则。
+
+**附带发现**：① 11:11:09.806 眼镜端 `Canvas: trying to use a recycled bitmap`
+（`ImageView.onDraw`）崩溃 → pid 11575 死亡、11:11:10.903 重启 12354，历史 HUD/图片 bug，
+会打断长稳，属独立任务；② WiFi 直连 100% `SocketTimeoutException`（眼镜整机无网络），
+因此 BT 兜底是唯一路径，正好撞上根因 B；③ 8848 WebServer 持续 ECONNREFUSED。
+
+**验证（本轮）**：`LabLinkClientTest` +1（先红后绿）、`LinkTransportTest` +2。
+`:protocol` **57** / `:RokidLink` **46** / `:phone-app` **1714** 全绿；
+全部 preBuild 门禁 + 双端 `compileDebugKotlin` 通过。按约定**未打包、未装机、未做设备实测**。
+第四轮判据见 §14.6 第 3–5 步（专用 SCN 生效 + 通告到达 + 重建后再次到达）。
+
+### 14.10 真机第五轮验证（2026-11-06 12:58–13:01）：首次全判据通过
+
+> 12:56 只重装手机端（眼镜端二进制 SHA `d6f194af…` 未变，避免 `install -r` 的 force-stop 打断正在跑的 :7700），手机端新进程 27193 自行启动、眼镜端仍是 11:47 的 13239。两端 `logcat -G 16M` 后判据日志完整保留（第四轮被环形缓冲冲掉的坑已解）。
+
+| §14.6 判据 | 证据 | 结论 |
+|---|---|---|
+| 专用 SCN 生效 | 手机 12:58:20.497 `Tunnel :7701 → :7700 listening (dedicated-LabLink)`；眼镜 12:58:21.025 `LabLink tunnel client connected` → `Target port: 7700`；两端 `fallback to shared SPP` 0 次 | ✅ |
+| 白名单双向到达 | 手机 `topics announced: 25, routable=25` ×3；眼镜 `topics announced (25 migratable, accepted=true)` ×3，一一对应 | ✅ |
+| **重建后再次到达** | 13:01:16 / 13:01:29 两次断链后，13:01:20.669、13:01:33.884 重新通告（眼镜侧 13:01:20.914 / 13:01:34.129） | ✅ 根因 A 修复实证 |
+| 半开即时自愈 | 眼镜 `transport half-open (reader): EOF` → 立即 `session down`；手机 `transport half-open (writer): SocketException: Socket closed` → 2~4s 内重连；无 30s 判死、无永久挂起、无第三轮那种 10+ 次风暴 | ✅ |
+| 无解码/路由错误 | 两端 `route failed` / `caps decode failed` / `no handler` / `malformed` 均 0 | ✅ |
+
+**首次证明下行真的改道（不是只有白名单就绪）**：会话活跃窗口 12:58:21–13:01:16 内，CXR 下行只剩 14×`Ai`、3×`tts_stop`、3×`rokidlab_tts_pcm_ctrl`、3×`rokidlab_hello_req`、2×`rokidlab_ping`、1×`tts_play`（全属 §14.2 永久 CXR 项），**`rokidlab_hud_data` / `show_image` / `process_step` 0 条**；同期眼镜端 13:00:00–13:00:18 正常收到 `hud_data: keys=[ai_state]`、`process step: ...`、`Received show_image: base64Len=48300` 并渲染 `image overlay: 177x133`。眼镜端会话 `lablink{tx=117592 rx=117587 latestDropped=0}` ⇒ 3 分钟承载约 117KB 双向业务流量，不是只有 PING/PONG 的空转。窗口外的 5 条 `CxrController: request cmd:rokidlab_hud_data` 全落在「白名单未就绪 / 刚断链」时刻 ⇒ 自动回落 CXR 同样按设计工作。
+⚠️ `route()` 成功路径不打日志，改道结论靠「CXR 侧缺席 + 对端 handler 到达 + 字节计数」三方交叉得出；后续应在 `snapshot()` 加改道帧计数，把「没发 / 发了没到」做成一等可观测事实（§9）。
+
+**上行 ASR 也已在新链路**：12:58:41 `ASR via LabLink: __LAB_ASR_READY__` 与用户语音「写一首关于西安的诗，然后配上一张相应的图。」；旧 push 通道并存（未退役，见 §14.3）。
+
+**配图 UA 修复生效**：13:00:01 `show_image queued: https://upload.wikimedia.org/.../Xi%27an_Bell_Tower...jpg`；装机后 `ChatImageCache` 的 `load ... failed` / `fetch ...: HTTP 403` **0 条**（第四轮同一图床必现 403），眼镜端 13:00:17 正常收到 base64 图。仅缺手机气泡的目视确认（成功路径无日志）。
+
+**遗留（本轮新观察）**
+- 🚨 13:01:16 手机侧 `RFCOMM connection closed, reason=Closed[19], UUID=0x1101`（scn 6/7、slot 118）⇒ 第三轮根因 B 的**共享 SPP 通道互相踢仍在发生**；但 LabLink 走专用 UUID，表现为 EOF 而非被 `Closed[19]` 直接关闭，且 2~4s 自愈。结论：**LabLink 已隔离，共享 SPP 争抢本身未根治**，既有 5556/7660/8849 仍可能抖动。
+- ⚠️ 13:01:31.390 `Long monitor contention with owner lablink-client (6346) at LabLinkClient.connectLoop()(LabLinkClient.kt:196) ... snapshot() for 2.002s`：`synchronized(sessionLock)` 内 `currentSession?.close("reconnect")` 持锁约 2s，主线程 `snapshot()` 被阻塞，有 ANR 风险（waiters=0，尚未造成可见卡顿）。应把 close 移出临界区或异步化。
+- 旧项保留：8848 ECONNREFUSED（4 次）、`AiuiProject: delete via 127.0.0.1:8849 failed`、启动竞态 `lateinit property cxrL has not been initialized`、`WebTools` 抓百度百科 403 / Wikimedia 分类页 404（上层工具，不影响链路）；`Canvas: trying to use a recycled bitmap` 本轮 0 次。运行时回滚开关仍是代码里的 `var`（§14.6 第 9 步），未实现。
+
+**结论**：第五轮**通过** —— 专用 SCN、白名单通告、下行改道、断链回落与重建自愈五个环节在真机首次连成闭环。仍不建议据此退役旧数据面（§14.4 的 24h 双路径长稳尚未做）。
+
+### 14.11 第五轮后修复：sessionLock 锁竞争 + 双端改道计数（2026-11-06 13:0x）
+
+**① 锁竞争（§14.10 遗留 2）**：`LabLinkClient.connectLoop()` / `closeSession()` 原先在
+`synchronized(sessionLock)` 内调 `ActiveSession.close()`，而 `endpoint.close()` 要 join 读线程 /
+flush writer，真机 13:01:31 持锁约 2s，ART 报 `Long monitor contention ... snapshot() for 2.002s`。
+
+不变式：**`synchronized(sessionLock)` 临界区内不许出现任何 IO / join / 回调**。
+新增 `releaseSession(reason)`：锁内只做「取出 + 置 null」，`close()` 与测试钩子一律在锁外；
+并发的 `closeSession` 与 `connectLoop` 清理只有一个能取到非 null 会话，close 仍只执行一次
+（`ActiveSession.close` 自身也有 CAS 幂等）。代价：会话指针会先于 endpoint 关闭被置 null，
+清理期间 `snapshot()` 看到 tx/rx=0 属预期；判死硬证据已由 `closeSession` 提前取的 `snap` 保存。
+清理线程自己被 close 拖住只会推迟本轮重连，不再拖累主线程。
+
+回归：`LabLinkClientTest.snapshot stays responsive while a dead session is being closed` 用
+`closeGate` 把清理窗口撑成确定性时序。**先红后绿已验证**：临时改回「锁内 close」时
+7 条中该用例确定失败（`AssertionError:317`），恢复后全绿。
+
+**② 改道计数（§14.10 的可观测性缺口）**：`route()` 成功路径原先零日志，改道只能靠三方反推。
+- 手机端 `LabDownlinkRouter`：`routedFrames` / `routedBytes` / `routeFailures` 累计 + `windowRouted`
+  按能力通告切窗；`accepts=false`（按设计留 CXR）**不计入失败**，`send=false`/抛异常才计。
+  `snapshot()` 输出 `routed=N routedBytes=B failed=M`，`topics announced` 日志追加
+  `prevWindowRouted=N`（每次会话重建结算上一窗口），`unbound` 日志也带快照。
+- 眼镜端 `LabDownlinkDispatcher`：`deliveredFrames` 只在 `dispatch()` 真正调到 handler 时 +1
+  （该方法是 LabLink 下行的唯一入口，CXR 不经过）；`LabLinkBootstrap` 通告日志带
+  `delivered=N`，长会话期间每 50 帧补一条 `LabLink downlink delivered=N`。
+
+两端累计数字一对照即可区分「没发」与「发了没到」；⚠️ 窗口边界并不自动对齐（手机端按通告
+切窗、眼镜端是进程级累计），跨会话对账仍需人工看增量 —— 未改 `ControlMessage` 线格式，
+避免双端必须同步升级。
+
+**验证**：`:protocol` **57** / `:RokidLink` **47** / `:phone-app` **1723** 全绿（新增 6 条），
+preBuild 六道门禁 + 双端 `compileDebugKotlin` 通过。按约定**未打包、未安装、未做设备实测、未提交**。
+⚠️ 本轮**改了眼镜端源码**（`LabDownlinkDispatcher` / `LabLinkBootstrap`），assets 里的
+`RokidLink.apk` 仍是 11:32 那版 ⇒ 下次装机必须 `assembleDebug` **不加 `-x`**，否则眼镜端
+`delivered` 计数不会出现在真机日志里。
+
+## 14.12 第六轮装机验证（2026-11-06 13:29 → 15:31）：新字段生效，但双端对账未完成
+
+**结论：不判通过。** 本轮不是链路故障，而是「手机端没有处于可建连的 CXR 状态」+「手机侧判据日志未留存」，导致 §14.11 新增的双端计数无法对账；但眼镜端新字段与锁修复的正面证据成立。
+
+- 构建/装机：`:phone-app:assembleDebug` 未加 `-x`，眼镜 APK SHA `d6f194af…` → `a598027f…`（13:21），assets 逐字节一致；dex 内确认含 `downlink delivered` / `prevWindowRouted` / `lablink-route{`。双端 `install -r` Success（13:29:26 / 13:29:58）。⚠️ 两个 `adb install` 并行发出时各自触发 daemon 启动，手机端报空错误失败，串行重试即成功 ⇒ 双端装机不得并行。
+- ✅ 眼镜端新计数生效：14:11:28–14:14:39 共 7 次 `topics announced (25 migratable, accepted=true, delivered=0→4, …)`，专用 SCN 每次自启都成功（`LabLink dedicated SCN listening` ×4，零 `LabLink dedicated SCN failed` / 零 shared-SPP fallback）、`no handler` / `decode failed` / `malformed` / `recycled bitmap` 全 0；14:12:50→14:34:37 会话 `tx=2127725 rx=2127611 latestDropped=0`，是真实业务流量而非空转。
+- ✅ 我方锁竞争警告归零：13:29 后 `Long monitor contention` 3 条全部属于微信 / GMS，无一条 `LabLinkClient` / `snapshot()`。⚠️ 但本轮手机端无活跃 LabLink 会话，该「归零」证据强度弱于第五轮，需下轮带流量复验。
+- 🚨 **手机端 15:23 后 LabLink 完全没建起来**：`:7701` 未监听、`topics announced` / `prevWindowRouted` / `lablink-route{` / `session up` 全 0，只有 20 条 `ll_discover not delivered, skip connect this round`（15:23:06→15:30:48，退避重试）。根因链：手机端是 **`ensureHeadlessSession()` 恢复**（`onConnectionChanged = {}`、`authLauncher = null`），`HudDataHub … link=disconnected` ⇒ `linkAlive = { cxrlConnected }` 恒 false ⇒ `sendLabDiscover()` 在第 502/503 行静默 `return false`；眼镜端 15:23 后只有 `subscribe(rokidlab_lab_discover) -> 0`、没有 `token provisioned`，与「引导帧根本没发」一致。**不是新代码回归**，是 headless 状态下没有真实 CXR 连接。
+- 🚨 **可观测性缺口（待修，见 §7 判据 ⑬）**：`sendLabDiscover()` 的三个早退分支（`linkProvider()==null` / `!linkAlive()` / `labLinkClient==null`）**均无日志**，外部只能看到 `provisionSession()` 返回 false，无法区分「链路为空 / 未连接 / 客户端未就绪」。应给每个分支一条带原因的日志，并给 `ll_discover not delivered` 附上原因；否则每次 headless 启动都要靠翻代码定位。另：headless 会话下 `LabLinkClient` 会持续退避重试刷日志，可考虑在 `cxrlConnected=false` 时不启动客户端、等连接回调再 start。
+- ⚠️ **眼镜端常驻服务被系统回收 3 次**：14:38:45 / 15:26:52 / 15:29:58 `Process com.rokidlab.rokidlink … has died: prcp FGS`（无 FATAL EXCEPTION），均由 `BtTunnelService` 自启恢复并重新 `LabLinkServer started (reason=service-onCreate)`；当前 pid 19367、`:7700` LISTEN、`bt-tunnel-lablink-server` / `lablink-accept` 线程在。这是常驻稳定性遗留项，与 LabLink 协议无关。
+- ⚠️ 取证陷阱：手机端 main 缓冲 14:00–14:20 我方应用日志 **0 行**（同期系统日志 49063 行），我方应用日志最早仅到 15:14:31 ⇒ 14:11 那次真实会话的**手机侧改道计数已不可考**，无法与眼镜端 `delivered=4` 对账。眼镜端 14:11:26 `AUTH rejected: no session token provisioned`、14:14:39 `AUTH failed: AUTH token mismatch` 属引导竞态，AUTH 保护按设计生效。
+- 下轮复测前置条件：**用户手动打开 App 完成一次真实 CXR 连接**（`HudDataHub link=connected`），再触发 `ll_discover sent` → `Tunnel :7701 → :7700 listening (dedicated-LabLink)` → 手机 `topics announced: … prevWindowRouted=N (lablink-route{routed=…})` 与眼镜 `delivered=N` 成对比较；并把手机端 logcat 缓冲按 tag 实时落盘，防止再次被系统日志冲掉。
+
+## 14.13 第六轮补测（2026-11-06 15:31–15:47）：手动连接后判据通过，§14.12 结论翻正
+
+**结论：链路正常，本轮通过。** §14.12 的「不判通过」是 headless 状态造成的，不是代码缺陷；用户手动打开 App 完成真实 CXR 连接后，新链路在 15:40 完整建起并稳定运行到 15:47。
+
+- 自愈顺序：15:40:00 / 01 / 03 仍有 3 次 `ll_discover not delivered`（headless 窗口）→ 15:40:01.915 `HudDataHub … link=connected` → 15:40:02.135 / 04.408 `ll_discover sent` → 15:40:05.899 `Tunnel :7701 → :7700 listening (dedicated-LabLink)` → 15:40:05.959 `session up via BT-tunnel` → `topics request sent: true` → 15:40:06.053 手机 `topics announced: 25, routable=25 prevWindowRouted=0 (lablink-route{enabled=true up=true topics=25 alwaysCxr=12 routed=0 routedBytes=0 failed=0})`，眼镜端 15:40:06.052 `topics announced (25 migratable, accepted=true, delivered=1, …)` 一一对应。**上一轮「重建后白名单必须再次到达」的判据这次也在新进程上成立。**
+- ✅ **下行真的改道**（三方交叉）：15:40:06 白名单就绪之后，手机端 CXR 侧 `rokidlab_hud_data` / `rokidlab_process_step` / `show_image` / `process_done` **0 条**，只剩 §14.2 永久项（`Ai`×16、`hello_req`×7、`ping`×6、`tts_stop`×4、`tts_pcm_ctrl`×4、`tts_play`×1 等）；同期眼镜端持续收到 `hud_data: keys=[music|ai_state|gps_speed|battery_phone]` 与 `process step: inject:skills/budget、think:0`，且**不再带 `cxr-service: recv Request` 前缀** ⇒ 这些帧由 LabLink 下行分发到原 MsgCallback。启动期 15:40:01–05 的 4 条 hud_data / 5 条 process_step 都落在白名单就绪之前，是设计内的自动回落 CXR。
+- ✅ 上行走新链路：`ASR via LabLink: __LAB_ASR_READY__` + 两句用户语音（15:40:17 / 15:41:03）；当前两端 `:7700` / `:7701` ESTAB 稳定约 7 分钟无断链。
+- ✅ 零错误：`fallback to shared SPP` 0、本会话 `session down` / `half-open` / `dead-after` 0、`route failed` / `caps decode failed` / `no handler`（我方）/ `malformed` / `recycled bitmap` / `AUTH failed` 全 0。手机端 `no handler` 13 条全部是系统 `MultiTaskingTransitionHandler: startAnimation no handler`（误命中）。
+- ✅ **锁竞争修复在带流量场景下也成立**：`Long monitor contention` 2 条全部属于抖音（`droid.ugc.aweme`），我方 `LabLinkClient` / `snapshot()` 0 条 —— 比 §14.12 的「无会话归零」证据更硬。
+- ✅ 半开自愈：15:32:58 曾有一次 WiFi 直连会话（192.168.1.124），15:34:30 `transport half-open (reader): SocketException: Software caused connection abort` → 立即 `session down`（tx=98257 rx=98253），无 30s 判死、无假活；15:40 改走 BT 专用 SCN 后稳定。
+- 🚨 **计数器仍未能数字对账（新的可观测性欠账）**：手机端 `lablink-route{…}` 只在 `unbound` / `topics announced` 打快照，通告时刻 `routed=0` 之后再无输出（`route()` 成功路径不打日志）；眼镜端 `deliveredCount()` 只在通告与每 50 帧打一条，本轮下行不足 50 帧 ⇒ `downlink delivered` 0 条。所以 `routed` 与 `delivered` 的**增量对账仍靠 CXR 缺席 + 对端 handler 到达推断**，§14.11 加的计数没在真机日志里体现增长。建议：手机端按固定帧数/时间窗或 `session down` 时输出一次 snapshot，眼镜端把 50 帧阈值调低或按时间补打；与 §14.12 的 `sendLabDiscover()` 早退分支日志一并修。
+- ⚠️ 启动期噪声（非链路问题，每轮复现）：`lateinit property cxrL has not been initialized`（`AiuiProject.ensureGlassesWebServer` 竞态）、`CXRLink: 断开服务连接失败 / Service not registered`（cleanup 重复 unbind）、`AsrBridgeCoordinator: start: ignored re-entrant call within 1500ms`、`AiConfigService: pushAiConfigToGlass error (retry in 1s): null`、A2DP profile 不支持回落。
+- 仍未满足 §14.4 的 24h 双路径长稳 ⇒ **继续不建议退役旧数据面**。运行时回滚开关（`LabDownlinkRouter.enabled`）依旧缺失。
+
+### 14.14 第七轮后修复：早退原因可见 + 双端计数可数字对账（2026-11-06 15:5x）
+
+§14.12 与 §14.13 各留下一个可观测性欠账，本轮一起补齐（**只改代码/单测/文档，未装机**）。
+
+**① `ll_discover` 静默早退（判据 ⑬）**
+
+第六轮 headless 恢复时，`sendLabDiscover()` 在 `linkProvider()==null` / `!linkAlive()` /
+`labLinkClient==null` 三处静默 `return false`，外部只看到每轮一条
+`ll_discover not delivered`（15:23→15:30 共 20 条），分不清「没链路 / 没连上 / 客户端没起来」。
+
+- 新增 `DiscoverReasons`（`NO_LINK` / `LINK_DOWN` / `NO_CLIENT` / `UNKNOWN` /
+  `sendRejected(code)` / `sendThrew(msg)`），每个早退与发送失败分支写入
+  `lastDiscoverFailure`；成功置 null。`sendRejected` 收 `Int?` —— SDK 返回 null
+  本身也是一种失败，不能用 -1 冒充。
+- `LabLinkClient` 新增 `provisionFailureReason` 回调，日志改由 `ProvisionFailureLogger`
+  统一输出：**同原因只打一条**，重复次数累计进 `suppressed`，原因变化带
+  `previous=…, suppressed N repeats`，恢复时打一条 `resuming connect`。
+  headless 下不再无限刷同文日志，又不丢「失败持续多久、最后停在哪个原因」。
+- ⚠️ 只加观测，不改建连策略：`link=connected` 后原有 3 次失败自动消失的
+  自愈路径保持不动（§14.13 已验证）。
+
+**② 计数只有「通告时刻的 0」，做不成数字对账**
+
+| 端 | 新增出口 | 日志 |
+|---|---|---|
+| 手机 `LabDownlinkRouter` | `route()` 成功路径 `maybeLogProgress()`：每 20 帧或每 15s（且有新帧）打一条；`onSessionDown` 调 `logWindowEnd(reason)` 结算窗口 | `LabLink downlink progress +20 routed=40 windowRouted=40 lastTopic=… (lablink-route{…})`、`LabLink downlink window closed (transport EOF): windowRouted=… (…)` |
+| 眼镜 `LabDownlinkDispatcher` / `LabLinkBootstrap` | 周期阈值 50 → **10**（`DELIVERED_LOG_STRIDE` 单一来源）；`WindowLedger` 以「能力通告」为窗口边界输出 `sinceLastAnnounce`；`onSessionDown` 补收尾日志 | `LabLink topics announced (25 migratable, accepted=true, delivered=N, sinceLastAnnounce=M, …)`、`LabLink downlink delivered=N sinceLastAnnounce=M (last topic=…)`、`LabLink downlink window closed (…)` |
+
+`WindowLedger.sinceAnnounce()` 只查询、不推进边界 ⇒ 断链收尾不会让下一次通告丢掉这几帧；
+手机端 `logWindowEnd` 同样不清 `windowRouted`，`prevWindowRouted` 仍结算完整上一窗口。
+两端窗口边界一致，下一轮真机可以直接比较 `windowRouted` 与 `sinceLastAnnounce` 的增量。
+进度日志的时钟与出口做成可注入（`progressClock` / `progressLog`），
+「20 帧 / 15s」两个阈值才能纯 JVM 断言，而不是靠真机碰运气。
+
+**先红后绿**：临时改回旧行为（去掉进度日志调用 / 去掉同原因节流 / 阈值退回 50），
+手机端 6 条 + 眼镜端 1 条新增用例如期变红；恢复后三端全量
+**57 / 49 / 1732 = 1838 条全绿**（新增 11 条），preBuild 六道门禁与双端
+`compileDebugKotlin` 全过。
+
+**下一轮装机后的新判据**：除 §14.6 既有判据外，还要看到
+① `ll_discover not delivered (CXR link not connected …)` 带具体原因且同原因只出现一次；
+② `LabLink downlink progress …` 与 `LabLink downlink delivered=…` 的增量对得上；
+③ 断链时两端各一条 `window closed`。
+⚠️ 本轮改过眼镜端源码 ⇒ 装机必须 `assembleDebug` **不加 `-x`**，否则 assets 里的
+`RokidLink.apk` 还是 13:21 版，眼镜端新日志字段不会出现。
+
+按约定：**未打包、未安装、未做设备实测、未提交**；HEAD 仍 `f559976`。
+§14.4 的 24h 双路径长稳与运行时回滚开关仍缺，继续不建议退役旧数据面。
 
 ---
 

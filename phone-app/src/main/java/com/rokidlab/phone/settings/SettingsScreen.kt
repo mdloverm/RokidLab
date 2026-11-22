@@ -161,6 +161,14 @@ internal fun SettingsScreen(
 
         // RokidLink 状态卡：版本落后时变警示色（redesign 2026-10-24，此前无版本比对、
         // 只能每次启动都走安装步；现在落后态在这里与主页横幅双入口提醒）
+        // 2026-11-17「已装却显示未安装」：SDK 查询自进程启动以来可能因静默早退从未跑过
+        // （onCreate 时未授权 → 静默 return，之后再无触发点）⇒ 进入设置页发现未安装态
+        // 就强制重查一轮（绕过运行时缓存）；卡片点击也可手动重查。
+        LaunchedEffect(Unit) {
+            if (state.screenMirrorState.rokidLinkInstalled != true) {
+                actions.onCheckRokidLinkInstall?.invoke()
+            }
+        }
         SettingsCard(
             title = "RokidLink",
             content = when {
@@ -173,16 +181,47 @@ internal fun SettingsScreen(
                 state.linkUpdateAvailable -> BrewWarning
                 else -> BrewCoral
             },
-            onClick = if (state.linkUpdateAvailable) ({ actions.onUpdateRokidLink?.invoke() }) else null,
+            onClick = when {
+                state.linkUpdateAvailable -> ({ actions.onUpdateRokidLink?.invoke() })
+                state.screenMirrorState.rokidLinkInstalled != true -> ({ actions.onCheckRokidLinkInstall?.invoke() })
+                else -> null
+            },
         )
         Spacer(modifier = Modifier.height(12.dp))
         // 眼镜 WiFi 常驻卡（redesign 2026-10-24 从引导步退役迁出）：投屏 / 文件管理 / ADB 都依赖它
+        // 2026-11-17 修「状态不真实」：本地只存「配过一次」的 SSID，不代表眼镜当前真实连接
+        // ⇒ 优先显示眼镜端 GlassesWifiReporter 主动上报的实时状态；未收到上报（眼镜离线/
+        //   旧版眼镜端）才回落到配置记录，并明确标注"状态未知"不冒充实时。卡片出现时发一次
+        //   wifi_query 拉最新（眼镜端回 MARKER_GLASSES_WIFI）。
+        // 卡片出现即查一次；停留期间每 15s 刷新一轮（拉眼镜端状态文件兜底通道），
+        // 保证「当前的 WiFi 状态」是真的当前——断网/重连后卡片跟着变。
+        LaunchedEffect(Unit) {
+            while (true) {
+                actions.onQueryGlassesWifi?.invoke()
+                kotlinx.coroutines.delay(15_000)
+            }
+        }
+        val live = state.glassesWifiLive
+        val wifiContent = when {
+            live != null && live.connected ->
+                if (live.ssidKnown && !live.ssid.isNullOrBlank())
+                    ctx.getString(R.string.settings_glasses_wifi_live_connected, live.ssid)
+                else ctx.getString(R.string.settings_glasses_wifi_live_connected_unknown)
+            live != null -> ctx.getString(R.string.settings_glasses_wifi_live_disconnected)
+            // 回落：没有任何实时上报，展示"配过一次"的记录并标注未知
+            state.glassesWifiSsid != null ->
+                ctx.getString(R.string.settings_glasses_wifi_connected, state.glassesWifiSsid)
+            else -> ctx.getString(R.string.settings_glasses_wifi_not_configured)
+        }
+        val wifiColor = when {
+            live == null -> BrewCyan // 无实时数据：中性
+            live.connected -> BrewSuccess // 真实已连接：绿
+            else -> BrewWarning // 真实未连接：警示
+        }
         SettingsCard(
             title = ctx.getString(R.string.settings_glasses_wifi_title),
-            content = state.glassesWifiSsid
-                ?.let { ctx.getString(R.string.settings_glasses_wifi_connected, it) }
-                ?: ctx.getString(R.string.settings_glasses_wifi_not_configured),
-            color = if (state.glassesWifiSsid != null) BrewSuccess else BrewCyan,
+            content = wifiContent,
+            color = wifiColor,
             onClick = { actions.onOpenGlassesWifiConfig?.invoke() },
         )
         Spacer(modifier = Modifier.height(12.dp))

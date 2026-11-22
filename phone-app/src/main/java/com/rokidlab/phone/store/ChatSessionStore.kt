@@ -245,6 +245,31 @@ internal object ChatSessionStore {
         return who + compact(last.content, PREVIEW_MAX)
     }
 
+    /**
+     * 会话级搜索（对齐 dsh session-search）：按**标题 + 消息正文**过滤会话。
+     *
+     * ## 纯函数
+     * 入参是"标题、预览、正文"三段文本，不碰文件/Compose——文件读取由 UI 侧负责，
+     * 这里只做判定，因此可被 JVM 单测直接驱动。
+     *
+     * ## 语义
+     * - 空查询 → 全部命中（不过滤）；
+     * - 大小写不敏感；匹配标题、预览或任意一条正文即命中；
+     * - 正文用 [bodyTexts] 列表传入（UI 侧已从 `.jsonl` 读出），避免本对象依赖 [ChatMsg] 解析。
+     */
+    fun matchesSearch(
+        meta: ChatSessionMeta,
+        bodyTexts: List<String>,
+        query: String,
+    ): Boolean {
+        val q = query.trim()
+        if (q.isEmpty()) return true
+        val needle = q.lowercase()
+        return meta.title.lowercase().contains(needle) ||
+            meta.preview.lowercase().contains(needle) ||
+            bodyTexts.any { it.lowercase().contains(needle) }
+    }
+
     /** 压平空白并截断（超出加省略号） */
     private fun compact(text: String, max: Int): String {
         val flat = text.replace(Regex("\\s+"), " ").trim()

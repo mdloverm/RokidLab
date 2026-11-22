@@ -15,14 +15,47 @@ may depend on host support and declared agent permissions.
 | `region` | `string` | Current region, or an empty string if unavailable. |
 | `versions.ink` | `string` | Ink runtime version. |
 | `versions.skia` | `string` | Skia version. |
-| `bluetooth` | `Bluetooth` | BLE client entry point; see [device APIs](./device.md). |
-| `geolocation` | `Geolocation` | Location entry point; see [Geolocation API](./geo/geolocation.md). |
-| `mediaDevices` | `MediaDevices` | Camera and microphone capture entry point; see [media APIs](./media.md). |
+| `onLine` | `boolean` | Read-only current online status; does not guarantee service reachability. |
+| `connection` | `NetworkInformation` | Persistent EventTarget for connection type, quality, and change events; repeated access returns the same object. |
+| `bluetooth` | `Bluetooth` | BLE client entry point; see [device APIs](./apis-device.md). |
+| `geolocation` | `Geolocation` | Location entry point; see [Geolocation API](./apis-geo-geolocation.md). |
+| `mediaDevices` | `MediaDevices` | Camera and microphone capture entry point; see [media APIs](./apis-media.md). |
+| `mediaLibrary` | `MediaLibrary` | List, read, and create image or audio assets; see [media APIs](./apis-media.md#media-library). |
 | `storage` | `StorageManager` | Persistent file storage entry point. |
 
-### Language matching
+## Network Information
+
+| `navigator.connection` member | Meaning |
+| --- | --- |
+| `type: string` | `none`, `wifi`, `ethernet`, `cellular`, `bluetooth`, `other`, or `unknown`. |
+| `validated: boolean` | Whether internet access was validated; not a guarantee that a specific endpoint is reachable. |
+| `transport: string` | `direct` for the device network or `proxy` for the proxy route; new remote operations use the current route. |
+| `effectiveType: string` | `slow-2g`, `2g`, `3g`, `4g`, or `unknown`; a quality estimate, not a cellular generation. |
+| `downlink: number` | Estimated Mbps; `0` when unknown. |
+| `rtt: number` | Estimated round-trip milliseconds; `0` when unknown, not a measurement of the current request. |
+| `saveData: boolean` | Data-saving preference; defaults to `false`. |
+| `change` | Event emitted when connection state updates; use `addEventListener` / `removeEventListener`. |
+
+```javascript
+function updateNetworkState() {
+  console.log(navigator.onLine, navigator.connection.type);
+}
+updateNetworkState();
+navigator.connection.addEventListener('change', updateNetworkState);
+// During cleanup:
+navigator.connection.removeEventListener('change', updateNetworkState);
+```
+
+Window `online` / `offline` events and App / Page `onNetworkStatus(event)` also
+report changes; see [events](./events.md#network-status). Handle operation
+errors even while online. HTTPS forwarded through a phone's Bluetooth link
+may report `bluetooth`.
+
+## Language Matching
 
 When building multi-language UIs from `navigator.languages`, treat every entry as an IETF BCP 47 language tag (e.g. `zh-CN`, `zh-TW`, `zh-HK`). Walk the preference list in order; for each tag, match by progressively truncating trailing subtags (RFC 4647 Lookup: `zh-Hant-TW` → `zh-Hant` → `zh`), map Chinese variants via script/region subtags (`zh-Hans*`, `zh-SG` → Simplified; `zh-Hant*`, `zh-TW`, `zh-HK`, `zh-MO` → Traditional), and fall back to a default locale when nothing matches. Reference implementation: [`samples/navigator-info`](https://github.com/yodaos-project/AIUI/tree/main/samples/navigator-info).
+
+## Device Methods
 
 ### `navigator.getDeviceSerialNumber()`
 
@@ -33,7 +66,7 @@ otherwise returns an empty string. Treat the value as sensitive device data.
 
 Returns `Promise<BatteryManager>`.
 The Promise rejects when the host has no battery capability. See
-[device APIs](./device.md) for battery methods and events.
+[device APIs](./apis-device.md) for battery methods and events.
 
 ### `navigator.requestDeviceToken(options?)`
 

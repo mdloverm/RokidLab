@@ -26,6 +26,7 @@ import androidx.compose.material.icons.filled.PhotoCamera
 import androidx.compose.material.icons.filled.Psychology
 import androidx.compose.material.icons.filled.PsychologyAlt
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.outlined.Psychology
 import androidx.compose.material3.Icon
 import androidx.compose.material3.ModalBottomSheet
@@ -565,6 +566,28 @@ internal fun PendingAttachBar(
             )
         }
     }
+}
+
+/**
+ * 排队条（DSH Go 插话体系借鉴，2026-11-22）：生成中排队的消息，本轮回复结束自动发出。
+ * 复用 [AttachChip]（引用条同款视觉）；琥珀色 = 等待语义。
+ */
+@Composable
+internal fun QueuedPromptBar(text: String, onCancel: () -> Unit) {
+    AttachChip(
+        icon = {
+            Icon(
+                imageVector = Icons.Filled.Schedule,
+                contentDescription = null,
+                tint = BrewAmber,
+                modifier = Modifier.size(20.dp),
+            )
+        },
+        title = stringResource(R.string.chat_queued_bar),
+        subtitle = text.replace('\n', ' ').take(60),
+        accent = BrewAmber,
+        onRemove = onCancel,
+    )
 }
 
 /**

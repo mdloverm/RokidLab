@@ -445,14 +445,16 @@ internal fun htmlFor(
         // 白画布（不抛错、纯白屏）——改为 JS 里用 window.innerHeight 显式设高，时序无关。
         WebRenderKind.CHART -> {
             val h = when {
-                snapshot -> "640px"   // 快照：WebView 已手动 layout 成 480×640（眼镜原生），固定高即可
+                // 快照：WebView 已手动 layout 成眼镜实际分辨率（ChartGlassPush.SNAPSHOT_*，
+                // 二代光机适配 2026-11-18：跟随 GlassesDisplaySpec，未上报回退 480×640），固定高即可
+                snapshot -> "${ChartGlassPush.SNAPSHOT_H}px"
                 fill -> "1px"
                 else -> "420px"
             }
             // 快照模式必须显式定宽：未 attach 的 WebView 没有 viewport 概念，width:100%
-            // 会回退成 ~315px 的默认视口 → 画布窄条。480 与 ChartGlassPush.SNAPSHOT_W
-            // 一致（唯一快照调用方）。
-            val w = if (snapshot) "480px" else "100%"
+            // 会回退成 ~315px 的默认视口 → 画布窄条。与 ChartGlassPush.SNAPSHOT_W 同源取值
+            //（唯一快照调用方，两处必须一致否则画布错位）。
+            val w = if (snapshot) "${ChartGlassPush.SNAPSHOT_W}px" else "100%"
             """<div id="target" style="width:$w;height:$h;">$escaped</div>"""
         }
     }

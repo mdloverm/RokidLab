@@ -8,19 +8,20 @@ Never infer full browser or WeChat compatibility from a familiar API name. If a 
 
 | Task or symbol | Read |
 | --- | --- |
-| App, Page, Widget, Agent Worker, Page data | [framework APIs](./framework.md) and [framework concepts](../framework.md) |
-| Widget instance, `setData`, size, attachment lifecycle | [Widget API](./widget.md) |
-| Agent Worker instance, `onOpen`, `waitUntil`, global scope | [Agent Worker API](./agent-worker.md) |
-| `navigator` identity, language, device capabilities | [Navigator](./navigator.md) |
-| `window` viewport, Widget routing, closing, Base64 | [Window](./window.md) |
-| `fetch`, `Headers`, `Response`, Streams, `WebSocket`, `File`, `FormData`, URL, encoding, Crypto, Performance | [Web APIs](./web.md) |
-| `AudioPlayer`, `Sound`, Web Audio, microphone/camera streams, recording, video | [media APIs](./media.md) |
-| Language model, image input, speech synthesis, `SpeechRecognition`, `SpeechRecognitionSession` | [AI and speech APIs](./ai.md) |
-| BLE client, accelerometer, orientation, gyroscope | [device APIs](./device.md) |
-| `navigator.geolocation`, current position, location watching | [Geolocation API](./geo/geolocation.md) |
-| GPX route parsing, creation, and export | [GPXDocument API](./geo/gpx-document.md) |
-| `Canvas`, 2D drawing, `Path2D`, pixels, images, `BarcodeDetector` | [Canvas and barcode APIs](./canvas.md) |
-| `wx.request`, sockets, Event Source, storage, navigation, camera, recorder, speech | [wx APIs](./wx.md) |
+| App, Page, Widget, Agent Worker, Page data | [framework APIs](./apis-framework.md) and [framework concepts](./framework.md) |
+| Widget instance, `setData`, size, attachment lifecycle | [Widget API](./apis-widget.md) |
+| Agent Worker instance, `onOpen`, `waitUntil`, global scope | [Agent Worker API](./apis-agent-worker.md) |
+| `navigator` identity, language, network status, device capabilities | [Navigator](./apis-navigator.md) |
+| `window` viewport, Widget routing, closing, Base64 | [Window](./apis-window.md) |
+| `fetch`, `Headers`, `Response`, Streams, `WebSocket`, `File`, `FormData`, URL, encoding, Crypto, Performance | [Web APIs](./apis-web.md) |
+| `AudioPlayer`, text tracks, `Sound`, Web Audio, microphone/camera streams, `navigator.mediaLibrary`, recording sources (`captureSource`, `microphoneMode`), video | [media APIs](./apis-media.md) |
+| Language model, image input, speech synthesis, `SpeechRecognition`, `SpeechRecognitionSession` | [AI and speech APIs](./apis-ai.md) |
+| BLE client, accelerometer, orientation, gyroscope | [device APIs](./apis-device.md) |
+| `navigator.maps`, system navigation and rerouting | [System navigation](./apis-geo-maps.md) |
+| `navigator.geolocation`, `Geocoder`, coordinates, addresses | [Geolocation API](./apis-geo-geolocation.md) |
+| GPX route parsing, creation, and export | [GPXDocument API](./apis-geo-gpx-document.md) |
+| `Canvas`, 2D drawing, `Path2D`, text metrics, image export, `BarcodeDetector` | [Canvas and barcode APIs](./apis-canvas.md) |
+| `wx.request`, sockets, Event Source, storage, navigation, camera, recorder, speech | [wx APIs](./apis-wx.md) |
 
 ## Entry-point Summary
 
@@ -41,6 +42,7 @@ Never infer full browser or WeChat compatibility from a familiar API name. If a 
 ## Capability and Cleanup Rules
 
 - Microphone: declare `RECORD_AUDIO`, start capture from a valid user interaction, stop every media track, and release recorder/audio resources.
+- Media library: declare the matching image/audio read or create permissions and handle system authorization; see [media APIs](./apis-media.md#media-library).
 - Location: declare `GEOLOCATION`; clear every active `watchPosition()` ID.
 - BLE client scan: stop the scan and disconnect GATT connections when finished.
 - Audio: disconnect nodes and close `AudioContext`; call `destroy()` where the API exposes it.

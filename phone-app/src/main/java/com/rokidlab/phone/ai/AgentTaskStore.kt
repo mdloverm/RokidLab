@@ -61,6 +61,33 @@ object AgentTaskStore {
 
     private fun isUnfinished(status: String): Boolean = status != STATUS_DONE
 
+    /**
+     * 侧栏「任务」区块的卡片快照（2026-11-22）：goal + 计划步骤 + 状态 + 产物数。
+     * Snapshot 不外泄（内部可变结构），UI 只拿这份只读投影。
+     */
+    data class TaskCard(
+        val goal: String,
+        val status: String,
+        /** 步骤 (title, mark)：mark 是单字符状态符（✓ 完成 / → 进行中 / · 待做） */
+        val steps: List<Pair<String, String>>,
+        val artifactCount: Int,
+    )
+
+    /**
+     * 读当前任务的卡片投影：已完成（done）或超过 TTL 视为「无任务」返回 null——
+     * 侧栏只展示**还有意义**的任务，完结的任务留在聊天记录里即可。
+     */
+    fun readCard(context: Context): TaskCard? {
+        val snap = load(context) ?: return null
+        if (snap.status == STATUS_DONE || System.currentTimeMillis() - snap.updatedAt > TTL_MS) return null
+        return TaskCard(
+            goal = snap.goal,
+            status = snap.status,
+            steps = snap.steps.map { it.title to mark(it.status) },
+            artifactCount = snap.artifacts.size,
+        )
+    }
+
     // ═══════════════════════════════════════════════════
     // 读写
     // ═══════════════════════════════════════════════════

@@ -295,7 +295,7 @@ RokidLab 提供在鼠标模式下向眼镜焦点 App 输入中英文文字的功
 > **注意**：从普通 App 内执行 `input keyevent` 缺少 `INJECT_EVENTS` 系统权限，此方案在部分系统上可能失败。
 
 **手机端** — `GamepadActivity.kt`：
-- 触控板区域下方显示键盘按钮，点击弹出 `AlertDialog`
+- 触控板区域下方显示键盘按钮，点击弹出 `BrewDialog`（RokidLink 卡片样式）
 - 对话框内包含 `TextField`（默认 `OutlinedTextField`）用于文字输入
 - 点击"发送"后顺序执行三层方案
 - 自动从 `LabApplication.phoneMirrorIp` 获取眼镜 IP
@@ -707,7 +707,7 @@ class RokidGameTemplate : Activity() {
 
 ## 6. AIUI Lab 工具桥开发指南（v3.5 新增）
 
-AIUI 页面（`.ink` 智能体）运行在眼镜端 `@yodaos-pkg/ink` 的 quickjs-wasm 沙箱里，与 WebView 主 realm 隔离。原本只能渲染不能调用外部能力。v3.5 引入 Lab 工具桥，让页面可以调用手机端工具（`ToolRegistry` 全量 34 个中除自指递归的 `open_aiui_app` 外全部开放，即 33 个，涵盖音乐 / 天气 / 搜索 / 提醒 / 设备信息 / 电话 / 日历 等）。
+AIUI 页面（`.ink` 智能体）运行在眼镜端 `@yodaos-pkg/ink` 的 quickjs-wasm 沙箱里，与 WebView 主 realm 隔离。原本只能渲染不能调用外部能力。v3.5 引入 Lab 工具桥，让页面可以调用手机端工具（工具总数随版本增长，文档不写死精确值，以 `ToolRegistry` 运行期派生表为准）。页面准入按**域白名单 + 显式拒绝名单**（`ai/approval/PageScope`）判定：`ALLOWED_DOMAINS` = 全部 18 个域；`DENY_TOOLS` 显式排除自指递归的 `open_aiui_app`、会话枚举/导出族（`list_sessions` / `read_session` / `session_trace`）与子代理（`research_subtask` / `execute_subtask`）；`shell` 域的页面调用还要过 `PageElevatedDomainGuard` 的逐次确认（fail-closed）。
 
 ### 6.1 架构与协议链路
 

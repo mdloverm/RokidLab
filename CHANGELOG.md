@@ -1,5 +1,27 @@
 # 更新日志
 
+## v5.4
+
+- **WiFi 明文合规中继**：眼镜 WiFi 配置链路的明文传输改为合规中继方案
+- **抬头唤醒可靠性**：息屏抬头唤醒的 IMU 零点毒值自愈
+- **投屏稳定性**：投屏失联自动释放
+- 手机端 5.4（versionCode 40）/ 眼镜端 RokidLink 5.4（versionCode 31）
+
+## v5.3
+
+- **抬头唤醒**：眼镜端 `HeadUpController`——息屏 IMU 抬头唤醒 AI（三段式校准 / 滞回 / 冷却）
+- **歌词逐字通道**：CXR 整首 LRC 通道（门禁按 link 身份重开）+ 逐字 `ext.lc0..lc7` 下行
+- **HUD DSL v3**：`polygon`/`path` 椭圆弧、线性渐变、跑马灯、部件库 `part:`，及缓动 / 弧排 / 帧序列 / 自定义字体 / 自转 / 转场扩展（详见 `docs/hud-dsl.md`）
+- **修复**：`glass_hud` schema 缺 `items` 导致严格端点整请求 400；HUD 预览卡文案全量走语言包，旧消息 caption 多语言兼容
+- **省电设计**：新增 `docs/power-saving-design.md`（v1，结论标注证据等级）
+- 手机端 5.3（versionCode 39）/ 眼镜端 RokidLink 5.3（versionCode 30）
+
+## v5.2
+
+- **HUD DSL 集成**：cheatsheet 与内置技能 `hud-design` 接入生成链路
+- **重装眼镜端卡死修复**：孤儿 SDK 回调护栏（per-op generation guard）+ 120s 超时兜底，`isInstallingRokidLink` 不再永久卡 true
+- 手机端 5.2（versionCode 38）/ 眼镜端 RokidLink 5.1（versionCode 29，本版未动）
+
 ## v5.1
 
 - **眼镜 WiFi 配置**：引导/设置新增眼镜 WiFi 配置页，投屏与文件管理前置检查

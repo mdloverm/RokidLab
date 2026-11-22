@@ -8,7 +8,7 @@ export const audioprocessor_command: (a: number, b: number, c: number, d: number
 export const audioprocessor_events: (a: number, b: number) => void;
 export const audioprocessor_frame: (a: number) => number;
 export const audioprocessor_has_events: (a: number) => number;
-export const audioprocessor_history: (a: number, b: number, c: number, d: number) => void;
+export const audioprocessor_history: (a: number, b: number, c: number, d: number, e: number) => void;
 export const audioprocessor_input_memory: (a: number) => number;
 export const audioprocessor_media_input: (a: number, b: number, c: number, d: number, e: number) => void;
 export const audioprocessor_new: (a: number, b: number) => void;

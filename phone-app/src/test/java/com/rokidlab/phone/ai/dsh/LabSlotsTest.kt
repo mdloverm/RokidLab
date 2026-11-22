@@ -1,0 +1,105 @@
+package com.rokidlab.phone.ai.dsh
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Test
+
+/**
+ * 插座契约解析测试：meta.json 解析的容错边界。
+ * （PetSkinStore 的 IO/落盘部分依赖 Android Context，不进单测；这里只测纯函数。）
+ */
+class LabSlotsTest {
+
+    @Test
+    fun `meta 解析完整字段`() {
+        val json = """
+            {"id":"dsh-pet-abc","name":"小猫","source":"@x/dsh-pet@1.0",
+             "idle":"/data/user/0/com.rokidlab.phone/files/dsh_pet_skins/dsh-pet-abc/idle.bin",
+             "busy":"/data/user/0/com.rokidlab.phone/files/dsh_pet_skins/dsh-pet-abc/busy.bin",
+             "importedAt":1234567890}
+        """.trimIndent()
+        val skin = PetSkinStore.parseMeta(json)!!
+        assertEquals("dsh-pet-abc", skin.id)
+        assertEquals("小猫", skin.name)
+        assertEquals("@x/dsh-pet@1.0", skin.source)
+        assertEquals("/data/user/0/com.rokidlab.phone/files/dsh_pet_skins/dsh-pet-abc/idle.bin", skin.idlePath)
+        assertEquals(1234567890L, skin.importedAt)
+    }
+
+    @Test
+    fun `busy 缺省为 null`() {
+        val json = """{"id":"x","name":"n","source":"s","idle":"/files/idle.bin"}"""
+        val skin = PetSkinStore.parseMeta(json)!!
+        assertNull(skin.busyPath)
+    }
+
+    @Test
+    fun `缺 idle 的 meta 直接拒绝`() {
+        val json = """{"id":"x","name":"n","source":"s"}"""
+        assertNull(PetSkinStore.parseMeta(json))
+    }
+
+    @Test
+    fun `坏 JSON 返回 null 不抛异常`() {
+        assertNull(PetSkinStore.parseMeta("not json at all"))
+    }
+
+    // ═══════════════ SidePanelSectionStore.parseSection ═══════════════
+
+    @Test
+    fun `section 解析完整字段`() {
+        val json = """
+            {"id":"dsh-side-abc","title":"Skill Center","lines":["第一行","第二行"],
+             "source":"dsh-skill-center@1.2.0","homepage":"https://github.com/x/y","installedAt":999}
+        """.trimIndent()
+        val s = SidePanelSectionStore.parseSection(json)!!
+        assertEquals("dsh-side-abc", s.id)
+        assertEquals("Skill Center", s.title)
+        assertEquals(listOf("第一行", "第二行"), s.lines)
+        assertEquals("dsh-skill-center@1.2.0", s.source)
+        assertEquals("https://github.com/x/y", s.homepage)
+        assertEquals(999L, s.installedAt)
+    }
+
+    @Test
+    fun `section 缺省字段回默认（lines 空 source null）`() {
+        val json = """{"id":"x1","title":"T"}"""
+        val s = SidePanelSectionStore.parseSection(json)!!
+        assertEquals(emptyList<String>(), s.lines)
+        assertNull(s.source)
+        assertNull(s.homepage)
+        assertEquals(0L, s.installedAt)
+    }
+
+    @Test
+    fun `section 缺 id 或 title 直接拒绝`() {
+        assertNull(SidePanelSectionStore.parseSection("""{"title":"only title"}"""))
+        assertNull(SidePanelSectionStore.parseSection("""{"id":"only-id"}"""))
+        assertNull(SidePanelSectionStore.parseSection("""{"id":"","title":"T"}"""))
+    }
+
+    @Test
+    fun `section 坏 JSON 返回 null 不抛异常`() {
+        assertNull(SidePanelSectionStore.parseSection("{{{"))
+    }
+
+    @Test
+    fun `section clientPath 字段可读写（2026-11-21 可运行插件面板）`() {
+        val json = """
+            {"id":"dsh-side-abc","title":"PosterFlow","lines":["x"],
+             "clientPath":"/data/user/0/com.rokidlab.phone/files/dsh_side_sections/dsh-side-abc/client.js"}
+        """.trimIndent()
+        val s = SidePanelSectionStore.parseSection(json)!!
+        assertEquals(
+            "/data/user/0/com.rokidlab.phone/files/dsh_side_sections/dsh-side-abc/client.js",
+            s.clientPath,
+        )
+        // 落盘 → JSON → 读回：clientPath 路径原样保留（真实运行靠它定位 client.js）
+        val roundTrip = SidePanelSectionStore.parseSection(
+            SidePanelSectionStore.toSectionJsonForTest(s),
+        )!!
+        assertEquals(s.clientPath, roundTrip.clientPath)
+        // 没有 clientPath 的旧格式：读回为 null（纯信息卡）
+        assertNull(SidePanelSectionStore.parseSection("""{"id":"x1","title":"T"}""")!!.clientPath)
+    }
+}

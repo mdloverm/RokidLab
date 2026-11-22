@@ -79,7 +79,7 @@ object SkillRegistry {
      * 使用本值：官方仓库更新正文时，description 不会被官方英文描述冲掉，保证命中稳定。
      * 与 assets/skills/aiui-dev/SKILL.md 的 frontmatter 保持一致。
      */
-    const val LOCAL_AIUI_DESCRIPTION = "当用户要求在 Rokid 眼镜上生成/开发/修改 AIUI 智能体应用（.aix：会话卡、全屏交互页、答题器、小游戏等），需要 jsui/wx 组件与 API 参考、调试 AIUI 应用，或按官方设计规范对齐视觉时使用。命中词：AIUI、智能体应用、做个卡片、做个页面、眼镜小游戏、.aix。"
+    const val LOCAL_AIUI_DESCRIPTION = "当用户要求在 Rokid 眼镜上生成/开发/修改 AIUI 智能体应用（.aix：会话卡、全屏交互页、答题器、小游戏等），需要 jsui/wx 组件与 API 参考、调试 AIUI 应用，或按官方设计规范对齐视觉时使用。命中词：AIUI、智能体应用、做个卡片、做个页面、眼镜小游戏、.aix。⚠️ 排他：HUD 悬浮层/HUD 主题/贾维斯风格叠加显示不是 AIUI 应用——一律用 glass_hud 工具（无需打包 .aix），禁止用本技能或 save_code_file 做 HUD。"
 
     /** 技能数量上限（防止列表无节制膨胀冲击第 1 层清单 token） */
     private const val MAX_SKILLS = 50
@@ -157,7 +157,7 @@ object SkillRegistry {
      * 这些文件由 Lab 自己维护（宿主运行须知、画布/布局规范等），必须始终随 App 包内版本同步，
      * 不受 [setSeedSuppressed] 抑制。新增本地配套文件时在此登记。
      */
-    private val LOCAL_COMPANION_SKILL_FILES = setOf("lab-runtime.md")
+    private val LOCAL_COMPANION_SKILL_FILES = setOf("lab-runtime.md", "apis-phone-motion.md")
 
     private fun isLocalCompanionSkillFile(file: String): Boolean =
         LOCAL_COMPANION_SKILL_FILES.any { it.equals(file, ignoreCase = true) }

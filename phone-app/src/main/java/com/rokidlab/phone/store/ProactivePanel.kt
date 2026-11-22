@@ -1,5 +1,6 @@
 package com.rokidlab.phone.store
 
+import android.content.Context
 import android.content.Intent
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -69,6 +70,7 @@ import com.rokidlab.phone.proactive.ProactiveGatePolicy
 import com.rokidlab.phone.proactive.STILL_LIMIT_MS
 import com.rokidlab.phone.permission.AppPermission
 import com.rokidlab.phone.permission.PermissionBridge
+import com.rokidlab.phone.util.ManufacturerUtils
 
 /**
  * 「主动性」下弹面板（聊天输入栏 Bolt 图标 → ModalBottomSheet，与知识库面板同款形态）。
@@ -101,6 +103,20 @@ internal fun ProactivePanel(onDismiss: () -> Unit) {
     var showWhitelist by remember { mutableStateOf(false) }
     var whitelistCount by remember { mutableStateOf(NotificationDigest.get(ctx).whitelist().size) }
     var pickEnd by remember { mutableStateOf(false) }
+
+    // ── 后台保活提醒（dsh phone_background_guide 同源思路，2026-11-22）：定时任务 /
+    // 主动陪伴全靠 App 在后台活着，而国产 ROM（小米/华为/vivo…）的后台管控会在用户
+    // 离开屏幕后掐掉进程 —— 「设了不响」最伤信任。只在确实缺时出现（保活关或未进
+    // 电池白名单），点 × 落盘后不再打扰（dsh seen-key 同款语义）。
+    val app = ctx.applicationContext as com.rokidlab.phone.app.LabApplication
+    var keepAliveOn by remember { mutableStateOf(app.keepAliveEnabled) }
+    var keepAliveHintGone by remember { mutableStateOf(true) }
+    LaunchedEffect(Unit) {
+        val dismissed = ctx.getSharedPreferences(PROACTIVE_KEEPALIVE_PREFS, Context.MODE_PRIVATE)
+            .getBoolean(PROACTIVE_KEEPALIVE_DISMISSED, false)
+        keepAliveHintGone = dismissed || !ManufacturerUtils.hasBackgroundRestrictionIssue() ||
+            (app.keepAliveEnabled && ManufacturerUtils.isIgnoringBatteryOptimizations(ctx))
+    }
 
     // 修正历史脏状态：初版「消息摘要」开关只翻状态、不引导授权，可能留下
     // 「开关 = on 但系统未授权」的组合 —— 它**永远不会生效**（NotificationDigest.onTick
@@ -216,6 +232,24 @@ internal fun ProactivePanel(onDismiss: () -> Unit) {
                     modifier = Modifier.padding(top = 4.dp),
                 )
             } else {
+                // ── 后台保活提醒：非静音场景下这些功能都要后台活着才兑现 ──
+                if (!keepAliveHintGone) {
+                    KeepAliveHintRow(
+                        vendor = ManufacturerUtils.getManufacturerDisplayName(),
+                        keepAliveOn = keepAliveOn,
+                        onEnable = {
+                            app.setKeepAliveEnabled(true)
+                            keepAliveOn = true
+                        },
+                        onSettings = { ManufacturerUtils.openPowerSavingSettings(ctx) },
+                        onDismiss = {
+                            ctx.getSharedPreferences(PROACTIVE_KEEPALIVE_PREFS, Context.MODE_PRIVATE)
+                                .edit().putBoolean(PROACTIVE_KEEPALIVE_DISMISSED, true).apply()
+                            keepAliveHintGone = true
+                        },
+                    )
+                    Spacer(Modifier.height(8.dp))
+                }
                 // ── 闲聊频率：只作用闲聊层（空闲搭话），其余三层不占额度 ──
                 SectionLabel(stringResource(R.string.proactive_section_freq))
                 Spacer(Modifier.height(8.dp))
@@ -394,6 +428,81 @@ internal fun ProactivePanel(onDismiss: () -> Unit) {
                 whitelistCount = count
                 showWhitelist = false
             },
+        )
+    }
+}
+
+/** 保活提醒的落盘 prefs：点 × 之后本轮安装不再打扰 */
+private const val PROACTIVE_KEEPALIVE_PREFS = "proactive_keepalive"
+private const val PROACTIVE_KEEPALIVE_DISMISSED = "hint_dismissed"
+
+/**
+ * 后台保活提醒行（BrewWarning 橙）：标题带厂商名（小米/Huawei…），正文说清「为什么需要」。
+ * 「开启保活」只在保活关时出现（默认开，多数用户只缺电池白名单）；
+ * 「去设置」走厂商省电策略候选链（ManufacturerUtils 自带应用详情页兜底，拉不起也有归处）。
+ */
+@Composable
+private fun KeepAliveHintRow(
+    vendor: String,
+    keepAliveOn: Boolean,
+    onEnable: () -> Unit,
+    onSettings: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(BrewShapeStandard)
+            .background(BrewPanel)
+            .border(1.dp, BrewWarning, BrewShapeStandard)
+            .padding(horizontal = 16.dp, vertical = 10.dp),
+        verticalAlignment = CenterVertically,
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = stringResource(R.string.proactive_keepalive_title, vendor),
+                color = BrewWarning,
+                fontSize = 14.sp,
+                fontWeight = FontWeight.Medium,
+            )
+            Spacer(Modifier.height(2.dp))
+            Text(
+                text = stringResource(R.string.proactive_keepalive_body),
+                color = BrewMuted,
+                fontSize = 11.sp,
+            )
+        }
+        Spacer(Modifier.width(8.dp))
+        if (!keepAliveOn) {
+            Text(
+                text = stringResource(R.string.proactive_keepalive_enable),
+                color = BrewChat,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier
+                    .clip(BrewShapeMedium)
+                    .clickable(onClick = onEnable)
+                    .padding(horizontal = 8.dp, vertical = 6.dp),
+            )
+        }
+        Text(
+            text = stringResource(R.string.proactive_keepalive_settings),
+            color = BrewChat,
+            fontSize = 13.sp,
+            fontWeight = FontWeight.Bold,
+            modifier = Modifier
+                .clip(BrewShapeMedium)
+                .clickable(onClick = onSettings)
+                .padding(horizontal = 8.dp, vertical = 6.dp),
+        )
+        Text(
+            text = "×",
+            color = BrewMuted,
+            fontSize = 16.sp,
+            modifier = Modifier
+                .clip(BrewShapeMedium)
+                .clickable(onClick = onDismiss)
+                .padding(horizontal = 6.dp, vertical = 4.dp),
         )
     }
 }

@@ -14,6 +14,26 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
 /**
+ * 气泡图片请求的显式 User-Agent（2026-11-06 真机取证修复）。
+ *
+ * OkHttp 在未设置该头时会自动补 `okhttp/<版本>`；部分图床对这类"库默认 UA"
+ * 直接返回 403（实测 upload.wikimedia.org：okhttp/4.12.0 → 403、换成应用标识 → 200）。
+ * 症状很隐蔽：同一个 URL，[com.rokidlab.phone.ai.tools.DisplayToolProvider] 推眼镜
+ * 走 HttpURLConnection（Android 默认 Dalvik UA）下载成功并显示，气泡这边却只剩
+ * 「图片加载失败」——用户看到的就是「眼镜有图、手机气泡没图」。
+ *
+ * 用应用自有标识而不是伪装浏览器：既满足图床对"描述性 UA"的要求，也不会被
+ * 当成爬虫流量；纯 JVM 结构，便于 [ChatImageHeadersTest] 无需 Android 环境即可断言。
+ */
+internal const val IMAGE_USER_AGENT = "RokidLab/5.4 (Android; ChatImageCache)"
+
+/** 唯一构造入口：所有气泡图片请求都必须带 [IMAGE_USER_AGENT]。 */
+internal fun buildImageRequest(url: String): Request = Request.Builder()
+    .url(url)
+    .header("User-Agent", IMAGE_USER_AGENT)
+    .build()
+
+/**
  * 聊天气泡图片缓存与加载器（轻量自研：项目原本未引入 Coil/Glide）。
  *
  * - 内存级 ConcurrentHashMap 缓存，按 URL 去重；同一张图只下载一次。
@@ -133,7 +153,7 @@ internal object ChatImageCache {
                 .onFailure { Log.w(TAG, "read local image failed: ${it.message}") }
                 .getOrNull()
         }
-        val req = Request.Builder().url(url).build()
+        val req = buildImageRequest(url)
         http.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) {
                 Log.w(TAG, "fetch $url: HTTP ${resp.code}")

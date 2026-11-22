@@ -23,6 +23,17 @@ window.open('widgets/weather/index?city=hangzhou', '_widget');
 The call returns `undefined` immediately, not a Widget instance or launch
 result. An empty URL throws `TypeError`. It cannot open another Page, an
 external URL, or an undeclared Widget.
+Query parameters reach the Widget's `onCreate(options)` as strings; no
+parameters produces `{}`. Invalid non-string or whitespace-only URLs throw
+`TypeError` synchronously.
+
+## Network events
+
+Use `window.addEventListener('online', listener)` and
+`window.addEventListener('offline', listener)` to observe online state changes.
+Read `navigator.onLine` and [connection metadata](./apis-navigator.md#network-information)
+inside the listener; remove listeners during cleanup. These signals do not
+establish reachability of a particular service.
 
 ## `window.close()`
 
@@ -43,5 +54,5 @@ general Unicode text encoder; use `TextEncoder` for text bytes.
 JPEG quality value from 0 to 1. Passing an already closed bitmap rejects with
 `InvalidStateError`; unsupported native external/GPU pixels reject with
 `NotSupportedError`, and a full encoding queue rejects with `EncodingError`.
-Close the bitmap after the call completes. See [Canvas APIs](./canvas.md) for
+Close the bitmap after the call completes. See [Canvas APIs](./apis-canvas.md) for
 Canvas-owned image output.

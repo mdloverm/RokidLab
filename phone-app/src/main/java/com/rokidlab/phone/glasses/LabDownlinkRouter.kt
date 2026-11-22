@@ -3,6 +3,7 @@ package com.rokidlab.phone.glasses
 import android.util.Log
 import com.rokidlab.protocol.Channels
 import com.rokidlab.protocol.DownlinkMessage
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * 手机端下行路由器（任务 #4，docs/lablink-protocol-design.md §6/§13）。
@@ -22,12 +23,30 @@ import com.rokidlab.protocol.DownlinkMessage
  * 路由失败（队列满 / 会话刚断 / 序列化异常）一律返回 false，调用方继续走原
  * `sendCustomCmd` —— **不存在「改道后静默丢帧」**。
  *
+ * 可观测性（2026-11-06 第五轮真机后补）：[route] 成功路径原先不打任何日志，
+ * 「改道是否真的发生」只能靠 CXR 侧缺席 + 对端 handler 到达 + 字节计数三方推断。
+ * 现在累计 [routedFrames] / [routedBytes] / [routeFailures]，并按能力通告切窗
+ * 统计 [windowRouted]，[snapshot] 与通告日志直接给出数字。
+ *
+ * 第七轮真机暴露：通告那一刻 `routed=0`，之后成功路径仍不打日志 ⇒ 整段会话
+ * 只能看到「0」，数字对账做不成。现在补两条出口：
+ * - [maybeLogProgress]：每 20 帧或每 15s（且有新帧）打一条进度快照；
+ * - [logWindowEnd]：会话断链瞬间结算本窗口 `windowRouted` 并打最终快照。
+ * 与眼镜端通告的 `sinceLastAnnounce` / `onSessionDown` 收尾日志一对照，
+ * 就能直接看出「没发」还是「发了没到」。
+ *
  * [Sender] 是刻意做的最小依赖倒置：生产绑 [LabLinkClient]，JVM 单测注入假发送器，
  * 才能对「白名单 / 回落 / 一键开关」这些稳定性护栏写出真正会红的断言。
  */
 object LabDownlinkRouter {
 
     private const val TAG = "LabDownlinkRouter"
+
+    /** 进度日志：攒够 20 帧打一条，避免高频状态帧（hud_data 等）把日志打爆 */
+    internal const val PROGRESS_FRAME_STRIDE = 20L
+
+    /** 进度日志：低频会话最长 15s 也要能看到一次数字，别又退化成「只有通告时刻的 0」 */
+    internal const val PROGRESS_INTERVAL_MS = 15_000L
 
     /** 最小发送契约（生产 = LabLinkClient 适配器；测试 = 假发送器） */
     interface Sender {
@@ -88,6 +107,25 @@ object LabDownlinkRouter {
     @Volatile
     private var migratableTopics: Set<String> = emptySet()
 
+    // ── 改道计数（累计不清零，跨会话才有对账价值；仅 resetForTest 清零）──
+    /** 已成功提交给 LabLink 的下行帧数。⚠️ 提交成功 ≠ 对端已收到 */
+    private val routedFrames = AtomicLong(0)
+    private val routedBytes = AtomicLong(0)
+    /** 尝试改道但失败、已回落 CXR 的帧数（send 返回 false 或抛异常） */
+    private val routeFailures = AtomicLong(0)
+    /** 自上次能力通告以来的改道帧数：每次会话重建的通告日志结算上一窗口 */
+    private val windowRouted = AtomicLong(0)
+
+    // ── 进度日志时钟/出口：注入点让「20 帧 / 15s」这两个阈值可纯 JVM 断言 ──
+    @Volatile
+    internal var progressClock: () -> Long = { System.currentTimeMillis() }
+
+    @Volatile
+    internal var progressLog: (String) -> Unit = { Log.i(TAG, it) }
+
+    private val lastProgressAtMs = AtomicLong(0)
+    private val lastProgressFrames = AtomicLong(0)
+
     fun bind(client: LabLinkClient) {
         boundClient = client
         sender = object : Sender {
@@ -118,7 +156,7 @@ object LabDownlinkRouter {
         boundClient = null
         sender = null
         migratableTopics = emptySet()
-        Log.i(TAG, "unbound (route cleared)")
+        Log.i(TAG, "unbound (route cleared) ${snapshot()}")
     }
 
     /** 眼镜端 ctl 流 TOPICS 通告到达 */
@@ -129,13 +167,35 @@ object LabDownlinkRouter {
             return
         }
         migratableTopics = topics - ALWAYS_CXR
-        Log.i(TAG, "topics announced: ${topics.size}, routable=${migratableTopics.size}")
+        // 每次通告都是一次会话窗口边界：结算上一窗口改道了多少帧。
+        // 眼镜端同一条通告日志带 delivered 与 sinceLastAnnounce，两端一对照就知道有没有丢。
+        val prevWindow = windowRouted.getAndSet(0)
+        resetProgressWindow()
+        Log.i(
+            TAG,
+            "topics announced: ${topics.size}, routable=${migratableTopics.size} " +
+                "prevWindowRouted=$prevWindow (${snapshot()})",
+        )
     }
 
     /** 会话死亡 / 通告过期：立刻回落 CXR（保留 sender，等重连后重新通告） */
     fun clearTopics() {
         migratableTopics = emptySet()
     }
+
+    /**
+     * 会话断链时的窗口结算出口（由 AsrBridgeCoordinator.onSessionDown 调用）。
+     * ⚠️ 不清 [windowRouted]：下一次通告的 `prevWindowRouted` 仍要报出上一窗口总量。
+     */
+    fun logWindowEnd(reason: String) {
+        progressLog(
+            "LabLink downlink window closed ($reason): windowRouted=${windowRouted.get()} " +
+                "(${snapshot()})",
+        )
+    }
+
+    /** 白名单是否已到达（协调器的通告重试/缺失告警判据；空 = 下行仍在 CXR） */
+    fun hasTopics(): Boolean = migratableTopics.isNotEmpty()
 
     /** 便宜的前置判定：调用方先问这个，命中才做 caps.serialize()（避免无谓 native 调用） */
     fun accepts(topic: String): Boolean {
@@ -150,6 +210,7 @@ object LabDownlinkRouter {
      *         false = 未改道（调用方继续用原 sendCustomCmd）
      */
     fun route(topic: String, capsBytes: ByteArray): Boolean {
+        // accepts=false 是「按设计留在 CXR」，不计入失败
         if (!accepts(topic)) return false
         val s = sender ?: return false
         return try {
@@ -158,23 +219,73 @@ object LabDownlinkRouter {
                 in MEDIA_TOPICS -> Channels.MEDIA
                 else -> Channels.CTL
             }
-            val sent = s.send(streamId, DownlinkMessage.encode(topic, capsBytes))
-            if (!sent) clearTopics() // 队列满/会话刚断：立即回落，别让关键帧排队等死
+            val payload = DownlinkMessage.encode(topic, capsBytes)
+            val sent = s.send(streamId, payload)
+            if (sent) {
+                routedFrames.incrementAndGet()
+                routedBytes.addAndGet(payload.size.toLong())
+                windowRouted.incrementAndGet()
+                maybeLogProgress(topic)
+            } else {
+                routeFailures.incrementAndGet()
+                clearTopics() // 队列满/会话刚断：立即回落，别让关键帧排队等死
+            }
             sent
         } catch (e: Exception) {
+            routeFailures.incrementAndGet()
             Log.w(TAG, "route failed for $topic, fallback CXR: ${e.message}")
             false
         }
     }
 
+    /**
+     * 进度快照：有新增帧且（攒够 [PROGRESS_FRAME_STRIDE] 帧 或 距上条 ≥ [PROGRESS_INTERVAL_MS]）
+     * 才打。CAS 只让一个并发调用方赢，赢家把计数与时钟一起推进；输家等下一条，不会重复刷。
+     */
+    private fun maybeLogProgress(topic: String) {
+        val total = routedFrames.get()
+        val delta = total - lastProgressFrames.get()
+        if (delta <= 0) return
+        val now = progressClock()
+        val lastAt = lastProgressAtMs.get()
+        if (delta < PROGRESS_FRAME_STRIDE && now - lastAt < PROGRESS_INTERVAL_MS) return
+        if (!lastProgressAtMs.compareAndSet(lastAt, now)) return
+        lastProgressFrames.set(total)
+        progressLog(
+            "LabLink downlink progress +$delta routed=$total " +
+                "windowRouted=${windowRouted.get()} lastTopic=$topic (${snapshot()})",
+        )
+    }
+
+    private fun resetProgressWindow() {
+        lastProgressAtMs.set(progressClock())
+        lastProgressFrames.set(routedFrames.get())
+    }
+
     /** 测试夹具重置（object 单例跨用例会串状态；生产不调用） */
     internal fun resetForTest() {
         enabled = true
+        routedFrames.set(0)
+        routedBytes.set(0)
+        routeFailures.set(0)
+        windowRouted.set(0)
+        lastProgressAtMs.set(0)
+        lastProgressFrames.set(0)
+        progressClock = { System.currentTimeMillis() }
+        progressLog = { Log.i(TAG, it) }
         clearBinding()
     }
+
+    // 计数读口：单测与链路健康卡用（不暴露可变状态）
+    internal fun routedCount(): Long = routedFrames.get()
+    internal fun routedByteCount(): Long = routedBytes.get()
+    internal fun failureCount(): Long = routeFailures.get()
+    internal fun windowRoutedCount(): Long = windowRouted.get()
 
     /** 诊断快照（日志/链路健康卡用） */
     fun snapshot(): String =
         "lablink-route{enabled=$enabled up=${sender?.isActive() == true} " +
-            "topics=${migratableTopics.size} alwaysCxr=${ALWAYS_CXR.size}}"
+            "topics=${migratableTopics.size} alwaysCxr=${ALWAYS_CXR.size} " +
+            "routed=${routedFrames.get()} routedBytes=${routedBytes.get()} " +
+            "failed=${routeFailures.get()}}"
 }

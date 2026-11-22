@@ -1,5 +1,5 @@
 /* @ts-self-types="./ink_web.d.ts" */
-import { audioBuffer, audioClose, audioCommand, audioCurrentTime, audioDecode, audioHistory, audioMediaStreamSource, audioPoll, audioRemoveMediaStreamSource, audioRunning, audioSampleRate, audioState, configureAudioAssets, createAudioContext } from './snippets/ink-web-5262d3ba706f4d95/src/audio_worklet/host.js';
+import { audioBuffer, audioClose, audioCommand, audioCurrentTime, audioDecode, audioHistory, audioMediaStreamSource, audioPoll, audioRemoveMediaStreamSource, audioRunning, audioSampleRate, audioState, configureAudioAssets, createAudioContext } from './snippets/ink-web-5473222bbc392bcc/src/audio_worklet/host.js';
 import * as import1 from "../env.js"
 import * as import2 from "../env.js"
 import * as import3 from "../env.js"
@@ -67,6 +67,71 @@ export class InkWebMessageStream {
 }
 if (Symbol.dispose) InkWebMessageStream.prototype[Symbol.dispose] = InkWebMessageStream.prototype.free;
 
+/**
+ * Immutable metadata for either consumer of the text stream bridge.
+ *
+ * Holds no instance, JavaScript callback or runtime reference. The SDK releases
+ * it after completion/abort; wasm-bindgen also finalizes abandoned bindings.
+ */
+export class InkWebStream {
+    static __wrap(ptr) {
+        ptr = ptr >>> 0;
+        const obj = Object.create(InkWebStream.prototype);
+        obj.__wbg_ptr = ptr;
+        InkWebStreamFinalization.register(obj, obj.__wbg_ptr, obj);
+        return obj;
+    }
+    __destroy_into_raw() {
+        const ptr = this.__wbg_ptr;
+        this.__wbg_ptr = 0;
+        InkWebStreamFinalization.unregister(this);
+        return ptr;
+    }
+    free() {
+        const ptr = this.__destroy_into_raw();
+        wasm.__wbg_inkwebstream_free(ptr, 0);
+    }
+}
+if (Symbol.dispose) InkWebStream.prototype[Symbol.dispose] = InkWebStream.prototype.free;
+
+/**
+ * Operation on the shared text stream bridge.
+ * @enum {0 | 1 | 2 | 3}
+ */
+export const InkWebStreamAction = Object.freeze({
+    /**
+     * Open a complete source or begin a preview.
+     */
+    Open: 0, "0": "Open",
+    /**
+     * Append raw text to the selected consumer.
+     */
+    Write: 1, "1": "Write",
+    /**
+     * Complete the stream.
+     */
+    Close: 2, "2": "Close",
+    /**
+     * Discard source generation.
+     */
+    Abort: 3, "3": "Abort",
+});
+
+/**
+ * Consumer selected by the text stream bridge, without inspecting its payload.
+ * @enum {0 | 1}
+ */
+export const InkWebStreamKind = Object.freeze({
+    /**
+     * Incremental JSON messages.
+     */
+    Message: 0, "0": "Message",
+    /**
+     * Single-file Ink source generation.
+     */
+    Source: 1, "1": "Source",
+});
+
 export class InkWebView {
     __destroy_into_raw() {
         const ptr = this.__wbg_ptr;
@@ -77,6 +142,37 @@ export class InkWebView {
     free() {
         const ptr = this.__destroy_into_raw();
         wasm.__wbg_inkwebview_free(ptr, 0);
+    }
+    /**
+     * Dispatches a bounded native Agent/ModelContext command through this instance's services.
+     * @param {string} command
+     * @returns {string}
+     */
+    agentCommand(command) {
+        let deferred3_0;
+        let deferred3_1;
+        try {
+            const retptr = wasm.__wbindgen_add_to_stack_pointer(-16);
+            const ptr0 = passStringToWasm0(command, wasm.__wbindgen_export, wasm.__wbindgen_export2);
+            const len0 = WASM_VECTOR_LEN;
+            wasm.inkwebview_agentCommand(retptr, this.__wbg_ptr, ptr0, len0);
+            var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
+            var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
+            var r2 = getDataViewMemory0().getInt32(retptr + 4 * 2, true);
+            var r3 = getDataViewMemory0().getInt32(retptr + 4 * 3, true);
+            var ptr2 = r0;
+            var len2 = r1;
+            if (r3) {
+                ptr2 = 0; len2 = 0;
+                throw takeObject(r2);
+            }
+            deferred3_0 = ptr2;
+            deferred3_1 = len2;
+            return getStringFromWasm0(ptr2, len2);
+        } finally {
+            wasm.__wbindgen_add_to_stack_pointer(16);
+            wasm.__wbindgen_export4(deferred3_0, deferred3_1, 1);
+        }
     }
     /**
      * @param {HTMLCanvasElement} canvas
@@ -94,8 +190,68 @@ export class InkWebView {
             wasm.__wbindgen_add_to_stack_pointer(16);
         }
     }
+    /**
+     * Replaces the view provider with a new queued native connection and browser callback.
+     *
+     * The SDK-facing bindHostProvider export is retained as an adapter contract.
+     * @param {Function} dispatch
+     */
+    bindHostProvider(dispatch) {
+        try {
+            const retptr = wasm.__wbindgen_add_to_stack_pointer(-16);
+            wasm.inkwebview_bindHostProvider(retptr, this.__wbg_ptr, addHeapObject(dispatch));
+            var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
+            var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
+            if (r1) {
+                throw takeObject(r0);
+            }
+        } finally {
+            wasm.__wbindgen_add_to_stack_pointer(16);
+        }
+    }
+    /**
+     * Binds immutable stream metadata without opening a consumer.
+     *
+     * Source options are decoded once here. Subsequent operations only pass
+     * an action and raw chunk across Wasm, without JSON or metadata encoding.
+     * @param {string} stream_id
+     * @param {InkWebStreamKind} kind
+     * @param {string | null} [origin]
+     * @param {string | null} [last_event_id]
+     * @param {string | null} [options_json]
+     * @returns {InkWebStream}
+     */
+    bindStream(stream_id, kind, origin, last_event_id, options_json) {
+        try {
+            const retptr = wasm.__wbindgen_add_to_stack_pointer(-16);
+            const ptr0 = passStringToWasm0(stream_id, wasm.__wbindgen_export, wasm.__wbindgen_export2);
+            const len0 = WASM_VECTOR_LEN;
+            var ptr1 = isLikeNone(origin) ? 0 : passStringToWasm0(origin, wasm.__wbindgen_export, wasm.__wbindgen_export2);
+            var len1 = WASM_VECTOR_LEN;
+            var ptr2 = isLikeNone(last_event_id) ? 0 : passStringToWasm0(last_event_id, wasm.__wbindgen_export, wasm.__wbindgen_export2);
+            var len2 = WASM_VECTOR_LEN;
+            var ptr3 = isLikeNone(options_json) ? 0 : passStringToWasm0(options_json, wasm.__wbindgen_export, wasm.__wbindgen_export2);
+            var len3 = WASM_VECTOR_LEN;
+            wasm.inkwebview_bindStream(retptr, this.__wbg_ptr, ptr0, len0, kind, ptr1, len1, ptr2, len2, ptr3, len3);
+            var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
+            var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
+            var r2 = getDataViewMemory0().getInt32(retptr + 4 * 2, true);
+            if (r2) {
+                throw takeObject(r1);
+            }
+            return InkWebStream.__wrap(r0);
+        } finally {
+            wasm.__wbindgen_add_to_stack_pointer(16);
+        }
+    }
     blur() {
         wasm.inkwebview_blur(this.__wbg_ptr);
+    }
+    /**
+     * Drops the current binding, disconnecting requests and flushing native release notifications.
+     */
+    clearHostProvider() {
+        wasm.inkwebview_clearHostProvider(this.__wbg_ptr);
     }
     clearSurface() {
         wasm.inkwebview_clearSurface(this.__wbg_ptr);
@@ -279,6 +435,22 @@ export class InkWebView {
         }
     }
     /**
+     * @param {any} state
+     */
+    dispatchConnectivityState(state) {
+        try {
+            const retptr = wasm.__wbindgen_add_to_stack_pointer(-16);
+            wasm.inkwebview_dispatchConnectivityState(retptr, this.__wbg_ptr, addHeapObject(state));
+            var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
+            var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
+            if (r1) {
+                throw takeObject(r0);
+            }
+        } finally {
+            wasm.__wbindgen_add_to_stack_pointer(16);
+        }
+    }
+    /**
      * @param {string} event_json
      */
     dispatchHostCapabilityEvent(event_json) {
@@ -424,12 +596,17 @@ export class InkWebView {
      * @param {string | null | undefined} theme_name
      * @param {string | null | undefined} theme_css
      * @param {boolean} system_agent
+     * @param {boolean} permission_checks
+     * @param {boolean} permission_requests
      * @param {string} loopback_routing_policy
      * @param {any} navigator_host
      * @param {any} host_packages
-     * @param {string | null} [host_fonts_dir]
+     * @param {string | null | undefined} host_fonts_dir
+     * @param {string | null | undefined} display_color_mode
+     * @param {number | null | undefined} display_color_bits
+     * @param {any} script_execution
      */
-    constructor(width, height, scale_factor, app_fps, layout_mode, theme_name, theme_css, system_agent, loopback_routing_policy, navigator_host, host_packages, host_fonts_dir) {
+    constructor(width, height, scale_factor, app_fps, layout_mode, theme_name, theme_css, system_agent, permission_checks, permission_requests, loopback_routing_policy, navigator_host, host_packages, host_fonts_dir, display_color_mode, display_color_bits, script_execution) {
         try {
             const retptr = wasm.__wbindgen_add_to_stack_pointer(-16);
             const ptr0 = passStringToWasm0(layout_mode, wasm.__wbindgen_export, wasm.__wbindgen_export2);
@@ -442,7 +619,9 @@ export class InkWebView {
             const len3 = WASM_VECTOR_LEN;
             var ptr4 = isLikeNone(host_fonts_dir) ? 0 : passStringToWasm0(host_fonts_dir, wasm.__wbindgen_export, wasm.__wbindgen_export2);
             var len4 = WASM_VECTOR_LEN;
-            wasm.inkwebview_new(retptr, width, height, scale_factor, app_fps, ptr0, len0, ptr1, len1, ptr2, len2, system_agent, ptr3, len3, addHeapObject(navigator_host), addHeapObject(host_packages), ptr4, len4);
+            var ptr5 = isLikeNone(display_color_mode) ? 0 : passStringToWasm0(display_color_mode, wasm.__wbindgen_export, wasm.__wbindgen_export2);
+            var len5 = WASM_VECTOR_LEN;
+            wasm.inkwebview_new(retptr, width, height, scale_factor, app_fps, ptr0, len0, ptr1, len1, ptr2, len2, system_agent, permission_checks, permission_requests, ptr3, len3, addHeapObject(navigator_host), addHeapObject(host_packages), ptr4, len4, ptr5, len5, isLikeNone(display_color_bits) ? 0x100000001 : (display_color_bits) >>> 0, addHeapObject(script_execution));
             var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
             var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
             var r2 = getDataViewMemory0().getInt32(retptr + 4 * 2, true);
@@ -452,6 +631,25 @@ export class InkWebView {
             this.__wbg_ptr = r0 >>> 0;
             InkWebViewFinalization.register(this, this.__wbg_ptr, this);
             return this;
+        } finally {
+            wasm.__wbindgen_add_to_stack_pointer(16);
+        }
+    }
+    /**
+     * Delivers a provider notification through the generation-scoped Agent connection.
+     * @param {string} event_json
+     */
+    notifyHostInvocation(event_json) {
+        try {
+            const retptr = wasm.__wbindgen_add_to_stack_pointer(-16);
+            const ptr0 = passStringToWasm0(event_json, wasm.__wbindgen_export, wasm.__wbindgen_export2);
+            const len0 = WASM_VECTOR_LEN;
+            wasm.inkwebview_notifyHostInvocation(retptr, this.__wbg_ptr, ptr0, len0);
+            var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
+            var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
+            if (r1) {
+                throw takeObject(r0);
+            }
         } finally {
             wasm.__wbindgen_add_to_stack_pointer(16);
         }
@@ -536,6 +734,25 @@ export class InkWebView {
         }
     }
     /**
+     * Patches embedding fields independently of conversation context publication.
+     * @param {string} patch_json
+     */
+    patchHostContext(patch_json) {
+        try {
+            const retptr = wasm.__wbindgen_add_to_stack_pointer(-16);
+            const ptr0 = passStringToWasm0(patch_json, wasm.__wbindgen_export, wasm.__wbindgen_export2);
+            const len0 = WASM_VECTOR_LEN;
+            wasm.inkwebview_patchHostContext(retptr, this.__wbg_ptr, ptr0, len0);
+            var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
+            var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
+            if (r1) {
+                throw takeObject(r0);
+            }
+        } finally {
+            wasm.__wbindgen_add_to_stack_pointer(16);
+        }
+    }
+    /**
      * @returns {boolean}
      */
     pollPreview() {
@@ -567,6 +784,31 @@ export class InkWebView {
                 throw takeObject(r1);
             }
             return r0 !== 0;
+        } finally {
+            wasm.__wbindgen_add_to_stack_pointer(16);
+        }
+    }
+    /**
+     * Forwards progress only if its original realm/request responder remains accepted.
+     * @param {string} realm
+     * @param {string} id
+     * @param {string} progress_json
+     */
+    reportHostProgress(realm, id, progress_json) {
+        try {
+            const retptr = wasm.__wbindgen_add_to_stack_pointer(-16);
+            const ptr0 = passStringToWasm0(realm, wasm.__wbindgen_export, wasm.__wbindgen_export2);
+            const len0 = WASM_VECTOR_LEN;
+            const ptr1 = passStringToWasm0(id, wasm.__wbindgen_export, wasm.__wbindgen_export2);
+            const len1 = WASM_VECTOR_LEN;
+            const ptr2 = passStringToWasm0(progress_json, wasm.__wbindgen_export, wasm.__wbindgen_export2);
+            const len2 = WASM_VECTOR_LEN;
+            wasm.inkwebview_reportHostProgress(retptr, this.__wbg_ptr, ptr0, len0, ptr1, len1, ptr2, len2);
+            var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
+            var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
+            if (r1) {
+                throw takeObject(r0);
+            }
         } finally {
             wasm.__wbindgen_add_to_stack_pointer(16);
         }
@@ -635,6 +877,71 @@ export class InkWebView {
         wasm.inkwebview_setViewport(this.__wbg_ptr, width, height, scale_factor, isLikeNone(reset_scroll) ? 0xFFFFFF : reset_scroll ? 1 : 0);
     }
     /**
+     * Shared raw stream transport. Consumer selection is explicit, never inferred
+     * from text, and source diagnostics remain synchronous for browser callers.
+     * @param {string} event_json
+     */
+    streamEvent(event_json) {
+        try {
+            const retptr = wasm.__wbindgen_add_to_stack_pointer(-16);
+            const ptr0 = passStringToWasm0(event_json, wasm.__wbindgen_export, wasm.__wbindgen_export2);
+            const len0 = WASM_VECTOR_LEN;
+            wasm.inkwebview_streamEvent(retptr, this.__wbg_ptr, ptr0, len0);
+            var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
+            var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
+            if (r1) {
+                throw takeObject(r0);
+            }
+        } finally {
+            wasm.__wbindgen_add_to_stack_pointer(16);
+        }
+    }
+    /**
+     * Text entry point shared by both bound Host stream consumers.
+     *
+     * Unlike [`Self::stream_event`], this does not JSON-encode/decode chunks.
+     * Both entry points share envelope validation, routing and lifecycle.
+     * The binding must remain alive until this synchronous call returns.
+     * @param {InkWebStream} stream
+     * @param {InkWebStreamAction} action
+     * @param {string | null} [chunk]
+     */
+    streamEventText(stream, action, chunk) {
+        try {
+            const retptr = wasm.__wbindgen_add_to_stack_pointer(-16);
+            _assertClass(stream, InkWebStream);
+            var ptr0 = isLikeNone(chunk) ? 0 : passStringToWasm0(chunk, wasm.__wbindgen_export, wasm.__wbindgen_export2);
+            var len0 = WASM_VECTOR_LEN;
+            wasm.inkwebview_streamEventText(retptr, this.__wbg_ptr, stream.__wbg_ptr, action, ptr0, len0);
+            var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
+            var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
+            if (r1) {
+                throw takeObject(r0);
+            }
+        } finally {
+            wasm.__wbindgen_add_to_stack_pointer(16);
+        }
+    }
+    /**
+     * Publishes the current provider's complete capabilities and App environment snapshot.
+     * @param {string} snapshot_json
+     */
+    updateHostProvider(snapshot_json) {
+        try {
+            const retptr = wasm.__wbindgen_add_to_stack_pointer(-16);
+            const ptr0 = passStringToWasm0(snapshot_json, wasm.__wbindgen_export, wasm.__wbindgen_export2);
+            const len0 = WASM_VECTOR_LEN;
+            wasm.inkwebview_updateHostProvider(retptr, this.__wbg_ptr, ptr0, len0);
+            var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
+            var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
+            if (r1) {
+                throw takeObject(r0);
+            }
+        } finally {
+            wasm.__wbindgen_add_to_stack_pointer(16);
+        }
+    }
+    /**
      * @param {string} focus
      * @param {string} target
      * @param {number} input_enabled
@@ -658,6 +965,284 @@ export class InkWebView {
     }
 }
 if (Symbol.dispose) InkWebView.prototype[Symbol.dispose] = InkWebView.prototype.free;
+
+/**
+ * Browser-owned wrapper around one native WorkerExecutionHost and its polling lifecycle.
+ */
+export class InkWebWorkerHost {
+    __destroy_into_raw() {
+        const ptr = this.__wbg_ptr;
+        this.__wbg_ptr = 0;
+        InkWebWorkerHostFinalization.unregister(this);
+        return ptr;
+    }
+    free() {
+        const ptr = this.__destroy_into_raw();
+        wasm.__wbg_inkwebworkerhost_free(ptr, 0);
+    }
+    /**
+     * Acknowledge an exact previously drained sequence after consumer processing.
+     *
+     * Returns `false` for stale, unknown, wrong or undelivered sequences. Accepted
+     * acknowledgements unblock only their producer or held terminal result.
+     * @param {string} id
+     * @param {number} sequence
+     * @returns {boolean}
+     */
+    acknowledge_chunk(id, sequence) {
+        const ptr0 = passStringToWasm0(id, wasm.__wbindgen_export, wasm.__wbindgen_export2);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.inkwebworkerhost_acknowledge_chunk(this.__wbg_ptr, ptr0, len0, sequence);
+        return ret !== 0;
+    }
+    /**
+     * Cooperatively cancels an admitted ID; its terminal event is returned by poll.
+     * @param {string} id
+     * @returns {boolean}
+     */
+    cancel(id) {
+        const ptr0 = passStringToWasm0(id, wasm.__wbindgen_export, wasm.__wbindgen_export2);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.inkwebworkerhost_cancel(this.__wbg_ptr, ptr0, len0);
+        return ret !== 0;
+    }
+    /**
+     * Admits one JSON operation and returns its opaque ID for later poll/cancel calls.
+     * @param {string} operation
+     * @param {string} input_json
+     * @param {number} timeout_ms
+     * @returns {string}
+     */
+    invoke(operation, input_json, timeout_ms) {
+        let deferred4_0;
+        let deferred4_1;
+        try {
+            const retptr = wasm.__wbindgen_add_to_stack_pointer(-16);
+            const ptr0 = passStringToWasm0(operation, wasm.__wbindgen_export, wasm.__wbindgen_export2);
+            const len0 = WASM_VECTOR_LEN;
+            const ptr1 = passStringToWasm0(input_json, wasm.__wbindgen_export, wasm.__wbindgen_export2);
+            const len1 = WASM_VECTOR_LEN;
+            wasm.inkwebworkerhost_invoke(retptr, this.__wbg_ptr, ptr0, len0, ptr1, len1, timeout_ms);
+            var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
+            var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
+            var r2 = getDataViewMemory0().getInt32(retptr + 4 * 2, true);
+            var r3 = getDataViewMemory0().getInt32(retptr + 4 * 3, true);
+            var ptr3 = r0;
+            var len3 = r1;
+            if (r3) {
+                ptr3 = 0; len3 = 0;
+                throw takeObject(r2);
+            }
+            deferred4_0 = ptr3;
+            deferred4_1 = len3;
+            return getStringFromWasm0(ptr3, len3);
+        } finally {
+            wasm.__wbindgen_add_to_stack_pointer(16);
+            wasm.__wbindgen_export4(deferred4_0, deferred4_1, 1);
+        }
+    }
+    /**
+     * Start acknowledged incremental output while keeping a separate final JSON result.
+     *
+     * Drain [`Self::poll_chunks`] and acknowledge each consumed sequence with
+     * [`Self::acknowledge_chunk`]. Use [`Self::poll`] for progress and completion.
+     *
+     * # Errors
+     *
+     * Rejects invalid JSON/input, timeout/admission limits and closed or failed
+     * sessions using the same contract as [`Self::invoke`].
+     * @param {string} operation
+     * @param {string} input_json
+     * @param {number} timeout_ms
+     * @returns {string}
+     */
+    invoke_stream(operation, input_json, timeout_ms) {
+        let deferred4_0;
+        let deferred4_1;
+        try {
+            const retptr = wasm.__wbindgen_add_to_stack_pointer(-16);
+            const ptr0 = passStringToWasm0(operation, wasm.__wbindgen_export, wasm.__wbindgen_export2);
+            const len0 = WASM_VECTOR_LEN;
+            const ptr1 = passStringToWasm0(input_json, wasm.__wbindgen_export, wasm.__wbindgen_export2);
+            const len1 = WASM_VECTOR_LEN;
+            wasm.inkwebworkerhost_invoke_stream(retptr, this.__wbg_ptr, ptr0, len0, ptr1, len1, timeout_ms);
+            var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
+            var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
+            var r2 = getDataViewMemory0().getInt32(retptr + 4 * 2, true);
+            var r3 = getDataViewMemory0().getInt32(retptr + 4 * 3, true);
+            var ptr3 = r0;
+            var len3 = r1;
+            if (r3) {
+                ptr3 = 0; len3 = 0;
+                throw takeObject(r2);
+            }
+            deferred4_0 = ptr3;
+            deferred4_1 = len3;
+            return getStringFromWasm0(ptr3, len3);
+        } finally {
+            wasm.__wbindgen_add_to_stack_pointer(16);
+            wasm.__wbindgen_export4(deferred4_0, deferred4_1, 1);
+        }
+    }
+    /**
+     * Open the named Worker from browser-supplied files and private JSON configuration.
+     *
+     * The optional fourth argument declares service capability names; omitting it
+     * preserves three-argument construction with no advertised capabilities.
+     * Continue polling while module initialization or calls are outstanding.
+     *
+     * # Errors
+     *
+     * Rejects invalid files, Worker declarations, configuration JSON or capability
+     * names, as well as synchronous runtime/module-loading failures.
+     * @param {Map<any, any>} files
+     * @param {string} worker
+     * @param {string} configuration_json
+     * @param {string | null} [service_capabilities_json]
+     */
+    constructor(files, worker, configuration_json, service_capabilities_json) {
+        try {
+            const retptr = wasm.__wbindgen_add_to_stack_pointer(-16);
+            const ptr0 = passStringToWasm0(worker, wasm.__wbindgen_export, wasm.__wbindgen_export2);
+            const len0 = WASM_VECTOR_LEN;
+            const ptr1 = passStringToWasm0(configuration_json, wasm.__wbindgen_export, wasm.__wbindgen_export2);
+            const len1 = WASM_VECTOR_LEN;
+            var ptr2 = isLikeNone(service_capabilities_json) ? 0 : passStringToWasm0(service_capabilities_json, wasm.__wbindgen_export, wasm.__wbindgen_export2);
+            var len2 = WASM_VECTOR_LEN;
+            wasm.inkwebworkerhost_new(retptr, addHeapObject(files), ptr0, len0, ptr1, len1, ptr2, len2);
+            var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
+            var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
+            var r2 = getDataViewMemory0().getInt32(retptr + 4 * 2, true);
+            if (r2) {
+                throw takeObject(r1);
+            }
+            this.__wbg_ptr = r0 >>> 0;
+            InkWebWorkerHostFinalization.register(this, this.__wbg_ptr, this);
+            return this;
+        } finally {
+            wasm.__wbindgen_add_to_stack_pointer(16);
+        }
+    }
+    /**
+     * Drive the Worker runtime and drain serialized progress/completion events.
+     *
+     * Service requests and incremental data use independent channels: also drain
+     * [`Self::poll_services`] and [`Self::poll_chunks`] while work is outstanding.
+     * @returns {string}
+     */
+    poll() {
+        let deferred1_0;
+        let deferred1_1;
+        try {
+            const retptr = wasm.__wbindgen_add_to_stack_pointer(-16);
+            wasm.inkwebworkerhost_poll(retptr, this.__wbg_ptr);
+            var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
+            var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
+            deferred1_0 = r0;
+            deferred1_1 = r1;
+            return getStringFromWasm0(r0, r1);
+        } finally {
+            wasm.__wbindgen_add_to_stack_pointer(16);
+            wasm.__wbindgen_export4(deferred1_0, deferred1_1, 1);
+        }
+    }
+    /**
+     * Drain serialized incremental chunks and mark them eligible for acknowledgement.
+     *
+     * Each entry carries `requestId`, `sequence` and tagged JSON/base64 data.
+     * This does not acknowledge consumption or drain progress/completion events.
+     * @returns {string}
+     */
+    poll_chunks() {
+        let deferred1_0;
+        let deferred1_1;
+        try {
+            const retptr = wasm.__wbindgen_add_to_stack_pointer(-16);
+            wasm.inkwebworkerhost_poll_chunks(retptr, this.__wbg_ptr);
+            var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
+            var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
+            deferred1_0 = r0;
+            deferred1_1 = r1;
+            return getStringFromWasm0(r0, r1);
+        } finally {
+            wasm.__wbindgen_add_to_stack_pointer(16);
+            wasm.__wbindgen_export4(deferred1_0, deferred1_1, 1);
+        }
+    }
+    /**
+     * Drain JSON service requests and lifecycle notifications for the SDK host.
+     *
+     * The caller must respond through [`Self::service_command`] and execute host
+     * resource closers when release notifications arrive.
+     * @returns {string}
+     */
+    poll_services() {
+        let deferred1_0;
+        let deferred1_1;
+        try {
+            const retptr = wasm.__wbindgen_add_to_stack_pointer(-16);
+            wasm.inkwebworkerhost_poll_services(retptr, this.__wbg_ptr);
+            var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
+            var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
+            deferred1_0 = r0;
+            deferred1_1 = r1;
+            return getStringFromWasm0(r0, r1);
+        } finally {
+            wasm.__wbindgen_add_to_stack_pointer(16);
+            wasm.__wbindgen_export4(deferred1_0, deferred1_1, 1);
+        }
+    }
+    /**
+     * Submit a bounded serialized service response, progress update or resource registration.
+     *
+     * Returns a serde `Result` JSON envelope containing an acceptance boolean,
+     * resource token or structured error. Stale responses do not revive ended calls.
+     * @param {string} command
+     * @returns {string}
+     */
+    service_command(command) {
+        let deferred2_0;
+        let deferred2_1;
+        try {
+            const retptr = wasm.__wbindgen_add_to_stack_pointer(-16);
+            const ptr0 = passStringToWasm0(command, wasm.__wbindgen_export, wasm.__wbindgen_export2);
+            const len0 = WASM_VECTOR_LEN;
+            wasm.inkwebworkerhost_service_command(retptr, this.__wbg_ptr, ptr0, len0);
+            var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
+            var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
+            deferred2_0 = r0;
+            deferred2_1 = r1;
+            return getStringFromWasm0(r0, r1);
+        } finally {
+            wasm.__wbindgen_add_to_stack_pointer(16);
+            wasm.__wbindgen_export4(deferred2_0, deferred2_1, 1);
+        }
+    }
+    /**
+     * Close the Worker session and return terminal events for outstanding requests.
+     *
+     * Then drain [`Self::poll_services`] to execute host resource-release callbacks
+     * and observe session closure. Repeated shutdown does not duplicate terminals.
+     * @returns {string}
+     */
+    shutdown() {
+        let deferred1_0;
+        let deferred1_1;
+        try {
+            const retptr = wasm.__wbindgen_add_to_stack_pointer(-16);
+            wasm.inkwebworkerhost_shutdown(retptr, this.__wbg_ptr);
+            var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
+            var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
+            deferred1_0 = r0;
+            deferred1_1 = r1;
+            return getStringFromWasm0(r0, r1);
+        } finally {
+            wasm.__wbindgen_add_to_stack_pointer(16);
+            wasm.__wbindgen_export4(deferred1_0, deferred1_1, 1);
+        }
+    }
+}
+if (Symbol.dispose) InkWebWorkerHost.prototype[Symbol.dispose] = InkWebWorkerHost.prototype.free;
 
 /**
  * @returns {string}
@@ -697,6 +1282,25 @@ export function get_version() {
         wasm.__wbindgen_add_to_stack_pointer(16);
         wasm.__wbindgen_export4(deferred1_0, deferred1_1, 1);
     }
+}
+
+/**
+ * @param {number} size
+ * @returns {number}
+ */
+export function ink_alloc(size) {
+    const ret = wasm.ink_alloc(size);
+    return ret >>> 0;
+}
+
+/**
+ * # Safety
+ * `pointer` must be a live allocation from `ink_alloc` with the same `size`.
+ * @param {number} pointer
+ * @param {number} size
+ */
+export function ink_dealloc(pointer, size) {
+    wasm.ink_dealloc(pointer, size);
 }
 
 /**
@@ -798,6 +1402,10 @@ function __wbg_get_imports() {
             const ret = getObject(arg0) === undefined;
             return ret;
         },
+        __wbg___wbindgen_jsval_eq_d3465d8a07697228: function(arg0, arg1) {
+            const ret = getObject(arg0) === getObject(arg1);
+            return ret;
+        },
         __wbg___wbindgen_number_get_c7f42aed0525c451: function(arg0, arg1) {
             const obj = getObject(arg1);
             const ret = typeof(obj) === 'number' ? obj : undefined;
@@ -832,6 +1440,12 @@ function __wbg_get_imports() {
         __wbg_addColorStop_e4af4b30913e9aa4: function() { return handleError(function (arg0, arg1, arg2, arg3) {
             getObject(arg0).addColorStop(arg1, getStringFromWasm0(arg2, arg3));
         }, arguments); },
+        __wbg_addEventListener_8176dab41b09531c: function() { return handleError(function (arg0, arg1, arg2, arg3) {
+            getObject(arg0).addEventListener(getStringFromWasm0(arg1, arg2), getObject(arg3));
+        }, arguments); },
+        __wbg_addTrack_a5ab65174f563448: function(arg0, arg1) {
+            getObject(arg0).addTrack(getObject(arg1));
+        },
         __wbg_appendChild_e95c8b3b936d250a: function() { return handleError(function (arg0, arg1) {
             const ret = getObject(arg0).appendChild(getObject(arg1));
             return addHeapObject(ret);
@@ -856,49 +1470,49 @@ function __wbg_get_imports() {
             const ret = getObject(arg0).arrayBuffer();
             return addHeapObject(ret);
         }, arguments); },
-        __wbg_audioBuffer_ef69e4d149fd0666: function() { return handleError(function (arg0, arg1, arg2, arg3, arg4, arg5) {
+        __wbg_audioBuffer_17930e2c5f9a06b0: function() { return handleError(function (arg0, arg1, arg2, arg3, arg4, arg5) {
             audioBuffer(arg0 >>> 0, arg1 >>> 0, arg2 >>> 0, arg3, arg4 >>> 0, takeObject(arg5));
         }, arguments); },
-        __wbg_audioClose_7a94abff08fbfca5: function(arg0) {
+        __wbg_audioClose_37d8bacafc5c941c: function(arg0) {
             audioClose(arg0 >>> 0);
         },
-        __wbg_audioCommand_8abd2733d10fb7bd: function() { return handleError(function (arg0, arg1, arg2) {
+        __wbg_audioCommand_f6b2c06252762cf4: function() { return handleError(function (arg0, arg1, arg2) {
             audioCommand(arg0 >>> 0, getStringFromWasm0(arg1, arg2));
         }, arguments); },
-        __wbg_audioCurrentTime_6b360b71a4715f37: function(arg0) {
+        __wbg_audioCurrentTime_c079432c7d82113b: function(arg0) {
             const ret = audioCurrentTime(arg0 >>> 0);
             return ret;
         },
-        __wbg_audioDecode_29ff57a2e500baa2: function(arg0, arg1) {
+        __wbg_audioDecode_675d781e21273699: function(arg0, arg1) {
             const ret = audioDecode(arg0 >>> 0, takeObject(arg1));
             return addHeapObject(ret);
         },
-        __wbg_audioHistory_85286d1defdba157: function() { return handleError(function (arg0, arg1, arg2) {
-            const ret = audioHistory(arg0 >>> 0, arg1 >>> 0, arg2 >>> 0);
+        __wbg_audioHistory_1ff5316002b9388b: function() { return handleError(function (arg0, arg1, arg2, arg3) {
+            const ret = audioHistory(arg0 >>> 0, arg1 >>> 0, arg2 >>> 0, arg3 >>> 0);
             return addHeapObject(ret);
         }, arguments); },
-        __wbg_audioMediaStreamSource_c52554c3dea3057e: function() { return handleError(function (arg0, arg1, arg2, arg3) {
+        __wbg_audioMediaStreamSource_e15e5468a348fdaf: function() { return handleError(function (arg0, arg1, arg2, arg3) {
             audioMediaStreamSource(arg0 >>> 0, arg1 >>> 0, arg2 >>> 0, takeObject(arg3));
         }, arguments); },
-        __wbg_audioPoll_703f159525db41d7: function(arg0, arg1) {
+        __wbg_audioPoll_03af61649200cd7f: function(arg0, arg1) {
             const ret = audioPoll(arg1 >>> 0);
             const ptr1 = passStringToWasm0(ret, wasm.__wbindgen_export, wasm.__wbindgen_export2);
             const len1 = WASM_VECTOR_LEN;
             getDataViewMemory0().setInt32(arg0 + 4 * 1, len1, true);
             getDataViewMemory0().setInt32(arg0 + 4 * 0, ptr1, true);
         },
-        __wbg_audioRemoveMediaStreamSource_3c1edbfc090f323f: function(arg0, arg1, arg2) {
+        __wbg_audioRemoveMediaStreamSource_cbd4ed2ceabb3b9f: function(arg0, arg1, arg2) {
             audioRemoveMediaStreamSource(arg0 >>> 0, arg1 >>> 0, arg2 >>> 0);
         },
-        __wbg_audioRunning_26bb76e87a243ee9: function(arg0, arg1) {
+        __wbg_audioRunning_a42aad72e6c63a4f: function(arg0, arg1) {
             const ret = audioRunning(arg0 >>> 0, arg1 !== 0);
             return addHeapObject(ret);
         },
-        __wbg_audioSampleRate_8980985e9879a025: function(arg0) {
+        __wbg_audioSampleRate_3e6fb3091fb8a5c0: function(arg0) {
             const ret = audioSampleRate(arg0 >>> 0);
             return ret;
         },
-        __wbg_audioState_54db417ad8cbc6b7: function(arg0, arg1) {
+        __wbg_audioState_dfaacb73ad52df68: function(arg0, arg1) {
             const ret = audioState(arg1 >>> 0);
             const ptr1 = passStringToWasm0(ret, wasm.__wbindgen_export, wasm.__wbindgen_export2);
             const len1 = WASM_VECTOR_LEN;
@@ -967,8 +1581,15 @@ function __wbg_get_imports() {
         __wbg_clip_650afbf402c47658: function(arg0) {
             getObject(arg0).clip();
         },
+        __wbg_clone_4845b6134db790c3: function(arg0) {
+            const ret = getObject(arg0).clone();
+            return addHeapObject(ret);
+        },
         __wbg_closePath_d9cf40637e9c89c2: function(arg0) {
             getObject(arg0).closePath();
+        },
+        __wbg_close_7e700111d27bdd8c: function(arg0) {
+            getObject(arg0).close();
         },
         __wbg_close_88106990eea7f544: function() { return handleError(function (arg0) {
             getObject(arg0).close();
@@ -983,14 +1604,14 @@ function __wbg_get_imports() {
             const ret = getObject(arg0).code;
             return ret;
         },
-        __wbg_configureAudioAssets_4d7286c8a9797580: function(arg0, arg1) {
+        __wbg_configureAudioAssets_da4ec9bb593408d8: function(arg0, arg1) {
             configureAudioAssets(getStringFromWasm0(arg0, arg1));
         },
         __wbg_construct_2367e500aed1ab8c: function() { return handleError(function (arg0, arg1) {
             const ret = Reflect.construct(getObject(arg0), getObject(arg1));
             return addHeapObject(ret);
         }, arguments); },
-        __wbg_createAudioContext_87abe8040a23a820: function() { return handleError(function (arg0) {
+        __wbg_createAudioContext_91c17b5bcec951f1: function() { return handleError(function (arg0) {
             const ret = createAudioContext(arg0);
             return ret;
         }, arguments); },
@@ -1042,6 +1663,10 @@ function __wbg_get_imports() {
         },
         __wbg_debug_4e190d233ee2e0d8: function(arg0, arg1, arg2, arg3) {
             console.debug(getObject(arg0), getObject(arg1), getObject(arg2), getObject(arg3));
+        },
+        __wbg_delete_8ce7457a420be535: function(arg0, arg1) {
+            const ret = getObject(arg0).delete(getObject(arg1));
+            return ret;
         },
         __wbg_deviceId_899480f7d34434bf: function(arg0, arg1) {
             const ret = getObject(arg1).deviceId;
@@ -1228,6 +1853,13 @@ function __wbg_get_imports() {
             const ret = getObject(arg0).height;
             return ret;
         },
+        __wbg_id_4df310ae3576bbac: function(arg0, arg1) {
+            const ret = getObject(arg1).id;
+            const ptr1 = passStringToWasm0(ret, wasm.__wbindgen_export, wasm.__wbindgen_export2);
+            const len1 = WASM_VECTOR_LEN;
+            getDataViewMemory0().setInt32(arg0 + 4 * 1, len1, true);
+            getDataViewMemory0().setInt32(arg0 + 4 * 0, ptr1, true);
+        },
         __wbg_id_9cf1b9ef000913dd: function(arg0, arg1) {
             const ret = getObject(arg1).id;
             const ptr1 = passStringToWasm0(ret, wasm.__wbindgen_export, wasm.__wbindgen_export2);
@@ -1258,6 +1890,26 @@ function __wbg_get_imports() {
             const ret = result;
             return ret;
         },
+        __wbg_instanceof_EventTarget_8669c4aa1d0ee593: function(arg0) {
+            let result;
+            try {
+                result = getObject(arg0) instanceof EventTarget;
+            } catch (_) {
+                result = false;
+            }
+            const ret = result;
+            return ret;
+        },
+        __wbg_instanceof_Float32Array_9a34bb226df681de: function(arg0) {
+            let result;
+            try {
+                result = getObject(arg0) instanceof Float32Array;
+            } catch (_) {
+                result = false;
+            }
+            const ret = result;
+            return ret;
+        },
         __wbg_instanceof_HtmlCanvasElement_ea4dfc3bb77c734b: function(arg0) {
             let result;
             try {
@@ -1282,6 +1934,16 @@ function __wbg_get_imports() {
             let result;
             try {
                 result = getObject(arg0) instanceof Map;
+            } catch (_) {
+                result = false;
+            }
+            const ret = result;
+            return ret;
+        },
+        __wbg_instanceof_MediaStreamTrack_d53a1874bca5727c: function(arg0) {
+            let result;
+            try {
+                result = getObject(arg0) instanceof MediaStreamTrack;
             } catch (_) {
                 result = false;
             }
@@ -1360,6 +2022,10 @@ function __wbg_get_imports() {
         },
         __wbg_isArray_c3109d14ffc06469: function(arg0) {
             const ret = Array.isArray(getObject(arg0));
+            return ret;
+        },
+        __wbg_is_8f7ba86b7f249abd: function(arg0, arg1) {
+            const ret = Object.is(getObject(arg0), getObject(arg1));
             return ret;
         },
         __wbg_iterator_013bc09ec998c2a7: function() {
@@ -1454,12 +2120,38 @@ function __wbg_get_imports() {
             const ret = getObject(arg0).navigator;
             return addHeapObject(ret);
         },
+        __wbg_new_036bd6cd9cea9e73: function(arg0, arg1) {
+            try {
+                var state0 = {a: arg0, b: arg1};
+                var cb0 = (arg0, arg1) => {
+                    const a = state0.a;
+                    state0.a = 0;
+                    try {
+                        return __wasm_bindgen_func_elem_16605(a, state0.b, arg0, arg1);
+                    } finally {
+                        state0.a = a;
+                    }
+                };
+                const ret = new Promise(cb0);
+                return addHeapObject(ret);
+            } finally {
+                state0.a = 0;
+            }
+        },
         __wbg_new_0c7403db6e782f19: function(arg0) {
             const ret = new Uint8Array(getObject(arg0));
             return addHeapObject(ret);
         },
         __wbg_new_15a4889b4b90734d: function() { return handleError(function () {
             const ret = new Headers();
+            return addHeapObject(ret);
+        }, arguments); },
+        __wbg_new_191521fecb171639: function(arg0, arg1) {
+            const ret = new RangeError(getStringFromWasm0(arg0, arg1));
+            return addHeapObject(ret);
+        },
+        __wbg_new_1b792d90f7c7a3b4: function() { return handleError(function () {
+            const ret = new MessageChannel();
             return addHeapObject(ret);
         }, arguments); },
         __wbg_new_1d9b79eab939cd4b: function() { return handleError(function () {
@@ -1482,6 +2174,10 @@ function __wbg_get_imports() {
             const ret = new Error(getStringFromWasm0(arg0, arg1));
             return addHeapObject(ret);
         },
+        __wbg_new_681fbeb33adfe5bb: function() { return handleError(function () {
+            const ret = new MediaStream();
+            return addHeapObject(ret);
+        }, arguments); },
         __wbg_new_682678e2f47e32bc: function() {
             const ret = new Array();
             return addHeapObject(ret);
@@ -1513,7 +2209,7 @@ function __wbg_get_imports() {
                     const a = state0.a;
                     state0.a = 0;
                     try {
-                        return __wasm_bindgen_func_elem_20894(a, state0.b, arg0, arg1);
+                        return __wasm_bindgen_func_elem_16605(a, state0.b, arg0, arg1);
                     } finally {
                         state0.a = a;
                     }
@@ -1556,12 +2252,20 @@ function __wbg_get_imports() {
             const ret = getObject(arg0).now();
             return ret;
         },
+        __wbg_now_5f7ff24a06818d0e: function() {
+            const ret = performance.now();
+            return ret;
+        },
         __wbg_now_a9b7df1cbee90986: function() {
             const ret = Date.now();
             return ret;
         },
         __wbg_now_e7c6795a7f81e10f: function(arg0) {
             const ret = getObject(arg0).now();
+            return ret;
+        },
+        __wbg_now_fee2464445f5be35: function() {
+            const ret = performance.now();
             return ret;
         },
         __wbg_of_07054ba808010e4f: function(arg0) {
@@ -1599,6 +2303,17 @@ function __wbg_get_imports() {
             const ret = getObject(arg0).play();
             return addHeapObject(ret);
         }, arguments); },
+        __wbg_port1_8267146008301e78: function(arg0) {
+            const ret = getObject(arg0).port1;
+            return addHeapObject(ret);
+        },
+        __wbg_port2_1742efa161730e58: function(arg0) {
+            const ret = getObject(arg0).port2;
+            return addHeapObject(ret);
+        },
+        __wbg_postMessage_1f50a9885ee45fb0: function() { return handleError(function (arg0, arg1) {
+            getObject(arg0).postMessage(getObject(arg1));
+        }, arguments); },
         __wbg_process_44c7a14e11e9f69e: function(arg0) {
             const ret = getObject(arg0).process;
             return addHeapObject(ret);
@@ -1633,6 +2348,10 @@ function __wbg_get_imports() {
             const ret = getObject(arg0).queueMicrotask;
             return addHeapObject(ret);
         },
+        __wbg_race_04dca79de55bb877: function(arg0) {
+            const ret = Promise.race(getObject(arg0));
+            return addHeapObject(ret);
+        },
         __wbg_randomFillSync_6c25eac9869eb53c: function() { return handleError(function (arg0, arg1) {
             getObject(arg0).randomFillSync(takeObject(arg1));
         }, arguments); },
@@ -1654,6 +2373,9 @@ function __wbg_get_imports() {
         __wbg_rect_a7f5a58f447e85c2: function(arg0, arg1, arg2, arg3, arg4) {
             getObject(arg0).rect(arg1, arg2, arg3, arg4);
         },
+        __wbg_removeEventListener_7bdf07404d9b24bd: function() { return handleError(function (arg0, arg1, arg2, arg3) {
+            getObject(arg0).removeEventListener(getStringFromWasm0(arg1, arg2), getObject(arg3));
+        }, arguments); },
         __wbg_requestAnimationFrame_6f039d778639cc28: function() { return handleError(function (arg0, arg1) {
             const ret = getObject(arg0).requestAnimationFrame(getObject(arg1));
             return ret;
@@ -1733,6 +2455,9 @@ function __wbg_get_imports() {
         __wbg_set_currentTime_8dff14aaffa6af0b: function(arg0, arg1) {
             getObject(arg0).currentTime = arg1;
         },
+        __wbg_set_enabled_87a60bc97853f510: function(arg0, arg1) {
+            getObject(arg0).enabled = arg1 !== 0;
+        },
         __wbg_set_fde2cec06c23692b: function(arg0, arg1, arg2) {
             const ret = getObject(arg0).set(getObject(arg1), getObject(arg2));
             return addHeapObject(ret);
@@ -1804,6 +2529,9 @@ function __wbg_get_imports() {
             getObject(arg0).onloadedmetadata = getObject(arg1);
         },
         __wbg_set_onmessage_c1db358b9c38e3f1: function(arg0, arg1) {
+            getObject(arg0).onmessage = getObject(arg1);
+        },
+        __wbg_set_onmessage_f25fb55032dd93eb: function(arg0, arg1) {
             getObject(arg0).onmessage = getObject(arg1);
         },
         __wbg_set_onopen_cd47b8fb1d92dee9: function(arg0, arg1) {
@@ -1878,6 +2606,9 @@ function __wbg_get_imports() {
             getDataViewMemory0().setInt32(arg0 + 4 * 1, len1, true);
             getDataViewMemory0().setInt32(arg0 + 4 * 0, ptr1, true);
         },
+        __wbg_start_fe881c7e1e08aeef: function(arg0) {
+            getObject(arg0).start();
+        },
         __wbg_static_accessor_GLOBAL_8cfadc87a297ca02: function() {
             const ret = typeof global === 'undefined' ? null : global;
             return isLikeNone(ret) ? 0 : addHeapObject(ret);
@@ -1933,13 +2664,6 @@ function __wbg_get_imports() {
             const ret = getObject(arg0).then(getObject(arg1));
             return addHeapObject(ret);
         },
-        __wbg_toDataURL_3e14c9209664a1c4: function() { return handleError(function (arg0, arg1, arg2, arg3) {
-            const ret = getObject(arg1).toDataURL(getStringFromWasm0(arg2, arg3));
-            const ptr1 = passStringToWasm0(ret, wasm.__wbindgen_export, wasm.__wbindgen_export2);
-            const len1 = WASM_VECTOR_LEN;
-            getDataViewMemory0().setInt32(arg0 + 4 * 1, len1, true);
-            getDataViewMemory0().setInt32(arg0 + 4 * 0, ptr1, true);
-        }, arguments); },
         __wbg_transform_468bf4d1276431ab: function() { return handleError(function (arg0, arg1, arg2, arg3, arg4, arg5, arg6) {
             getObject(arg0).transform(arg1, arg2, arg3, arg4, arg5, arg6);
         }, arguments); },
@@ -1955,6 +2679,10 @@ function __wbg_get_imports() {
         },
         __wbg_value_ee3a06f4579184fa: function(arg0) {
             const ret = getObject(arg0).value;
+            return addHeapObject(ret);
+        },
+        __wbg_values_1e6d547ce555ce44: function(arg0) {
+            const ret = getObject(arg0).values();
             return addHeapObject(ret);
         },
         __wbg_versions_276b2795b1c6a219: function(arg0) {
@@ -1993,43 +2721,43 @@ function __wbg_get_imports() {
             return ret;
         },
         __wbindgen_cast_0000000000000001: function(arg0, arg1) {
-            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [Externref], shim_idx: 5154, ret: Unit, inner_ret: Some(Unit) }, mutable: true }) -> Externref`.
-            const ret = makeMutClosure(arg0, arg1, __wasm_bindgen_func_elem_19805);
+            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [Externref], shim_idx: 17, ret: Unit, inner_ret: Some(Unit) }, mutable: true }) -> Externref`.
+            const ret = makeMutClosure(arg0, arg1, __wasm_bindgen_func_elem_850);
             return addHeapObject(ret);
         },
         __wbindgen_cast_0000000000000002: function(arg0, arg1) {
-            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [Externref], shim_idx: 5157, ret: NamedExternref("Promise<any>"), inner_ret: Some(NamedExternref("Promise<any>")) }, mutable: true }) -> Externref`.
-            const ret = makeMutClosure(arg0, arg1, __wasm_bindgen_func_elem_19808);
+            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [Externref], shim_idx: 30, ret: NamedExternref("Promise<any>"), inner_ret: Some(NamedExternref("Promise<any>")) }, mutable: true }) -> Externref`.
+            const ret = makeMutClosure(arg0, arg1, __wasm_bindgen_func_elem_848);
             return addHeapObject(ret);
         },
         __wbindgen_cast_0000000000000003: function(arg0, arg1) {
-            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [Externref], shim_idx: 5217, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
-            const ret = makeMutClosure(arg0, arg1, __wasm_bindgen_func_elem_20901);
+            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [Externref], shim_idx: 701, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
+            const ret = makeMutClosure(arg0, arg1, __wasm_bindgen_func_elem_16568);
             return addHeapObject(ret);
         },
         __wbindgen_cast_0000000000000004: function(arg0, arg1) {
-            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [F64], shim_idx: 5159, ret: Unit, inner_ret: Some(Unit) }, mutable: true }) -> Externref`.
-            const ret = makeMutClosure(arg0, arg1, __wasm_bindgen_func_elem_19810);
+            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [F64], shim_idx: 28, ret: Unit, inner_ret: Some(Unit) }, mutable: true }) -> Externref`.
+            const ret = makeMutClosure(arg0, arg1, __wasm_bindgen_func_elem_846);
             return addHeapObject(ret);
         },
         __wbindgen_cast_0000000000000005: function(arg0, arg1) {
-            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [NamedExternref("CloseEvent")], shim_idx: 5154, ret: Unit, inner_ret: Some(Unit) }, mutable: true }) -> Externref`.
-            const ret = makeMutClosure(arg0, arg1, __wasm_bindgen_func_elem_19805_4);
+            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [NamedExternref("CloseEvent")], shim_idx: 17, ret: Unit, inner_ret: Some(Unit) }, mutable: true }) -> Externref`.
+            const ret = makeMutClosure(arg0, arg1, __wasm_bindgen_func_elem_850_4);
             return addHeapObject(ret);
         },
         __wbindgen_cast_0000000000000006: function(arg0, arg1) {
-            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [NamedExternref("Event")], shim_idx: 5154, ret: Unit, inner_ret: Some(Unit) }, mutable: true }) -> Externref`.
-            const ret = makeMutClosure(arg0, arg1, __wasm_bindgen_func_elem_19805_5);
+            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [NamedExternref("Event")], shim_idx: 17, ret: Unit, inner_ret: Some(Unit) }, mutable: true }) -> Externref`.
+            const ret = makeMutClosure(arg0, arg1, __wasm_bindgen_func_elem_850_5);
             return addHeapObject(ret);
         },
         __wbindgen_cast_0000000000000007: function(arg0, arg1) {
-            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [NamedExternref("MessageEvent")], shim_idx: 5154, ret: Unit, inner_ret: Some(Unit) }, mutable: true }) -> Externref`.
-            const ret = makeMutClosure(arg0, arg1, __wasm_bindgen_func_elem_19805_6);
+            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [NamedExternref("MessageEvent")], shim_idx: 17, ret: Unit, inner_ret: Some(Unit) }, mutable: true }) -> Externref`.
+            const ret = makeMutClosure(arg0, arg1, __wasm_bindgen_func_elem_850_6);
             return addHeapObject(ret);
         },
         __wbindgen_cast_0000000000000008: function(arg0, arg1) {
-            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [], shim_idx: 215, ret: Unit, inner_ret: Some(Unit) }, mutable: true }) -> Externref`.
-            const ret = makeMutClosure(arg0, arg1, __wasm_bindgen_func_elem_1027);
+            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [], shim_idx: 36, ret: Unit, inner_ret: Some(Unit) }, mutable: true }) -> Externref`.
+            const ret = makeMutClosure(arg0, arg1, __wasm_bindgen_func_elem_3549);
             return addHeapObject(ret);
         },
         __wbindgen_cast_0000000000000009: function(arg0) {
@@ -2084,35 +2812,35 @@ function __wbg_get_imports() {
     };
 }
 
-function __wasm_bindgen_func_elem_1027(arg0, arg1) {
-    wasm.__wasm_bindgen_func_elem_1027(arg0, arg1);
+function __wasm_bindgen_func_elem_3549(arg0, arg1) {
+    wasm.__wasm_bindgen_func_elem_3549(arg0, arg1);
 }
 
-function __wasm_bindgen_func_elem_19805(arg0, arg1, arg2) {
-    wasm.__wasm_bindgen_func_elem_19805(arg0, arg1, addHeapObject(arg2));
+function __wasm_bindgen_func_elem_850(arg0, arg1, arg2) {
+    wasm.__wasm_bindgen_func_elem_850(arg0, arg1, addHeapObject(arg2));
 }
 
-function __wasm_bindgen_func_elem_19805_4(arg0, arg1, arg2) {
-    wasm.__wasm_bindgen_func_elem_19805_4(arg0, arg1, addHeapObject(arg2));
+function __wasm_bindgen_func_elem_850_4(arg0, arg1, arg2) {
+    wasm.__wasm_bindgen_func_elem_850_4(arg0, arg1, addHeapObject(arg2));
 }
 
-function __wasm_bindgen_func_elem_19805_5(arg0, arg1, arg2) {
-    wasm.__wasm_bindgen_func_elem_19805_5(arg0, arg1, addHeapObject(arg2));
+function __wasm_bindgen_func_elem_850_5(arg0, arg1, arg2) {
+    wasm.__wasm_bindgen_func_elem_850_5(arg0, arg1, addHeapObject(arg2));
 }
 
-function __wasm_bindgen_func_elem_19805_6(arg0, arg1, arg2) {
-    wasm.__wasm_bindgen_func_elem_19805_6(arg0, arg1, addHeapObject(arg2));
+function __wasm_bindgen_func_elem_850_6(arg0, arg1, arg2) {
+    wasm.__wasm_bindgen_func_elem_850_6(arg0, arg1, addHeapObject(arg2));
 }
 
-function __wasm_bindgen_func_elem_19808(arg0, arg1, arg2) {
-    const ret = wasm.__wasm_bindgen_func_elem_19808(arg0, arg1, addHeapObject(arg2));
+function __wasm_bindgen_func_elem_848(arg0, arg1, arg2) {
+    const ret = wasm.__wasm_bindgen_func_elem_848(arg0, arg1, addHeapObject(arg2));
     return takeObject(ret);
 }
 
-function __wasm_bindgen_func_elem_20901(arg0, arg1, arg2) {
+function __wasm_bindgen_func_elem_16568(arg0, arg1, arg2) {
     try {
         const retptr = wasm.__wbindgen_add_to_stack_pointer(-16);
-        wasm.__wasm_bindgen_func_elem_20901(retptr, arg0, arg1, addHeapObject(arg2));
+        wasm.__wasm_bindgen_func_elem_16568(retptr, arg0, arg1, addHeapObject(arg2));
         var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
         var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
         if (r1) {
@@ -2123,12 +2851,12 @@ function __wasm_bindgen_func_elem_20901(arg0, arg1, arg2) {
     }
 }
 
-function __wasm_bindgen_func_elem_20894(arg0, arg1, arg2, arg3) {
-    wasm.__wasm_bindgen_func_elem_20894(arg0, arg1, addHeapObject(arg2), addHeapObject(arg3));
+function __wasm_bindgen_func_elem_16605(arg0, arg1, arg2, arg3) {
+    wasm.__wasm_bindgen_func_elem_16605(arg0, arg1, addHeapObject(arg2), addHeapObject(arg3));
 }
 
-function __wasm_bindgen_func_elem_19810(arg0, arg1, arg2) {
-    wasm.__wasm_bindgen_func_elem_19810(arg0, arg1, arg2);
+function __wasm_bindgen_func_elem_846(arg0, arg1, arg2) {
+    wasm.__wasm_bindgen_func_elem_846(arg0, arg1, arg2);
 }
 
 
@@ -2136,9 +2864,15 @@ const __wbindgen_enum_BinaryType = ["blob", "arraybuffer"];
 const InkWebMessageStreamFinalization = (typeof FinalizationRegistry === 'undefined')
     ? { register: () => {}, unregister: () => {} }
     : new FinalizationRegistry(ptr => wasm.__wbg_inkwebmessagestream_free(ptr >>> 0, 1));
+const InkWebStreamFinalization = (typeof FinalizationRegistry === 'undefined')
+    ? { register: () => {}, unregister: () => {} }
+    : new FinalizationRegistry(ptr => wasm.__wbg_inkwebstream_free(ptr >>> 0, 1));
 const InkWebViewFinalization = (typeof FinalizationRegistry === 'undefined')
     ? { register: () => {}, unregister: () => {} }
     : new FinalizationRegistry(ptr => wasm.__wbg_inkwebview_free(ptr >>> 0, 1));
+const InkWebWorkerHostFinalization = (typeof FinalizationRegistry === 'undefined')
+    ? { register: () => {}, unregister: () => {} }
+    : new FinalizationRegistry(ptr => wasm.__wbg_inkwebworkerhost_free(ptr >>> 0, 1));
 
 function addHeapObject(obj) {
     if (heap_next === heap.length) heap.push(heap.length + 1);
@@ -2147,6 +2881,12 @@ function addHeapObject(obj) {
 
     heap[idx] = obj;
     return idx;
+}
+
+function _assertClass(instance, klass) {
+    if (!(instance instanceof klass)) {
+        throw new Error(`expected instance of ${klass.name}`);
+    }
 }
 
 const CLOSURE_DTORS = (typeof FinalizationRegistry === 'undefined')

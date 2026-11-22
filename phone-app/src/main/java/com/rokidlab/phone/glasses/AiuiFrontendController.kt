@@ -56,6 +56,9 @@ internal class AiuiFrontendController(
          * 上层消费方只认 "OK"，故任何其它取值都会如实显示为失败。
          */
         const val PUSHED_OPEN_FAILED = "PUSHED_OPEN_FAILED"
+
+        /** sourceStream 单片字符数上限（CXR Caps 载荷保守值，双端同源协议参数） */
+        private const val SOURCE_CHUNK_CHARS = 6_000
     }
 
     @Volatile
@@ -183,6 +186,104 @@ internal class AiuiFrontendController(
     /** 以 onMessage 协议向宿主页面注入消息（伪交互补充通道） */
     fun sendAiuiHostMessage(json: String): Int = sendAiuiHostCmd("msg", json)
 
+    // ─────────────────────────────────────────────────────────────
+    //  ink 0.20 配套：流式预览 + 页面工具（双端同源协议，勿单侧改动）
+    // ─────────────────────────────────────────────────────────────
+
+    /**
+     * 以**流式预览模式**拉起眼镜宿主（不解包 .aix）。
+     * 随后必须依次调 [sendAiuiSourceStart] → [sendAiuiSourceChunk]×N → [sendAiuiSourceFinish]；
+     * 中途放弃调 [sendAiuiSourceAbort]。宿主（AiuiLinkActivity stream 模式）等
+     * sourceStream 分片边收边渲染（startSourceStream 打字机预览）。
+     * @return 0 = 拉起指令已下发（不代表宿主已渲染，同 [openAiuiHost] 语义）
+     */
+    fun openAiuiHostStream(): Int = sendAiuiHostCmd("openstream", null)
+
+    /** 流式预览开始：appId 为页面身份（存储/Host context 归属），sourceName 仅供诊断 */
+    fun sendAiuiSourceStart(appId: String, sourceName: String = "app.js"): Int =
+        sendAiuiHostMessage(
+            JSONObject()
+                .put("type", "sourceStream")
+                .put("action", "start")
+                .put("appId", appId)
+                .put("sourceName", sourceName)
+                .toString(),
+        )
+
+    /**
+     * 追加一段源码（内部按 ≤6KB 自动分块下发，规避 CXR Caps 载荷上限——
+     * 实测同通道 launchParams/消息类载荷在 ~16KB 起不可靠，取 1/3 余量）。
+     * @return 首个失败分块的返回码（0 = 全部下发成功）；chunk 为空时直接返回 0
+     */
+    fun sendAiuiSourceChunk(chunk: String): Int {
+        if (chunk.isEmpty()) return 0
+        var i = 0
+        while (i < chunk.length) {
+            val piece = chunk.substring(i, minOf(i + SOURCE_CHUNK_CHARS, chunk.length))
+            val r = sendAiuiHostMessage(
+                JSONObject()
+                    .put("type", "sourceStream")
+                    .put("action", "write")
+                    .put("chunk", piece)
+                    .toString(),
+            )
+            if (r != 0) {
+                Log.w(TAG, "sendAiuiSourceChunk failed at offset $i: $r")
+                return r
+            }
+            i += SOURCE_CHUNK_CHARS
+        }
+        return 0
+    }
+
+    /** 流式预览收尾：校验并激活程序（非法源码会在眼镜端报错），launchParams 可选 */
+    fun sendAiuiSourceFinish(launchParams: String? = null): Int {
+        val o = JSONObject().put("type", "sourceStream").put("action", "finish")
+        if (!launchParams.isNullOrBlank()) o.put("launchParams", launchParams)
+        return sendAiuiHostMessage(o.toString())
+    }
+
+    /** 取消流式预览（生成失败/用户打断） */
+    fun sendAiuiSourceAbort(): Int =
+        sendAiuiHostMessage(JSONObject().put("type", "sourceStream").put("action", "abort").toString())
+
+    /**
+     * 调用眼镜页面上**注册的工具**（页面经 view.modelContext 注册）。
+     * 阻塞等待结果（[AiuiPageToolBridge.await]），超时/链路失败返回 null。
+     * @param argsJson 参数 JSON 对象字符串
+     * @return 工具结果 JSON（{cbId, ok, result|error}）；null = 超时或下发失败
+     */
+    fun callPageTool(name: String, argsJson: String, timeoutMs: Long = 25_000L): String? {
+        val cbId = "pt${System.nanoTime()}"
+        // 先建等待表再下发：上行帧（读线程）与发起线程并发，晚建一拍结果帧会被当孤儿丢弃
+        AiuiPageToolBridge.prepare(cbId)
+        val r = sendAiuiHostCmd("pagetool", cbId, name, argsJson)
+        if (r != 0) {
+            Log.w(TAG, "callPageTool($name): downlink failed ($r)")
+            return null
+        }
+        return AiuiPageToolBridge.await(cbId, timeoutMs)
+    }
+
+    /**
+     * 枚举眼镜页面上注册的工具清单。
+     * @return 工具清单 JSON 字符串（数组）；null = 超时/下发失败/页面无 modelContext
+     */
+    fun listPageToolsFromGlasses(timeoutMs: Long = 15_000L): String? {
+        val cbId = "pl${System.nanoTime()}"
+        AiuiPageToolBridge.prepare(cbId)
+        val r = sendAiuiHostCmd("pagetools", cbId)
+        if (r != 0) {
+            Log.w(TAG, "listPageToolsFromGlasses: downlink failed ($r)")
+            return null
+        }
+        val frame = AiuiPageToolBridge.await(cbId, timeoutMs) ?: return null
+        return runCatching {
+            val o = JSONObject(frame)
+            if (o.optBoolean("ok", false)) o.optString("result") else null
+        }.getOrNull()
+    }
+
     /**
      * 拉起宿主。
      *
@@ -209,13 +310,14 @@ internal class AiuiFrontendController(
         return false
     }
 
-    private fun sendAiuiHostCmd(cmd: String, arg: String?, arg2: String? = null): Int {
+    private fun sendAiuiHostCmd(cmd: String, arg: String?, arg2: String? = null, arg3: String? = null): Int {
         val link = linkProvider() ?: return -2
         return try {
             val caps = Caps()
             caps.write(cmd)
             if (arg != null) caps.write(arg)
             if (arg2 != null) caps.write(arg2)
+            if (arg3 != null) caps.write(arg3)
             val result = synchronized(cmdLock) { rawSendCmd(link, AIUI_HOST_TOPIC, caps) }
             Log.i(TAG, "sendAiuiHostCmd($cmd) -> $result")
             result

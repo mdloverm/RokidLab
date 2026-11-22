@@ -1,0 +1,87 @@
+<!DOCTYPE html>
+<!--
+  Lab 的 dsh 插件 web 宿主（2026-11-21）。
+
+  dsh 的侧栏面板插件 client 是「自包含 bundle」：`window.__ModuleLoader__.load({id, factory})`
+  形态、宿主服务（react / slots / locale / settingsScope …）经 factory 的 require 注入。
+  本宿主在 Android WebView 里补齐这套服务面（见 host.js），插件 client 零改动即可运行：
+
+  - react / react-dom / react/jsx-runtime：官方 UMD 产物 + 本地 jsx-runtime 垫片；
+  - slots：槽位注册表，sidebar.* 槽渲染进 #root（panellist 行 + main 面板 + 其它面板槽）；
+  - locale：插件自带的 zh/en 字典 + 设备语言选择；
+  - settingsScope：经 window.LabHost（Android JS Bridge）落到 SharedPreferences；
+  - 其它宿主服务（@deepseek-ai/*）：可调用 stub，吃下插件对桌面宿主专有服务的探测。
+
+  加载顺序：react → react-dom → host.js（提供 __ModuleLoader__）→ Kotlin 经
+  evaluateJavascript 注入 `window.__dshLoadClient(<client.js 原文>)` 执行插件。
+-->
+<html lang="zh">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no" />
+<style>
+  /* dsh web 控制台的别名变量（官方 DesktopPetCard.module.css 等插件 CSS 都引用它们）：
+     深色主题取值对齐 dsh 控制台观感，让插件自带 CSS 原样生效。 */
+  :root {
+    --dsw-alias-bg-layer-2: #1e2025;
+    --dsw-alias-bg-layer-3: #232529;
+    --dsw-alias-bg-module-platform: rgba(255, 255, 255, 0.08);
+    --dsw-alias-border-l2: rgba(255, 255, 255, 0.10);
+    --dsw-alias-border-secondary: rgba(255, 255, 255, 0.14);
+    --dsw-alias-label-primary: #ececec;
+    --dsw-alias-label-secondary: #b4b8bf;
+    --dsw-alias-label-tertiary: #7f848c;
+    --dsw-alias-label-dimmed: rgba(255, 255, 255, 0.35);
+    --dsw-alias-label-error: #e5695c;
+    --dsw-alias-brand-primary: #4d6bfe;
+    color-scheme: dark;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0;
+    background: transparent;
+    font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    font-size: 14px;
+    color: var(--dsw-alias-label-primary);
+  }
+  #root { min-height: 100%; }
+  /* 插件没渲染出任何面板时的兜底说明（host.js 控制显隐） */
+  #fallback {
+    display: none;
+    padding: 16px;
+    color: var(--dsw-alias-label-tertiary);
+    font-size: 13px;
+    line-height: 1.6;
+    white-space: pre-wrap;
+    word-break: break-all;
+  }
+  /* panellist 行样式（host.js 渲染插件注册的入口行） */
+  .dsh-row {
+    display: flex; align-items: center; gap: 10px;
+    padding: 12px 16px; cursor: pointer;
+    border-bottom: 1px solid var(--dsw-alias-border-l2);
+    color: var(--dsw-alias-label-primary);
+  }
+  .dsh-row:active { background: var(--dsw-alias-bg-layer-2); }
+  .dsh-row-label { flex: 1; font-size: 14px; font-weight: 500; }
+  .dsh-row-chevron { color: var(--dsw-alias-label-tertiary); }
+  /* main 面板顶部的返回条 */
+  .dsh-backbar {
+    display: flex; align-items: center; gap: 8px;
+    padding: 10px 16px; cursor: pointer;
+    border-bottom: 1px solid var(--dsw-alias-border-l2);
+    color: var(--dsw-alias-brand-primary); font-size: 13px; font-weight: 500;
+  }
+  /* 设置卡片槽容器（settings.plugin.item 等，插件自带 CSS module 出卡片样式） */
+  .dsh-cards { padding: 8px 12px; display: flex; flex-direction: column; gap: 8px; }
+  .dsh-cards > * { margin: 0; }
+</style>
+</head>
+<body>
+  <div id="root"></div>
+  <div id="fallback"></div>
+  <script src="react.production.min.js"></script>
+  <script src="react-dom.production.min.js"></script>
+  <script src="host.js"></script>
+</body>
+</html>

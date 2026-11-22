@@ -127,6 +127,8 @@ internal fun ChatSettingsDialog(
     var showToolsManage by remember { mutableStateOf(false) }
     // 外部 MCP 服务器管理子页面（连第三方 MCP，工具动态注入工具清单）
     var showMcpServers by remember { mutableStateOf(false) }
+    // dsh 插件中心子页面（浏览 dsh 插件索引，落到 MCP/Skill 受管通道）
+    var showPluginCenter by remember { mutableStateOf(false) }
     // Agent 会话记忆子页面
     var showAgentSection by remember { mutableStateOf(false) }
     // 音色管理子页面（对话播报音色：默认眼镜端离线 / 云萌双端同步）
@@ -843,6 +845,37 @@ internal fun ChatSettingsDialog(
                 Text(text = "›", color = BrewMuted, fontSize = 20.sp)
             }
 
+            Spacer(Modifier.height(10.dp))
+            // dsh 插件中心入口 → 子页面
+            // 放在 MCP 正下方：插件中心发现的能力最终也落到 MCP / 技能这两条受管通道。
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(BrewPanelHi.copy(alpha = 0.5f))
+                    .border(1.dp, BrewBorder, RoundedCornerShape(12.dp))
+                    .clickable { showPluginCenter = true }
+                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = stringResource(R.string.plugin_center_title),
+                        color = BrewTextBright,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
+                    Text(
+                        text = stringResource(R.string.plugin_center_hint),
+                        color = BrewMuted,
+                        fontSize = 11.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                Text(text = "›", color = BrewMuted, fontSize = 20.sp)
+            }
+
             Spacer(Modifier.height(16.dp))
             // AI 技能管理入口 → 子页面
             Row(
@@ -965,6 +998,22 @@ internal fun ChatSettingsDialog(
 
     if (showMcpServers) {
         McpServersPage(app = app, onBack = { showMcpServers = false })
+    }
+
+    // 插件中心 → 安装动作跳到对应受管页：先关中心，再开目标页（避免两个全屏 Dialog 叠着）
+    if (showPluginCenter) {
+        PluginCenterPage(
+            app = app,
+            onBack = { showPluginCenter = false },
+            onNavigateMcp = {
+                showPluginCenter = false
+                showMcpServers = true
+            },
+            onNavigateSkills = {
+                showPluginCenter = false
+                showSkillsManage = true
+            },
+        )
     }
 
     if (showSkillsManage) {

@@ -1,81 +1,36 @@
 package com.rokidlab.phone.proactive
 
 import android.content.Context
-import android.hardware.Sensor
-import android.hardware.SensorEvent
-import android.hardware.SensorEventListener
-import android.hardware.SensorManager
-import android.util.Log
-import kotlin.math.sqrt
+import com.rokidlab.phone.imu.PhoneImuHub
 
 /**
- * 手机加速度计兜底移动采样。
+ * 手机加速度计兜底移动采样 —— 已收敛为 [PhoneImuHub] 的薄适配层（2026-11-10）。
  *
- * 背景：走走拍拍/关怀提醒此前只吃眼镜 IMU（MotionBuffer），而眼镜端 IMU 流依赖
- * HeadImuService（默认关、断连自停）——流没开时 MotionBuffer 永远为空，
- * 表现为「走半小时也没动静，日志永远 skip: not moving / no imu data」。
+ * 原本这里自己 `registerListener` 存 65 秒 |a| 幅值，与 `AiuiWebHost.sensorStart`、
+ * `HudDataHub` 的计步监听各管各的。现在统一走 [PhoneImuHub]：一个引用计数宿主、
+ * 一份带真实时间戳的缓冲、一套屏幕态门控，后期新增 IMU 功能不用再写第四套注册代码。
  *
- * 本采样器持续监听手机加速度计，产出 |a| 幅值序列，与眼镜数据同构
- * （ProactiveGatePolicy.isMoving 直接复用）；兜底优先级：眼镜 IMU > 手机加速度计。
+ * 行为不变：兜底优先级仍是「眼镜 IMU > 手机加速度计」，本对象只提供
+ * `ProactiveGatePolicy.isMoving(List<Float>)` 需要的 |a| 幅值序列。
+ * 两个消费方（CareReminder / AmbientVisionController）在「两者都关闭」时才调 [stop]，
+ * 与单一 owner 的常驻语义一致，不需要改调用方。
  *
- * 功耗：TYPE_ACCELEROMETER 常规监听约 0.5mA 级，缓冲仅保留 65 秒。
+ * 后期新功能请直接用 `PhoneImuHub.ensureStarted(context, owner = "你的功能名")` +
+ * `PhoneImuHub.recentFrames(...)`，不要再往这里加方法。
  */
 object MobileMotionTracker {
-    private const val TAG = "MobileMotion"
-    private const val BUF_WINDOW_MS = 65_000L
 
-    private val buf = ArrayDeque<Pair<Long, Float>>() // (t, |a|)
-    private val lock = Any()
-    private var listenerRef: SensorEventListener? = null
-    private var registered = false
-
-    /** 幂等启动：注册加速度计监听（传感器不存在时静默失败，调用方按「无数据」处理） */
+    /** 幂等启动：登记主动式常驻消费者（owner 唯一，重复调用不会重复注册） */
     fun ensureStarted(context: Context) {
-        // 审计修 2026-10-26：registered/listenerRef 的 check-then-act 非原子，
-        // CareReminder/AmbientVision 等多入口并发调用可能重复注册，整体加锁收敛
-        synchronized(lock) {
-            if (registered) return
-            val sm = context.getSystemService(Context.SENSOR_SERVICE) as? SensorManager ?: return
-            val sensor = sm.getDefaultSensor(Sensor.TYPE_ACCELEROMETER) ?: return
-            val listener = object : SensorEventListener {
-                override fun onSensorChanged(event: SensorEvent) {
-                    if (event.sensor.type != Sensor.TYPE_ACCELEROMETER) return
-                    val v = event.values
-                    val mag = sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2])
-                    val now = System.currentTimeMillis()
-                    synchronized(lock) {
-                        buf.addLast(now to mag)
-                        while (buf.isNotEmpty() && now - buf.first().first > BUF_WINDOW_MS) buf.removeFirst()
-                    }
-                }
-
-                override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
-            }
-            registered = sm.registerListener(listener, sensor, SensorManager.SENSOR_DELAY_GAME)
-            if (registered) listenerRef = listener
-            Log.i(TAG, "accelerometer fallback ${if (registered) "started" else "unavailable"}")
-        }
+        PhoneImuHub.ensureStarted(context, PhoneImuHub.OWNER_PROACTIVE)
     }
 
-    /** 停止监听并清空缓冲（仅在对应功能全部关闭时调用） */
+    /** 仅在所有主动式功能关闭时调用：释放常驻消费者 */
+    @Suppress("UNUSED_PARAMETER")
     fun stop(context: Context) {
-        // 审计修 2026-10-26：与 ensureStarted 同锁，防并发下重复/交错注销
-        val l = synchronized(lock) {
-            val listener = listenerRef ?: return
-            listenerRef = null
-            registered = false
-            listener
-        }
-        (context.getSystemService(Context.SENSOR_SERVICE) as? SensorManager)?.unregisterListener(l)
-        synchronized(lock) { buf.clear() }
-        Log.i(TAG, "accelerometer fallback stopped")
+        PhoneImuHub.stop(PhoneImuHub.OWNER_PROACTIVE)
     }
 
     /** 最近 windowMs 内的 |a| 幅值序列（与眼镜 IMU 同构，供 isMoving 消费） */
-    fun recent(windowMs: Long): List<Float> {
-        val now = System.currentTimeMillis()
-        return synchronized(lock) {
-            buf.filter { it.first >= now - windowMs }.map { it.second }
-        }
-    }
+    fun recent(windowMs: Long): List<Float> = PhoneImuHub.accelMagnitudes(windowMs)
 }

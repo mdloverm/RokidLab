@@ -123,15 +123,15 @@ $env:JAVA_HOME = "C:\Program Files\Eclipse Adoptium\jdk-17.0.11.9-hotspot"
 ### 安装
 
 ```powershell
-adb -s 9fc033b0 install -r phone-app/build/outputs/apk/debug/RokidLab-v5.1-debug.apk   # 手机
+adb -s 9fc033b0 install -r phone-app/build/outputs/apk/debug/RokidLab-v5.9-debug.apk   # 手机（版本号以 phone-app/build.gradle.kts 的 versionName 为准）
 adb -s 1901092534015091 install RokidLink/build/outputs/apk/debug/RokidLink-debug.apk   # 眼镜
 ```
 
 ### 构建期门禁
 
-六道门禁挂在 `preBuild`：`checkProtocolSynced`（双端协议同源）、`checkI18nKeysSynced`（中英 key 对齐）、`checkKeyPathEmptyCatch`（关键链路空 catch）、`checkNoBareCatch`（全仓空 catch 棘轮）、`checkToolWiring`（工具三表一致）、`checkNoHardcodedSecrets`（明文密钥）。
+七道门禁挂在 `preBuild`：`checkProtocolSynced`（双端协议同源）、`checkI18nKeysSynced`（中英 key 对齐）、`checkKeyPathEmptyCatch`（关键链路空 catch）、`checkNoBareCatch`（全仓空 catch 棘轮）、`checkToolWiring`（工具三表一致）、`checkNoHardcodedSecrets`（明文密钥）、`checkReadmeVersionSynced`（README 版本号对账）。
 
-Release 另有两道闸门：`checkGitClean`（工作区必须干净）+ 单测必须通过。
+打包时另有一道：`checkRokidLinkAssetFresh`（assets 内 RokidLink.apk 不得落后于眼镜端源码，防止 `-x` 排除导致旧 APK 进包）。Release 还有两道闸门：`checkGitClean`（工作区必须干净）+ 单测必须通过。
 
 ## 项目结构（概览）
 
@@ -145,7 +145,7 @@ RokidLab/
 │       ├── glasses/        眼镜会话层（L2）
 │       ├── domain/         领域服务（L3）
 │       ├── ai/             AI Agent 核心（L4）
-│       │   ├── tools/      25 个 ToolProvider（按域拆分）
+│       │   ├── tools/      27 个 ToolProvider（按域拆分）
 │       │   ├── approval/   审批闸门 + 10 Guard
 │       │   ├── session/    会话事件流
 │       │   ├── subagent/   子代理

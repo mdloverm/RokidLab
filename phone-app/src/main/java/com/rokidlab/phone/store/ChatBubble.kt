@@ -188,7 +188,7 @@ internal fun ChatBubble(
             //   也避免「计划步骤」在"过程 · N 步"里被当成一次工具调用计数。
             val traceSteps = if (isUser) emptyList() else msg.trace.filterNot { it.kind == AgentStep.Kind.PLAN }
             if (traceSteps.isNotEmpty()) {
-                TraceBlock(msg.id, traceSteps, msg.usage, expandTrace)
+                TraceBlock(msg.id, traceSteps, msg.usage, expandTrace, failed = msg.failed)
                 Spacer(Modifier.height(6.dp))
             }
             // 工具执行阶段正文还是空的：此时只显示过程卡片，等正文开始流式生成再出现气泡，
@@ -394,6 +394,7 @@ private fun TraceBlock(
     steps: List<AgentStep>,
     usage: MsgUsage?,
     expandByDefault: Boolean,
+    failed: Boolean = false,
 ) {
     // 没单独动过这张卡 ⇒ 跟随设置页默认值；动过 ⇒ 以用户点的为准
     // ★ 审计修 2026-10-26：remember(msgId) 在 LazyColumn 回收组合后丢失（滚出屏幕再滚回来
@@ -408,6 +409,18 @@ private fun TraceBlock(
     // 若不算，卡片会提前收起那颗转圈点，用户反而看不到"正在等你确认"。
     val running = steps.any {
         it.state == AgentStep.State.RUNNING || it.state == AgentStep.State.AWAITING_CONFIRM
+    }
+    // DSH Go 借鉴（2026-11-22）：任务做完后中间过程**自动折叠成一行** —— running 由 true 转
+    // false（本轮收尾）且用户没手动动过这张卡时收起，长对话不被工具调用刷屏。
+    // 摘要行始终在（"过程 · N 步"），想回看点开即可；wasRunning 用普通 remember 足够 ——
+    // 组合销毁重建（滚出屏）后无需补触发，收起状态已落在 hasManual/manualOpen 里。
+    var wasRunning by remember(msgId) { mutableStateOf(false) }
+    LaunchedEffect(running) {
+        if (wasRunning && !running && !hasManual) {
+            hasManual = true
+            manualOpen = false
+        }
+        wasRunning = running
     }
 
     Column(
@@ -475,6 +488,15 @@ private fun TraceBlock(
                     modifier = Modifier.size(12.dp),
                     strokeWidth = 1.5.dp,
                     color = BrewAmber,
+                )
+            } else if (failed) {
+                // DSH Go 摘要行借鉴（2026-11-22）：收起状态也要能看出这轮失败了，
+                // 不用展开翻步骤才知道 —— 红字「失败」常驻摘要行。
+                Text(
+                    text = stringResource(R.string.chat_trace_failed),
+                    color = BrewRed,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Medium,
                 )
             }
         }

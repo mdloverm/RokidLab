@@ -18,6 +18,10 @@ import java.util.concurrent.TimeUnit
  * 监听 WiFi 可用/变化，拿到真实 IPv4 后经 CXR 通道上报手机端，
  * 手机端据此免手动输入自动填充到投屏/手机镜像/文件管理/ADB 共用的单一数据源。
  * 仅在 IP 实际变化时才上行，避免 onCapabilitiesChanged/onLinkPropertiesChanged 高频重复发送。
+ *
+ * 同时搭车上报眼镜显示规格（[AiChannel.TOPIC_GLASSES_DISPLAY]，二代光机适配 2026-11-18）：
+ * 触发点与 IP 完全相同（连接建立 + WiFi 回调 + 注册即发），独立去重——显示规格不依赖 WiFi，
+ * 只要 bridge 就绪就发，手机端据此把投屏编码/AIUI 基准/图表快照切到实际分辨率。
  */
 internal class GlassesIpReporter(
     private val service: KeyButtonService,
@@ -33,6 +37,10 @@ internal class GlassesIpReporter(
     /** 最近一次成功上报的 IP，用于去重（同一 IP 不重复上行） */
     @Volatile
     private var lastReportedIp: String? = null
+
+    /** 最近一次成功上报的显示规格（"WxH"），独立于 IP 去重 */
+    @Volatile
+    private var lastReportedDisplay: String? = null
 
     /** 获取当前 WiFi 的 IPv4 地址（仅限 TRANSPORT_WIFI 网络，排除蜂窝/回环/区域后缀）。
      *  未连 WiFi 或尚在获取中返回 null；与 MainActivity.getIPAddress 思路一致但精确限定 WiFi 接口。 */
@@ -108,6 +116,9 @@ internal class GlassesIpReporter(
 
     /** 上行眼镜 WiFi IP：经 CXR-S 通道发往手机端。带 2s 超时保护 + IP 去重（同 IP 不重复上行）。 */
     fun sendGlassesIp() {
+        // 显示规格搭车：与 IP 同触发点但独立去重，不受下方 IP 早退分支影响
+        // （IP 未变时提前 return，规格还没发过的话这里已补上）
+        sendDisplaySpec()
         val ip = getWiFiIpAddress()
         if (ip.isNullOrEmpty()) {
             Log.d(TAG, "sendGlassesIp: no WiFi IPv4 yet, skip")
@@ -136,6 +147,40 @@ internal class GlassesIpReporter(
             Log.w(TAG, "sendGlassesIp($ip) timeout (CXR channel blocked)")
         } catch (e: Exception) {
             Log.e(TAG, "sendGlassesIp($ip) error", e)
+        }
+    }
+
+    /**
+     * 上行眼镜显示规格（真实 displayMetrics 宽×高）：经 CXR-S 通道发往手机端。
+     * 带独立去重（同尺寸不重复上行）+ 2s 超时保护；失败后下次触发点自动重试。
+     * 不依赖 WiFi——只要 bridge 就绪即可发送（二代光机适配的权威数据源）。
+     */
+    fun sendDisplaySpec() {
+        val b = core.bridge ?: return
+        val dm = service.resources.displayMetrics
+        val w = dm.widthPixels
+        val h = dm.heightPixels
+        if (w <= 0 || h <= 0) return
+        val sig = "${w}x${h}"
+        if (sig == lastReportedDisplay) {
+            Log.d(TAG, "sendDisplaySpec: unchanged ($sig), skip")
+            return
+        }
+        val caps = Caps()
+        AiChannel.encodeGlassesDisplay(w, h).forEach { caps.write(it) }
+        try {
+            val f = core.aiSendExecutor.submit<Int> { b.sendMessage(AiChannel.TOPIC_GLASSES_DISPLAY, caps) }
+            val r = f.get(2, TimeUnit.SECONDS)
+            if (r == 0) {
+                lastReportedDisplay = sig
+                Log.i(TAG, "sendDisplaySpec($sig) -> ok")
+            } else {
+                Log.w(TAG, "sendDisplaySpec($sig) -> $r (not cached)")
+            }
+        } catch (e: java.util.concurrent.TimeoutException) {
+            Log.w(TAG, "sendDisplaySpec($sig) timeout (CXR channel blocked)")
+        } catch (e: Exception) {
+            Log.e(TAG, "sendDisplaySpec($sig) error", e)
         }
     }
 }

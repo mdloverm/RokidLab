@@ -8,6 +8,7 @@ import android.media.MediaDataSource
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.util.Log
+import com.rokidlab.phone.glasses.MouthHudFeed
 import java.net.HttpURLConnection
 import java.net.URL
 import java.nio.ByteOrder
@@ -36,6 +37,9 @@ object VoiceBroadcast {
     /** 打断当前播报（若有） */
     fun cancel() {
         generation++
+        // 口型立即闭嘴：播放线程要等 write 阻塞窗口返回才会走到 abort 分支，
+        // 这里主动 stop 免得嘴在无声期多张几百毫秒（新播报 startPcm 会重启 feed）
+        MouthHudFeed.stop()
     }
 
     /**
@@ -55,6 +59,7 @@ object VoiceBroadcast {
             playPcmInternal(pcm, gen)
         }.onFailure {
             Log.w(TAG, "broadcast failed: ${it.javaClass.simpleName}: ${it.message}")
+            MouthHudFeed.stop() // 异常路径兕底：包络自终止前不留给无声张嘴
         }
     }
 
@@ -76,6 +81,7 @@ object VoiceBroadcast {
     fun playPcm(pcm: ByteArray): Result<Long> {
         val gen = generation
         return runCatching { playPcmInternal(pcm, gen) }
+            .onFailure { MouthHudFeed.stop() }
     }
 
     /** 合成 → 下载 → 解码（[broadcast] 与 [prepare] 共用） */
@@ -96,10 +102,16 @@ object VoiceBroadcast {
     private fun playPcmInternal(pcm: ByteArray, gen: Long): Long {
         val track = buildTrack()
         track.play()
+        // 口型数据面：PCM 完整在内存 → 预计算振幅包络，按播放头查表（真·音画同步）。
+        // 只播手机（本机模式无眼镜链路）时 HudDataHub.send 门禁自然空转，零开销。
+        MouthHudFeed.startPcm(pcm) {
+            (track.playbackHeadPosition.toLong() and 0xFFFFFFFFL) * 1000 / TARGET_SR
+        }
         var offset = 0
         while (offset < pcm.size) {
             if (gen != generation) {
                 runCatching { track.stop(); track.release() }
+                MouthHudFeed.stop()
                 Log.i(TAG, "broadcast aborted (gen=$gen)")
                 return 0L
             }
@@ -120,6 +132,7 @@ object VoiceBroadcast {
         }
         val elapsedMs = pcm.size.toLong() * 1000 / (TARGET_SR * 2)
         runCatching { track.stop(); track.release() }
+        MouthHudFeed.stop() // 包络多数情况已自终止，这里兕底（排空轮询提前 break 等）
         Log.i(TAG, "broadcast done: ${elapsedMs}ms (${pcm.size / 2} samples)")
         return elapsedMs
     }

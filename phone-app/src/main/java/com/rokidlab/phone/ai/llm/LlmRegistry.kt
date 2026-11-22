@@ -4,6 +4,8 @@ import android.content.Context
 import android.util.Log
 import com.rokidlab.phone.ai.LocalOllamaManager
 import com.rokidlab.phone.ai.OpenAiService
+import com.rokidlab.phone.ai.dsh.PluginServiceKeys
+import com.rokidlab.phone.ai.dsh.PluginServiceRegistry
 import com.rokidlab.phone.domain.AiConfig
 import org.json.JSONObject
 
@@ -210,6 +212,19 @@ internal object LlmRegistry {
      * 各档位超时与改造前逐项一致。
      */
     fun newService(cfg: AiConfig, profile: Profile, options: Options = Options()): OpenAiService {
+        // 插件接缝（dsh 兼容设计 §四）：无覆盖时 inject 直接返回 builtIn，逐字等于原行为。
+        // 上下文只传 profile.name——刻意不让 dsh 包反向依赖 domain.AiConfig / llm.Profile。
+        // 产出类型是强类型 OpenAiService（见 PluginServiceKeys.LLM_FACTORY）：插件返回错类型
+        // 或抛异常时，inject 内部静默回落本函数，不会把异常冒泡进主循环。
+        return PluginServiceRegistry.inject(
+            key = PluginServiceKeys.LLM_FACTORY,
+            context = profile.name,
+            builtIn = { _: String -> newServiceBuiltIn(cfg, profile, options) },
+        )
+    }
+
+    /** 内置构造实现（原 newService 方法体逐字保留）；仅在无覆盖或插件失败时执行。 */
+    private fun newServiceBuiltIn(cfg: AiConfig, profile: Profile, options: Options = Options()): OpenAiService {
         val local = isLocalBase(cfg.baseUrl)
         // 思考轮统一用放宽的读超时（见 CHAT_REMOTE_THINKING_TIMEOUT_MS）；本地端点另有更长超时
         val chatTimeoutMs = when {

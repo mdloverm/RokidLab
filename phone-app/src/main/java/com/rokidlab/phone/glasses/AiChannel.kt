@@ -313,6 +313,32 @@ object AiChannel {
         }
     }
 
+    // ── 眼镜显示规格上行通道（眼镜端 → 手机端，二代光机适配 2026-11-18）──
+    // 眼镜端上报真实 displayMetrics（宽×高），手机端据此把投屏编码、AIUI 设计基准、
+    // 图表快照等所有「眼镜分辨率」消费点从硬编码 480×640 切到实际值。
+    // 触发点与 glasses_ip 相同（CXR 连接建立 + WiFi 回调，见眼镜端 GlassesIpReporter），独立去重。
+    // 载荷：[cmd, version, width, height]
+    const val TOPIC_GLASSES_DISPLAY = "rokidlab_glasses_display"
+    const val CMD_GLASSES_DISPLAY = "glasses_display"
+
+    /** 编码 glasses_display 载荷：[cmd, version, width, height] */
+    fun encodeGlassesDisplay(width: Int, height: Int): List<String> =
+        listOf(CMD_GLASSES_DISPLAY, SCHEMA_VERSION.toString(), width.toString(), height.toString())
+
+    /**
+     * 解析 glasses_display 载荷。
+     * @return null = 载荷非法/版本不支持/尺寸越界；否则 (width, height)。
+     */
+    fun decodeGlassesDisplay(fields: List<String?>): Pair<Int, Int>? {
+        if (fields.size < 4 || fields[0] != CMD_GLASSES_DISPLAY) return null
+        if (fields[1]?.toIntOrNull() != SCHEMA_VERSION) return null
+        val w = fields[2]?.toIntOrNull() ?: return null
+        val h = fields[3]?.toIntOrNull() ?: return null
+        // 合理区间护栏（100..4096，与 GlassesDisplaySpec.update 同口径，双保险）
+        if (w !in 100..4096 || h !in 100..4096) return null
+        return w to h
+    }
+
     // ── LabLink 会话引导（手机端 → 眼镜端，v3.1 重构）──
     // 手机生成 16B 会话令牌，经官方配对链路（CXR）下发到眼镜端 LabLinkServer，
     // 之后 LabLink 连接的 AUTH 必须携带该令牌（docs/lablink-protocol-design.md §5）。
@@ -602,6 +628,10 @@ object AiChannel {
     const val TOPIC_IMU_CTRL = "rokidlab_imu_ctrl"
     const val CMD_IMU_START = "imu_start"
     const val CMD_IMU_STOP = "imu_stop"
+
+    /** WiFi 状态查询（手机端 → 眼镜端，2026-11-17 设置卡真实状态）：空载荷；眼镜端收到后
+     *  经 MARKER_GLASSES_WIFI 上行当前 WiFi 连接状态（见 GlassesWifiReporter） */
+    const val TOPIC_WIFI_QUERY = "rokidlab_wifi_query"
 
     /** 单个 IMU 采样点（时间戳 + 3 轴加速度 + 3 轴角速度 + 姿态四元数） */
     data class ImuSample(

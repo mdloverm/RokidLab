@@ -19,6 +19,10 @@ internal object HudDsl {
     // 2026-10-24 硬件摸底（scripts/hud_stress.py，RG-glasses 60Hz 实测）后调档：
     const val MAX_ELEMENTS = 256
     const val MAX_ANIMS = 48
+    /** repeat 程序化展开：单次迭代数上限（展开后仍受 MAX_ELEMENTS 兜底） */
+    const val MAX_REPEAT_N = 64
+    /** repeat.body 模板元素数上限（×n 后受 MAX_ELEMENTS 兜底） */
+    const val MAX_REPEAT_BODY = 8
     const val MAX_MACRO_DEPTH = 2
     const val MAX_JSON_CHARS = 32_000
     const val MAX_BIND_ELEMENTS = 8
@@ -58,7 +62,7 @@ internal object HudDsl {
     private val PARAM_NAME = Regex("[a-z][a-zA-Z0-9]{0,11}")
     /** 允许参数化的属性（数值字段 + dash 数组 + anim 对象/数组）；其余字段出现 p.* 解析期拒绝 */
     private val P_SUBST_KEYS = setOf(
-        "x", "y", "x2", "y2", "r", "rx", "ry", "w", "h", "opacity", "size", "start", "sweep",
+        "x", "y", "x2", "y2", "r", "rx", "ry", "w", "h", "opacity", "glow", "size", "start", "sweep",
         "stroke", "sides", "width", "radius", "step", "major", "interval", "dx", "dy", "rot",
         "orbitR", "amp", "speed", "period", "phase", "delay", "dash", "anim", "mw",
         // 2026-10-30 v2.4 字符串域参数：颜色/字体/蒙版/混合是枚举或 token 字符串，p 值可为字符串
@@ -90,7 +94,7 @@ internal object HudDsl {
 
     private val KNOWN_TYPES = setOf(
         "circle", "arc", "line", "rect", "dot", "polygon", "path",
-        "use", "brackets", "ruler", "ping", "text", "image",
+        "use", "brackets", "ruler", "ping", "text", "image", "repeat",
     )
     private val KNOWN_ANIMS = setOf("spin", "orbit", "pulse", "fade", "scale", "glow", "dashFlow", "fall", "marquee")
     /** anim.ease 合法值（2026-10-30；与眼镜端同步；错误消息是模型的说明书，改文案两端一起改） */
@@ -124,11 +128,13 @@ internal object HudDsl {
     /**
      * number 键：秒数/计数/原始量（as=text；比例映射须显式 max）。
      * timer/calendar_next = 秒数（锚点本地走秒），unread = 条数（不走秒）；
-     * gps_speed = km/h、gps_bearing = 度（0–359）、steps = 今日步数（2026-10-25 P1-2）。
+     * gps_speed = km/h、gps_bearing = 度（0–359）、steps = 今日步数（2026-10-25 P1-2）；
+     * music_pos = 播放进度 0-100（LyricHudFeed 2s 节流）；
+     * mouth = 口型开合度 0-100（MouthHudFeed ~12Hz 推送，2026-11-19 数字人口型数据面）。
      */
     val BIND_NUMBER_KEYS = setOf(
         "timer", "calendar_next", "unread", "gps_speed", "gps_bearing", "steps",
-        "clock_h", "clock_m", "clock_s", "music_pos",
+        "clock_h", "clock_m", "clock_s", "music_pos", "mouth",
     )
     /**
      * head 键：眼镜端 IMU（2026-10-26 as=offset 的头号用例——眼动/视差主题）。
@@ -225,6 +231,8 @@ internal object HudDsl {
         var fillInk = -1
         var width = 1f
         var opacity = 1f
+        /** 霓虹光晕半径 px（0=关；>0 主绘制前叠一层低透明模糊同形，BlurMaskFilter；2026-11-19） */
+        var glow = 0f
         var dashOn = 0f
         var dashOff = 0f
         var step = 48f
@@ -905,9 +913,122 @@ internal object HudDsl {
             }
             return
         }
+        // ── repeat 程序化展开原语（2026-11-20 DSL 能力升级）──
+        // 少量 DSL 生成密集阵列：n 次迭代 body 模板，每轮注入 p.i(0-based)/p.t(0..1)/
+        // p.ang(度)/p.x/p.y(相对定位点的偏移)，body 里写 "x":"p.x" 等即用。
+        // 与 use 一样是展开期原语（自身不产生 El），复用 substParams + expand，
+        // 因此 p.* 参数替换 / 动画 / bind / 变换传播全部现成可用。
+        if (type == "repeat") {
+            expandRepeat(o, depth, macros, parts, out, anims, binds, dx, dy, inMacro,
+                gRot, gMirror, gPivX, gPivY, inGroup, pScope)
+            return
+        }
         if (type !in KNOWN_TYPES) throw IllegalArgumentException("未知元素类型 $type")
         out.add(parseEl(o, type, macros, anims, binds, dx, dy, inMacro, gRot, gMirror, gPivX, gPivY))
     }
+
+    /**
+     * repeat 展开（与 [expand] 同源，2026-11-20）。
+     * 模式：
+     * - ring（默认）：绕 x/y 定位点，r 半径、from/to 角度（度）、n 个均分点；
+     * - line：从 x/y 到 x2/y2 线性均分 n 个点；
+     * - grid：cols 列 × 自动行数，dx/dy 步长。
+     * 每轮作用域：p.i / p.t / p.ang / p.x / p.y / p.col / p.row（数值字符串，可直接进 x/y 或 expr）。
+     * 迭代内 body 走 [expand]（depth+1）⇒ repeat 嵌套受 MAX_MACRO_DEPTH 护栏；
+     * n≤MAX_REPEAT_N、body≤MAX_REPEAT_BODY、展开总数仍受 MAX_ELEMENTS 兜底。
+     */
+    private fun expandRepeat(
+        o: JSONObject, depth: Int, macros: Map<String, JSONArray>, parts: Map<String, JSONArray>,
+        out: MutableList<El>, anims: IntArray, binds: IntArray, dx: Float, dy: Float,
+        inMacro: Boolean, gRot: Float, gMirror: Boolean, gPivX: Float, gPivY: Float,
+        inGroup: Boolean, pScope: Map<String, String>,
+    ) {
+        if (depth >= MAX_MACRO_DEPTH) {
+            throw IllegalArgumentException("repeat 嵌套过深（>$MAX_MACRO_DEPTH）：repeat 内不能再用 repeat/use")
+        }
+        val n = o.optInt("n", 0)
+        if (n !in 1..MAX_REPEAT_N) {
+            throw IllegalArgumentException("repeat.n 必须 1..$MAX_REPEAT_N（给了 $n）")
+        }
+        val body = o.optJSONArray("body")
+            ?: throw IllegalArgumentException("repeat 缺 body 数组（要重复的元素模板）")
+        if (body.length() == 0 || body.length() > MAX_REPEAT_BODY) {
+            throw IllegalArgumentException("repeat.body 元素数必须 1..$MAX_REPEAT_BODY（给了 ${body.length()}）")
+        }
+        val mode = o.optString("mode", "ring")
+        if (mode !in setOf("ring", "line", "grid")) {
+            throw IllegalArgumentException("repeat.mode 非法：$mode（可用 ring/line/grid）")
+        }
+        // 定位点：x/y 相对 zone 中心（语义同普通元素），作为本轮偏移基准累加进 dx/dy
+        val bx = dx + optF(o, "x", 0f)
+        val by = dy + optF(o, "y", 0f)
+        val radius = optF(o, "r", 40f)
+        val from = optF(o, "from", 0f)
+        val to = optF(o, "to", 360f)
+        val x2 = optF(o, "x2", 0f)
+        val y2 = optF(o, "y2", 0f)
+        val cols = o.optInt("cols", 0).coerceAtLeast(1)
+        val stepX = optF(o, "dx", 0f)
+        val stepY = optF(o, "dy", 0f)
+        // 预扫描 body：①校验 p.* 引用名（错误消息即说明书）；②body 只接受普通图元，
+        // 不接受展开期原语 repeat/use——2026-11-20 修：仅靠入口 depth>=MAX_MACRO_DEPTH
+        // 拦不住「body 内再套 repeat」（内层拿到 depth=1 < 2），必须显式拒绝。
+        for (j in 0 until body.length()) {
+            val elem = body.optJSONObject(j)
+                ?: throw IllegalArgumentException("repeat.body[$j] 不是对象")
+            val et = elem.optString("type")
+            if (et == "repeat" || et == "use") {
+                throw IllegalArgumentException(
+                    "repeat.body[$j] 不能再套 $et（body 只接受普通图元；深度护栏）",
+                )
+            }
+            scanMacroParams(JSONArray().put(elem), "repeat.body[$j]")
+        }
+        for (i in 0 until n) {
+            val scope = HashMap(pScope)
+            val t = if (n > 1) i.toFloat() / (n - 1) else 0f
+            scope["i"] = i.toString()
+            scope["t"] = fmtParamNum(t.toDouble())
+            var px = 0f
+            var py = 0f
+            var ang = 0f
+            var col = 0
+            var row = 0
+            when (mode) {
+                "ring" -> {
+                    ang = from + (to - from) * t
+                    px = radius * cosDeg(ang)
+                    py = radius * sinDeg(ang)
+                    scope["ang"] = fmtParamNum(ang.toDouble())
+                }
+                "line" -> {
+                    px = x2 * t
+                    py = y2 * t
+                }
+                "grid" -> {
+                    col = i % cols
+                    row = i / cols
+                    px = col * stepX
+                    py = row * stepY
+                    scope["col"] = col.toString()
+                    scope["row"] = row.toString()
+                }
+            }
+            scope["x"] = fmtParamNum(px.toDouble())
+            scope["y"] = fmtParamNum(py.toDouble())
+            // ⚠️ dx/dy 只传 repeat 自身定位点（bx/by），不再累加 px/py——
+            // body 必须显式写 "x":"p.x","y":"p.y"，substParams 已把阵列偏移注入 x/y；
+            // 若此处再累加会造成偏移加两次（光圈半径翻倍）。
+            for (j in 0 until body.length()) {
+                val elem = body.optJSONObject(j)!!
+                expand(substParams(elem, scope), depth + 1, macros, parts, out, anims, binds,
+                    bx, by, inMacro = true, gRot, gMirror, gPivX, gPivY, inGroup, scope)
+            }
+        }
+    }
+
+    private fun cosDeg(deg: Float): Float = Math.cos(Math.toRadians(deg.toDouble())).toFloat()
+    private fun sinDeg(deg: Float): Float = Math.sin(Math.toRadians(deg.toDouble())).toFloat()
 
     private fun parseEl(
         o: JSONObject,
@@ -1007,6 +1128,8 @@ internal object HudDsl {
         }
         el.width = optF(o, "width", 1f).coerceIn(0.3f, 6f)
         el.opacity = optF(o, "opacity", 1f).coerceIn(0.05f, 1f)
+        // glow 霓虹光晕半径 px（0=关；2026-11-19 与眼镜端 HudSceneParser.parseEl 同源同步）
+        el.glow = optF(o, "glow", 0f).coerceIn(0f, 12f)
         val dash = o.optJSONArray("dash")
         if (dash != null && dash.length() >= 2) {
             el.dashOn = optF(dash.optDouble(0, 0.0), 0f)
@@ -1286,7 +1409,7 @@ internal object HudDsl {
                 key in BIND_TEXT_KEYS -> "text"
                 else -> throw IllegalArgumentException(
                     "bind.key 不在白名单：$key（可选：battery_glass/battery_phone/link/ai_state/music/timer/" +
-                        "calendar_next/unread/gps_speed/gps_bearing/steps/head_yaw/head_pitch/tool_result、" +
+                        "calendar_next/unread/gps_speed/gps_bearing/steps/music_pos/mouth/head_yaw/head_pitch/tool_result、" +
                         "或动态键 ext.名字——hud_display 的 data 参数写入）",
                 )
             }
@@ -1723,11 +1846,17 @@ internal object HudDsl {
     }
 
     /** Double → 紧凑数字字面量（整数不带小数点；避免科学计数法进表达式） */
-    private fun fmtParamNum(d: Double): String =
-        if (d == Math.floor(d) && Math.abs(d) < 1e15) d.toLong().toString()
-        // 审计修 2026-10-26：非整数 Double.toString 可产出 "1.0E-4"（expr 解析器无 'E' 会拒绝），
-        // 改 BigDecimal 平铺字符串；整数仍走上面快路径（规避 BigDecimal 对 0 去尾零的历史坑）
-        else java.math.BigDecimal.valueOf(d).stripTrailingZeros().toPlainString()
+    private fun fmtParamNum(d: Double): String {
+        if (!d.isFinite()) return "0"
+        // 2026-11-20 修：cos(90°)=6.1e-17 这类浮点残差若走 BigDecimal 平铺会变成
+        // "0.0000000000000030616..."（30 位数字），撞 expr 字面量 6 位上限（digits 数数字字符）。
+        // 极小值直接归零；其余保留 3 位小数——HUD 像素画布 0.001px 精度足够，
+        // 且坐标(|d|<1000)下字面量 ≤6 位数字。
+        if (Math.abs(d) < 1e-4) return "0"
+        val q = Math.round(d * 1000.0) / 1000.0
+        return if (q == Math.floor(q) && Math.abs(q) < 1e15) q.toLong().toString()
+        else java.math.BigDecimal.valueOf(q).stripTrailingZeros().toPlainString()
+    }
 
     /** 宏定义静态扫描：校验 p.* 参数名格式 + 每宏引用处数 ≤ 上限（含 anim/dash 内层） */
     private fun scanMacroParams(arr: JSONArray, macroName: String) {
@@ -1960,7 +2089,7 @@ internal object HudExpr {
     const val MAX_DEPTH = 4
     /** 适用属性白名单（几何 + 透明度 + 弧角 + 墨色档 stroke；结构字段解析期拒绝） */
     val EXPR_ATTRS = setOf(
-        "x", "y", "x2", "y2", "r", "rx", "ry", "w", "h", "opacity", "size", "start", "sweep", "stroke",
+        "x", "y", "x2", "y2", "r", "rx", "ry", "w", "h", "opacity", "glow", "size", "start", "sweep", "stroke",
     )
 
     // 变量与函数索引（AST 内用下标引用；env 数组顺序与此对齐）

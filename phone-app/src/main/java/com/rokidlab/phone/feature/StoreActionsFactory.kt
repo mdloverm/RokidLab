@@ -7,6 +7,7 @@ import com.rokidlab.phone.app.LabApplication
 import com.rokidlab.phone.app.MainActivity
 import com.rokidlab.phone.model.BrewIndex
 import com.rokidlab.phone.model.GuideStep
+import com.rokidlab.phone.store.GlassesWifiLive
 import com.rokidlab.phone.store.StoreActions
 import com.rokidlab.phone.util.LocalizationManager
 import kotlinx.coroutines.Dispatchers
@@ -134,9 +135,32 @@ internal fun MainActivity.buildStoreActions(): StoreActions = StoreActions(
         // 眼镜端 RokidLink 更新（redesign 2026-10-24）：主页横幅 / 设置页警示态共用。
         // 与设置页「重装」的差别只在于入口语义（这里是"版本落后提醒"），安装链路同款。
         onUpdateRokidLink = { reinstallRokidLinkOnGlasses() },
+        // 设置页 RokidLink 卡显示「未安装」时强制重查（绕过运行时缓存；SDK 误报由 ADB pm 交叉核验兜底）
+        onCheckRokidLinkInstall = { rokidLinkController.checkRokidLinkInstallation(force = true) },
         // 「眼镜 WiFi 配置」浮层（设置页卡 + 乐奇工具页按需入口共用）
         onOpenGlassesWifiConfig = { showGlassesWifiConfig = true },
         onCloseGlassesWifiConfig = { showGlassesWifiConfig = false },
+        // 查询眼镜 WiFi 真实状态：①轻量信令（眼镜端 force 重写状态文件+推送实时态）
+        // ②ADB 拉状态文件兜底——实测推送通道断开期间上报全部 NO_CLIENT 丢失，
+        //   设置卡会永远回落「已配置」旧记录冒充实时状态，文件通道不依赖推送长连接。
+        onQueryGlassesWifi = {
+            lifecycleScope.launch(Dispatchers.IO) {
+                runCatching { cxrL.sendWifiQuery() }
+                // 给眼镜端处理窗口：CXR 订阅回调 → 读系统 WiFi → 落文件/推送
+                kotlinx.coroutines.delay(1_500)
+                val json = cxrL.pullGlassesWifiStateJson() ?: return@launch
+                var live = GlassesWifiLive.fromJson(json) ?: return@launch
+                // 2026-11-17「网络名不可见」兜底：眼镜端无定位权限 ⇒ GlassesWifiReporter 只能报
+                // ssidKnown:false（WifiManager 恒 "<unknown ssid>"），但 connected 可信。
+                // 经共享 ADB 会话 dumpsys wifi 补真名（shell uid 不受 Android 10+ 限制）；拿不到就如实显示未知。
+                if (live.connected && !live.ssidKnown) {
+                    cxrL.pullGlassesWifiSsidViaDumpsys()?.let { ssid ->
+                        live = live.copy(ssid = ssid, ssidKnown = true)
+                    }
+                }
+                applyGlassesWifiLive(live)
+            }
+        },
         onSendWifiConfig = { ssid, password, onDone ->
             // 放 IO：sendWifiConfig 首段是 session.cleanup()（拆 ADB 会话 / 断 CXR 链路，阻塞 IO），
             // 而本回调由「眼镜 WiFi 配置」页的「连接」按钮在主线程同步调用 —— 眼镜离线时主线程
@@ -146,7 +170,9 @@ internal fun MainActivity.buildStoreActions(): StoreActions = StoreActions(
                     runOnUiThread {
                         if (success) {
                             markGlassesWifiConfigured(ssid)
-                            // 与旧引导末步同规：配网成功后确保眼镜端 RokidLink 在跑（配置即时生效）
+                            // 与旧引导末步同规：配网成功后确保眼镜端 RokidLink 在跑（配置即时生效）。
+                            // 2026-11-17 澄清：用户要的是「保留自动拉起、不要自动更新」——
+                            // 更新/重装仍只走手动入口（主页横幅、设置页重装），拉起保持自动。
                             autoStartRokidLink()
                         }
                         onDone(success, errorMsg)

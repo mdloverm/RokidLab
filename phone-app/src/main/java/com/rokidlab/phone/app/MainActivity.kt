@@ -115,6 +115,12 @@ class MainActivity : AppCompatActivity() {
     internal var showGlassesWifiConfig by mutableStateOf(false)
     /** 眼镜端 WiFi 已配置到的 SSID（null = 未配过）；仅用于设置页卡展示，不参与任何拦截 */
     internal var glassesWifiSsid by mutableStateOf<String?>(null)
+    /**
+     * 眼镜端 WiFi **真实**连接状态（2026-11-17 修「WiFi 状态不真实」）：
+     * 眼镜端 GlassesWifiReporter 经 MARKER_GLASSES_WIFI 主动上报；null = 尚未收到任何上报
+     * （眼镜离线/旧版眼镜端）⇒ 设置卡回落显示「已配置/未配置」而非伪造实时态。
+     */
+    internal var glassesWifiLive by mutableStateOf<GlassesWifiLive?>(null)
     internal var screenMirrorState by mutableStateOf(ScreenMirrorState())
     internal var phoneMirrorState by mutableStateOf(PhoneMirrorState())
     internal var fileManagerState by mutableStateOf(FileManagerState())
@@ -343,6 +349,10 @@ class MainActivity : AppCompatActivity() {
             appScope = (application as LabApplication).appScope,
         )
         (application as LabApplication).setCxrL(cxrL)
+        // 眼镜 WiFi 真实状态上报（2026-11-17）：解析载荷写设置卡实时态。回调在推送线程 → 切主。
+        cxrL.glassesWifiReportListener = { json ->
+            applyGlassesWifiLive(GlassesWifiLive.fromJson(json))
+        }
         // 保活开启时启动前台保活服务（通知栏常驻，防系统回收后台能力）
         (application as LabApplication).startKeepAliveService()
         // 如果之前已授权，同步前置条件状态
@@ -742,11 +752,25 @@ class MainActivity : AppCompatActivity() {
             .apply()
     }
 
+    /**
+     * 应用一份眼镜 WiFi 实时状态到设置卡（2026-11-17）。
+     *
+     * 两条来源汇到这里：
+     *  - MARKER_GLASSES_WIFI 推送（眼镜端 GlassesWifiReporter，需推送长连接在线）；
+     *  - ADB 拉取眼镜端 glasses_wifi.json 状态文件（推送断开时的兜底，见
+     *    [com.rokidlab.phone.feature] onQueryGlassesWifi）。
+     * parsed=null（解析失败）不更新，保留既有状态。
+     */
+    internal fun applyGlassesWifiLive(parsed: GlassesWifiLive?) {
+        if (parsed == null) return
+        runOnUiThread { glassesWifiLive = parsed }
+    }
+
     // ════════════════════════════════════════════════════════════════
     // Phase 5 · L5 feature 控制器（RokidLink 生命周期 → feature/RokidLinkController）
     // 门面签名不变，调用点零改动
     // ════════════════════════════════════════════════════════════════
-    private val rokidLinkController by lazy { com.rokidlab.phone.feature.RokidLinkController(this) }
+    internal val rokidLinkController by lazy { com.rokidlab.phone.feature.RokidLinkController(this) }
 
     private fun checkRokidLinkInstallation() = rokidLinkController.checkRokidLinkInstallation()
     private fun testAdbOnFreshLaunch() = rokidLinkController.testAdbOnFreshLaunch()

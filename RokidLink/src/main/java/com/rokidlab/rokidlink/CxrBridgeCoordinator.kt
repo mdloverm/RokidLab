@@ -223,7 +223,7 @@ internal class CxrBridgeCoordinator(
                     Log.i(TAG, "CXR disconnected, will re-init in 3s")
                     // 断线期间清空下行过滤窗口与累积 ASR，避免重连后误吞用户提问/误拦文本
                     core.downlinkUntilMs = 0L
-                    aiTakeover.cancelPendingContinueDialog()
+                    aiTakeover.cancelPendingPostReplyTask()
                     // 断线自愈：cxr-service 重启/蓝牙闪断后重建桥接并重订阅，避免永久失联
                     // B1 修复：先取消旧任务去重；若 3s 内已自动重连成功则跳过，
                     //          避免丢弃刚连好的 bridge 重建、造成同一条 config/tts/ai 被重复下发
@@ -389,6 +389,11 @@ internal class CxrBridgeCoordinator(
             // LabLink 会话令牌引导（v3.1 重构，docs/lablink-protocol-design.md §5）：
             // 手机生成 16B 令牌经官方配对链路下发，LabLinkServer 的 AUTH 只接受携带
             // 该令牌的连接 —— 同网段任意主机拿不到令牌 ⇒ 无法挤占/窃听 LabLink 数据面。
+            //
+            // ⚠️ 懒启动（2026-11-06 真机修复）：手机端每轮建连前都发一次 ll_discover，
+            //    这里顺带确保眼镜端在监听。服务被停 / 进程重启 / listen 意外死亡时不再
+            //    依赖 BtTunnelService.onCreate 的时序，本轮即可就地拉起并引导令牌。
+            //    ensureStarted 幂等，命中时只做一次状态检查，不碰 socket。
             val labDiscoverResult = subscribeTopic(
                 AiChannel.TOPIC_LAB_DISCOVER,
                 CXRServiceBridge.MsgCallback { _, args, _ ->
@@ -397,12 +402,12 @@ internal class CxrBridgeCoordinator(
                     val token = decoded?.let { (tokenB64, _) ->
                         runCatching { java.util.Base64.getDecoder().decode(tokenB64) }.getOrNull()
                     }
-                    val lab = LabLinkServer.active
+                    val lab = LabLinkBootstrap.ensureStarted("lab_discover")
                     when {
                         decoded == null -> Log.w(TAG, "lab_discover payload invalid")
                         token == null || token.size != 16 ->
                             Log.w(TAG, "lab_discover token invalid (size=${token?.size ?: -1})")
-                        lab == null -> Log.w(TAG, "lab_discover received but LabLinkServer not running")
+                        lab == null -> Log.w(TAG, "lab_discover: LabLink listen failed, will retry next round")
                         else -> {
                             lab.provisionToken(token)
                             Log.i(TAG, "lab_discover: token provisioned for LabLink :${decoded.second}")
@@ -419,6 +424,16 @@ internal class CxrBridgeCoordinator(
                 service.headImu.handleControl(args)
             })
             Log.i(TAG, "subscribe(${AiChannel.TOPIC_IMU_CTRL}) -> $imuCtrlResult")
+
+            // WiFi 状态查询（2026-11-17 设置卡真实状态）：手机端设置页出现时下发空载荷查询，
+            // 眼镜端读系统 WiFi 状态经 MARKER_GLASSES_WIFI 上行（force=true 跳过节流）。
+            // 同时启动网络回调常驻上报（注册即发初始态，之后变化即报）。
+            GlassesWifiReporter.start(service)
+            val wifiQueryResult = subscribeTopic(AiChannel.TOPIC_WIFI_QUERY, CXRServiceBridge.MsgCallback { _, _, _ ->
+                core.markDownlink()
+                GlassesWifiReporter.reportNow(service, force = true)
+            })
+            Log.i(TAG, "subscribe(${AiChannel.TOPIC_WIFI_QUERY}) -> $wifiQueryResult")
 
             // 停止手机投屏指令：手机端按「停止投屏」时下发。
             // PhoneMirrorActivity 设计为 socket 断开后保持前台等重连（避免重连后画面更新在

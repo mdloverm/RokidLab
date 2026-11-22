@@ -89,14 +89,16 @@ export class AudioProcessor {
         return ret !== 0;
     }
     /**
+     * Copy only the requested history window into the preallocated scratch area.
      * @param {number} index
      * @param {number} generation
+     * @param {number} length
      * @returns {number}
      */
-    history(index, generation) {
+    history(index, generation, length) {
         try {
             const retptr = wasm.__wbindgen_add_to_stack_pointer(-16);
-            wasm.audioprocessor_history(retptr, this.__wbg_ptr, index, generation);
+            wasm.audioprocessor_history(retptr, this.__wbg_ptr, index, generation, length);
             var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
             var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
             var r2 = getDataViewMemory0().getInt32(retptr + 4 * 2, true);

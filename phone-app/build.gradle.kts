@@ -104,8 +104,8 @@ android {
         applicationId = "com.rokidlab.phone"
         minSdk = 29
         targetSdk = 34
-        versionCode = 40
-        versionName = "5.4"
+        versionCode = 45
+        versionName = "5.9"
         manifestPlaceholders["cleartextTrafficPermitted"] = "false"
 
         // 本地 OCR（onnxruntime + opencv）体积较大，只保留主流真机 ABI
@@ -804,6 +804,63 @@ tasks.matching { it.name.startsWith("mergeRelease") && it.name.endsWith("Assets"
     dependsOn(buildRokidLinkRelease)
 }
 
+// ── 第七道门禁：assets RokidLink.apk 新鲜度对账（P2，2026-11-16）──
+// 事故：11-15 全项目审计实测 assets APK（11-12 构建）落后于眼镜端源码（11-15 修改），
+// 按旧习惯装机则眼镜端修复不会进真机。「改过 RokidLink 后打 phone-app 不加 -x」的纪律
+// 之前靠人记 —— 现在由构建系统执行：正常路径 mergeAssets 依赖 buildRokidLink* 会先
+// 重建并拷贝 APK（必新鲜），只有用 `-x buildRokidLinkDebug/-x buildRokidLinkRelease`
+// 显式排除才会绕过 —— 本门禁在 assemble 的 doFirst（此时依赖任务已全部完成）拦住它。
+// 挂 assemble 而非 preBuild：compileDebugKotlin 等编译级验证不受影响（装机才要求新鲜）。
+val rokidLinkSrcRoot = rokidLinkProject.projectDir.resolve("src/main")
+fun checkRokidLinkAssetFresh() {
+    val apk = file("src/main/assets/RokidLink.apk")
+    if (!apk.isFile) {
+        error(
+            "checkRokidLinkAssetFresh: src/main/assets/RokidLink.apk 不存在。" +
+                "请完整执行 assembleDebug（会经 buildRokidLinkDebug 自动构建并拷贝），不要手工放置。",
+        )
+    }
+    val newest = rokidLinkSrcRoot.walkTopDown()
+        .filter { it.isFile && it.extension in setOf("kt", "java", "js") }
+        .maxByOrNull { it.lastModified() }
+    if (newest != null && newest.lastModified() > apk.lastModified()) {
+        error(
+            "checkRokidLinkAssetFresh: assets RokidLink.apk 落后于眼镜端源码（最新源文件 ${newest.name}）。\n" +
+                "原因通常是用了 `-x buildRokidLinkDebug/-x buildRokidLinkRelease` 排除——眼镜端修复不会进真机，禁止排除。\n" +
+                "若实为刚 checkout/还原导致时间戳错位，先跑一次完整 assembleDebug 重建 assets APK 再打包。",
+        )
+    }
+    logger.lifecycle("checkRokidLinkAssetFresh: assets RokidLink.apk 新鲜（晚于最新眼镜端源码）")
+}
+tasks.matching { it.name == "assembleDebug" || it.name == "assembleRelease" }.configureEach {
+    doFirst { checkRokidLinkAssetFresh() }
+}
+
+// ── 第八道门禁：README 版本号对账（P2，2026-11-16）──
+// README 的版本样例已漂移三次（v4.4→v4.7→v5.1，versionName 早已 5.4）——历史证明
+// 「顺手改版本号」必漏 README。本门禁只做最弱断言（README 出现过当前版本字样即可），
+// 成本一行 grep；bump versionName 时忘了同步 README，打包当场红。
+val checkReadmeVersionSynced by tasks.registering {
+    group = "verification"
+    description = "README.md 必须包含当前 versionName（版本样例漂移防线，P2 门禁）"
+    doLast {
+        val version = android.defaultConfig.versionName as? String ?: return@doLast
+        val readme = rootProject.file("README.md")
+        if (!readme.isFile) return@doLast
+        val text = readme.readText()
+        if (!text.contains(version) && !text.contains("v$version")) {
+            error(
+                "checkReadmeVersionSynced: README.md 未包含当前版本 $version —— 版本样例漂移（历史已三次）。\n" +
+                    "请更新 README 中的版本引用（安装命令样例等）与 versionName 一致后再打包。",
+            )
+        }
+        logger.lifecycle("checkReadmeVersionSynced: README 包含当前版本 $version")
+    }
+}
+tasks.matching { it.name == "preBuild" }.configureEach {
+    dependsOn(checkReadmeVersionSynced)
+}
+
 // ── 依赖 ──
 
 dependencies {
@@ -829,8 +886,11 @@ dependencies {
     //    若将来 Nexus 清理掉该 SNAPSHOT，需改用 release 1.0 并真机回归。
     implementation("com.rokid.cxr:cxr-service-bridge:1.0-20260715.121510-107")
     
-    // client-l SDK 内部依赖 Gson，需要显式引入
-    implementation("com.google.code.gson:gson:2.10.1")
+    // gson 曾声明为「client-l SDK 内部依赖需显式引入」——2026-11-16 取证该注释已过时：
+    // client-l 1.1.2 classes.jar 与 cxr-service-bridge（含锁定的 SNAPSHOT）字节码均
+    // 0 处 gson 引用（1.1.1 拆包后不再成立），生产源码亦 0 引用 ⇒ 依赖移除（-85KB）。
+    // 若将来引入的 CXR 新版本真的运行时需要 gson，Gradle 会以 NoClassDefFoundError
+    // 在首帧暴露——按当时版本重新显式声明即可。
 
     // jtokkit：OpenAI tiktoken 的纯 Java 实现（cl100k_base），上下文预算按真实 token 计量
     // （2026-10-02 起替代「字符数 ≈ token」的经验换算，见 ai/compaction/TokenMeter）

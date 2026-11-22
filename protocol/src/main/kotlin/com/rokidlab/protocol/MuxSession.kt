@@ -4,6 +4,7 @@ import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
@@ -30,6 +31,16 @@ class MuxSession(
         fun onStreamClosed(streamId: Int, reason: String) {}
         fun onGoAway(code: Long) {}
         fun onFatal(message: String) {}
+
+        /**
+         * 传输层单方向死亡（read EOF / write IOException）。
+         *
+         * ⚠️ 半开连接是 TCP/RFCOMM 的常态：一端读线程死了，另一端写线程还能继续缓冲写入，
+         * 会话表面 ACTIVE，实则业务帧永远到不了对端。必须**立刻**通知宿主拆会话重连，
+         * 不能静默等 keepalive 判死（30s 空窗期足够让能力通告/白名单全部失效）。
+         * 每个会话只回调一次；主动 close()/GoAway/onDead 路径不回调（已有专门通知）。
+         */
+        fun onTransportDied(direction: String, cause: String) {}
     }
 
     private val queue = SendQueue()
@@ -43,6 +54,9 @@ class MuxSession(
     private val parser = FrameParser()
     private val writerThread = AtomicReference<Thread?>()
     private val readerThread = AtomicReference<Thread?>()
+
+    /** 半开传输只通知一次：reader/writer 可能相继死亡，宿主只需拆一次会话 */
+    private val transportDeathNotified = AtomicBoolean(false)
 
     private var autoIdCursor = if (isClient) 1 else 2
 
@@ -153,9 +167,13 @@ class MuxSession(
         closed = true
         queue.enqueueControl(Frame.goAway(code))
         queue.wake()
-        // 读线程由传输层关闭解除阻塞（宿主 close 传输流）；此处等待写线程排空
+        // 读线程由传输层关闭解除阻塞（宿主 close 传输流）；此处等待写线程排空。
+        // 🚨 半开路径下本方法就运行在 writer 线程上：writerLoop 的 catch(IOException)
+        // 在 writer 线程同步回调 onTransportDied → 宿主 closeSession → endpoint.close()
+        // → 这里。join 自己必然空等满 2s，还会把 socket.close() 与快速重连一起拖住，
+        // 与「半开立即拆会话」直接冲突。跳过当前线程即可，writer 回调返回后会自行退出。
         val w = writerThread.get()
-        w?.join(2_000)
+        if (w !== null && w !== Thread.currentThread()) w.join(2_000)
         for ((id, stream) in streams) {
             stream.deliverReset()
             listener.onStreamClosed(id, "session-closed")
@@ -198,7 +216,12 @@ class MuxSession(
                     if (cur != null) sendWindows[frame.streamId] = cur - frame.length
                 }
             } catch (e: IOException) {
-                return // 传输层死亡；读线程会感知并收尾
+                // 半开连接：写方向已死，读方向可能仍活（对端还能发帧）。
+                // 静默 return 会让会话维持 ACTIVE 假象直到 keepalive 30s 后判死，
+                // 期间所有业务帧都被写进黑洞 —— 必须立即通知宿主拆会话重连。
+                notifyTransportDeath("writer", "${e.javaClass.simpleName}: ${e.message}")
+                teardownLocal()
+                return // 传输层死亡；宿主关闭 socket 会解除读线程阻塞
             }
             if (closed && queue.isEmpty()) return
         }
@@ -206,10 +229,14 @@ class MuxSession(
 
     private fun readerLoop() {
         val buf = ByteArray(16 * 1024)
+        var deathCause: String? = null
         try {
             while (!closed && parser.fatal == null) {
                 val n = input.read(buf)
-                if (n == -1) break
+                if (n == -1) {
+                    deathCause = "EOF"
+                    break
+                }
                 activityHook?.run()
                 parser.feed(buf, 0, n)
                 val frames = parser.drain()
@@ -220,10 +247,17 @@ class MuxSession(
                 }
             }
         } catch (e: IOException) {
-            // 传输层 EOF/复位：正常关闭路径也走这里
+            // 传输层 EOF/复位：主动 close() 也会走这里，故下面用 closed 区分
+            deathCause = "${e.javaClass.simpleName}: ${e.message}"
         }
         if (parser.fatal != null) {
             listener.onFatal(parser.fatal!!)
+            teardownLocal()
+            return
+        }
+        // 只有「非主动关闭」的读死亡才算半开故障：close()/GO_AWAY 已有专门通知
+        if (deathCause != null && !closed) {
+            notifyTransportDeath("reader", deathCause)
             teardownLocal()
         }
     }
@@ -313,6 +347,12 @@ class MuxSession(
             listener.onStreamClosed(id, reason)
         }
         streams.clear()
+    }
+
+    private fun notifyTransportDeath(direction: String, cause: String) {
+        if (transportDeathNotified.compareAndSet(false, true)) {
+            runCatching { listener.onTransportDied(direction, cause) }
+        }
     }
 
     private fun teardownLocal() {

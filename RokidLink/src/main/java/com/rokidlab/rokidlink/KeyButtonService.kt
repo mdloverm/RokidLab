@@ -83,7 +83,7 @@ class KeyButtonService : Service() {
         overlays.onImageVisibilityChanged = { shown -> hud.suspendForOverlays(shown) }
         chartViewer.onViewerVisibilityChanged = { shown -> hud.suspendForOverlays(shown) }
         // 装配连续对话开关关闭时撤销回调
-        configHandlers.continueDialogCanceller = { aiTakeover.cancelPendingContinueDialog() }
+        configHandlers.continueDialogCanceller = { aiTakeover.cancelPendingPostReplyTask() }
 
         keepAlive = KeepAliveManager(this, core, keyRoutes)
         keepAlive.markStart()

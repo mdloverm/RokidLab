@@ -4,6 +4,7 @@ import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothServerSocket
 import android.bluetooth.BluetoothSocket
 import android.util.Log
+import com.rokidlab.protocol.LinkTransport
 import java.io.DataInputStream
 import java.io.IOException
 import java.net.InetSocketAddress
@@ -26,8 +27,14 @@ class BtTunnelServer {
     companion object {
         private const val TAG = "BtTunnelServer"
 
-        /** SPP 串口标准 UUID，必须与手机端一致 */
-        val TUNNEL_UUID: UUID = UUID.fromString("00001101-0000-1000-8000-00805F9B34FB")
+        /**
+         * SPP 串口标准 UUID（历史通道，必须与手机端保持一致）。
+         * 真值在 `:protocol/LinkTransport`，双端同码，避免漂移。
+         */
+        val TUNNEL_UUID: UUID = LinkTransport.TUNNEL_UUID
+
+        /** LabLink 专用 SCN（独立 SDP 服务记录），见 [LinkTransport.LABLINK_UUID] 注释 */
+        val LABLINK_UUID: UUID = LinkTransport.LABLINK_UUID
 
         private const val TARGET_HOST = "127.0.0.1"
         private const val IO_BUF = 8192
@@ -41,6 +48,10 @@ class BtTunnelServer {
 
     private var serverSocket: BluetoothServerSocket? = null
     private var acceptThread: Thread? = null
+
+    /** LabLink 专用 SCN 的监听（与既有 SPP acceptor 并行；失败时不影响既有通道） */
+    private var labLinkServerSocket: BluetoothServerSocket? = null
+    private var labLinkAcceptThread: Thread? = null
 
     /** 当前活动的透传连接：stop 时需全部关闭以解除读阻塞 */
     private val activeSockets = java.util.concurrent.ConcurrentHashMap.newKeySet<BluetoothSocket>()
@@ -72,6 +83,38 @@ class BtTunnelServer {
                     }
                 }
             }.apply { name = "bt-tunnel-server"; start() }
+
+            // LabLink 专用 SCN：与 5556(adbd)/7660(推送)/8849(WebServer) 物理隔离。
+            // 同一设备 + 同一 SCN 在 Android 蓝牙栈里只允许一条客户端通道；LabLink 是常驻
+            // 长连接，共用 SPP 时任何一条旧通道新建 RFCOMM 都会把它 CLOSE 掉（真机实测
+            // `Client connected on :5556` → 1ms 后 LabLink 侧 EOF）。独立 UUID ⇒ 独立
+            // SDP 服务记录 ⇒ 独立 SCN/DLCI，两条链路互不干扰。
+            //
+            // 尽力而为：个别蓝牙栈拒绝同 App 注册第二个 SDP 服务时只记日志，既有隧道
+            // 照常工作；手机端 BtTunnelClient 在专用 SCN 建链失败时会自动回落共享 SPP，
+            // 因此眼镜端仍是旧包（没有专用 acceptor）时也不会把链路彻底打死。
+            runCatching {
+                labLinkServerSocket = adapter.listenUsingRfcommWithServiceRecord(
+                    "RokidLink LabLink", LABLINK_UUID,
+                )
+            }.onFailure { Log.w(TAG, "LabLink dedicated SCN unavailable: ${it.message}") }
+
+            if (labLinkServerSocket != null) {
+                labLinkAcceptThread = Thread {
+                    while (isRunning) {
+                        try {
+                            val socket = labLinkServerSocket?.accept() ?: break
+                            Log.i(TAG, "LabLink tunnel client connected")
+                            // 线格式不变：仍先读 4B 目标端口，复用同一个 handleConnection
+                            Thread { handleConnection(socket) }
+                                .apply { name = "bt-tunnel-lablink-handler"; isDaemon = true; start() }
+                        } catch (e: IOException) {
+                            if (isRunning) Log.e(TAG, "LabLink accept error: ${e.message}")
+                        }
+                    }
+                }.apply { name = "bt-tunnel-lablink-server"; isDaemon = true; start() }
+                Log.i(TAG, "LabLink dedicated SCN listening")
+            }
 
             true
         } catch (e: IOException) {
@@ -183,11 +226,15 @@ class BtTunnelServer {
         isRunning = false
         try { serverSocket?.close() } catch (_: Exception) {}
         serverSocket = null
+        try { labLinkServerSocket?.close() } catch (_: Exception) {} // catch-ok: stop() 收尾，关闭失败无补救
+        labLinkServerSocket = null
         // 关闭全部活动连接：stop 后透传线程不再阻塞，立即可退出
         activeSockets.forEach { runCatching { it.close() } }
         activeSockets.clear()
         acceptThread?.interrupt()
         acceptThread = null
+        labLinkAcceptThread?.interrupt()
+        labLinkAcceptThread = null
         Log.i(TAG, "BT tunnel server stopped")
     }
 }

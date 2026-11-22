@@ -1,6 +1,7 @@
 package com.rokidlab.phone.glasses
 
 import android.graphics.Bitmap
+import android.graphics.BlurMaskFilter
 import android.graphics.Canvas
 import android.graphics.DashPathEffect
 import android.graphics.LinearGradient
@@ -564,6 +565,18 @@ internal object HudRenderer {
                 pathEffect = null
             }
             drawShape(canvas, fillPaint, el, sweepOverride, geoScale)
+        }
+        // glow 霓虹光晕（2026-11-19；与眼镜端 HudOverlayController.drawEl 同步）：主几何之前
+        // 先画一遍低透明模糊同形（BlurMaskFilter 硬件加速 API 28+；不支持时静默无光晕）
+        if (el.glow > 0f) {
+            val halo = Paint(paint).apply {
+                alpha = (paint.alpha * 0.32f).toInt().coerceIn(0, 255)
+                shader = null
+                pathEffect = null
+                style = Paint.Style.STROKE
+                maskFilter = BlurMaskFilter(el.glow.coerceIn(0f, 12f), BlurMaskFilter.Blur.NORMAL)
+            }
+            drawShape(canvas, halo, el, sweepOverride, geoScale)
         }
         drawShape(canvas, paint, el, sweepOverride, geoScale)
         // paint 跨元素复用：shader 用完即清，泄漏会污染后续所有元素（同 xfermode 惯例）

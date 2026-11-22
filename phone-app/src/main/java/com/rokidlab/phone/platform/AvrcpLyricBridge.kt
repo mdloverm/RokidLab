@@ -367,6 +367,21 @@ object AvrcpLyricBridge {
         Log.i(TAG, "now playing pushed: $title - $artist (session active=${isActive()})")
     }
 
+    /**
+     * 仅刷新 PlaybackState 进度（不重设元数据/队列/通知）——供播放器 keep-alive 心跳调用。
+     *
+     * 🚨 2026-11-17 真机实锤的根因修复：position 刷新此前只存在于歌词模式 tick（pushLine），
+     * **普通播放（无歌词/未开歌词模式）整首歌 position 恒为初始值** → 按约束 2，
+     * MIUI ROM 判本会话「无活动」，把 AVRCP 上报切回手机上**其他播放器的残留会话**
+     * （实测：Lab 正在放许嵩，眼镜却一直收到番茄小说残留的《七里香》暂停态，position 冻结）。
+     * 这就是「眼镜有时认得到 Lab 在播的歌、有时认不到」的完整机制。
+     * 心跳（≈1s 一次 setPlaybackState）让会话在 ROM 眼中持续活跃，上报不再被切走。
+     */
+    fun refreshPosition(positionMs: Long) {
+        val ms = mediaSession ?: return
+        runCatching { ms.setPlaybackState(playingState(positionMs)) }
+    }
+
     /** 推送停止状态：清空 title/artist，眼镜端据此关闭系统歌词页。 */
     fun pushStopped() {
         val ms = mediaSession ?: return

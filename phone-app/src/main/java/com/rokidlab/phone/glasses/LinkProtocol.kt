@@ -56,6 +56,13 @@ object LinkProtocol {
     const val MARKER_ABORT_AI = "__LAB_ABORT_AI__"
     const val MARKER_PHOTO_ASK = "__LAB_PHOTO_ASK__"
     const val MARKER_TOOL_CALL = "__LAB_TOOL__"
+    /**
+     * 页面工具结果上行（ink 0.20 配套）：眼镜 AIUI 页面经 view.modelContext 注册的工具
+     * 被手机端（call_page_tool 工具）调用后，执行结果以前缀 + JSON 载荷推回手机：
+     * `{"cbId":"...","ok":true,"result":"..."|"error":"..."}`。
+     * ⚠️ 双端同源常量（本文件双端各存一份副本，改动请双改保持逐字一致）。
+     */
+    const val MARKER_PAGE_TOOL_RESULT = "__LAB_PAGE_TOOL_RESULT__"
     const val MARKER_ASR_READY = "__LAB_ASR_READY__"
 
     /**
@@ -128,6 +135,29 @@ object LinkProtocol {
      * `TTS_AudioFinished`（入站 → 官方重开拾音）。
      */
     const val MARKER_CONTINUE_DIALOG = "__LAB_CONTINUE_DIALOG__"
+
+    /**
+     * 回复播完空闲退出：**眼镜端 → 手机端**，经 RFCOMM 推送通道上行（2026-11-17）。
+     *
+     * 语义：连续对话开关**关闭**时，眼镜端 Lab 回复 TTS 播完且 1.5s 内无新一轮播报
+     * （AiTakeoverCoordinator.REPLY_IDLE_EXIT_DELAY_MS），眼镜端推本标记；
+     * 手机端收到后经 CXR `Ai` 频道下发官方 `Ai_OnLineInstruct control_screen=off`
+     * → 官方 AssistServer 先 `exitAI()` 退出助手、200ms 后 `screenSleep()` 息屏。
+     *
+     * 为什么仍由手机端执行：`Ai_OnLineInstruct` 与 `TTS_AudioFinished` 同理只有
+     * **入站**（手机→眼镜）帧才进官方分发器，眼镜本机 sendAi 出站帧官方收不到。
+     * 连续对话开关开启时眼镜端走 MARKER_CONTINUE_DIALOG 续听，不发本标记。
+     */
+    const val MARKER_REPLY_IDLE_EXIT = "__LAB_REPLY_IDLE_EXIT__"
+
+    /**
+     * 眼镜端 WiFi 真实状态上行（2026-11-17 修「设置卡 WiFi 状态不真实」）：
+     * 眼镜端在网络变化 / 收到 `rokidlab_wifi_query` / 推送链路
+     * 建立时，以前缀 + JSON 载荷主动上报当前 WiFi 连接状态：
+     * `{"connected":true,"ssid":"X","ssidKnown":true}`（ssidKnown=false = 无定位权限拿不到 SSID）。
+     * ⚠️ 双端同源常量：改动请双改。
+     */
+    const val MARKER_GLASSES_WIFI = "__LAB_GLASSES_WIFI__"
 
     // ── ASR 推送通道 WiFi 握手（防同网段主机挤占）──
     /**

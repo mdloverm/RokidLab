@@ -29,10 +29,8 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CreateNewFolder
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Tune
-import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -68,12 +66,19 @@ import com.rokidlab.phone.design.BrewAmber
 import com.rokidlab.phone.design.BrewBg
 import com.rokidlab.phone.design.BrewBorder
 import com.rokidlab.phone.design.BrewChat
+import com.rokidlab.phone.design.BrewDialog
+import com.rokidlab.phone.design.BrewDialogActions
+import com.rokidlab.phone.design.BrewDialogButton
+import com.rokidlab.phone.design.BrewDialogContent
 import com.rokidlab.phone.design.BrewDim
+import com.rokidlab.phone.design.BrewInfo
 import com.rokidlab.phone.design.BrewMuted
 import com.rokidlab.phone.design.BrewPanel
 import com.rokidlab.phone.design.BrewPanelHi
+import com.rokidlab.phone.design.BrewPurple
 import com.rokidlab.phone.design.BrewRed
 import com.rokidlab.phone.design.BrewTextBright
+import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
@@ -111,6 +116,34 @@ internal fun ChatSessionsDialog(
     val sessions = ChatStateHolder.sessions
     val groups = ChatStateHolder.groups
     val currentId = ChatStateHolder.currentSessionId
+    val ctx = LocalContext.current
+
+    // dsh session-search：会话级搜索（标题 + 正文）。查询为空时不过滤。
+    var searchQuery by remember { mutableStateOf("") }
+    // 正文匹配需要读每个会话的 .jsonl，放后台做，避免输入时卡 UI。
+    // 用 query 作 key：每次查询变化重算一次；结果按 id 存 Set，列表侧直接查表。
+    val matchedIds by produceState(initialValue = emptySet<String>(), searchQuery, sessions.size) {
+        val q = searchQuery.trim()
+        // 先在 Main 快照化（SnapshotStateList 只在主线程读），文件 I/O 再切 IO。
+        val snapshot = sessions.toList()
+        value = if (q.isEmpty()) {
+            snapshot.map { it.id }.toSet()
+        } else {
+            withContext(kotlinx.coroutines.Dispatchers.IO) {
+                val dir = java.io.File(ctx.filesDir, ChatSessionStore.SESSION_DIR)
+                snapshot.filter { s ->
+                    val bodies = runCatching {
+                        ChatHistoryStore.readHistory(java.io.File(dir, s.id + ChatSessionStore.SESSION_FILE_SUFFIX))
+                            .map { it.content }
+                    }.getOrDefault(emptyList())
+                    ChatSessionStore.matchesSearch(s, bodies, q)
+                }.map { it.id }.toSet()
+            }
+        }
+    }
+    val shownSessions = remember(sessions, matchedIds) {
+        sessions.filter { it.id in matchedIds }
+    }
 
     var renaming by remember { mutableStateOf<ChatSessionMeta?>(null) }
     var deleting by remember { mutableStateOf<ChatSessionMeta?>(null) }
@@ -192,7 +225,40 @@ internal fun ChatSessionsDialog(
                 }
             }
 
-            if (sessions.isEmpty()) {
+            // dsh session-search：会话级搜索框（标题 + 正文）
+            OutlinedTextField(
+                value = searchQuery,
+                onValueChange = { searchQuery = it },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                singleLine = true,
+                leadingIcon = {
+                    Icon(
+                        imageVector = Icons.Filled.Search,
+                        contentDescription = null,
+                        tint = BrewMuted,
+                        modifier = Modifier.size(18.dp),
+                    )
+                },
+                placeholder = {
+                    Text(
+                        stringResource(R.string.chat_sessions_search),
+                        color = BrewMuted,
+                        fontSize = 13.sp,
+                    )
+                },
+                textStyle = TextStyle(color = BrewTextBright, fontSize = 13.sp),
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedBorderColor = BrewChat,
+                    unfocusedBorderColor = BrewBorder,
+                    focusedTextColor = BrewTextBright,
+                    unfocusedTextColor = BrewTextBright,
+                    cursorColor = BrewChat,
+                ),
+            )
+
+            if (shownSessions.isEmpty()) {
                 Box(
                     modifier = Modifier
                         .weight(1f)
@@ -200,7 +266,10 @@ internal fun ChatSessionsDialog(
                     contentAlignment = Alignment.Center,
                 ) {
                     Text(
-                        text = stringResource(R.string.chat_sessions_empty),
+                        text = stringResource(
+                            if (searchQuery.isBlank()) R.string.chat_sessions_empty
+                            else R.string.chat_sessions_no_match,
+                        ),
                         color = BrewMuted,
                         fontSize = 13.sp,
                     )
@@ -220,7 +289,7 @@ internal fun ChatSessionsDialog(
                     if (!hasGroups) {
                         // 无分组：与改造前完全一致的扁平列表 —— 分组是可选能力，
                         // 一个分组都没建过的用户看到的界面与升级前逐像素一致。
-                        items(sessions, key = { it.id }) { s ->
+                        items(shownSessions, key = { it.id }) { s ->
                             SessionRow(
                                 meta = s,
                                 active = s.id == currentId,
@@ -253,7 +322,7 @@ internal fun ChatSessionsDialog(
                                     onDelete = { deletingGroup = g },
                                 )
                             }
-                            val inGroup = sessions.filter { it.groupId == g.id }
+                            val inGroup = shownSessions.filter { it.groupId == g.id }
                             items(inGroup, key = { it.id }) { s ->
                                 SessionRow(
                                     meta = s,
@@ -284,7 +353,7 @@ internal fun ChatSessionsDialog(
                                 onDelete = null,
                             )
                         }
-                        items(sessions.filter { it.groupId.isEmpty() }, key = { it.id }) { s ->
+                        items(shownSessions.filter { it.groupId.isEmpty() }, key = { it.id }) { s ->
                             SessionRow(
                                 meta = s,
                                 active = s.id == currentId,
@@ -318,36 +387,37 @@ internal fun ChatSessionsDialog(
     }
 
     deleting?.let { target ->
-        AlertDialog(
-            onDismissRequest = { deleting = null },
-            title = { Text(stringResource(R.string.chat_sessions_delete_title)) },
-            text = {
+        BrewDialog(
+            onDismiss = { deleting = null },
+            title = stringResource(R.string.chat_sessions_delete_title),
+            icon = "🗑",
+            color = BrewRed,
+        ) {
+            BrewDialogContent {
                 Text(
                     stringResource(R.string.chat_sessions_delete_message, target.title),
+                    color = BrewMuted,
                     fontSize = 13.sp,
                 )
-            },
-            confirmButton = {
-                Button(
+            }
+            BrewDialogActions {
+                BrewDialogButton(
+                    text = stringResource(R.string.chat_common_cancel),
+                    onClick = { deleting = null },
+                    color = BrewMuted,
+                )
+                Spacer(Modifier.width(8.dp))
+                BrewDialogButton(
+                    text = stringResource(R.string.chat_common_confirm),
+                    enabled = !busy,
                     onClick = {
                         ChatStateHolder.deleteSession(target.id)
                         deleting = null
                     },
-                    enabled = !busy,
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = BrewRed,
-                        contentColor = BrewBg,
-                    ),
-                ) {
-                    Text(stringResource(R.string.chat_common_confirm))
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { deleting = null }) {
-                    Text(stringResource(R.string.chat_common_cancel))
-                }
-            },
-        )
+                    color = BrewRed,
+                )
+            }
+        }
     }
 
     // ===== 分组对话框（创建 / 编辑 / 删除 / 移动） =====
@@ -389,35 +459,36 @@ internal fun ChatSessionsDialog(
     }
 
     deletingGroup?.let { g ->
-        AlertDialog(
-            onDismissRequest = { deletingGroup = null },
-            title = { Text(stringResource(R.string.chat_groups_delete_title)) },
-            text = {
+        BrewDialog(
+            onDismiss = { deletingGroup = null },
+            title = stringResource(R.string.chat_groups_delete_title),
+            icon = "🗑",
+            color = BrewRed,
+        ) {
+            BrewDialogContent {
                 Text(
                     stringResource(R.string.chat_groups_delete_message, g.name),
+                    color = BrewMuted,
                     fontSize = 13.sp,
                 )
-            },
-            confirmButton = {
-                Button(
+            }
+            BrewDialogActions {
+                BrewDialogButton(
+                    text = stringResource(R.string.chat_common_cancel),
+                    onClick = { deletingGroup = null },
+                    color = BrewMuted,
+                )
+                Spacer(Modifier.width(8.dp))
+                BrewDialogButton(
+                    text = stringResource(R.string.chat_common_confirm),
                     onClick = {
                         ChatStateHolder.deleteGroup(g.id)
                         deletingGroup = null
                     },
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = BrewRed,
-                        contentColor = BrewBg,
-                    ),
-                ) {
-                    Text(stringResource(R.string.chat_common_confirm))
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { deletingGroup = null }) {
-                    Text(stringResource(R.string.chat_common_cancel))
-                }
-            },
-        )
+                    color = BrewRed,
+                )
+            }
+        }
     }
 
     moving?.let { target ->
@@ -564,66 +635,65 @@ internal fun SessionPromptDialog(
     onDismiss: () -> Unit,
 ) {
     var text by remember { mutableStateOf(initial) }
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text(stringResource(R.string.chat_prompt_title)) },
-        text = {
-            Column {
-                OutlinedTextField(
-                    value = text,
-                    onValueChange = { text = it },
-                    modifier = Modifier.fillMaxWidth(),
-                    singleLine = false,
-                    minLines = 3,
-                    maxLines = 6,
-                    placeholder = {
-                        Text(
-                            stringResource(R.string.chat_prompt_placeholder),
-                            color = BrewMuted,
-                            fontSize = 12.sp,
-                        )
-                    },
-                    textStyle = TextStyle(color = BrewTextBright, fontSize = 14.sp),
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedBorderColor = BrewChat,
-                        unfocusedBorderColor = BrewBorder,
-                        focusedTextColor = BrewTextBright,
-                        unfocusedTextColor = BrewTextBright,
-                        cursorColor = BrewChat,
-                    ),
-                )
-                Text(
-                    text = stringResource(R.string.chat_prompt_hint),
-                    color = BrewMuted,
-                    fontSize = 11.sp,
-                    modifier = Modifier.padding(top = 8.dp),
-                )
-            }
-        },
-        confirmButton = {
-            Button(
-                onClick = { onConfirm(text) },
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = BrewChat,
-                    contentColor = BrewBg,
+    BrewDialog(
+        onDismiss = onDismiss,
+        title = stringResource(R.string.chat_prompt_title),
+        icon = "📝",
+        color = BrewPurple,
+    ) {
+        BrewDialogContent {
+            OutlinedTextField(
+                value = text,
+                onValueChange = { text = it },
+                modifier = Modifier.fillMaxWidth(),
+                singleLine = false,
+                minLines = 3,
+                maxLines = 6,
+                placeholder = {
+                    Text(
+                        stringResource(R.string.chat_prompt_placeholder),
+                        color = BrewMuted,
+                        fontSize = 12.sp,
+                    )
+                },
+                textStyle = TextStyle(color = BrewTextBright, fontSize = 14.sp),
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedBorderColor = BrewChat,
+                    unfocusedBorderColor = BrewBorder,
+                    focusedTextColor = BrewTextBright,
+                    unfocusedTextColor = BrewTextBright,
+                    cursorColor = BrewChat,
                 ),
-            ) {
-                Text(stringResource(R.string.chat_common_confirm))
+            )
+            Text(
+                text = stringResource(R.string.chat_prompt_hint),
+                color = BrewMuted,
+                fontSize = 11.sp,
+                modifier = Modifier.padding(top = 8.dp),
+            )
+        }
+        BrewDialogActions {
+            if (text.isNotBlank()) {
+                BrewDialogButton(
+                    text = stringResource(R.string.chat_prompt_clear),
+                    onClick = { text = ""; onConfirm("") },
+                    color = BrewRed,
+                )
+                Spacer(Modifier.width(8.dp))
             }
-        },
-        dismissButton = {
-            Row {
-                if (text.isNotBlank()) {
-                    TextButton(onClick = { text = ""; onConfirm("") }) {
-                        Text(stringResource(R.string.chat_prompt_clear), color = BrewRed)
-                    }
-                }
-                TextButton(onClick = onDismiss) {
-                    Text(stringResource(R.string.chat_common_cancel))
-                }
-            }
-        },
-    )
+            BrewDialogButton(
+                text = stringResource(R.string.chat_common_cancel),
+                onClick = onDismiss,
+                color = BrewMuted,
+            )
+            Spacer(Modifier.width(8.dp))
+            BrewDialogButton(
+                text = stringResource(R.string.chat_common_confirm),
+                onClick = { onConfirm(text) },
+                color = BrewChat,
+            )
+        }
+    }
 }
 
 /**
@@ -795,10 +865,13 @@ private fun GroupEditorDialog(
         )
     }
 
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text(stringResource(R.string.chat_groups_edit_title)) },
-        text = {
+    BrewDialog(
+        onDismiss = onDismiss,
+        title = stringResource(R.string.chat_groups_edit_title),
+        icon = "🗂",
+        color = BrewChat,
+    ) {
+        BrewDialogContent {
             LazyColumn(modifier = Modifier.heightIn(max = 440.dp)) {
                 item {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -910,9 +983,16 @@ private fun GroupEditorDialog(
                     )
                 }
             }
-        },
-        confirmButton = {
-            Button(
+        }
+        BrewDialogActions {
+            BrewDialogButton(
+                text = stringResource(R.string.chat_common_cancel),
+                onClick = onDismiss,
+                color = BrewMuted,
+            )
+            Spacer(Modifier.width(8.dp))
+            BrewDialogButton(
+                text = stringResource(R.string.chat_common_confirm),
                 onClick = {
                     onConfirm(
                         GroupEditResult(
@@ -925,20 +1005,10 @@ private fun GroupEditorDialog(
                     )
                 },
                 enabled = name.isNotBlank(),
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = BrewChat,
-                    contentColor = BrewBg,
-                ),
-            ) {
-                Text(stringResource(R.string.chat_common_confirm))
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) {
-                Text(stringResource(R.string.chat_common_cancel))
-            }
-        },
-    )
+                color = BrewChat,
+            )
+        }
+    }
 }
 
 /**
@@ -1006,42 +1076,40 @@ private fun MoveSessionDialog(
 ) {
     val groups = ChatGroupStore.sorted(ChatStateHolder.groups.toList())
     var selected by remember { mutableStateOf(currentGroupId) }
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text(stringResource(R.string.chat_groups_move_title)) },
-        text = {
-            Column {
+    BrewDialog(
+        onDismiss = onDismiss,
+        title = stringResource(R.string.chat_groups_move_title),
+        icon = "📁",
+        color = BrewInfo,
+    ) {
+        BrewDialogContent {
+            MoveOption(
+                label = stringResource(R.string.chat_groups_ungrouped),
+                selected = selected.isEmpty(),
+                onClick = { selected = "" },
+            )
+            groups.forEach { g ->
                 MoveOption(
-                    label = stringResource(R.string.chat_groups_ungrouped),
-                    selected = selected.isEmpty(),
-                    onClick = { selected = "" },
+                    label = g.name,
+                    selected = selected == g.id,
+                    onClick = { selected = g.id },
                 )
-                groups.forEach { g ->
-                    MoveOption(
-                        label = g.name,
-                        selected = selected == g.id,
-                        onClick = { selected = g.id },
-                    )
-                }
             }
-        },
-        confirmButton = {
-            Button(
+        }
+        BrewDialogActions {
+            BrewDialogButton(
+                text = stringResource(R.string.chat_common_cancel),
+                onClick = onDismiss,
+                color = BrewMuted,
+            )
+            Spacer(Modifier.width(8.dp))
+            BrewDialogButton(
+                text = stringResource(R.string.chat_common_confirm),
                 onClick = { onConfirm(selected) },
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = BrewChat,
-                    contentColor = BrewBg,
-                ),
-            ) {
-                Text(stringResource(R.string.chat_common_confirm))
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) {
-                Text(stringResource(R.string.chat_common_cancel))
-            }
-        },
-    )
+                color = BrewInfo,
+            )
+        }
+    }
 }
 
 /** 移动对话框的单个选项（RadioButton + 名称，整行可点） */
@@ -1075,10 +1143,13 @@ private fun RenameSessionDialog(
     onDismiss: () -> Unit,
 ) {
     var text by remember { mutableStateOf(initial) }
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text(stringResource(R.string.chat_sessions_rename_title)) },
-        text = {
+    BrewDialog(
+        onDismiss = onDismiss,
+        title = stringResource(R.string.chat_sessions_rename_title),
+        icon = "✏️",
+        color = BrewInfo,
+    ) {
+        BrewDialogContent {
             OutlinedTextField(
                 value = text,
                 onValueChange = { text = it },
@@ -1102,24 +1173,21 @@ private fun RenameSessionDialog(
                     cursorColor = BrewChat,
                 ),
             )
-        },
-        confirmButton = {
-            Button(
+        }
+        BrewDialogActions {
+            BrewDialogButton(
+                text = stringResource(R.string.chat_common_cancel),
+                onClick = onDismiss,
+                color = BrewMuted,
+            )
+            Spacer(Modifier.width(8.dp))
+            BrewDialogButton(
+                text = stringResource(R.string.chat_common_confirm),
                 onClick = { onConfirm(text) },
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = BrewChat,
-                    contentColor = BrewBg,
-                ),
-            ) {
-                Text(stringResource(R.string.chat_common_confirm))
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) {
-                Text(stringResource(R.string.chat_common_cancel))
-            }
-        },
-    )
+                color = BrewInfo,
+            )
+        }
+    }
 }
 
 /**
