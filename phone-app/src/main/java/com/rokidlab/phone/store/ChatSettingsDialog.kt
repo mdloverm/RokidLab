@@ -1001,14 +1001,11 @@ internal fun ChatSettingsDialog(
     }
 
     // 插件中心 → 安装动作跳到对应受管页：先关中心，再开目标页（避免两个全屏 Dialog 叠着）
+    // （2026-11-22：MCP 已改为就地安装不跳页，onNavigateMcp 参数删除）
     if (showPluginCenter) {
         PluginCenterPage(
             app = app,
             onBack = { showPluginCenter = false },
-            onNavigateMcp = {
-                showPluginCenter = false
-                showMcpServers = true
-            },
             onNavigateSkills = {
                 showPluginCenter = false
                 showSkillsManage = true

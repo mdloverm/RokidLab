@@ -96,7 +96,6 @@ import kotlinx.coroutines.withContext
 internal fun PluginCenterPage(
     app: LabApplication,
     onBack: () -> Unit,
-    onNavigateMcp: () -> Unit,
     onNavigateSkills: () -> Unit,
 ) {
     val ctx = LocalContext.current
@@ -384,8 +383,15 @@ internal fun PluginCenterPage(
                     }
                 } else {
                     item(key = "installed") {
-                        val servers = remember { McpServerStore.load(ctx) }
-                        val skills = remember { SkillRegistry.listSkills(ctx) }
+                        // 已装页（2026-11-22 补全）：四类都列出来。旧版只列 MCP/技能且**只读** ——
+                        // 桌宠皮肤/侧栏区块装完在这里"隐身"、卸载无处可点（用户反馈）。
+                        // remember(reloadTick)：安装成功 reloadTick++ 后快照重读，徽章/列表同步。
+                        val servers = remember(reloadTick) { McpServerStore.load(ctx) }
+                        val skills = remember(reloadTick) { SkillRegistry.listSkills(ctx) }
+                        val skins = remember(reloadTick) { PetSkinStore.list(ctx) }
+                        val sections = remember(reloadTick) { SidePanelSectionStore.list(ctx) }
+                        // MCP/技能保持只读 —— 它们各自有专门的管理页（MCP 启停/信任、技能启停），
+                        // 这里不重复做一半的治理；皮肤/区块没有别的管理入口，卸载就在这里给。
                         Text(
                             stringResource(R.string.plugin_center_installed_mcp, servers.size),
                             color = BrewTextBright,
@@ -404,6 +410,48 @@ internal fun PluginCenterPage(
                         )
                         skills.forEach {
                             Text("· ${it.name}", color = BrewMuted, fontSize = 12.sp)
+                        }
+                        Spacer(Modifier.height(12.dp))
+                        Text(
+                            stringResource(R.string.plugin_center_installed_pet, skins.size),
+                            color = BrewTextBright,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Medium,
+                        )
+                        skins.forEach { s ->
+                            InstalledRow(label = s.name, onRemove = {
+                                scope.launch {
+                                    // remove 会回默认皮肤（写 snapshot state）⇒ 必须主线程调；
+                                    // 皮肤目录就几个小文件，主线程删的开销可忽略
+                                    PetSkinStore.remove(ctx, s.id)
+                                    reloadTick++
+                                    Toast.makeText(
+                                        ctx,
+                                        ctx.getString(R.string.plugin_center_uninstall_ok, s.name),
+                                        Toast.LENGTH_SHORT,
+                                    ).show()
+                                }
+                            })
+                        }
+                        Spacer(Modifier.height(12.dp))
+                        Text(
+                            stringResource(R.string.plugin_center_installed_side, sections.size),
+                            color = BrewTextBright,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Medium,
+                        )
+                        sections.forEach { sec ->
+                            InstalledRow(label = sec.title, onRemove = {
+                                scope.launch {
+                                    withContext(Dispatchers.IO) { SidePanelSectionStore.remove(ctx, sec.id) }
+                                    reloadTick++
+                                    Toast.makeText(
+                                        ctx,
+                                        ctx.getString(R.string.plugin_center_uninstall_ok, sec.title),
+                                        Toast.LENGTH_SHORT,
+                                    ).show()
+                                }
+                            })
                         }
                     }
                 }
@@ -479,7 +527,8 @@ internal fun PluginCenterPage(
                                             Toast.LENGTH_LONG,
                                         ).show()
                                         reloadTick++ // 已装状态快照重读
-                                        onNavigateMcp()
+                                        // 2026-11-22 不再跳 MCP 页（用户反馈"像没装上就跳走了"）：
+                                        // 留在本页看已装徽章，toast 说明到 MCP 页启用
                                     }
                                     is McpTarballInstaller.InstallResult.Fail -> Toast.makeText(
                                         ctx,
@@ -943,6 +992,35 @@ private fun formatCount(v: Double): String {
             if (k >= 100.0) "${k.toInt()}k" else String.format(java.util.Locale.US, "%.1f", k) + "k"
         }
         else -> v.toInt().toString()
+    }
+}
+
+/**
+ * 已装页的单行：名称 + ✕ 卸载。只给**没有别的管理入口**的类型用
+ * （桌宠皮肤 / 侧栏区块 —— MCP 有启停/信任治理页、技能有启停页，不在这里重复半套治理）。
+ */
+@Composable
+private fun InstalledRow(label: String, onRemove: () -> Unit) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            "· $label",
+            color = BrewMuted,
+            fontSize = 12.sp,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        Text(
+            "✕",
+            color = BrewMuted,
+            fontSize = 12.sp,
+            modifier = Modifier
+                .clickable(onClick = onRemove)
+                .padding(horizontal = 8.dp, vertical = 4.dp),
+        )
     }
 }
 

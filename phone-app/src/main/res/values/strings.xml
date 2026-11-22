@@ -836,6 +836,9 @@
     <string name="plugin_center_install">安装</string>
     <string name="plugin_center_installed_mcp">外部 MCP（%1$d）</string>
     <string name="plugin_center_installed_skill">AI 技能（%1$d）</string>
+    <string name="plugin_center_installed_pet">桌宠皮肤（%1$d）</string>
+    <string name="plugin_center_installed_side">侧栏面板（%1$d）</string>
+    <string name="plugin_center_uninstall_ok">已卸载 %1$s</string>
     <string name="plugin_center_confirm_title">确认安装「%1$s」</string>
     <string name="plugin_center_confirm_body">将进入「%1$s」通道继续配置。</string>
     <string name="plugin_center_confirm_warn">索引里的来源与能力都是第三方声明，请核对来源后再继续。</string>

@@ -832,6 +832,9 @@
     <string name="plugin_center_install">Install</string>
     <string name="plugin_center_installed_mcp">External MCP (%1$d)</string>
     <string name="plugin_center_installed_skill">AI Skills (%1$d)</string>
+    <string name="plugin_center_installed_pet">Pet skins (%1$d)</string>
+    <string name="plugin_center_installed_side">Side panels (%1$d)</string>
+    <string name="plugin_center_uninstall_ok">Uninstalled %1$s</string>
     <string name="plugin_center_confirm_title">Confirm install "%1$s"</string>
     <string name="plugin_center_confirm_body">This will continue in the "%1$s" channel.</string>
     <string name="plugin_center_confirm_warn">Sources and capabilities in the index are third-party claims. Verify the source before continuing.</string>
