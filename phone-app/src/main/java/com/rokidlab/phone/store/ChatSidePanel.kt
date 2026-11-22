@@ -26,19 +26,18 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowLeft
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Extension
-import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.SmartToy
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Text
@@ -55,7 +54,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.asImageBitmap
@@ -82,7 +80,6 @@ import androidx.compose.ui.window.DialogProperties
 import com.rokidlab.phone.R
 import com.rokidlab.phone.ai.AgentTaskStore
 import com.rokidlab.phone.ai.SkillRegistry
-import com.rokidlab.phone.ai.ToolRegistry
 import com.rokidlab.phone.adb.ui.TimerSchedule
 import com.rokidlab.phone.adb.ui.TimerTask
 import com.rokidlab.phone.ai.dsh.PetSkin
@@ -117,37 +114,28 @@ import kotlin.math.roundToInt
 /**
  * 快捷面板（侧边栏）+ 桌宠（2026-11-20）。
  *
+ * 2026-11-22 Tab 改版（对齐大厂/dsh 页签心智）：历史/任务/宠物/技能/插件五类内容
+ * 各归各页签，不再竖排堆叠（旧布局历史一多就把其它区块顶走）；历史为默认首页
+ * （dsh 抽屉心智：侧栏 = 看过去）；无内容的页签不出现（dsh「没有可显示内容时
+ * 不出现空页签」同款纪律）；页签行取代旧的区块长按排序。
+ *
  * 定位（与 dsh 插件兼容层的关系）：这里做的是 **Lab 原生的呈现层** ——
  * 不是让 dsh 插件的 UI 跑进来（那需要 Cordis 运行时，见 dsh-plugin-compat-design.md），
- * 而是把**已经装进 Lab 的能力**（已启用工具 / 技能）给一个常驻快捷入口：
- *  - 技能行点一下 = 把自然语言使用指引填进输入框（与「/」菜单同款语义，复用同一字符串）；
- *  - 工具区是只读清单（AI 需要时才会调用工具，UI 没有"手动执行工具"的通道），
- *    「管理」跳 AI 设置。
+ * 而是把**已经装进 Lab 的能力**给常驻快捷入口：
+ *  - 技能页行点一下 = 把自然语言使用指引填进输入框（与「/」菜单同款语义，复用同一字符串）；
+ *  - 插件页卡片可就地运行（client.js 落盘 → WebView 宿主 DshPluginPanel 真实渲染）。
  * 桌宠 = 页内 Compose 组件（**不是**系统悬浮窗，不申请 overlay 权限）：
  * 可拖动、点击唤起快捷面板；AI 忙时换色提示。
  */
 
-/** 快捷面板条目。subtitle：工具=分类标签；技能=描述。 */
+/** 快捷面板技能条目（2026-11-22 Tab 改版后面板只承载技能；工具清单已移除）。 */
 internal data class SideEntry(
     val title: String,
     val subtitle: String,
-    val kind: Kind,
-) {
-    enum class Kind { TOOL, SKILL }
-}
+)
 
-/** 纯逻辑（单测盯这里）：分组与拖动边界。 */
+/** 纯逻辑（单测盯这里）：桌宠拖动边界。 */
 internal object SidePanelLogic {
-
-    /** 工具条目按分类标签分组，保持首次出现顺序（LinkedHashMap 保序，不用 groupBy——HashMap 乱序） */
-    fun groupTools(entries: List<SideEntry>): List<Pair<String, List<SideEntry>>> {
-        val order = LinkedHashMap<String, MutableList<SideEntry>>()
-        entries.filter { it.kind == SideEntry.Kind.TOOL }.forEach { e ->
-            order.getOrPut(e.subtitle) { mutableListOf() }.add(e)
-        }
-        return order.map { (k, v) -> k to v.toList() }
-    }
-
     /**
      * 拖动偏移夹进「全屏任意位置」（2026-11-20 用户要求：桌宠原来锚在右下只许往左/上拖，
      * 下半屏（输入区）拖不过去）。改为以**窗内全局坐标**钳制：
@@ -223,63 +211,41 @@ internal object SidePanelTaskLogic {
     }
 }
 
-/** 纯逻辑（单测）：侧栏区块排序记忆（dsh guideOrder 的等价形态）——长按标题上移/下移，落 prefs。 */
-internal object SidePanelOrder {
-    const val PREFS = "side_panel_order"
-    private const val KEY = "blocks"
-    const val BLOCK_TASKS = "tasks"
-    const val BLOCK_HISTORY = "history"
-    const val BLOCK_PET = "pet"
-    const val BLOCK_SKILLS = "skills"
-    const val BLOCK_TOOLS = "tools"
-    const val BLOCK_PLUGINS = "plugins"
-    val DEFAULT = listOf(BLOCK_TASKS, BLOCK_HISTORY, BLOCK_PET, BLOCK_SKILLS, BLOCK_PLUGINS)
+/**
+ * 侧栏页签（2026-11-22 大厂/dsh 页签心智改版）：固定顺序、无内容不出现空页签、
+ * 历史为默认首页（dsh 抽屉心智：侧栏 = 看过去）。取代旧的 SidePanelOrder
+ * 区块堆叠排序（长按标题上移/下移的可发现性太差，堆叠本身也被页签取代）。
+ */
+internal object SidePanelTabs {
+    const val TAB_HISTORY = "history"
+    const val TAB_TASKS = "tasks"
+    const val TAB_PET = "pet"
+    const val TAB_SKILLS = "skills"
+    const val TAB_PLUGINS = "plugins"
 
-    /** 读记忆顺序：坏键过滤、缺失键按默认序补尾（防老版本 prefs 残键）。 */
-    fun load(prefs: android.content.SharedPreferences): List<String> {
-        val raw = prefs.getString(KEY, null) ?: return DEFAULT
-        val saved = raw.split(',').map { it.trim() }.filter { it in DEFAULT }.distinct()
-        return saved + DEFAULT.filter { it !in saved }
-    }
+    /** 页签固定顺序（左右滑动扫描的视觉顺序即此序） */
+    val ALL = listOf(TAB_HISTORY, TAB_TASKS, TAB_PET, TAB_SKILLS, TAB_PLUGINS)
 
-    fun save(prefs: android.content.SharedPreferences, order: List<String>) {
-        prefs.edit().putString(KEY, order.joinToString(",")).apply()
-    }
+    /** 默认首页 = 历史会话 */
+    const val DEFAULT = TAB_HISTORY
 
-    /** 以记忆顺序为骨架排可见区块；未登记的（新出现的）按可见序缀尾。 */
-    fun applyOrder(saved: List<String>, visible: List<String>): List<String> {
-        val known = saved.filter { it in visible }.distinct()
-        return known + visible.filter { it !in known }
-    }
-
-    /** 上移/下移（delta = -1/1），越界原样返回。 */
-    fun move(list: List<String>, key: String, delta: Int): List<String> {
-        val i = list.indexOf(key)
-        if (i < 0) return list
-        val j = (i + delta).coerceIn(0, list.lastIndex)
-        if (j == i) return list
-        return list.toMutableList().apply { add(j, removeAt(i)) }
-    }
-
-    /** 区块标题文案资源。 */
+    /** 页签文案资源。 */
     fun labelRes(key: String): Int = when (key) {
-        BLOCK_TASKS -> R.string.chat_side_panel_section_tasks
-        BLOCK_HISTORY -> R.string.chat_side_panel_section_history
-        BLOCK_PET -> R.string.chat_side_panel_section_pet
-        BLOCK_SKILLS -> R.string.chat_side_panel_section_skills
-        BLOCK_TOOLS -> R.string.chat_side_panel_section_tools
+        TAB_HISTORY -> R.string.chat_side_panel_section_history
+        TAB_TASKS -> R.string.chat_side_panel_section_tasks
+        TAB_PET -> R.string.chat_side_panel_section_pet
+        TAB_SKILLS -> R.string.chat_side_panel_section_skills
         else -> R.string.chat_side_panel_section_plugins
     }
+
+    /** 选中页签因数据变化消失时吸附回第一个可见页签；全空返回 null。 */
+    fun snap(selected: String?, visible: List<String>): String? =
+        if (selected != null && selected in visible) selected else visible.firstOrNull()
 }
 
-/** 组装快捷面板条目：已启用工具（可见清单）+ 已启用技能。文件读取走 IO。 */
+/** 组装快捷面板技能条目（Tab 改版后工具清单已移除，只出技能）。文件读取走 IO。 */
 internal suspend fun buildSideEntries(ctx: Context): List<SideEntry> = withContext(Dispatchers.IO) {
-    val tools = runCatching {
-        ToolRegistry.visibleTools
-            .filter { ToolRegistry.isEnabled(ctx, it.name) }
-            .map { SideEntry(it.displayName(ctx), ctx.getString(it.category.labelRes), SideEntry.Kind.TOOL) }
-    }.getOrDefault(emptyList())
-    val skills = runCatching {
+    runCatching {
         if (SkillRegistry.isEnabled(ctx)) {
             SkillRegistry.listSkills(ctx).filter { it.enabled }
         } else {
@@ -290,10 +256,8 @@ internal suspend fun buildSideEntries(ctx: Context): List<SideEntry> = withConte
             SideEntry(
                 it.name,
                 it.description.ifBlank { ctx.getString(R.string.chat_side_panel_skill_no_desc) },
-                SideEntry.Kind.SKILL,
             )
         }
-    tools + skills
 }
 
 /**
@@ -383,9 +347,8 @@ internal fun ChatSidePanel(
     if (!visible) return
     // 系统返回键：插件面板运行中先退回区块列表（手机手势导航的等价交互）
     BackHandler(enabled = runningSection != null) { runningSection = null }
-    // 侧栏区块排序记忆（dsh guideOrder 等价形态）：长按区块标题上移/下移，落 prefs
-    val orderPrefs = remember { ctx.getSharedPreferences(SidePanelOrder.PREFS, Context.MODE_PRIVATE) }
-    var blockOrder by remember { mutableStateOf(SidePanelOrder.load(orderPrefs)) }
+    // 侧栏页签（2026-11-22 Tab 改版）：历史默认首页；数据变化后选中页签消失时吸附回退
+    var tab by remember { mutableStateOf(SidePanelTabs.DEFAULT) }
     var showNewChatConfirm by remember { mutableStateOf(false) }
     // 出入场：面板自**左**滑入 + 遮罩淡入（2026-11-22 用户确认侧栏在左；手势仍是全页右滑）
     val slide = remember { Animatable(-1f) }
@@ -515,43 +478,83 @@ internal fun ChatSidePanel(
                         modifier = Modifier.padding(16.dp),
                     )
                 } else {
-                    // 区块顺序（dsh guideOrder 等价形态）：可见区块按记忆排序，长按标题可调
-                    val skills = entries.filter { it.kind == SideEntry.Kind.SKILL }
-                    val visibleBlocks = listOfNotNull(
-                        if (taskCard != null || timerTasks.isNotEmpty()) SidePanelOrder.BLOCK_TASKS else null,
-                        if (turns.isNotEmpty()) SidePanelOrder.BLOCK_HISTORY else null,
-                        if (petSkins.isNotEmpty()) SidePanelOrder.BLOCK_PET else null,
-                        SidePanelOrder.BLOCK_SKILLS,
-                        // 工具区块已去掉（2026-11-22 用户要求：不显示已启用工具）
-                        SidePanelOrder.BLOCK_PLUGINS,
+                    // 页签内容区（2026-11-22 Tab 改版）：五类内容各归各页，不再竖排堆叠——
+                    // 历史一多就把技能/插件顶走的旧问题是这次改版要消灭的主病灶。
+                    val skills = entries.filter { it.title.isNotBlank() }
+                    val visibleTabs = listOfNotNull(
+                        if (turns.isNotEmpty()) SidePanelTabs.TAB_HISTORY else null,
+                        if (taskCard != null || timerTasks.isNotEmpty()) SidePanelTabs.TAB_TASKS else null,
+                        if (petSkins.isNotEmpty()) SidePanelTabs.TAB_PET else null,
+                        SidePanelTabs.TAB_SKILLS,
+                        SidePanelTabs.TAB_PLUGINS,
                     )
-                    val orderedBlocks = remember(blockOrder, visibleBlocks) {
-                        SidePanelOrder.applyOrder(blockOrder, visibleBlocks)
+                    // 选中页签因数据变化消失（如任务清除）时吸附回第一个可见页签
+                    LaunchedEffect(visibleTabs) {
+                        if (tab !in visibleTabs) tab = visibleTabs.firstOrNull() ?: tab
                     }
-                    val moveBlock: (String, Int) -> Unit = { key, delta ->
-                        blockOrder = SidePanelOrder.move(orderedBlocks, key, delta)
-                        SidePanelOrder.save(orderPrefs, blockOrder)
-                    }
-                    LazyColumn(
+                    val activeTab = if (tab in visibleTabs) tab else visibleTabs.first()
+                    // 页签行：固定顺序 chip，选中高亮（大厂分段控件同款：实心药丸 = 当前页）
+                    Row(
                         modifier = Modifier
-                            .weight(1f)
-                            .fillMaxWidth(),
-                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState())
+                            .padding(horizontal = 12.dp, vertical = 4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        items(orderedBlocks.size, key = { "blk-${orderedBlocks[it]}" }) { i ->
-                            val blk = orderedBlocks[i]
-                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                SectionHeaderRow(
-                                    label = stringResource(SidePanelOrder.labelRes(blk)),
-                                    onMoveUp = if (i > 0) ({ moveBlock(blk, -1) }) else null,
-                                    onMoveDown = if (i < orderedBlocks.lastIndex) ({ moveBlock(blk, 1) }) else null,
-                                )
-                                when (blk) {
-                                    SidePanelOrder.BLOCK_TASKS -> {
-                                        // 任务区（对齐 dsh 控制台）：Agent 长任务 + 定时任务；
-                                        // 任务卡是全局持久记录（跨会话跟踪），右上角 × 手动清除
-                                        taskCard?.let { card ->
+                        visibleTabs.forEach { key ->
+                            val selected = key == activeTab
+                            Text(
+                                text = stringResource(SidePanelTabs.labelRes(key)),
+                                color = if (selected) BrewBg else BrewText,
+                                fontSize = 12.sp,
+                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .background(if (selected) BrewChat else BrewPanelHi)
+                                    .border(
+                                        1.dp,
+                                        if (selected) BrewChat else BrewBorder,
+                                        RoundedCornerShape(14.dp),
+                                    )
+                                    .clickable { tab = key }
+                                    .padding(horizontal = 14.dp, vertical = 6.dp),
+                            )
+                        }
+                    }
+                    val isEmptyTab = when (activeTab) {
+                        SidePanelTabs.TAB_HISTORY -> turns.isEmpty()
+                        SidePanelTabs.TAB_TASKS -> taskCard == null && timerTasks.isEmpty()
+                        SidePanelTabs.TAB_PET -> petSkins.isEmpty()
+                        SidePanelTabs.TAB_SKILLS -> skills.isEmpty()
+                        else -> sections.filter { it.id != pendingRemoval?.id }.isEmpty()
+                    }
+                    if (isEmptyTab) {
+                        Text(
+                            text = stringResource(R.string.side_tab_empty),
+                            color = BrewMuted,
+                            fontSize = 13.sp,
+                            modifier = Modifier.padding(16.dp),
+                        )
+                    } else {
+                        LazyColumn(
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxWidth(),
+                            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            when (activeTab) {
+                                SidePanelTabs.TAB_HISTORY -> {
+                                    // 历史对话轮次（默认首页）：点击跳转到该条消息
+                                    items(turns.size, key = { "turn-${turns[it].index}" }) { i ->
+                                        HistoryTurnRow(turns[i], onClick = { onJumpToMessage(turns[i].index) })
+                                    }
+                                }
+                                SidePanelTabs.TAB_TASKS -> {
+                                    // 任务页（对齐 dsh 控制台）：Agent 长任务 + 定时任务；
+                                    // 任务卡是全局持久记录（跨会话跟踪），右上角 × 手动清除
+                                    taskCard?.let { card ->
+                                        item(key = "agent-card") {
                                             AgentTaskCard(
                                                 card,
                                                 onClear = {
@@ -560,61 +563,67 @@ internal fun ChatSidePanel(
                                                 },
                                             )
                                         }
-                                        timerTasks.forEach { t -> TimerTaskRow(t) }
                                     }
-                                    SidePanelOrder.BLOCK_HISTORY -> {
-                                        // 历史对话轮次：点击跳转到该条消息
-                                        turns.forEach { ref ->
-                                            HistoryTurnRow(ref, onClick = { onJumpToMessage(ref.index) })
-                                        }
+                                    items(timerTasks.size, key = { "timer-$it" }) { i ->
+                                        TimerTaskRow(timerTasks[i])
                                     }
-                                    SidePanelOrder.BLOCK_PET -> {
-                                        // 插件桌宠开关（2026-11-22）：开启 = 全屏透明 WebView 跑
-                                        // "可点击桌宠"插件（自绘宠物 + 自带点击/拖拽/AI 反应），
-                                        // 原生宠物隐藏；关闭 = 回归原生 ChatPet
+                                }
+                                SidePanelTabs.TAB_PET -> {
+                                    // 插件桌宠开关（2026-11-22）：开启 = 全屏透明 WebView 跑
+                                    // "可点击桌宠"插件（自绘宠物 + 自带点击/拖拽/AI 反应），
+                                    // 原生宠物隐藏；关闭 = 回归原生 ChatPet
+                                    item(key = "pet-overlay") {
                                         PetOverlaySwitchRow(
                                             enabled = DshPetOverlayState.liveEnabled,
                                             pluginName = DshPetOverlayState.clientPath
                                                 ?.let { java.io.File(it).parentFile?.name },
                                             onToggle = { DshPetOverlayState.setEnabled(ctx, it) },
                                         )
-                                        // 宠物目录（petdex 轻量版）：形象清单 + 默认图标兜底，点击切换
+                                    }
+                                    // 宠物目录（petdex 轻量版）：形象清单 + 默认图标兜底，点击切换
+                                    item(key = "pet-default") {
                                         PetSkinRow(
                                             name = stringResource(R.string.side_pet_default),
                                             source = "",
                                             active = PetSkinStore.activeSkin == null,
                                             onPick = { PetSkinStore.setActive(ctx, null) },
                                         )
-                                        petSkins.forEach { skin ->
-                                            PetSkinRow(
-                                                name = skin.name,
-                                                source = skin.source,
-                                                active = PetSkinStore.activeSkin?.id == skin.id,
-                                                onPick = { PetSkinStore.setActive(ctx, skin.id) },
-                                            )
-                                        }
                                     }
-                                    SidePanelOrder.BLOCK_SKILLS -> {
-                                        // 技能区（可点）
-                                        skills.forEach { s -> SkillRow(s, onClick = { onUseSkill(s.title) }) }
+                                    items(petSkins.size, key = { "skin-${petSkins[it].id}" }) { i ->
+                                        val skin = petSkins[i]
+                                        PetSkinRow(
+                                            name = skin.name,
+                                            source = skin.source,
+                                            active = PetSkinStore.activeSkin?.id == skin.id,
+                                            onPick = { PetSkinStore.setActive(ctx, skin.id) },
+                                        )
                                     }
-                                    SidePanelOrder.BLOCK_PLUGINS -> {
-                                        // 插座区块：dsh 侧栏插件卡片（可运行的进 WebView 宿主）
-                                        // 撤销式删除：pendingRemoval 里的先隐藏，倒计时结束才真删
-                                        sections.filter { it.id != pendingRemoval?.id }.forEach { sec ->
-                                            PluginCard(
-                                                section = sec,
-                                                onRemove = {
-                                                    // 串台保护：一次只挂起一个，换目标先把旧的 commit
-                                                    val cur = pendingRemoval
-                                                    if (cur != null && cur.id != sec.id) {
-                                                        commitRemoval(cur)
-                                                    }
-                                                    pendingRemoval = sec
-                                                },
-                                                onRun = { runningSection = sec },
-                                            )
-                                        }
+                                }
+                                SidePanelTabs.TAB_SKILLS -> {
+                                    // 技能页（可点）：点一下 = 使用指引填进输入框
+                                    items(skills.size, key = { "skill-${skills[it].title}" }) { i ->
+                                        val s = skills[i]
+                                        SkillRow(s, onClick = { onUseSkill(s.title) })
+                                    }
+                                }
+                                else -> {
+                                    // 插件页：dsh 侧栏插件卡片（可运行的进 WebView 宿主）
+                                    // 撤销式删除：pendingRemoval 里的先隐藏，倒计时结束才真删
+                                    val visibleSections = sections.filter { it.id != pendingRemoval?.id }
+                                    items(visibleSections.size, key = { "sec-${visibleSections[it].id}" }) { i ->
+                                        val sec = visibleSections[i]
+                                        PluginCard(
+                                            section = sec,
+                                            onRemove = {
+                                                // 串台保护：一次只挂起一个，换目标先把旧的 commit
+                                                val cur = pendingRemoval
+                                                if (cur != null && cur.id != sec.id) {
+                                                    commitRemoval(cur)
+                                                }
+                                                pendingRemoval = sec
+                                            },
+                                            onRun = { runningSection = sec },
+                                        )
                                     }
                                 }
                             }
@@ -698,108 +707,6 @@ internal fun ChatSidePanel(
                         fontSize = 13.sp,
                     )
                 }
-            }
-        }
-    }
-}
-
-/** 区块标题行（2026-11-22）：长按弹出上移/下移（排序记忆），到尽头方向置灰。 */
-@Composable
-private fun SectionHeaderRow(label: String, onMoveUp: (() -> Unit)?, onMoveDown: (() -> Unit)?) {
-    var menuOpen by remember { mutableStateOf(false) }
-    Box {
-        Box(
-            modifier = Modifier
-                .clip(RoundedCornerShape(6.dp))
-                .pointerInput(label) {
-                    detectTapGestures(onLongPress = { menuOpen = true })
-                },
-        ) {
-            SectionLabel(label)
-        }
-        DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
-            DropdownMenuItem(
-                text = { Text(stringResource(R.string.side_block_move_up)) },
-                onClick = { menuOpen = false; onMoveUp?.invoke() },
-                enabled = onMoveUp != null,
-            )
-            DropdownMenuItem(
-                text = { Text(stringResource(R.string.side_block_move_down)) },
-                onClick = { menuOpen = false; onMoveDown?.invoke() },
-                enabled = onMoveDown != null,
-            )
-        }
-    }
-}
-
-@Composable
-private fun SectionLabel(text: String) {
-    Text(
-        text = text,
-        color = BrewChat,
-        fontSize = 12.sp,
-        fontWeight = FontWeight.SemiBold,
-        modifier = Modifier.padding(top = 8.dp, bottom = 2.dp),
-    )
-}
-
-/** 分类折叠卡：dsh 设置卡样式（标题行 + 计数 + 旋转 chevron，展开后列工具）。 */
-@Composable
-private fun ToolCategoryCard(category: String, tools: List<SideEntry>) {
-    var expanded by remember { mutableStateOf(false) }
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(BrewShapeStandard)
-            .background(BrewBg.copy(alpha = 0.45f))
-            .border(1.dp, BrewBorder, BrewShapeStandard),
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clickable { expanded = !expanded }
-                .padding(horizontal = 12.dp, vertical = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text(
-                text = category,
-                color = BrewTextBright,
-                fontSize = 13.sp,
-                fontWeight = FontWeight.Medium,
-                modifier = Modifier.weight(1f),
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            Text(
-                text = tools.size.toString(),
-                color = BrewMuted,
-                fontSize = 11.sp,
-                modifier = Modifier
-                    .clip(BrewShapeStandard)
-                    .background(BrewPanel)
-                    .padding(horizontal = 8.dp, vertical = 2.dp),
-            )
-            Icon(
-                imageVector = Icons.Filled.KeyboardArrowDown,
-                contentDescription = category,
-                tint = BrewMuted,
-                modifier = Modifier
-                    .size(18.dp)
-                    .rotate(if (expanded) 180f else 0f),
-            )
-        }
-        if (expanded) {
-            tools.forEach { tool ->
-                Text(
-                    text = tool.title,
-                    color = BrewTextBright,
-                    fontSize = 13.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(start = 12.dp, end = 12.dp, bottom = 8.dp),
-                )
             }
         }
     }

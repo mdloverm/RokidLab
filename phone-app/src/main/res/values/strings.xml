@@ -318,7 +318,6 @@
     <string name="chat_side_panel_title">快捷面板</string>
     <string name="chat_side_panel_close">关闭</string>
     <string name="chat_side_panel_section_skills">技能（点一下即可使用）</string>
-    <string name="chat_side_panel_section_tools">已启用工具</string>
     <string name="chat_side_panel_section_plugins">dsh 插件</string>
     <!-- 侧栏任务/历史区块（2026-11-22 对齐 dsh 控制台） -->
     <string name="chat_side_panel_section_tasks">任务</string>
@@ -346,13 +345,12 @@
     <string name="side_new_chat_confirm_msg">当前对话会保留在会话记录里，随时可以切换回来。</string>
     <string name="side_new_chat_confirm_ok">开新对话</string>
     <string name="side_new_chat_confirm_cancel">取消</string>
-    <string name="side_block_move_up">上移</string>
-    <string name="side_block_move_down">下移</string>
     <string name="chat_side_panel_manage">管理工具与技能…</string>
     <string name="chat_side_panel_remove_section">移除此信息卡</string>
     <string name="side_section_removed">已移除「%1$s」</string>
     <string name="side_section_undo">撤销</string>
     <string name="chat_side_panel_empty">还没有启用的工具或技能，去 AI 设置里开启。</string>
+    <string name="side_tab_empty">这里还没有内容</string>
     <string name="chat_side_panel_skill_no_desc">（无描述）</string>
     <string name="chat_pet_desc">乐奇助手</string>
     <string name="chat_sessions_no_match">没有匹配的对话</string>

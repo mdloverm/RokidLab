@@ -180,27 +180,32 @@ class ChatSidePanelDshParityTest {
         assertTrue(PetSleepLogic.shouldSleep(lastActivityAt = 100, now = 350, sleepAfterMs = 250))
     }
 
-    // ═══ SidePanelOrder：侧栏区块排序记忆 ═══
+    // ═══ SidePanelTabs：侧栏页签（2026-11-22 Tab 改版，取代 SidePanelOrder 排序记忆）═══
 
     @Test
-    fun `排序骨架 applyOrder（坏键过滤缺失键补尾）`() {
-        val visible = listOf("tasks", "history", "skills", "tools", "plugins")
-        val saved = listOf("plugins", "tasks", "bogus", "plugins", "history")
-        val out = SidePanelOrder.applyOrder(saved, visible)
-        // bogus 被过滤、重复键去重、未见过的键（无）缀尾；skills/tools 未登记 → 按可见序缀尾
-        assertEquals(listOf("plugins", "tasks", "history", "skills", "tools"), out)
+    fun `页签顺序固定为五项且默认首页是历史`() {
+        assertEquals(
+            listOf("history", "tasks", "pet", "skills", "plugins"),
+            SidePanelTabs.ALL,
+        )
+        assertEquals("history", SidePanelTabs.DEFAULT)
     }
 
     @Test
-    fun `排序 move 越界原样返回且交换正确`() {
-        val list = listOf("tasks", "history", "pet")
-        // 真实交换：history 上移/下移各一步
-        assertEquals(listOf("history", "tasks", "pet"), SidePanelOrder.move(list, "history", -1))
-        assertEquals(listOf("tasks", "pet", "history"), SidePanelOrder.move(list, "history", 1))
-        // 边界 no-op：顶格上移、末位下移、零位移、未知键
-        assertEquals(list, SidePanelOrder.move(list, "tasks", -1))
-        assertEquals(list, SidePanelOrder.move(list, "pet", 1))
-        assertEquals(list, SidePanelOrder.move(list, "tasks", 0))
-        assertEquals(list, SidePanelOrder.move(list, "bogus", -1))
+    fun `页签文案资源映射到各区块标题`() {
+        assertEquals(R.string.chat_side_panel_section_history, SidePanelTabs.labelRes("history"))
+        assertEquals(R.string.chat_side_panel_section_tasks, SidePanelTabs.labelRes("tasks"))
+        assertEquals(R.string.chat_side_panel_section_pet, SidePanelTabs.labelRes("pet"))
+        assertEquals(R.string.chat_side_panel_section_skills, SidePanelTabs.labelRes("skills"))
+        assertEquals(R.string.chat_side_panel_section_plugins, SidePanelTabs.labelRes("plugins"))
+    }
+
+    @Test
+    fun `选中页签可见则保持 消失则吸附回第一个可见页签 全空为 null`() {
+        val visible = listOf("history", "skills")
+        assertEquals("skills", SidePanelTabs.snap("skills", visible))
+        assertEquals("history", SidePanelTabs.snap("tasks", visible)) // 任务清除后选中失效 → 吸附
+        assertEquals(null, SidePanelTabs.snap("tasks", emptyList()))
+        assertEquals("history", SidePanelTabs.snap(null, visible))
     }
 }

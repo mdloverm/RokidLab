@@ -319,7 +319,6 @@
     <string name="chat_side_panel_title">Quick panel</string>
     <string name="chat_side_panel_close">Close</string>
     <string name="chat_side_panel_section_skills">Skills (tap to use)</string>
-    <string name="chat_side_panel_section_tools">Enabled tools</string>
     <string name="chat_side_panel_section_plugins">DSH plugins</string>
     <!-- Sidebar tasks/history sections (2026-11-22, dsh console parity) -->
     <string name="chat_side_panel_section_tasks">Tasks</string>
@@ -347,13 +346,12 @@
     <string name="side_new_chat_confirm_msg">The current chat stays in your session history; switch back anytime.</string>
     <string name="side_new_chat_confirm_ok">New chat</string>
     <string name="side_new_chat_confirm_cancel">Cancel</string>
-    <string name="side_block_move_up">Move up</string>
-    <string name="side_block_move_down">Move down</string>
     <string name="chat_side_panel_manage">Manage tools &amp; skills…</string>
     <string name="chat_side_panel_remove_section">Remove this info card</string>
     <string name="side_section_removed">Removed “%1$s”</string>
     <string name="side_section_undo">Undo</string>
     <string name="chat_side_panel_empty">No enabled tools or skills yet — turn them on in AI settings.</string>
+    <string name="side_tab_empty">Nothing here yet</string>
     <string name="chat_side_panel_skill_no_desc">(no description)</string>
     <string name="chat_pet_desc">Rokid assistant</string>
     <string name="chat_sessions_no_match">No matching chats</string>

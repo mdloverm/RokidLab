@@ -4,45 +4,11 @@ import org.junit.Assert.assertEquals
 import org.junit.Test
 
 /**
- * 快捷面板（侧边栏）纯逻辑测试：分组保序 + 桌宠拖动边界。
- * UI 不进单测（Compose），这里只钉住会被「优化/重构」打歪的两条判据。
+ * 快捷面板（侧边栏）纯逻辑测试：桌宠拖动边界。
+ * UI 不进单测（Compose），这里只钉住会被「优化/重构」打歪的判据。
+ * （2026-11-22 Tab 改版：工具分组 groupTools 已随工具区块移除。）
  */
 class ChatSidePanelLogicTest {
-
-    // ── groupTools：按分类标签分组，保持首次出现顺序 ──────────────
-
-    private fun tool(title: String, cat: String) =
-        SideEntry(title, cat, SideEntry.Kind.TOOL)
-
-    private fun skill(name: String) =
-        SideEntry(name, "desc", SideEntry.Kind.SKILL)
-
-    @Test
-    fun groupTools_keepsFirstAppearanceOrder() {
-        val entries = listOf(
-            tool("b", "手机"),
-            tool("a", "眼镜"),
-            tool("c", "手机"),
-        )
-        val groups = SidePanelLogic.groupTools(entries)
-        assertEquals(listOf("手机", "眼镜"), groups.map { it.first })
-        assertEquals(listOf("b", "c"), groups[0].second.map { it.title })
-        assertEquals(listOf("a"), groups[1].second.map { it.title })
-    }
-
-    @Test
-    fun groupTools_skipsSkillEntries() {
-        val entries = listOf(skill("天气"), tool("拍照", "媒体"), skill("翻译"))
-        val groups = SidePanelLogic.groupTools(entries)
-        assertEquals(1, groups.size)
-        assertEquals("媒体", groups[0].first)
-        assertEquals(listOf("拍照"), groups[0].second.map { it.title })
-    }
-
-    @Test
-    fun groupTools_emptyInput() {
-        assertEquals(emptyList<Pair<String, List<SideEntry>>>(), SidePanelLogic.groupTools(emptyList()))
-    }
 
     // ── clampOffset：全屏拖动（2026-11-20 语义升级），四边可达且不跑出屏幕 ──
 
