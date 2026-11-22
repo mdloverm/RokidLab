@@ -777,6 +777,18 @@ class CxrLHiRokidSession(
 
     fun abortCurrentAi() = aiConversation.abortCurrentAi()
 
+    /**
+     * 请求**暂停**当前生成（2026-11-22）：轮边界挂起、保留半截正文、任务标可续。
+     * 与 [abortCurrentAi] 的分工见 [com.rokidlab.phone.domain.AiConversationService.requestPause]。
+     */
+    fun requestAiPause() = aiConversation.requestPause()
+
+    /**
+     * 用户**插话**（生成中、不打断），忙时弹窗第三项。
+     * 语义见 [com.rokidlab.phone.domain.AiConversationService.interject]。
+     */
+    fun interject(text: String) = aiConversation.interject(text)
+
     /** 只停播报、不作废在途生成（眼镜 AI 场景退出时调用），语义见 AiConversationService.stopSpeak */
     fun stopSpeak() = aiConversation.stopSpeak()
 

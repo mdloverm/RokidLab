@@ -48,6 +48,14 @@ import org.json.JSONObject
  * L2 会话状态（cxrLink / aiCmdLock / 连接标志经 session 句柄）。
  * Session 保留同名 public 门面（聊天界面 / photoQuiz / asrBridge 零改动）。
  */
+
+/**
+ * onResult 的 err 哨兵（2026-11-22 暂停/恢复）：生成在轮边界被暂停时，
+ * 回调 `onResult(false, [AI_PAUSE_RESULT])` —— UI 据此不出失败气泡，改出暂停横幅。
+ * 文件级常量而非 companion 成员：companion 是 private 的，UI 层（ChatScreen）要引用它。
+ */
+const val AI_PAUSE_RESULT = "paused"
+
 class AiConversationService(private val session: com.rokidlab.phone.glasses.CxrLHiRokidSession) {
     /**
      * 会话内累计的菜单**点名工具集**（2026-10-23，装配集合跨轮冻结，全网调研对齐
@@ -100,6 +108,12 @@ class AiConversationService(private val session: com.rokidlab.phone.glasses.CxrL
          * 模型反复点名不同工具，那是路由词表覆盖不足的信号，该修词表而不是放容量。
          */
         private const val MAX_PICKED_HISTORY = 24
+
+        /** 长任务完成通知的渠道 id（渠道名/描述见 strings `agent_done_channel_*`） */
+        private const val AGENT_DONE_CHANNEL = "agent_done"
+
+        /** 长任务完成通知的固定 id：同一任务的重复通知直接覆盖（旧通知无需堆积） */
+        private const val AGENT_DONE_NOTIF_ID = 40_001
 
         /**
          * RAG 命中块注入提示词时的字符上限（防御性，见使用处注释）。
@@ -710,6 +724,11 @@ class AiConversationService(private val session: com.rokidlab.phone.glasses.CxrL
         // 眼镜语音 / 拍照答题 / 定时任务都不传 onTrace —— 全局汇聚点就是它们的通路。
         val trace = onTrace ?: traceSink
 
+        // 本回合的起始时刻（长任务完成通知的耗时起点，2026-11-22）：必须在派发前取，
+        // settledResult 闭包按值捕获 —— 慢速路径的建链等待也算进任务耗时（用户视角
+        // "我发出去到它跑完"就是这段）。
+        val roundStartMs = System.currentTimeMillis()
+
         // 结果回调统一包一层：请求一结束（不论成功失败）就把残留的「进行中」步骤置终态。
         // 放在这个入口包，比要求每条入口自己记得收尾更可靠；幂等，重复调用无副作用。
         // ★ 2026-10-23 审计补：收尾改走 [com.rokidlab.phone.ai.TurnSettleGuard] ——
@@ -722,12 +741,24 @@ class AiConversationService(private val session: com.rokidlab.phone.glasses.CxrL
             // 最后一个在飞回合落地后才从 inbox 排水 —— 正在生成的回合不抢；
             // 派发在 drainInbox 内已切 IO（settledResult 可能在主线程同步回调）。
             com.rokidlab.phone.ai.AgentInbox.onTurnSettled()
+            // ★ 插话兜底（2026-11-22）：快路轮 / 最终回复段没有 round loop，STEP 泳道
+            //   的插话残留在这里提升为 TURN，随后 drainInbox 自动执行落盘动作
+            //   （round 顶部的正常消费点见 sendAiTextViaLink 主循环）。
+            val promoted = com.rokidlab.phone.ai.AgentInbox.promoteOrphanSteer(
+                com.rokidlab.phone.store.ChatStateHolder.currentSessionId,
+            )
+            if (promoted > 0) {
+                Log.i(TAG, "settle: promoted $promoted orphan interjection(s) to turn lane")
+            }
             drainInbox()
         }
         val settledResult: (Boolean, String?) -> Unit = { success, err ->
             settleGuard.settle {
                 traceFinishSink?.invoke(!success)
                 onResult?.invoke(success, err)
+                // 长任务完成通知（2026-11-22 DSH 借鉴项）：回合落地时判定"耗时 ≥ 60s
+                // 且 App 在后台且成功"，命中则补系统通知 + 眼镜端一行摘要（见 notifyLongTaskDone）
+                notifyLongTaskDone(success, System.currentTimeMillis() - roundStartMs)
             }
         }
         // 派发兜底：increment 之后、onResult 之前的**同步**异常（快速路径内部抛错 /
@@ -843,6 +874,49 @@ class AiConversationService(private val session: com.rokidlab.phone.glasses.CxrL
         if (run == null) return
         Log.i(TAG, "drainInbox: dispatching deferred turn (session=$sid)")
         session.appScope.launch(Dispatchers.IO) { run() }
+    }
+
+    /**
+     * 用户**插话**（2026-11-22 设计评审定稿）：生成期间到达、但用户明确选择「不打断」的
+     * 补充输入。忙时弹窗的第三项 —— 与「排队」（等本轮结束当新请求跑）和
+     * 「停止并发送」（抢场打断）并列的第三种处置。
+     *
+     * ## 链路（只做登记，落盘延迟到消费点）
+     *
+     *  1. 登记回声标记（与 [sendAiTextMessage] 同口径）—— 插话若来自手机输入，
+     *     眼镜 ASR 迟到同文会被 [dispatchGlassesAsrText] 判回声丢弃；
+     *  2. `AgentInbox.enqueueStep`：STEP 泳道（弹窗只在生成中出现 ⇒ phase 是 RUNNING），
+     *     消费点有两个 —— 主循环 round 顶部 `takeStepSteering`（轮边界逐条落盘，评审决策①）
+     *     与回合落地兜底 `promoteOrphanSteer`（快路/最终回复段无 round loop 的孤儿提升）；
+     *  3. 消费点执行落盘动作（[com.rokidlab.phone.ai.SteerInjector.persist]）：
+     *     beginTurn(INTERJECT) + userMessage，下一轮 `buildMessages()` 自动带上。
+     *
+     * ## 两条硬边界
+     *
+     *  - **绝不 bump 代际**：插话的产品语义就是不打断；bump 即抢占，排了也白排。
+     *    在飞回合的 `isSuperseded` 检查看到的一直是原代际号。
+     *  - **不碰 turnInFlight**：插话不是回合，忙闲计数与 inbox 相位都不动 ——
+     *    审批等待中轮边界不动 ⇒ 插话排队等，语义正确。
+     */
+    fun interject(text: String) {
+        val body = text.trim()
+        if (body.isEmpty()) return
+        lastChatInput = EchoMark(body, System.currentTimeMillis())
+        val sid = com.rokidlab.phone.store.ChatStateHolder.currentSessionId
+        com.rokidlab.phone.ai.AgentInbox.enqueueStep(sid) {
+            val turn = com.rokidlab.phone.ai.SteerInjector.persist(
+                startTurn = { com.rokidlab.phone.ai.AgentSessionManager.beginTurn(com.rokidlab.phone.ai.session.MessageSource.INTERJECT) },
+                text = body,
+                enabled = com.rokidlab.phone.ai.AgentSessionManager.isEnabled(session.appContext),
+                onTrace = traceSink,
+            )
+            if (turn == null) {
+                Log.w(TAG, "interject: not persisted (memory off or session unbound, session=$sid)")
+            } else {
+                Log.i(TAG, "interject: persisted turn=$turn (session=$sid)")
+            }
+        }
+        Log.i(TAG, "interject: registered step steering (session=$sid, len=${body.length})")
     }
 
     /**
@@ -1005,6 +1079,88 @@ class AiConversationService(private val session: com.rokidlab.phone.glasses.CxrL
         if (GlassesHandshake.supports(LinkProtocol.Cap.PROCESS_TIMELINE) != true) {
             sendGlassesProgress(link, text)
         }
+    }
+
+    /**
+     * 长任务完成通知（2026-11-22 DSH 借鉴项，判定口径见 [LongTaskNotifier]）。
+     *
+     * 触发点：回合落地（settledResult）。命中条件 = 耗时 ≥ 60s 且 App 在后台且成功。
+     * 两个出口，都允许失败静默 —— 通知是增强体验，不能影响主流程收尾：
+     *  1. **系统通知**：独立渠道 `agent_done`（高频重要度），点击拉起 MainActivity
+     *     （FLAG_UPDATE_CURRENT + IMMUTABLE，同 PermissionBridge 先例）。
+     *  2. **眼镜端一行摘要**：复用 [sendGlassesProcessLine] 门禁（结构化时间线-cap 的
+     *     眼镜已由 trace sink 携带终态，单行帧停发，避免同一事件显示两遍）。
+     *
+     * 前后台判定走 [AppForegroundTracker]（计数 + 防抖，透明 Activity 误判已被它处理）。
+     */
+    private fun notifyLongTaskDone(success: Boolean, durationMs: Long) {
+        val ctx = session.appContext
+        val foreground = runCatching {
+            com.rokidlab.phone.permission.AppForegroundTracker.isForeground
+        }.getOrDefault(true)
+        if (!com.rokidlab.phone.ai.LongTaskNotifier.shouldNotify(durationMs, foreground, success)) return
+        val dur = com.rokidlab.phone.ai.LongTaskNotifier.formatDuration(durationMs)
+        Log.i(TAG, "long task done in $dur while backgrounded, posting notification")
+        // ① 眼镜端一行摘要（链路不在时门禁内部静默）
+        session.cxrLink?.let { sendGlassesProcessLine(it, ctx.getString(R.string.agent_done_glass_line, dur)) }
+        // ② 系统通知
+        runCatching {
+            val nm = ctx.getSystemService(android.app.NotificationManager::class.java) ?: return
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+                nm.createNotificationChannel(
+                    android.app.NotificationChannel(
+                        AGENT_DONE_CHANNEL,
+                        ctx.getString(R.string.agent_done_channel_name),
+                        android.app.NotificationManager.IMPORTANCE_HIGH,
+                    ).apply { description = ctx.getString(R.string.agent_done_channel_desc) },
+                )
+            }
+            val launch = ctx.packageManager.getLaunchIntentForPackage(ctx.packageName)
+            val pending = launch?.let {
+                android.app.PendingIntent.getActivity(
+                    ctx, AGENT_DONE_NOTIF_ID, it,
+                    android.app.PendingIntent.FLAG_UPDATE_CURRENT or android.app.PendingIntent.FLAG_IMMUTABLE,
+                )
+            }
+            val body = ctx.getString(R.string.agent_done_notif_body, dur)
+            val builder = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+                android.app.Notification.Builder(ctx, AGENT_DONE_CHANNEL)
+            } else {
+                @Suppress("DEPRECATION")
+                android.app.Notification.Builder(ctx).setPriority(android.app.Notification.PRIORITY_HIGH)
+            }
+                .setSmallIcon(android.R.drawable.ic_dialog_info)
+                .setContentTitle(ctx.getString(R.string.agent_done_notif_title))
+                .setContentText(body)
+                .setStyle(android.app.Notification.BigTextStyle().bigText(body))
+                .setAutoCancel(true)
+            pending?.let { builder.setContentIntent(it) }
+            nm.notify(AGENT_DONE_NOTIF_ID, builder.build())
+        }.onFailure { Log.w(TAG, "agent-done notification failed: ${it.message}") }
+    }
+
+    /**
+     * 语音播报节点（2026-11-22 DSH 借鉴项，判定口径见 [VoiceNodeAnnouncer]）：
+     * 关键工具完成时眼镜端 TTS 说一句，用户不看屏也知道任务到哪一步了。
+     *
+     * 出口走 [CxrLHiRokidSession.sendTtsToGlass]（既有 tts_play 通道，定时提醒同款）；
+     * 未连眼镜（本机模式 / 链路断开）直接跳过 —— 节点播报是增强体验，任何失败都静默。
+     * 文案按项目纪律走 strings.xml（`voice_node_*`），文件名类节点带上具体文件。
+     */
+    private fun speakNodeOnGlass(node: com.rokidlab.phone.ai.VoiceNodeAnnouncer.NodeKind, file: String) {
+        if (session.cxrLink == null || !session.cxrlConnected) return
+        val ctx = session.appContext
+        val text = when (node) {
+            com.rokidlab.phone.ai.VoiceNodeAnnouncer.NodeKind.FILE_SAVED ->
+                if (file.isNotBlank()) ctx.getString(R.string.voice_node_file_saved_named, file)
+                else ctx.getString(R.string.voice_node_file_saved)
+            com.rokidlab.phone.ai.VoiceNodeAnnouncer.NodeKind.RESEARCH_DONE ->
+                ctx.getString(R.string.voice_node_research_done)
+            com.rokidlab.phone.ai.VoiceNodeAnnouncer.NodeKind.LONG_TOOL_DONE ->
+                ctx.getString(R.string.voice_node_long_tool_done)
+        }
+        runCatching { session.sendTtsToGlass(text) }
+            .onFailure { Log.w(TAG, "voice node TTS failed: ${it.message}") }
     }
 
     /**
@@ -2024,6 +2180,13 @@ private fun executeToolInTurn(
         //   改造前这条路径回一句「AI 拒绝了这个请求（HTTP 400）」，与 PhotoQuizFlow
         //   注释承诺的"自动回退 OCR"正面相悖（用户拿不到答案）。
         val visionRejectedRef = java.util.concurrent.atomic.AtomicBoolean(false)
+        // 暂停命中标志（2026-11-22）：生成体在轮边界消费 pauseRequested 时置位，
+        // 外层下行段据此跳过回复下发（暂停没有"回复"可下行）。与 visionRejectedRef 同款：
+        // 本调用的局部可变状态，只被生成协程写、外层读一次。
+        val pauseHitRef = java.util.concurrent.atomic.AtomicBoolean(false)
+        // 新调用开始即复位暂停请求：requestPause 只在生成期间有意义（UI 的暂停入口
+        // 只在生成中可见），防的是"请求落空后标志滞留 → 下一轮开场即自暂停"
+        pauseRequested = false
         // 生成体（2026-10-02 协程化）：原先是一个 namedThread 裸线程，抢占要等它跑到
         // 下一个代际检查点才能退出；现在交给 [launchAiGeneration] 跑进结构化并发 +
         // runInterruptible —— 被抢占/打断时 cancel 当场转化为线程中断，
@@ -2889,6 +3052,41 @@ private fun executeToolInTurn(
                         )
                         return@launchAiGeneration
                     }
+                    // ★ 插话消费（2026-11-22 设计评审定稿）：轮边界从 STEP 泳道取走待注入的
+                    //   插话并逐条落盘成独立轮（INTERJECT，多条逐条 beginTurn 轮号递增）——
+                    //   不 bump 代际、不打断在飞生成；后续 buildMessages() 重建时
+                    //   historyForRequest 只排除在飞轮号，插话轮自动带上。
+                    //   落盘动作由 interject() 在入队时闭包好，这里只负责在轮边界执行。
+                    com.rokidlab.phone.ai.AgentInbox.takeStepSteering(
+                        com.rokidlab.phone.store.ChatStateHolder.currentSessionId,
+                    ).forEach { it() }
+                    // ★ 暂停消费（2026-11-22）：轮边界检查 pauseRequested —— 用户长按停止键
+                    //   请求暂停。与抢占同仪式（保留 user 消息 + 落半截正文 + 任务标可续），
+                    //   但**不写**「任务已中断」框架行：暂停不是被打断，UI 层出「已暂停」横幅
+                    //   与恢复入口（恢复 = 重发该轮原文）。
+                    //   粒度说明：只吃轮边界 —— 在飞的那一轮照常跑完（与插话同口径）。
+                    if (pauseRequested) {
+                        pauseRequested = false
+                        pauseHitRef.set(true)
+                        Log.i(TAG, "AI generation paused at round boundary (round=$round)")
+                        agentTurn?.attempt(
+                            com.rokidlab.phone.ai.session.AttemptOutcome.SUPERSEDED,
+                            "paused at round=$round",
+                        )
+                        agentTurn?.finish(
+                            com.rokidlab.phone.ai.session.TurnEndReason.INTERRUPTED,
+                            partialReply = streamedBuf.toString(),
+                        )
+                        if (!localLight) {
+                            com.rokidlab.phone.ai.AgentTaskStore.markStatus(
+                                session.appContext,
+                                com.rokidlab.phone.ai.AgentTaskStore.STATUS_INTERRUPTED,
+                                "已暂停（可恢复）",
+                                userText = text,
+                            )
+                        }
+                        return@launchAiGeneration
+                    }
                     // 流式：实时推送 content 增量给 UI（工具调用轮 content 通常为空，最终回复轮逐字推送）；
                     // isCancelled 使 SSE 行间隙可感知打断并立即停止读取
                     //
@@ -3713,6 +3911,17 @@ private fun executeToolInTurn(
                                         else "× ${ToolRegistry.doneText(tc.name)}",
                                     )
                                 }
+                            }
+                            // 语音播报节点（2026-11-22 DSH 借鉴项）：关键工具完成时眼镜 TTS 一句
+                            // （「资料查完了」「文件生成好了」）。判定（名单/阈值/节流）在纯 JVM
+                            // 组件 VoiceNodeAnnouncer；文案映射见 [speakNodeOnGlass]。
+                            run {
+                                val nodeOk = results[idx] != null && !AgentStep.isFailureResult(results[idx])
+                                val node = com.rokidlab.phone.ai.VoiceNodeAnnouncer.onToolDone(
+                                    toolName = tc.name, ok = nodeOk, silent = silent,
+                                    durationMs = execElapsedMs,
+                                )
+                                if (node != null) speakNodeOnGlass(node, relFile)
                             }
                         } finally {
                             // 残留兜底：**必须挂在 runToolWorker 自己的 finally 上**，
@@ -4545,6 +4754,18 @@ private fun executeToolInTurn(
             }
             return
         }
+        // ★ 暂停命中（2026-11-22）：生成在轮边界被暂停 —— 没有完整回复可下行，
+        //   直接收尾。onResult(false, PAUSE_RESULT) 让 UI 区分"失败/被抢占"与"已暂停"
+        //   （暂停不出失败气泡，改出「已暂停」横幅与恢复入口）。
+        if (pauseHitRef.get()) {
+            Log.i(TAG, "sendAiTextViaLink: generation paused at round boundary, skip downlink")
+            session.mainHandler.post {
+                session.connection.completeActiveOperation()
+                session.onBusyChanged(false)
+                onResult?.invoke(false, AI_PAUSE_RESULT)
+            }
+            return
+        }
         // ★ 2026-10-17 审计修：带图请求被服务端拒绝 —— 失败文案不当回复交付
         //   （用户会拿到「AI 拒绝了这个请求」而不是答案），onReply 不发，
         //   交回调用方（拍照答题）回退 OCR 重问。
@@ -4842,6 +5063,23 @@ private fun executeToolInTurn(
         traceFinishSink?.invoke(true)
         // 同步停掉三路播报（眼镜离线 TTS / 手机云萌 AudioTrack / 眼镜 PCM 流）
         stopSpeak()
+    }
+
+    /**
+     * 暂停请求标志（2026-11-22）：置位后主循环在**下一个轮边界**挂起生成
+     * （保留 user 消息与半截正文、任务标可续，见 round 顶部消费点）。
+     *
+     * 与 [abortCurrentAi] 的分工：abort 是"当场作废"（bump 代际 + cancel 协程 +
+     * 撤确认框 + 停播报），pause 是"温和地到站下车"（不打断在飞轮、不动确认框，
+     * 轮跑完这一轮就停）。UI 侧入口：长按停止键 = 暂停，点按 = 停止。
+     */
+    @Volatile
+    private var pauseRequested = false
+
+    /** 请求暂停当前生成（轮边界生效）；无在途生成时置位无害（新调用开场即复位） */
+    fun requestPause() {
+        pauseRequested = true
+        Log.i(TAG, "requestPause: will suspend at next round boundary")
     }
 
     /** 注册眼镜端语音对话的 UI 回调（乐奇聊天界面进入时调用）：
