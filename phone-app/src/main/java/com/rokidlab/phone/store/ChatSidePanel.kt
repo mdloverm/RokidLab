@@ -90,6 +90,8 @@ import com.rokidlab.phone.design.BrewBg
 import com.rokidlab.phone.design.BrewPanelHi
 import com.rokidlab.phone.design.BrewBorder
 import com.rokidlab.phone.design.BrewChat
+import com.rokidlab.phone.design.BrewCoral
+import com.rokidlab.phone.design.BrewCyan
 import com.rokidlab.phone.design.BrewInfo
 import com.rokidlab.phone.design.BrewSuccess
 import com.rokidlab.phone.design.BrewWarning
@@ -475,17 +477,25 @@ internal fun ChatSidePanel(
                     }
                     Spacer(Modifier.width(12.dp))
                     Column(Modifier.weight(1f)) {
-                        Text(
-                            // 品牌名：排版对齐商店 ModuleHeader（Black + 4sp 字距 + 模块色）；
-                            // 文本为品牌名，工作区规则豁免语言包
-                            text = "ROKID LAB",
-                            color = BrewChat,
-                            fontSize = 20.sp,
-                            fontWeight = FontWeight.Black,
-                            letterSpacing = 4.sp,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
+                        // 品牌字标：与商店版头同款双色（StoreModule header：Rokid=珊瑚/
+                        // Lab=青，Bold + 4sp 字距；36sp→20sp 面板等比缩放）；
+                        // 文本为品牌名，工作区规则豁免语言包
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                text = "Rokid",
+                                color = BrewCoral,
+                                fontSize = 20.sp,
+                                fontWeight = FontWeight.Bold,
+                                letterSpacing = 4.sp,
+                            )
+                            Text(
+                                text = " Lab",
+                                color = BrewCyan,
+                                fontSize = 20.sp,
+                                fontWeight = FontWeight.Bold,
+                                letterSpacing = 4.sp,
+                            )
+                        }
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
                             modifier = Modifier.padding(top = 2.dp),
