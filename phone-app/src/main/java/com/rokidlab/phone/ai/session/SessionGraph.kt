@@ -395,6 +395,8 @@ internal object SessionGraph {
         MessageSource.TEXT -> "文字"
         MessageSource.VOICE -> "眼镜语音"
         MessageSource.IMAGE -> "拍照"
+        // 插话（2026-11-22）：会话记录图里如实标出来源，回溯"这句是插的还是正常发的"
+        MessageSource.INTERJECT -> "插话"
         MessageSource.UNKNOWN -> "未知来源"
     }
 

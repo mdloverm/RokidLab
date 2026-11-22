@@ -182,4 +182,70 @@ class AgentInboxTest {
         assertEquals(1, AgentInbox.pendingCount("s1"))
         AgentInbox.onTurnSettled()
     }
+
+    // ── promoteOrphanSteer（2026-11-22 插话链路：快路轮 / 最终回复段的 STEP 孤儿兜底） ──
+
+    @Test
+    fun `RUNNING 时不提升 - 在飞回合的 round 顶部会自己取走`() {
+        AgentInbox.onTurnStart()
+        AgentInbox.enqueueStep("s1") { }
+        assertEquals(0, AgentInbox.promoteOrphanSteer("s1"))
+        // 提升被门禁拦下：STEP 泳道原样保留，round 顶部 takeStepSteering 可取
+        assertEquals(1, AgentInbox.takeStepSteering("s1").size)
+        AgentInbox.onTurnSettled()
+    }
+
+    @Test
+    fun `IDLE 时 STEP 孤儿提升为 TURN 并经 drainTurn 排水`() {
+        val ran = mutableListOf<String>()
+        AgentInbox.onTurnStart()
+        AgentInbox.enqueueStep("s1") { ran += "orphan-1" }
+        AgentInbox.enqueueStep("s1") { ran += "orphan-2" }
+        // 回合落地（快路轮没有 round loop 消费它们）：settle 块先 promote 再 drain
+        AgentInbox.onTurnSettled()
+        assertEquals(2, AgentInbox.promoteOrphanSteer("s1"))
+        val drained = AgentInbox.drainTurn("s1")
+        assertNotNull(drained.run)
+        drained.run?.invoke()
+        assertEquals(listOf("orphan-1"), ran) // FIFO：提升保序，一次排水一条
+        AgentInbox.drainTurn("s1").run?.invoke()
+        assertEquals(listOf("orphan-1", "orphan-2"), ran)
+        assertNull(AgentInbox.drainTurn("s1").run)
+    }
+
+    @Test
+    fun `MAINTENANCE 时照常提升 - 提升后进 wake latch`() {
+        val ran = mutableListOf<String>()
+        AgentInbox.onTurnStart()
+        AgentInbox.enqueueStep("s1") { ran += "orphan" }
+        AgentInbox.onTurnSettled()
+        AgentInbox.onMaintenanceStart()
+        // 维护窗口：提升放行（没有回合在跑），但排水仍被 latch 拦住
+        assertEquals(1, AgentInbox.promoteOrphanSteer("s1"))
+        assertNull(AgentInbox.drainTurn("s1").run)
+        AgentInbox.onMaintenanceEnd()
+        assertNotNull(AgentInbox.drainTurn("s1").run)
+    }
+
+    @Test
+    fun `无残留或无箱时提升返回 0`() {
+        forceIdle()
+        assertEquals(0, AgentInbox.promoteOrphanSteer("s1")) // 无箱
+        AgentInbox.onTurnStart()
+        AgentInbox.enqueueTurn("s1", 1) { }
+        AgentInbox.onTurnSettled()
+        assertEquals(0, AgentInbox.promoteOrphanSteer("s1")) // 有箱但 step 空
+    }
+
+    @Test
+    fun `跨会话孤儿不在 promote 清理 - 由 drainTurn 统一 stale 丢弃计数`() {
+        AgentInbox.onTurnStart()
+        AgentInbox.enqueueStep("s-old") { }
+        AgentInbox.onTurnSettled()
+        // promote 只认目标会话；s-old 的残留留给 drainTurn 的 stale 口径
+        assertEquals(0, AgentInbox.promoteOrphanSteer("s-new"))
+        val drained = AgentInbox.drainTurn("s-new")
+        assertNull(drained.run)
+        assertEquals(1, drained.droppedStale)
+    }
 }

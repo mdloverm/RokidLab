@@ -155,6 +155,17 @@ internal enum class MessageSource(val wire: String) {
     /** 拍照答题（一次性问答，`recordHistory = false` 时不落事件流） */
     IMAGE("image"),
 
+    /**
+     * 用户**插话**（2026-11-22，忙时弹窗第三项「插话，不打断」）。
+     *
+     * 生成期间到达、但用户明确选择不打断的补充输入：经 `AgentInbox` STEP 泳道在轮边界
+     * 落盘成独立轮（[TurnStart] + [UserMessage]），不打断在飞生成、不 bump 代际。
+     * 插话轮没有自己的 assistant 回复（当前生成结束后它保持"未回答"形态），
+     * 下一轮 `buildMessages()` 经 `historyForRequest` 自动带上 —— 模型把它当作
+     * "用户补充说明，回答时一并考虑"。
+     */
+    INTERJECT("interject"),
+
     /** 来源未知（旧数据 / 程序化注入） */
     UNKNOWN("unknown"),
     ;

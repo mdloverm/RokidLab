@@ -137,6 +137,44 @@ internal object AgentInbox {
     }
 
     /**
+     * **回合落地兜底**：把当前会话残留的 STEP 项提升为 TURN（2026-11-22，插话链路）。
+     *
+     * ## 为什么需要它
+     *
+     * STEP 项的正常消费点在主循环 round 顶部（`takeStepSteering`）。但快路轮
+     * （QuickActionRouter / 闲聊快路）与最终回复段**没有 round loop** —— 生成期间
+     * 入队的插话永远等不到取走，变成孤儿。本方法在回合落地时（[Phase.RUNNING] 之外）
+     * 把它们提升为 TURN，随后 `drainInbox` 自动当普通项执行落盘动作。
+     *
+     * ## 与 [enqueueStep] 提升逻辑的分工
+     *
+     * `enqueueStep` 在**入队时**相位不对就提升（没有在跑的回合可注入）；本方法处理的是
+     * "入队时相位是 RUNNING、之后生成走到无 round loop 的段落"的**滞后孤儿** ——
+     * 同一条"没有回合在跑的 steer 退化为排队 prompt"语义（对齐 DSH）的两个时间点。
+     *
+     * ## 相位门禁
+     *
+     * [Phase.RUNNING] 时**不提升**：那说明已有新回合在飞（settle 块先 `onTurnSettled`
+     * 再调本方法，phase 仍是 RUNNING 只可能来自新回合的 `onTurnStart`）——
+     * 新回合的 round 顶部会经 [takeStepSteering] 正常取走，提前提升反而会让它在
+     * drainTurn 里被当 TURN 项跑掉、绕过 round 边界的消费时机。
+     * MAINTENANCE 时照常提升（提升后进 wake latch，回 IDLE 才排水）。
+     *
+     * 跨会话的箱**不在这里清**：紧随其后的 `drainTurn` 会把它们按 stale 构造性丢弃并计数
+     * （同一口径不留两份丢弃逻辑）。
+     *
+     * @return 提升的条数（0 = 无残留或相位不对；调用方据此记日志，提升不能无声）
+     */
+    fun promoteOrphanSteer(sessionId: String): Int = synchronized(lock) {
+        if (phase == Phase.RUNNING) return 0
+        val box = boxes[sessionId] ?: return 0
+        if (box.step.isEmpty()) return 0
+        val n = box.step.size
+        while (box.step.isNotEmpty()) box.turn.addLast(box.step.removeFirst())
+        n
+    }
+
+    /**
      * 排水一个 TURN 项（仅 [Phase.IDLE] —— wake latch 的落点）。
      *
      * [currentSessionId] 之外的箱内条目**构造性丢弃**：用户切走了会话，排队项再跑就会
