@@ -987,7 +987,7 @@ class ApprovalGateTest {
     }
 
     @Test
-    fun `I3b guard 全序逐字锁定（10 道一个不少一个不错）`() {
+    fun `I3b guard 全序逐字锁定（11 道一个不少一个不错）`() {
         // 为什么不能只做 pairwise indexOf（I3 那种）：两两比较挡不住「在中间插入新 guard」——
         // 比如有人往 4 和 5 之间插一个 deny 型 guard，pairwise 全绿，但限流与纯判定的
         // 相对语义已经被破坏（新 guard 拒掉的调用会白扣配额）。全量 assertEquals 让任何
@@ -997,6 +997,12 @@ class ApprovalGateTest {
         // unattended-scope 之前）—— 与 ToolEnabledGuard 同一族（"这个工具能不能调"的
         // 两层判定：全局开关一层、分组收窄一层），且必须同在限流之前（被收窄拒掉的
         // 调用不该烧限流配额）。理由详见 ToolGuards.GroupScopeGuard 的 KDoc。
+        //
+        // 2026-11-22：remembered-approval 插在 8 与 9 之间（glasses-required 之后、
+        // shell-stage 之前）—— 它是唯一显式 Allow 的 guard（「总是允许」记忆），
+        // 位置即权力边界：只豁免"问不问用户"，不豁免任何准入 deny；也不许买断
+        // run_shell 的分阶段审批（canRemember 已排除）。理由详见
+        // ToolGuards.RememberedApprovalGuard 的 KDoc。
         assertEquals(
             listOf(
                 "page-scope",            // 1 页面准入面最外层（只对 AIUI_PAGE）
@@ -1007,8 +1013,9 @@ class ApprovalGateTest {
                 "rate-limit",            // 6 限流（有状态，排在纯判定之后：被拒的不扣配额）
                 "page-elevated-domain",  // 7 页面调 shell/screen 域强制确认（fail-closed）
                 "glasses-required",      // 8 本机模式下的眼镜依赖（只对 CONVERSATION）
-                "shell-stage",           // 9 run_shell 分阶段审批（更具体的判定优先）
-                "risk-confirmation",     // 10 外部副作用 → 用户确认
+                "remembered-approval",   // 9 「总是允许」记忆（唯一显式 Allow，终止链）
+                "shell-stage",           // 10 run_shell 分阶段审批（更具体的判定优先）
+                "risk-confirmation",     // 11 外部副作用 → 用户确认
             ),
             ToolGuards.default().map { it.id },
         )
