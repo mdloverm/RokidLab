@@ -832,6 +832,9 @@
     <string name="plugin_center_hidden_count">已隐藏 %1$d 个不可安装的插件（桌面端/线索不足/需人工映射）</string>
     <string name="plugin_center_no_installable">该索引源没有可安装的插件，点「显示全部」可查看原始条目</string>
     <string name="plugin_center_install">安装</string>
+    <string name="plugin_center_installed_short">已装</string>
+    <string name="plugin_center_update_short">更新</string>
+    <string name="plugin_center_installed_empty">暂无</string>
     <string name="plugin_center_installed_mcp">外部 MCP（%1$d）</string>
     <string name="plugin_center_installed_skill">AI 技能（%1$d）</string>
     <string name="plugin_center_installed_pet">桌宠皮肤（%1$d）</string>

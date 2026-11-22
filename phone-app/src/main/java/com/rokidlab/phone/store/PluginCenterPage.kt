@@ -8,6 +8,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -36,6 +37,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.TextStyle
@@ -255,36 +257,75 @@ internal fun PluginCenterPage(
             )
             Spacer(Modifier.height(10.dp))
 
-            // Discover / Installed 切换
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                TextButton(onClick = { tab = 0 }) {
-                    Text(
-                        stringResource(R.string.plugin_center_discover),
-                        color = if (tab == 0) BrewChat else BrewMuted,
-                        fontWeight = if (tab == 0) FontWeight.Bold else FontWeight.Normal,
-                    )
+            // Discover / Installed 分段控件（2026-11-22 商店化二改）：与侧栏页签同款
+            // iOS/M3 分段样式——单轨道均分、选中实心药丸反白；「添加源」缩为尾随小按钮，
+            // 「显示全部」降级为分类 chips 行末的过滤 chip（都从按钮工具条撤下）。
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(BrewPanel)
+                        .padding(3.dp),
+                ) {
+                    listOf(0, 1).forEach { k ->
+                        val sel = tab == k
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(13.dp))
+                                .background(if (sel) BrewChat else Color.Transparent)
+                                .clickable { tab = k }
+                                .padding(vertical = 8.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                stringResource(
+                                    if (k == 0) R.string.plugin_center_discover else R.string.plugin_center_installed,
+                                ),
+                                color = if (sel) BrewBg else BrewMuted,
+                                fontSize = 12.sp,
+                                fontWeight = if (sel) FontWeight.Bold else FontWeight.Medium,
+                                maxLines = 1,
+                            )
+                        }
+                    }
                 }
-                TextButton(onClick = { tab = 1 }) {
+                TextButton(
+                    onClick = { addingSource = true },
+                    contentPadding = PaddingValues(horizontal = 8.dp),
+                ) {
                     Text(
-                        stringResource(R.string.plugin_center_installed),
-                        color = if (tab == 1) BrewChat else BrewMuted,
-                        fontWeight = if (tab == 1) FontWeight.Bold else FontWeight.Normal,
-                    )
-                }
-                Spacer(Modifier.weight(1f))
-                TextButton(onClick = { showUninstallable = !showUninstallable }) {
-                    Text(
-                        stringResource(
-                            if (showUninstallable) R.string.plugin_center_only_installable
-                            else R.string.plugin_center_show_all,
-                        ),
+                        stringResource(R.string.plugin_center_add_source),
                         color = BrewChat,
                         fontSize = 12.sp,
+                        maxLines = 1,
                     )
                 }
-                TextButton(onClick = { addingSource = true }) {
-                    Text("+ " + stringResource(R.string.plugin_center_add_source), color = BrewChat)
-                }
+            }
+
+            // 全局搜索框（2026-11-22 从每个索引源头上收拢为唯一一个；已装页隐藏）
+            if (tab == 0) {
+                OutlinedTextField(
+                    value = query,
+                    onValueChange = { query = it },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 4.dp),
+                    singleLine = true,
+                    placeholder = { Text(stringResource(R.string.plugin_center_search), color = BrewMuted, fontSize = 12.sp) },
+                    textStyle = TextStyle(color = BrewTextBright, fontSize = 13.sp),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = BrewChat,
+                        unfocusedBorderColor = BrewBorder,
+                        focusedTextColor = BrewTextBright,
+                        unfocusedTextColor = BrewTextBright,
+                        cursorColor = BrewChat,
+                    ),
+                )
             }
 
             // 🚨 必须 LazyColumn：默认源 1.5 万条，Column + forEach 会全量组合导致 OOM。
@@ -294,15 +335,18 @@ internal fun PluginCenterPage(
                     .fillMaxWidth(),
             ) {
                 if (tab == 0) {
-                    // ① 分类 chips（横向一排，点选过滤；再点一次取消）
-                    if (categoryChips.isNotEmpty()) {
-                        item(key = "chips") {
-                            CategoryChipRow(
-                                chips = categoryChips,
-                                selected = selectedCategory,
-                                onSelect = { selectedCategory = if (selectedCategory == it) null else it },
-                            )
-                        }
+                    // ① 分类 chips（横向一排，点选过滤；再点一次取消）+「仅可安装」过滤 chip
+                    item(key = "chips") {
+                        CategoryChipRow(
+                            chips = categoryChips,
+                            selected = selectedCategory,
+                            onSelect = { selectedCategory = if (selectedCategory == it) null else it },
+                            trailingLabel = stringResource(
+                                if (showUninstallable) R.string.plugin_center_only_installable
+                                else R.string.plugin_center_show_all,
+                            ),
+                            onTrailing = { showUninstallable = !showUninstallable },
+                        )
                     }
                     // ③ 精选榜单：横滑精选卡（榜单顺序 = 榜优先级 + 名次），点卡进详情页
                     val topOk = topRank as? DshPluginIndex.Result.Ok
@@ -350,8 +394,6 @@ internal fun PluginCenterPage(
                                 loading = busy,
                                 hasResult = results[src.url] is DshPluginIndex.Result.Ok,
                                 hiddenCount = hiddenCountBySource[src.url] ?: 0,
-                                query = query,
-                                onQueryChange = { query = it },
                                 onRemove = { sources = DshIndexSourceStore.remove(ctx, src.url) },
                             )
                         }
@@ -386,75 +428,56 @@ internal fun PluginCenterPage(
                     }
                 } else {
                     item(key = "installed") {
-                        // 已装页（2026-11-22 补全）：四类都列出来。旧版只列 MCP/技能且**只读** ——
-                        // 桌宠皮肤/侧栏区块装完在这里"隐身"、卸载无处可点（用户反馈）。
-                        // remember(reloadTick)：安装成功 reloadTick++ 后快照重读，徽章/列表同步。
+                        // 已装页（2026-11-22 补全 + 商店化分组卡片）：四类都列出来。
+                        // 旧版只列 MCP/技能且**只读**，还是「· 名字」纯文字流；现在每组
+                        // 一张圆角卡 + 行式条目。MCP/技能保持只读（各有专门管理页），
+                        // 皮肤/区块没有别的管理入口，卸载就在这里给。
+                        // remember(reloadTick)：安装成功 reloadTick++ 后快照重读。
                         val servers = remember(reloadTick) { McpServerStore.load(ctx) }
                         val skills = remember(reloadTick) { SkillRegistry.listSkills(ctx) }
                         val skins = remember(reloadTick) { PetSkinStore.list(ctx) }
                         val sections = remember(reloadTick) { SidePanelSectionStore.list(ctx) }
-                        // MCP/技能保持只读 —— 它们各自有专门的管理页（MCP 启停/信任、技能启停），
-                        // 这里不重复做一半的治理；皮肤/区块没有别的管理入口，卸载就在这里给。
-                        Text(
-                            stringResource(R.string.plugin_center_installed_mcp, servers.size),
-                            color = BrewTextBright,
-                            fontSize = 14.sp,
-                            fontWeight = FontWeight.Medium,
-                        )
-                        servers.forEach {
-                            Text("· ${it.name}", color = BrewMuted, fontSize = 12.sp)
+                        InstalledGroup(stringResource(R.string.plugin_center_installed_mcp, servers.size)) {
+                            servers.forEach { InstalledRow(label = it.name) }
+                            if (servers.isEmpty()) InstalledEmpty()
                         }
-                        Spacer(Modifier.height(12.dp))
-                        Text(
-                            stringResource(R.string.plugin_center_installed_skill, skills.size),
-                            color = BrewTextBright,
-                            fontSize = 14.sp,
-                            fontWeight = FontWeight.Medium,
-                        )
-                        skills.forEach {
-                            Text("· ${it.name}", color = BrewMuted, fontSize = 12.sp)
+                        InstalledGroup(stringResource(R.string.plugin_center_installed_skill, skills.size)) {
+                            skills.forEach { InstalledRow(label = it.name) }
+                            if (skills.isEmpty()) InstalledEmpty()
                         }
-                        Spacer(Modifier.height(12.dp))
-                        Text(
-                            stringResource(R.string.plugin_center_installed_pet, skins.size),
-                            color = BrewTextBright,
-                            fontSize = 14.sp,
-                            fontWeight = FontWeight.Medium,
-                        )
-                        skins.forEach { s ->
-                            InstalledRow(label = s.name, onRemove = {
-                                scope.launch {
-                                    // remove 会回默认皮肤（写 snapshot state）⇒ 必须主线程调；
-                                    // 皮肤目录就几个小文件，主线程删的开销可忽略
-                                    PetSkinStore.remove(ctx, s.id)
-                                    reloadTick++
-                                    Toast.makeText(
-                                        ctx,
-                                        ctx.getString(R.string.plugin_center_uninstall_ok, s.name),
-                                        Toast.LENGTH_SHORT,
-                                    ).show()
-                                }
-                            })
+                        InstalledGroup(stringResource(R.string.plugin_center_installed_pet, skins.size)) {
+                            skins.forEach { s ->
+                                InstalledRow(label = s.name, onRemove = {
+                                    scope.launch {
+                                        // remove 会回默认皮肤（写 snapshot state）⇒ 必须主线程调；
+                                        // 皮肤目录就几个小文件，主线程删的开销可忽略
+                                        PetSkinStore.remove(ctx, s.id)
+                                        reloadTick++
+                                        Toast.makeText(
+                                            ctx,
+                                            ctx.getString(R.string.plugin_center_uninstall_ok, s.name),
+                                            Toast.LENGTH_SHORT,
+                                        ).show()
+                                    }
+                                })
+                            }
+                            if (skins.isEmpty()) InstalledEmpty()
                         }
-                        Spacer(Modifier.height(12.dp))
-                        Text(
-                            stringResource(R.string.plugin_center_installed_side, sections.size),
-                            color = BrewTextBright,
-                            fontSize = 14.sp,
-                            fontWeight = FontWeight.Medium,
-                        )
-                        sections.forEach { sec ->
-                            InstalledRow(label = sec.title, onRemove = {
-                                scope.launch {
-                                    withContext(Dispatchers.IO) { SidePanelSectionStore.remove(ctx, sec.id) }
-                                    reloadTick++
-                                    Toast.makeText(
-                                        ctx,
-                                        ctx.getString(R.string.plugin_center_uninstall_ok, sec.title),
-                                        Toast.LENGTH_SHORT,
-                                    ).show()
-                                }
-                            })
+                        InstalledGroup(stringResource(R.string.plugin_center_installed_side, sections.size)) {
+                            sections.forEach { sec ->
+                                InstalledRow(label = sec.title, onRemove = {
+                                    scope.launch {
+                                        withContext(Dispatchers.IO) { SidePanelSectionStore.remove(ctx, sec.id) }
+                                        reloadTick++
+                                        Toast.makeText(
+                                            ctx,
+                                            ctx.getString(R.string.plugin_center_uninstall_ok, sec.title),
+                                            Toast.LENGTH_SHORT,
+                                        ).show()
+                                    }
+                                })
+                            }
+                            if (sections.isEmpty()) InstalledEmpty()
                         }
                     }
                 }
@@ -690,7 +713,10 @@ private fun localizeFailReason(ctx: android.content.Context, reason: String): St
     else -> ctx.getString(R.string.plugin_center_fail_generic, reason)
 }
 
-/** 单个索引源的头部：URL / 加载错误 / 搜索框。插件列表由外层 LazyColumn 懒加载，不在这里全量组合。 */
+/**
+ * 索引源状态条（2026-11-22 商店化）：单行——状态点 + 域名 + 隐藏计数 + 移除。
+ * 旧版把搜索框和错误长文都塞在源头上（多源时搜索框重复出现），搜索已收拢为全局。
+ */
 @Composable
 private fun SourceBlock(
     url: String,
@@ -698,74 +724,72 @@ private fun SourceBlock(
     loading: Boolean,
     hasResult: Boolean,
     hiddenCount: Int,
-    query: String,
-    onQueryChange: (String) -> Unit,
     onRemove: () -> Unit,
 ) {
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(vertical = 6.dp)
-            .clip(RoundedCornerShape(12.dp))
-            .background(BrewPanel)
-            .border(1.dp, BrewBorder, RoundedCornerShape(12.dp))
-            .padding(14.dp),
+            .padding(top = 8.dp, bottom = 2.dp),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
+            Spacer(
+                Modifier
+                    .size(7.dp)
+                    .clip(CircleShape)
+                    .background(
+                        when {
+                            loading || lastError != null -> BrewAmber
+                            hasResult -> BrewSuccess
+                            else -> BrewMuted
+                        },
+                    ),
+            )
+            Spacer(Modifier.size(6.dp))
             Text(
                 text = url,
-                color = BrewTextBright,
-                fontSize = 12.sp,
+                color = BrewMuted,
+                fontSize = 11.sp,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
             )
-            TextButton(onClick = onRemove) {
-                Text(stringResource(R.string.plugin_center_remove), color = BrewAmber, fontSize = 12.sp)
+            if (hasResult && hiddenCount > 0) {
+                Text(
+                    stringResource(R.string.plugin_center_hidden_count, hiddenCount),
+                    color = BrewMuted,
+                    fontSize = 10.sp,
+                )
+                Spacer(Modifier.size(6.dp))
             }
-        }
-        if (loading) {
-            Text(stringResource(R.string.plugin_center_loading), color = BrewAmber, fontSize = 11.sp)
+            Text(
+                stringResource(R.string.plugin_center_remove),
+                color = BrewAmber,
+                fontSize = 11.sp,
+                modifier = Modifier
+                    .clickable(onClick = onRemove)
+                    .padding(horizontal = 6.dp, vertical = 2.dp),
+            )
         }
         val err = lastError
+        if (loading) {
+            Text(stringResource(R.string.plugin_center_loading), color = BrewAmber, fontSize = 10.sp)
+        }
         if (err != null) {
             Text(
                 stringResource(R.string.plugin_center_index_error, err),
                 color = BrewAmber,
-                fontSize = 11.sp,
-            )
-        }
-        if (hasResult) {
-            OutlinedTextField(
-                value = query,
-                onValueChange = onQueryChange,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(top = 8.dp),
-                singleLine = true,
-                placeholder = { Text(stringResource(R.string.plugin_center_search), color = BrewMuted, fontSize = 12.sp) },
-                textStyle = TextStyle(color = BrewTextBright, fontSize = 13.sp),
-                colors = OutlinedTextFieldDefaults.colors(
-                    focusedBorderColor = BrewChat,
-                    unfocusedBorderColor = BrewBorder,
-                    focusedTextColor = BrewTextBright,
-                    unfocusedTextColor = BrewTextBright,
-                    cursorColor = BrewChat,
-                ),
-            )
-        }
-        if (hasResult && hiddenCount > 0) {
-            Text(
-                stringResource(R.string.plugin_center_hidden_count, hiddenCount),
-                color = BrewMuted,
-                fontSize = 11.sp,
-                modifier = Modifier.padding(top = 6.dp),
+                fontSize = 10.sp,
             )
         }
     }
 }
 
-/** 插件卡片：标题/作者/推荐版本/路由建议/来源坐标 + 安装按钮；点卡进详情页。 */
+/**
+ * 插件卡片（2026-11-22 商店化）：头像 + 标题/描述/元信息 + 尾随安装药丸，点卡进详情页。
+ * 旧版七八行碎文本（作者行/信任行/已装行/路由三行各自成行）是大坝溃堤的视觉噪音来源；
+ * 商店行（App Store/Play 同款）只保留：标题、一行元信息、一行描述、最多一条徽标，
+ * 操作收敛为右上角一枚实心药丸。
+ */
 @Composable
 private fun PluginCard(
     plugin: DshPluginIndex.Plugin,
@@ -778,24 +802,33 @@ private fun PluginCard(
     val installable = isInstallable(plugin)
     val tier = remember(plugin) { DshPluginCenterSupport.trustTier(plugin) }
 
-    Column(
+    Row(
         modifier = Modifier
             .fillMaxWidth()
             .padding(vertical = 5.dp)
-            .clip(RoundedCornerShape(10.dp))
-            .background(BrewPanelHi.copy(alpha = 0.5f))
-            .border(1.dp, BrewBorder, RoundedCornerShape(10.dp))
+            .clip(RoundedCornerShape(12.dp))
+            .background(BrewPanel)
             .clickable { onOpen(plugin) }
             .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
     ) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Spacer(
-                Modifier
-                    .size(8.dp)
-                    .clip(CircleShape)
-                    .background(if (installable) BrewChat else BrewMuted),
+        // 头像：标题首字符（商店行同款视觉锚点，替代旧的小圆点）
+        Box(
+            modifier = Modifier
+                .size(38.dp)
+                .clip(RoundedCornerShape(10.dp))
+                .background(BrewPanelHi),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                text = (plugin.title?.display("zh") ?: plugin.name).take(1).uppercase(),
+                color = BrewChat,
+                fontSize = 16.sp,
+                fontWeight = FontWeight.Bold,
             )
-            Spacer(Modifier.size(8.dp))
+        }
+        Spacer(Modifier.size(10.dp))
+        Column(Modifier.weight(1f)) {
             Text(
                 text = plugin.title?.display("zh") ?: plugin.name,
                 color = BrewTextBright,
@@ -803,87 +836,118 @@ private fun PluginCard(
                 fontWeight = FontWeight.Medium,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f),
             )
-            rec?.let {
+            // 一行元信息：作者 · 分类 · ★热度 · 版本（取代旧的作者行+元信息行两行碎文本）
+            val meta = buildList {
+                plugin.author?.let { add(it) }
+                plugin.category?.let { add(it) }
+                plugin.sortValues["stars"]?.let { add("★ ${formatCount(it)}") }
+                rec?.let { add(it.version) }
+            }
+            if (meta.isNotEmpty()) {
                 Text(
-                    it.version,
+                    meta.joinToString(" · "),
                     color = BrewMuted,
                     fontSize = 11.sp,
-                    style = TextStyle(fontFeatureSettings = "tnum"),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(top = 2.dp),
                 )
             }
-        }
-        plugin.description?.display("zh")?.let { desc ->
-            Text(
-                desc,
-                color = BrewTextBright,
-                fontSize = 12.sp,
-                maxLines = 3,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.padding(top = 4.dp),
-            )
-        }
-        val meta = buildList {
-            plugin.category?.let { add(it) }
-            plugin.sortValues["stars"]?.let { add("★ ${formatCount(it)}") }
-            plugin.sortValues["downloads"]?.let { add("↓ ${formatCount(it)}") }
-            if (plugin.labels.any { it.equals("install-verified", ignoreCase = true) }) {
-                add(stringResource(R.string.plugin_center_verified))
+            plugin.description?.display("zh")?.let { desc ->
+                Text(
+                    desc,
+                    color = BrewMuted,
+                    fontSize = 11.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(top = 2.dp),
+                )
             }
-        }
-        if (meta.isNotEmpty()) {
-            Text(
-                meta.joinToString("  ·  "),
-                color = BrewMuted,
-                fontSize = 11.sp,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.padding(top = 4.dp),
-            )
-        }
-        plugin.author?.let {
-            Text(stringResource(R.string.plugin_center_author, it), color = BrewMuted, fontSize = 11.sp)
-        }
-        // ⑤ 信任徽章 + ④ 已装/可更新（同一行，都是线索级提示）
-        val trustText = stringResource(
-            when (tier) {
-                DshPluginCenterSupport.TrustTier.OFFICIAL -> R.string.plugin_center_trust_official
-                DshPluginCenterSupport.TrustTier.COMMUNITY -> R.string.plugin_center_trust_community
-                DshPluginCenterSupport.TrustTier.UNVERIFIED -> R.string.plugin_center_trust_unverified
-            },
-        )
-        val updateText = installed?.takeIf { it.updateAvailable }?.let {
-            rec?.let { r -> stringResource(R.string.plugin_center_update_badge, r.version) }
-        }
-        Text(
-            updateText ?: trustText,
-            color = when {
-                installed?.updateAvailable == true -> BrewWarning
-                tier == DshPluginCenterSupport.TrustTier.OFFICIAL -> BrewInfo
-                tier == DshPluginCenterSupport.TrustTier.UNVERIFIED -> BrewWarning
-                else -> BrewChat
-            },
-            fontSize = 11.sp,
-            fontWeight = if (installed?.updateAvailable == true) FontWeight.Medium else FontWeight.Normal,
-            modifier = Modifier.padding(top = 2.dp),
-        )
-        installed?.takeIf { !it.updateAvailable }?.let {
-            Text(
-                stringResource(R.string.plugin_center_installed_badge, it.version ?: ""),
-                color = BrewSuccess,
-                fontSize = 11.sp,
-            )
-        }
-        RouteLines(route, installable)
-        if (installable) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Spacer(Modifier.weight(1f))
-                TextButton(onClick = { onInstall(plugin, route) }) {
-                    Text(stringResource(R.string.plugin_center_install), color = BrewChat, fontSize = 12.sp)
-                }
+            // 徽标行（最多一条）：可更新 > 信任等级；已装交给尾随药丸表达
+            val updateText = installed?.takeIf { it.updateAvailable }?.let {
+                rec?.let { r -> stringResource(R.string.plugin_center_update_badge, r.version) }
             }
+            val trustText = stringResource(
+                when (tier) {
+                    DshPluginCenterSupport.TrustTier.OFFICIAL -> R.string.plugin_center_trust_official
+                    DshPluginCenterSupport.TrustTier.COMMUNITY -> R.string.plugin_center_trust_community
+                    DshPluginCenterSupport.TrustTier.UNVERIFIED -> R.string.plugin_center_trust_unverified
+                },
+            )
+            Text(
+                updateText ?: trustText,
+                color = when {
+                    installed?.updateAvailable == true -> BrewWarning
+                    tier == DshPluginCenterSupport.TrustTier.OFFICIAL -> BrewInfo
+                    tier == DshPluginCenterSupport.TrustTier.UNVERIFIED -> BrewWarning
+                    else -> BrewChat
+                },
+                fontSize = 10.sp,
+                fontWeight = if (installed?.updateAvailable == true) FontWeight.Medium else FontWeight.Normal,
+                modifier = Modifier.padding(top = 2.dp),
+            )
         }
+        Spacer(Modifier.size(8.dp))
+        // 尾随安装控件：安装实心药丸 / 更新警示药丸 / 已装描边药丸；不可装不给按钮（点卡看详情）
+        when {
+            !installable -> {}
+            installed?.updateAvailable == true ->
+                ActionPill(
+                    label = stringResource(R.string.plugin_center_update_short),
+                    container = BrewWarning,
+                    content = BrewBg,
+                    onClick = { onInstall(plugin, route) },
+                )
+            installed != null ->
+                ActionPill(
+                    label = stringResource(R.string.plugin_center_installed_short),
+                    container = Color.Transparent,
+                    content = BrewSuccess,
+                    border = BrewSuccess,
+                    onClick = null,
+                )
+            else ->
+                ActionPill(
+                    label = stringResource(R.string.plugin_center_install),
+                    container = BrewChat,
+                    content = BrewBg,
+                    onClick = { onInstall(plugin, route) },
+                )
+        }
+    }
+}
+
+/** 商店行尾随药丸：实心（可点）或描边（纯状态展示）。 */
+@Composable
+private fun ActionPill(
+    label: String,
+    container: Color,
+    content: Color,
+    border: Color? = null,
+    onClick: (() -> Unit)?,
+) {
+    Box(
+        modifier = Modifier
+            .clip(RoundedCornerShape(13.dp))
+            .background(container)
+            .then(
+                if (border != null) {
+                    Modifier.border(1.dp, border, RoundedCornerShape(13.dp))
+                } else {
+                    Modifier
+                },
+            )
+            .then(
+                if (onClick != null) {
+                    Modifier.clickable(onClick = onClick)
+                } else {
+                    Modifier
+                },
+            )
+            .padding(horizontal = 12.dp, vertical = 6.dp),
+    ) {
+        Text(label, color = content, fontSize = 11.sp, fontWeight = FontWeight.Bold, maxLines = 1)
     }
 }
 
@@ -1023,31 +1087,72 @@ private fun formatCount(v: Double): String {
 }
 
 /**
- * 已装页的单行：名称 + ✕ 卸载。只给**没有别的管理入口**的类型用
- * （桌宠皮肤 / 侧栏区块 —— MCP 有启停/信任治理页、技能有启停页，不在这里重复半套治理）。
+ * 已装分组卡：小标题（计数）+ 圆角卡容器。
+ * 条目行只对**没有别的管理入口**的类型给 ✕ 卸载（桌宠皮肤 / 侧栏区块——
+ * MCP 有启停/信任治理页、技能有启停页，不在这里重复半套治理）。
  */
 @Composable
-private fun InstalledRow(label: String, onRemove: () -> Unit) {
+private fun InstalledGroup(header: String, content: @Composable ColumnScope.() -> Unit) {
+    Text(
+        header,
+        color = BrewMuted,
+        fontSize = 11.sp,
+        fontWeight = FontWeight.SemiBold,
+        modifier = Modifier.padding(start = 4.dp, top = 12.dp, bottom = 4.dp),
+    )
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .background(BrewPanel)
+            .border(1.dp, BrewBorder, RoundedCornerShape(12.dp))
+            .padding(horizontal = 12.dp, vertical = 4.dp),
+        content = content,
+    )
+}
+
+@Composable
+private fun InstalledEmpty() {
+    Text(
+        stringResource(R.string.plugin_center_installed_empty),
+        color = BrewMuted,
+        fontSize = 12.sp,
+        modifier = Modifier.padding(vertical = 8.dp),
+    )
+}
+
+/** 已装条目行：状态点 + 名称；onRemove 非空时尾随 ✕（可卸载）。 */
+@Composable
+private fun InstalledRow(label: String, onRemove: (() -> Unit)? = null) {
     Row(
         modifier = Modifier.fillMaxWidth(),
         verticalAlignment = Alignment.CenterVertically,
     ) {
+        Spacer(
+            Modifier
+                .size(6.dp)
+                .clip(CircleShape)
+                .background(BrewChat.copy(alpha = 0.6f)),
+        )
+        Spacer(Modifier.size(8.dp))
         Text(
-            "· $label",
-            color = BrewMuted,
-            fontSize = 12.sp,
+            label,
+            color = BrewTextBright,
+            fontSize = 13.sp,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.weight(1f),
         )
-        Text(
-            "✕",
-            color = BrewMuted,
-            fontSize = 12.sp,
-            modifier = Modifier
-                .clickable(onClick = onRemove)
-                .padding(horizontal = 8.dp, vertical = 4.dp),
-        )
+        if (onRemove != null) {
+            Text(
+                "✕",
+                color = BrewMuted,
+                fontSize = 13.sp,
+                modifier = Modifier
+                    .clickable(onClick = onRemove)
+                    .padding(horizontal = 8.dp, vertical = 6.dp),
+            )
+        }
     }
 }
 
@@ -1146,12 +1251,14 @@ private fun RouteLines(route: PluginClassifier.Route, installable: Boolean) {
     }
 }
 
-/** ① 分类 chips 行：全部 + 各分类（条数），横向滑动；点选过滤，再点一次取消。 */
+/** ① 分类 chips 行：全部 + 各分类（条数）+ 尾随过滤 chip（仅可安装/显示全部），横向滑动。 */
 @Composable
 private fun CategoryChipRow(
     chips: List<DshPluginCenterSupport.CategoryChip>,
     selected: String?,
     onSelect: (String?) -> Unit,
+    trailingLabel: String,
+    onTrailing: () -> Unit,
 ) {
     LazyRow(
         horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -1164,6 +1271,10 @@ private fun CategoryChipRow(
         }
         items(chips, key = { it.key }) { c ->
             ChipBox(label = "${c.title} ${c.count}", selected = selected == c.key) { onSelect(c.key) }
+        }
+        item(key = "trailing") {
+            // 分隔 + 尾随过滤 chip：与分类 chips 在同一行（2026-11-22 从顶部按钮条撤下）
+            ChipBox(label = trailingLabel, selected = false, onClick = onTrailing)
         }
     }
 }

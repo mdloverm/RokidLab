@@ -828,6 +828,9 @@
     <string name="plugin_center_hidden_count">%1$d not installable hidden (desktop-only / unclear / needs manual mapping)</string>
     <string name="plugin_center_no_installable">No installable plugins in this source. Tap "Show all" to view raw entries.</string>
     <string name="plugin_center_install">Install</string>
+    <string name="plugin_center_installed_short">Installed</string>
+    <string name="plugin_center_update_short">Update</string>
+    <string name="plugin_center_installed_empty">None yet</string>
     <string name="plugin_center_installed_mcp">External MCP (%1$d)</string>
     <string name="plugin_center_installed_skill">AI Skills (%1$d)</string>
     <string name="plugin_center_installed_pet">Pet skins (%1$d)</string>
