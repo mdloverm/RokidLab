@@ -848,7 +848,10 @@
     <string name="plugin_center_index_cached">网络失败，已显示上次缓存的索引副本</string>
     <string name="plugin_center_index_unreachable">无法获取索引（网络失败或地址不可达）</string>
     <string name="dsh_side_corrupted">损坏的插件区块</string>
-    <string name="plugin_center_skill_hint">请在 AI 技能页用真实下载链接导入（dsh 索引不含可直接下载的 md/zip 地址）</string>
+    <string name="plugin_center_skill_tar_start">正在下载并解包技能包…</string>
+    <string name="plugin_center_skill_tar_ok">已装好技能「%1$s」</string>
+    <string name="plugin_center_skill_fail_no_skill">包内没有可安装的 SKILL.md（这不是技能包）</string>
+    <string name="plugin_center_skill_fail_too_large">技能包文本总量超过 1MB 上限</string>
     <string name="plugin_target_mcp">外部 MCP</string>
     <string name="plugin_target_skill">AI 技能</string>
     <string name="plugin_target_pet_skin">桌宠皮肤（提取形象素材）</string>

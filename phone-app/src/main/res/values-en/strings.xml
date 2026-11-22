@@ -844,7 +844,10 @@
     <string name="plugin_center_index_cached">Network failed — showing the last cached index</string>
     <string name="plugin_center_index_unreachable">Index unreachable (network failure or invalid address)</string>
     <string name="dsh_side_corrupted">Corrupted plugin card</string>
-    <string name="plugin_center_skill_hint">Import with a real download link on the AI Skills page (dsh indexes carry no directly downloadable md/zip URL)</string>
+    <string name="plugin_center_skill_tar_start">Downloading and unpacking skill package…</string>
+    <string name="plugin_center_skill_tar_ok">Skill “%1$s” installed</string>
+    <string name="plugin_center_skill_fail_no_skill">No installable SKILL.md in the package (not a skill package)</string>
+    <string name="plugin_center_skill_fail_too_large">Skill package exceeds the 1MB text limit</string>
     <string name="plugin_target_mcp">External MCP</string>
     <string name="plugin_target_skill">AI Skill</string>
     <string name="plugin_target_pet_skin">Pet skin (extract artwork)</string>

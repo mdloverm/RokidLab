@@ -1000,16 +1000,12 @@ internal fun ChatSettingsDialog(
         McpServersPage(app = app, onBack = { showMcpServers = false })
     }
 
-    // 插件中心 → 安装动作跳到对应受管页：先关中心，再开目标页（避免两个全屏 Dialog 叠着）
-    // （2026-11-22：MCP 已改为就地安装不跳页，onNavigateMcp 参数删除）
+    // 插件中心：四类安装全部就地直装（MCP/技能 tarball 一键装 + 桌宠/侧栏素材提取）
+    // （2026-11-22：MCP 不跳页、技能直装，onNavigateMcp/onNavigateSkills 参数均已删除）
     if (showPluginCenter) {
         PluginCenterPage(
             app = app,
             onBack = { showPluginCenter = false },
-            onNavigateSkills = {
-                showPluginCenter = false
-                showSkillsManage = true
-            },
         )
     }
 

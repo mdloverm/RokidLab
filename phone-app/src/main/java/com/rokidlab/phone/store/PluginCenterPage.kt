@@ -53,6 +53,7 @@ import com.rokidlab.phone.ai.dsh.DshPetSkinImporter
 import com.rokidlab.phone.ai.dsh.DshPluginCenterSupport
 import com.rokidlab.phone.ai.dsh.DshSidePanelImporter
 import com.rokidlab.phone.ai.dsh.McpTarballInstaller
+import com.rokidlab.phone.ai.dsh.DshSkillTarballInstaller
 import com.rokidlab.phone.ai.dsh.SidePanelSectionStore
 import com.rokidlab.phone.ai.dsh.DshPluginIndex
 import com.rokidlab.phone.ai.dsh.PluginClassifier
@@ -86,7 +87,8 @@ import kotlinx.coroutines.withContext
  * - 分类只有「线索」级置信度（索引无类型字段）⇒ 低于 HIGH 要用户确认；
  * - 安装落到既有通道：MCP → McpTarballInstaller 一键装（下载解包 + 预填 `node <入口>`，
  *   **默认停用、不信任**，用户到 MCP 页显式启用）；
- *   SKILL → 跳到技能页用真实下载链接导入（dsh 索引给的是 npm/git 坐标，不是可直接下载的 md/zip URL）；
+ *   SKILL → DshSkillTarballInstaller 直装（下载 npm/git 包 → 过滤技能文件重打包 →
+ *   installFromZip 既有校验管线；包内无 SKILL.md 如实失败）；
  *   PET_SKIN → 提取包内形象素材为 Lab 桌宠皮肤（不执行包内代码，见 DshPetSkinImporter）；
  *   GUARD/DESKTOP/UNKNOWN → 只展示，不给安装按钮。
  *
@@ -96,7 +98,6 @@ import kotlinx.coroutines.withContext
 internal fun PluginCenterPage(
     app: LabApplication,
     onBack: () -> Unit,
-    onNavigateSkills: () -> Unit,
 ) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -116,6 +117,8 @@ internal fun PluginCenterPage(
     var importingSection by remember { mutableStateOf(false) }
     // MCP tarball 一键装进行中（同一时刻只允许一个）
     var importingMcp by remember { mutableStateOf(false) }
+    // 技能 tarball 直装进行中（同一时刻只允许一个）
+    var importingSkill by remember { mutableStateOf(false) }
     var confirm by remember {
         mutableStateOf<Pair<DshPluginIndex.Plugin, PluginClassifier.Route>?>(null)
     }
@@ -543,14 +546,36 @@ internal fun PluginCenterPage(
                         }
                     }
                     PluginClassifier.Target.SKILL -> {
-                        // dsh 索引给的是 npm/git 坐标，不是可直接下载的 .md/.zip URL；
-                        // 不猜测、不自动下载第三方代码 —— 跳到技能页用真实链接导入。
-                        Toast.makeText(
-                            ctx,
-                            R.string.plugin_center_skill_hint,
-                            Toast.LENGTH_LONG,
-                        ).show()
-                        onNavigateSkills()
+                        // 技能直装（2026-11-22）：下载 npm/git 包 → DshSkillTarballInstaller
+                        // 过滤技能文件（SKILL.md + md/脚本附件）重打包 → SkillRegistry.installFromZip
+                        // 既有校验管线落盘。确认弹窗已走过来源坐标展示；包内没有合法 SKILL.md
+                        // 时如实失败（索引层 SKILL 线索只有 LOW 置信，下载后验真才算数）。
+                        if (!importingSkill) {
+                            importingSkill = true
+                            Toast.makeText(ctx, R.string.plugin_center_skill_tar_start, Toast.LENGTH_SHORT).show()
+                            scope.launch {
+                                val rec = DshPluginIndex.recommended(plugin)
+                                val result = DshSkillTarballInstaller.install(
+                                    ctx,
+                                    plugin.name,
+                                    rec?.version.orEmpty(),
+                                    rec?.source,
+                                )
+                                importingSkill = false
+                                when (result) {
+                                    is DshSkillTarballInstaller.InstallResult.Ok -> Toast.makeText(
+                                        ctx,
+                                        ctx.getString(R.string.plugin_center_skill_tar_ok, result.skillName),
+                                        Toast.LENGTH_LONG,
+                                    ).show().also { reloadTick++ } // 已装技能清单快照重读
+                                    is DshSkillTarballInstaller.InstallResult.Fail -> Toast.makeText(
+                                        ctx,
+                                        ctx.getString(R.string.plugin_center_fail_generic, localizeFailReason(ctx, result.reason)),
+                                        Toast.LENGTH_LONG,
+                                    ).show()
+                                }
+                            }
+                        }
                     }
                     PluginClassifier.Target.PET_SKIN -> {
                         // 桌宠造型：下载 npm 包 → TarReader 提素材 → 真图校验 → pet.skin 落盘 + 换装。
@@ -657,6 +682,8 @@ private fun localizeFailReason(ctx: android.content.Context, reason: String): St
     reason.contains("no client.js") -> ctx.getString(R.string.plugin_center_side_fail_no_client)
     reason.contains("registers no sidebar slot") -> ctx.getString(R.string.plugin_center_side_fail_no_slot)
     reason.contains("no package.json") -> ctx.getString(R.string.plugin_center_side_fail_no_manifest)
+    reason.contains("no SKILL.md") -> ctx.getString(R.string.plugin_center_skill_fail_no_skill)
+    reason.contains("oversize") -> ctx.getString(R.string.plugin_center_skill_fail_too_large)
     reason.contains("entry") -> ctx.getString(R.string.plugin_center_mcp_fail_no_entry)
     reason.contains("404") -> ctx.getString(R.string.plugin_center_fail_not_found)
     reason.contains("too large") -> ctx.getString(R.string.plugin_center_fail_too_large)
