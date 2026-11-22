@@ -221,20 +221,28 @@ class LabApplication : Application() {
 
         // 插件桌宠单例预热（2026-11-22 闪退修复）：object 内的 mutableStateOf 字段在类
         // **首次触碰**时才创建。若首次触碰发生在 Compose AnimatedContent 的子组合投机
-        // 快照里（ChatModule 读 liveEnabled/waitingConfirm 正是这种场景），快照被丢弃后
-        // 这些状态就"出生在未应用的快照中"，此后任何读写都炸 IllegalStateException——
-        // 2026-11-22 二次闪退实证：PetTurnSignal 漏网（读 ChatScreen:1820 + 写 abort
-        // 回调）二次复现。这里在启动期（无快照上下文）强制类初始化，一劳永逸。
-        // 🚨 纪律：新增 object + snapshot state 单例时必须在此登记，清单 =
-        // DshPetOverlayState / PetSkinStore / PetTurnSignal / PetSettingsSignal。
-        runCatching { Class.forName("com.rokidlab.phone.store.DshPetOverlayState") }
-            .onFailure { Log.w(TAG, "DshPetOverlayState pre-init failed", it) }
-        runCatching { Class.forName("com.rokidlab.phone.ai.dsh.PetSkinStore") }
-            .onFailure { Log.w(TAG, "PetSkinStore pre-init failed", it) }
-        runCatching { Class.forName("com.rokidlab.phone.store.PetTurnSignal") }
-            .onFailure { Log.w(TAG, "PetTurnSignal pre-init failed", it) }
-        runCatching { Class.forName("com.rokidlab.phone.store.PetSettingsSignal") }
-            .onFailure { Log.w(TAG, "PetSettingsSignal pre-init failed", it) }
+        // 快照里，快照被丢弃后这些状态就"出生在未应用的快照中"，此后任何读写都炸
+        // IllegalStateException——2026-11-22 两次闪退实证。
+        // 这里在启动期（无快照上下文）强制类初始化，一劳永逸。
+        // 🚨 纪律：新增 object + snapshot state 单例时必须在此登记（全量清单见
+        // 2026-11-22 审计：mutableStateOf/List/Map 三类都查过，Activity/Holder 实例类
+        // 与 companion 不在此列——它们随实例在正常上下文创建，无此风险）。
+        //
+        // 预热 = App 可观察状态的单例全集：
+        listOf(
+            "com.rokidlab.phone.store.DshPetOverlayState",
+            "com.rokidlab.phone.ai.dsh.PetSkinStore",
+            "com.rokidlab.phone.store.PetTurnSignal",
+            "com.rokidlab.phone.store.PetSettingsSignal",
+            "com.rokidlab.phone.store.ChatStateHolder",
+            "com.rokidlab.phone.store.VoicePrefs",
+            "com.rokidlab.phone.design.theme.BrewThemeManager",
+            "com.rokidlab.phone.aiui.AiuiDemoController",
+            "com.rokidlab.phone.ai.PhoneFinder",
+        ).forEach { name ->
+            runCatching { Class.forName(name) }
+                .onFailure { Log.w(TAG, "snapshot-state singleton pre-init failed: $name", it) }
+        }
 
         // 启动自检：工具风险表是否漏登记（漏登记会让该工具被误判为外部副作用而被拦下，
         // 历史事故：save_code_file 漏登记 → AIUI 生成整链路失败）。应为空。
