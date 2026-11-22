@@ -508,9 +508,11 @@
     <string name="chat_generating_gate_hint">正在生成回复，请先点停止再发送</string>
     <!-- 生成中发送选择弹窗（DSH Go 插话体系借鉴：排队 / 停止并发送） -->
     <string name="chat_busy_send_title">正在生成，这条消息怎么发？</string>
-    <string name="chat_busy_send_hint">回复还在生成中。排队 = 本轮结束后自动发出；停止并发送 = 中断当前回复，立即发送新消息。</string>
+    <string name="chat_busy_send_hint">回复还在生成中。排队 = 本轮结束后自动发出；插话 = 不打断，作为补充说明并入后续回复；停止并发送 = 中断当前回复，立即发送新消息。</string>
     <string name="chat_busy_queue">排队发送</string>
     <string name="chat_busy_interrupt">停止并发送</string>
+    <string name="chat_busy_interject">插话，不打断</string>
+    <string name="chat_interject_sent">已作为插话发送，不打断当前回复</string>
     <string name="chat_queued_bar">排队中 · 回复结束后自动发送</string>
     <string name="chat_think_on">思考开</string>
     <string name="chat_think_off">思考关</string>
@@ -2323,11 +2325,35 @@
     <string name="permission_channel_name">权限提醒</string>
     <string name="permission_channel_desc">功能因缺少系统权限不可用时提醒你开启</string>
 
+    <!-- 长任务完成通知（DSH 借鉴项）：回合耗时 ≥ 60s 且 App 在后台时落地一条系统通知 + 眼镜端摘要 -->
+    <string name="agent_done_notif_title">任务完成</string>
+    <string name="agent_done_notif_body">长任务已完成（耗时 %1$s），点按查看回复</string>
+    <string name="agent_done_glass_line">✅ 任务完成，用时 %1$s</string>
+    <string name="agent_done_channel_name">任务完成提醒</string>
+    <string name="agent_done_channel_desc">长时间运行的 AI 任务完成时提醒你</string>
+
+    <!-- 语音播报节点（DSH 借鉴项）：关键工具完成时眼镜端 TTS 一句 -->
+    <string name="voice_node_file_saved">文件生成好了</string>
+    <string name="voice_node_file_saved_named">%1$s 生成好了</string>
+    <string name="voice_node_research_done">资料查完了</string>
+    <string name="voice_node_long_tool_done">这一步完成了</string>
+
+    <!-- 暂停/恢复（长按停止键 = 暂停）：轮边界挂起后输入栏上方的横幅与恢复入口 -->
+    <string name="chat_paused_banner">已暂停，进度已保存</string>
+    <string name="chat_paused_resume">继续</string>
+
+    <!-- 实时执行卡（过程卡片流）：输入栏上方常驻的执行状态行 -->
+    <string name="chat_live_thinking">思考中…</string>
+    <string name="chat_live_awaiting">等待你确认</string>
+    <string name="chat_live_plan">计划 %1$d/%2$d</string>
+    <string name="chat_live_tokens">≈%1$d tokens</string>
+
     <!-- 工具确认弹窗（手机端确认通道）：外部副作用工具（如发短信）在眼镜不可用时，
          由 ToolConfirmActivity 在手机上问一次。眼镜在线时走眼镜通道（悬浮层），不会弹这个。 -->
     <string name="tool_confirm_title">需要你确认</string>
     <string name="tool_confirm_message">%1$s\n\n这个操作需要你点头一次，AI 才会执行。</string>
     <string name="tool_confirm_allow">允许</string>
+    <string name="tool_confirm_always_allow">总是允许</string>
     <string name="tool_confirm_deny">取消</string>
     <!-- 确认框/选项卡已过期（超时或任务被中止）后用户才操作的提示：如实告知"这次不作数"，
          否则用户会以为是自己批准/取消了，而副作用可能早已按超时策略发生或已放弃。 -->

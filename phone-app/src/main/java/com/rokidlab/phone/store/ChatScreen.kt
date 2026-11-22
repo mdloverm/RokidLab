@@ -81,6 +81,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -297,6 +298,7 @@ private data class SlashCommand(
  * 乐奇聊天 — 文字对话界面
  * 上方对话列表 + 下方输入框/发送按钮；进入时先弹出 DeepSeek API Key 设置对话框。
  */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 internal fun ChatModule(app: LabApplication) {
     val ctx = LocalContext.current
@@ -318,8 +320,36 @@ internal fun ChatModule(app: LabApplication) {
         .firstOrNull { it.id == ChatStateHolder.currentSessionId }
         ?.title
         ?: stringResource(R.string.chat_title)
-    var input by remember { mutableStateOf("") }
+    // 输入草稿按会话分桶（2026-11-22 对标 ChatGPT/Cursor）：进入页面先取当前会话的草稿，
+    // 切会话 / 退后台 / 退页的写盘接线在下方 LaunchedEffect + DisposableEffect
+    var input by remember { mutableStateOf(ChatStateHolder.loadDraft(ChatStateHolder.currentSessionId)) }
     var sending by remember { mutableStateOf(false) }
+    // ── 草稿分桶接线 ──
+    // draftSessionId 记"当前 input 属于哪个会话"：切会话时把 input 存回旧会话、载入新会话的
+    // 草稿。不可用 LaunchedEffect 的 onDispose 拿旧 id —— 触发 dispose 时 currentSessionId
+    // 已经是新值了，旧 id 只能自己记。
+    var draftSessionId by remember { mutableStateOf(ChatStateHolder.currentSessionId) }
+    LaunchedEffect(ChatStateHolder.currentSessionId) {
+        val newId = ChatStateHolder.currentSessionId
+        if (newId != draftSessionId) {
+            ChatStateHolder.saveDraft(draftSessionId, input)
+            draftSessionId = newId
+            input = ChatStateHolder.loadDraft(newId)
+        }
+    }
+    // 退后台 / 退出页面时把当前草稿落盘（App 被杀也不丢打了一半的话）
+    DisposableEffect(ctx) {
+        val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+            if (event == androidx.lifecycle.Lifecycle.Event.ON_PAUSE) {
+                ChatStateHolder.saveDraft(ChatStateHolder.currentSessionId, input)
+            }
+        }
+        (ctx as? androidx.lifecycle.LifecycleOwner)?.lifecycle?.addObserver(observer)
+        onDispose {
+            (ctx as? androidx.lifecycle.LifecycleOwner)?.lifecycle?.removeObserver(observer)
+            ChatStateHolder.saveDraft(ChatStateHolder.currentSessionId, input)
+        }
+    }
     // 「思考深度」：auto（默认）/ deep（深度思考）/ off —— 见 ThinkPickPanel 与 KEY_AI_THINK_MODE。
     // 默认 auto：既有安全行为（思考吞输出预算导致工具调用空轮的教训固化在默认档里）。
     var thinkMode by remember { mutableStateOf(readThinkMode(prefs)) }
@@ -378,9 +408,17 @@ internal fun ChatModule(app: LabApplication) {
     // 引用：把某条历史消息挂到下一轮当上下文（比"复制再粘贴"少一步，也不会丢原文）
     var quoted by remember { mutableStateOf<ChatMsg?>(null) }
     // ── 生成中发送三选（DSH Go SendMode 借鉴，2026-11-22）──
-    // 排队消息：本轮回复结束自动发出（SendMode.queue）。Lab 引擎（sendAiTextMessage）不支持
-    // 生成中注入上下文，没有真 steer——只有 queue + interrupt 两态，诚实提供，不放假选项。
-    var queuedPrompt by remember { mutableStateOf<String?>(null) }
+    // 排队消息队列：本轮回复结束后 FIFO 逐条发出（SendMode.queue）。Lab 引擎（sendAiTextMessage）
+    // 不支持生成中注入上下文，没有真 steer——只有 queue + 插话 + interrupt 三态，诚实提供，不放假选项。
+    val queuedPrompts = remember { mutableStateListOf<String>() }
+    // ── 暂停/恢复（2026-11-22）：长按停止键请求暂停，轮边界挂起后 ──
+    // 非空 = 上一轮被暂停：输入栏上方出「已暂停」横幅，恢复 = 重发该轮原文
+    // （dispatchAi 原路重派 —— 与「说『继续』」等价但不用打字）。切会话/新建即清。
+    var pausedResumeText by remember { mutableStateOf<String?>(null) }
+    // 横幅跟随会话：恢复重发属于"当时的那个会话"，切走即作废（会话 id 变化触发）
+    LaunchedEffect(ChatStateHolder.currentSessionId) {
+        pausedResumeText = null
+    }
     // 生成中点了发送（有输入）→ 弹「排队 / 停止并发送」选择弹窗
     var showBusySendMenu by remember { mutableStateOf(false) }
     // 输入栏供应商图标显示谁：**已配置（在线槽位有密钥）时显示该品牌图标，否则默认云图标**。
@@ -915,8 +953,16 @@ internal fun ChatModule(app: LabApplication) {
                         sending = false
                         // 宠物结果姿态（dsh SUCCESS→review / ERROR→failed）：静默中止不发信号
                         if (success || !err.isNullOrBlank()) PetTurnSignal.report(success)
+                        // ★ 暂停命中（2026-11-22）：不出失败气泡，改出「已暂停」横幅
+                        //   （恢复入口在其上，恢复 = 重发该轮原文）。此轮的半截正文已由
+                        //   会话层落盘为 INTERRUPTED 轮，无需在这里收尾。
+                        val wasPaused =
+                            !success && err == com.rokidlab.phone.domain.AI_PAUSE_RESULT
+                        if (wasPaused) {
+                            pausedResumeText = text
+                        }
                         // 用户停止/被新请求抢占时 success=false 且 err=null：静默，不显示失败气泡
-                        if (!success && !err.isNullOrBlank()) {
+                        else if (!success && !err.isNullOrBlank()) {
                             appendMsg(
                                 false,
                                 ctx.getString(R.string.chat_reply_failed) + ": $err",
@@ -924,14 +970,19 @@ internal fun ChatModule(app: LabApplication) {
                             )
                         }
                         // DSH Go 排队发送借鉴（2026-11-22）：本轮结束（成功/失败/被抢占）后，
-                        // 排队消息自动开新轮。放在失败气泡之后 → 气泡顺序正确；
+                        // 排队队首自动开新轮（FIFO 一轮一条，不合并 —— 排队语义 = 各自成独立轮）；
+                        // 剩余条目留在排队条上，等这一轮的 onResult 继续消化。
+                        // 放在失败气泡之后 → 气泡顺序正确；
                         // 被停止（err=null）也照发 —— 「排队」语义就是一定会发，想全停点排队条上的取消。
-                        val q = queuedPrompt
-                        if (!q.isNullOrBlank()) {
-                            queuedPrompt = null
-                            val qb = AgentSessionManager.currentTurn()
-                            appendMsg(true, q, turn = qb + 1)
-                            dispatchAi(q, qb)
+                        // ⚠️ 暂停（PAUSE_RESULT）例外：用户要的是"停下来"，继续自动开轮
+                        //   与暂停意图正面相悖 —— 排队条留在原地，恢复后再手动消化。
+                        if (!wasPaused) {
+                            val q = queuedPrompts.removeFirstOrNull()
+                            if (q != null) {
+                                val qb = AgentSessionManager.currentTurn()
+                                appendMsg(true, q, turn = qb + 1)
+                                dispatchAi(q, qb)
+                            }
                         }
                         // 「过程」卡片的收尾已由会话层统一负责（sendAiTextMessage 入口包装 onResult +
                         // 抢占/中止两处兜底），此处不再重复 —— 见 AiConversationService.setAgentTraceSink
@@ -1178,7 +1229,8 @@ internal fun ChatModule(app: LabApplication) {
         when (text) {
             ctx.getString(R.string.chat_slash_cmd_new) -> {
                 input = ""
-                queuedPrompt = null
+                queuedPrompts.clear()
+                pausedResumeText = null // 暂停横幅属于旧会话的轮，换会话即作废
                 ChatStateHolder.newSession()
                 return
             }
@@ -1210,9 +1262,14 @@ internal fun ChatModule(app: LabApplication) {
     }
 
     /**
-     * 重新生成：删掉这条 AI 回复，用它上面的那条用户提问重新问一次。
+     * 重新生成（检查点回溯，2026-11-22 对标 Codex/DSH 的 rewind）：删掉这条 AI 回复
+     * **及其之后的全部内容**，用它前面的那条用户提问重新问一次。
      *
-     * 同时丢掉会话记忆里的最后一轮 —— 否则模型会在上下文里看到自己**上一版答案**，
+     * 与旧版的差别：不再限定"最后一条 AI 消息" —— 中间历史的 AI 气泡同样可以回溯。
+     * 语义是"从这一轮起重来"：truncateFrom 会按该轮轮号作废事件流里**这一轮及其后**，
+     * 模型上下文与 UI 保持一致（旧版只删一条、且只对末条开放，正是因为怕中间轮漏切）。
+     *
+     * 同时丢掉会话记忆里的这些轮 —— 否则模型会在上下文里看到自己**上一版答案**，
      * 结果要么照抄要么刻意绕开，都不是"重新生成"该有的行为。
      */
     fun regenerate(msg: ChatMsg) {
@@ -1236,7 +1293,9 @@ internal fun ChatModule(app: LabApplication) {
         //   ② 未记录回复（拍照答题等 turn=null）：deleteMessage 对事件流什么都不动
         //      （本来就没记），而 dropLastTurn 会按"最后一条 AssistantMessage 的轮"
         //      **误切更早的无关轮** —— 模型凭空忘掉上一段对话。
-        ChatStateHolder.deleteMessage(msg.id)
+        // 2026-11-22 回溯化：deleteMessage → truncateFrom —— 中间历史的 AI 气泡也能
+        //   "从这轮起重来"，它之后的内容一并回退（末条场景两者等价）。
+        ChatStateHolder.truncateFrom(msg.id)
         // 复用原来那条用户消息 ⇒ 把它的轮号改成新的一轮：不然记录图里这一轮的用户消息
         // 永远找不到（它的旧轮号已作废），"编辑/删除"会退化到只给复制。
         ChatStateHolder.setMessageTurn(ask.id, turnBefore + 1)
@@ -1277,10 +1336,19 @@ internal fun ChatModule(app: LabApplication) {
         }.onFailure { Log.w(TAG, "copy failed", it) }
     }
 
-    /** 这条是不是「最后一条 AI 消息」—— 只有它才允许重新生成 */
-    fun isLastAiMessage(msg: ChatMsg): Boolean {
-        val last = ChatStateHolder.messages.lastOrNull { !it.isStatus }
-        return last != null && last.id == msg.id && !msg.isUser
+    /**
+     * 这条 AI 消息能否「重新生成」（检查点回溯）。
+     *
+     * 2026-11-22 起不再限定"最后一条"：只要轮号已记录（[ChatMsg.turn] 非空 ——
+     * 插话气泡 / 程序模式消息没进事件流，回溯没有意义）且它前面存在一条用户提问
+     * （重新生成的语义就是"用原提问重问"），中间历史同样支持 ——
+     * [regenerate] 会把这条之后的内容一并回退。
+     */
+    fun canRewind(msg: ChatMsg): Boolean {
+        if (msg.isUser || msg.isStatus || msg.turn == null) return false
+        val idx = ChatStateHolder.messages.indexOfFirst { it.id == msg.id }
+        if (idx < 0) return false
+        return ChatStateHolder.messages.take(idx).any { it.isUser && !it.isStatus }
     }
 
     /**
@@ -1961,7 +2029,8 @@ internal fun ChatModule(app: LabApplication) {
                         text = stringResource(R.string.chat_busy_queue),
                         color = BrewWarning,
                         onClick = {
-                            queuedPrompt = input.trim()
+                            // 追加到队尾（可多次入队排多条）；空输入不入队
+                            input.trim().takeIf { it.isNotEmpty() }?.let { queuedPrompts.add(it) }
                             input = ""
                             showBusySendMenu = false
                         },
@@ -1971,7 +2040,8 @@ internal fun ChatModule(app: LabApplication) {
                         text = stringResource(R.string.chat_busy_interrupt),
                         color = BrewRed,
                         onClick = {
-                            queuedPrompt = input.trim()
+                            // 与「排队」同口径：中断后队首先发；已排的条目保持队列顺序
+                            input.trim().takeIf { it.isNotEmpty() }?.let { queuedPrompts.add(it) }
                             input = ""
                             showBusySendMenu = false
                             // 停止本轮（abort 异步落定后 onResult 触发排队自动发送，
@@ -1983,11 +2053,129 @@ internal fun ChatModule(app: LabApplication) {
                             }
                         },
                     )
+                    Spacer(Modifier.height(8.dp))
+                    // 插话，不打断（2026-11-22 设计评审定稿）：气泡立即上屏（turn=null ——
+                    // 轮号由事件流在消费点分配，UI 侧不领号 ⇒ 该气泡不可编辑），
+                    // 落盘经 STEP 泳道在轮边界执行，不打断在飞生成。
+                    BrewDialogButton(
+                        text = stringResource(R.string.chat_busy_interject),
+                        color = BrewInfo,
+                        onClick = {
+                            val text = input.trim()
+                            input = ""
+                            showBusySendMenu = false
+                            if (text.isEmpty()) return@BrewDialogButton
+                            appendMsg(true, text)
+                            Toast.makeText(
+                                ctx,
+                                ctx.getString(R.string.chat_interject_sent),
+                                Toast.LENGTH_SHORT,
+                            ).show()
+                            val sess = try { app.cxrL } catch (e: Exception) { null }
+                            if (sess != null) sess.interject(text)
+                        },
+                    )
                 }
                 BrewDialogActions {
                     BrewDialogButton(
                         text = stringResource(R.string.chat_common_cancel),
                         onClick = { showBusySendMenu = false },
+                    )
+                }
+            }
+        }
+
+        // ── 实时执行卡（2026-11-22「过程卡片流」，用户拍板方案）──
+        // 生成中常驻输入栏上方：不滚屏就知道正在干什么、等不等你点头、跑了多久、花了多少 token。
+        // 头条由 LiveExecCard 从本轮 trace 快照折叠（纯 JVM 判定）；耗时/token 从全局实时态取。
+        // BrewInfo 蓝（系统信息族，与"过程"区块同语义）；无进行中步骤（纯闲聊）不显示。
+        var genElapsedSec by remember { mutableStateOf(0) }
+        LaunchedEffect(sending) {
+            if (sending) {
+                val start = System.currentTimeMillis()
+                while (true) {
+                    genElapsedSec = ((System.currentTimeMillis() - start) / 1000L).toInt()
+                    delay(1_000)
+                }
+            } else {
+                genElapsedSec = 0
+            }
+        }
+        val liveStepsState by ChatStateHolder.liveSteps.collectAsState()
+        val liveTkState by ChatStateHolder.liveTokens.collectAsState()
+        val liveHeadline = com.rokidlab.phone.ai.LiveExecCard.headline(liveStepsState)
+        val h = liveHeadline
+        if (sending && h != null) {
+            val headlineText = when (h) {
+                is com.rokidlab.phone.ai.LiveExecCard.Headline.Tool ->
+                    if (h.awaitingConfirm) stringResource(R.string.chat_live_awaiting)
+                    else com.rokidlab.phone.ai.ToolRegistry.displayNameOf(h.toolName, ctx)
+                is com.rokidlab.phone.ai.LiveExecCard.Headline.Plan ->
+                    stringResource(R.string.chat_live_plan, h.done, h.total)
+                is com.rokidlab.phone.ai.LiveExecCard.Headline.Thinking ->
+                    stringResource(R.string.chat_live_thinking)
+            }
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 4.dp)
+                    .clip(BrewShapeLarge)
+                    .background(BrewInfo.copy(alpha = 0.10f))
+                    .border(1.dp, BrewInfo.copy(alpha = 0.45f), BrewShapeLarge)
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = headlineText,
+                    color = BrewInfo,
+                    fontSize = 13.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                Text(
+                    text = buildString {
+                        liveTkState?.let { append(stringResource(R.string.chat_live_tokens, it) + " · ") }
+                        append("%d:%02d".format(genElapsedSec / 60, genElapsedSec % 60))
+                    },
+                    color = BrewInfo.copy(alpha = 0.75f),
+                    fontSize = 12.sp,
+                )
+            }
+        }
+
+        // 暂停横幅（2026-11-22）：上一轮在轮边界被长按停止键挂起 —— 半截正文已落盘，
+        // 恢复 = 重发该轮原文（dispatchAi 原路重派）。BrewWarning 橙（需注意但非错误，
+        // 与定时/警示同族）。
+        pausedResumeText?.let { pr ->
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 4.dp)
+                    .clip(BrewShapeLarge)
+                    .background(BrewWarning.copy(alpha = 0.12f))
+                    .border(1.dp, BrewWarning.copy(alpha = 0.5f), BrewShapeLarge)
+                    .padding(horizontal = 12.dp, vertical = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = stringResource(R.string.chat_paused_banner),
+                    color = BrewWarning,
+                    fontSize = 13.sp,
+                    modifier = Modifier.weight(1f),
+                )
+                TextButton(onClick = {
+                    pausedResumeText = null
+                    if (pr.isNotBlank() && !sending) {
+                        val tb = AgentSessionManager.currentTurn()
+                        appendMsg(true, pr, turn = tb + 1)
+                        dispatchAi(pr, tb)
+                    }
+                }) {
+                    Text(
+                        text = stringResource(R.string.chat_paused_resume),
+                        color = BrewWarning,
+                        fontWeight = FontWeight.SemiBold,
                     )
                 }
             }
@@ -2008,9 +2196,10 @@ internal fun ChatModule(app: LabApplication) {
             )
         }
 
-        // 排队条（DSH Go 借鉴 2026-11-22）：生成中排队的消息，本轮回复结束自动发出
-        queuedPrompt?.let { qp ->
-            QueuedPromptBar(text = qp, onCancel = { queuedPrompt = null })
+        // 排队条（DSH Go 借鉴 2026-11-22）：生成中排队的消息，本轮回复结束自动发出；
+        // 多条排队逐条一行，✕ 单独撤回该条（其余条目与队列顺序不动）
+        queuedPrompts.forEach { qp ->
+            QueuedPromptBar(text = qp, onCancel = { queuedPrompts.remove(qp) })
         }
 
         // 待发送附件提示条（选了文件/图片但还没发）
@@ -2231,7 +2420,19 @@ internal fun ChatModule(app: LabApplication) {
                                 else -> BrewPanelHi
                             }
                         )
-                        .clickable(enabled = canSend) {
+                        // 点按语义不变（停止/发送）；**长按 = 暂停**（2026-11-22）：生成中长按
+                        // 停止键请求在轮边界温和挂起（不打断在飞轮、保留半截正文），挂起后
+                        // 输入栏上方出「已暂停」横幅。点按停止的"当场作废"语义保持不变。
+                        .combinedClickable(
+                            enabled = canSend,
+                            onLongClick = if (sending) {
+                                {
+                                    hapticTick()
+                                    val sess = try { app.cxrL } catch (e: Exception) { null }
+                                    sess?.requestAiPause()
+                                }
+                            } else null,
+                        ) {
                             hapticTick()
                             if (sending) {
                                 if (input.isNotBlank()) {
@@ -2461,7 +2662,7 @@ internal fun ChatModule(app: LabApplication) {
     actionTarget?.let { target ->
         ChatMessageActionsDialog(
             msg = target,
-            canRegenerate = isLastAiMessage(target),
+            canRegenerate = canRewind(target),
             onQuote = {
                 // 引用 = 把这条原文挂到下一轮上下文里。比"复制 → 粘到输入框"少一步，
                 // 而且不会把原文混进用户自己写的问题里（模型能分清"引用的材料"与"我的指令"）。

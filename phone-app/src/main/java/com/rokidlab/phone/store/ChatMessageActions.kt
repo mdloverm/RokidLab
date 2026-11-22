@@ -47,8 +47,8 @@ import com.rokidlab.phone.design.BrewTextBright
  * 选项按消息类型收敛 —— 对用户消息显示「编辑重发」，对 AI 消息显示「重新生成」，
  * 两者不共存；这样每屏最多 3 项，不需要二级菜单。
  *
- * @param canRegenerate 仅当这条是**最后一条 AI 消息**时为 true：重新生成依赖"删掉它再问一次
- *   上一条用户消息"，中间的消息会让这个语义不成立
+ * @param canRegenerate 轮号已记录且前面有用户提问的 AI 消息（检查点回溯，2026-11-22 起
+ *   不再限定最后一条 —— 中间历史同样支持，[ChatScreen.regenerate] 会把这条之后的内容一并回退）
  */
 @Composable
 internal fun ChatMessageActionsDialog(

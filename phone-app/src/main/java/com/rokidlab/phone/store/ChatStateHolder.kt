@@ -31,6 +31,15 @@ private const val STATE_PREFS = "chat_state_prefs"
 private const val KEY_ACTIVE_SESSION = "active_session_id"
 
 /**
+ * 单条草稿的落盘上限（字符）。
+ *
+ * 草稿是输入框里**未发送**的文本：超长多半是整段粘贴，而真正的长内容另有
+ * pendingFile 附件通道（不进草稿、也不进 prefs）。SharedPreferences 是整份
+ * XML 加载的，单 key 写大值会拖慢该文件所有读取 —— 超出截断即弃尾。
+ */
+private const val DRAFT_MAX_CHARS = 4_000
+
+/**
  * 聊天消息状态全局持有器（多会话）。
  *
  * 解决切到其他功能页面后聊天对话被清空的问题：原实现用 [ChatScreen] 内的
@@ -130,6 +139,25 @@ internal object ChatStateHolder {
     /** 主循环每轮计费后更新；传 null 清除（生成结束/新一轮开始） */
     fun setLiveTokens(value: Int?) {
         _liveTokens.value = value
+    }
+
+    /**
+     * 本轮「过程」的**实时快照**（2026-11-22 实时执行视图）：[LiveExecCard] 折叠成
+     * 输入栏上方的执行卡头条。upsertTrace 即发布、收尾即清空（空 = 非生成中）。
+     *
+     * 为什么是 StateFlow 而不是让 UI 直接读 [messages]：UI 拿到的会是整份消息列表，
+     * 还得自己找锚点、再判断"这是不是本轮" —— 锚点本来就是私有状态，出去一个
+     * 快照流比暴露锚点机制干净。
+     */
+    private val _liveSteps = MutableStateFlow<List<AgentStep>>(emptyList())
+
+    /** 本轮 trace 实时快照（执行卡数据源；空 = 无进行中的一轮） */
+    val liveSteps: StateFlow<List<AgentStep>> get() = _liveSteps
+
+    /** 发布当前锚点消息的 trace（锚点失效/被删时发布空） */
+    private fun publishLiveSteps() {
+        val at = traceAnchorIndex()
+        _liveSteps.value = if (at >= 0) messages[at].trace else emptyList()
     }
 
     /**
@@ -314,6 +342,9 @@ internal object ChatStateHolder {
      */
     private fun forgetTraceAnchor() {
         traceAnchorId = 0L
+        // 实时快照同步作废：换会话/清空后执行卡不该残留旧会话的步骤（锚点已失效，
+        // publishLiveSteps 也会发布空，但这里直接清更明确）
+        _liveSteps.value = emptyList()
     }
 
     @Volatile
@@ -590,6 +621,8 @@ internal object ChatStateHolder {
             }
             // 事件流一并删除：会话都没了，AI 记忆留着没有意义（也不该被"审计留痕"绑架）
             AgentSessionManager.forgetSession(ctx, id)
+            // 草稿桶一并回收（同口径：会话没了，未发送的文字没有归属）
+            clearDraft(id)
         }
         when {
             sessions.isEmpty() -> newSession()
@@ -1385,6 +1418,7 @@ internal object ChatStateHolder {
         val at = traceAnchorIndex()
         if (at >= 0) {
             messages[at] = mergeStep(messages[at], step)
+            publishLiveSteps()
             return
         }
         // ② 本轮还没有锚点（第一条步骤）：末尾若是一条**空的** AI 占位（无正文、无文件/图片）
@@ -1399,6 +1433,7 @@ internal object ChatStateHolder {
         ) {
             messages[lastIdx] = mergeStep(last, step)
             traceAnchorId = last.id
+            publishLiveSteps()
             return
         }
         val id = msgIdCounter.incrementAndGet()
@@ -1406,6 +1441,7 @@ internal object ChatStateHolder {
         val msg = ChatMsg(id, false, "", time, false, trace = listOf(step))
         messages.add(msg)
         traceAnchorId = id
+        publishLiveSteps()
         trimIfNeeded()
         // ★ 立刻落盘（2026-10-10）：过程消息是**本轮第一条** AI 消息，必须早于本轮的
         //   文件气泡入库。否则文件气泡（[addFile] 是即时落盘）会先写进 JSONL，
@@ -1453,6 +1489,8 @@ internal object ChatStateHolder {
         // ★ H3（2026-10-12 修）：本轮到此结束，锚点必须作废 —— 与 [finishTraceOnMain] 同一口径。
         //   漏清会让下一轮（无锚点时）仍指向这一条，把新过程写进上一轮的回复气泡里。
         traceAnchorId = 0L
+        // 执行卡快照同步清空（2026-11-22）：本轮已交付，没有"进行中"可展示
+        _liveSteps.value = emptyList()
     }
 
     /**
@@ -1507,7 +1545,11 @@ internal object ChatStateHolder {
         val stillPending = after.trace.any {
             it.state == AgentStep.State.RUNNING || it.state == AgentStep.State.AWAITING_CONFIRM
         }
-        if (!stillPending) traceAnchorId = 0L
+        if (!stillPending) {
+            traceAnchorId = 0L
+            // 执行卡快照同步清空：本轮过程已全部终态，没有"进行中"可展示
+            publishLiveSteps()
+        }
     }
 
     /**
@@ -1750,5 +1792,32 @@ internal object ChatStateHolder {
     private fun setActiveIdPref(ctx: Context, id: String) {
         ctx.getSharedPreferences(STATE_PREFS, Context.MODE_PRIVATE)
             .edit().putString(KEY_ACTIVE_SESSION, id).apply()
+    }
+
+    // ═══════════ 草稿（按会话分桶，跨重启持久；2026-11-22 对标 ChatGPT/Cursor）═══════════
+    //
+    // 之前输入框是整页共享的 remember 状态：会话 A 打一半切到 B，文字串台。
+    // 草稿归属会话，落 STATE_PREFS（与 active_session 同文件）：写盘点只有
+    // 切会话 / 退后台 / 退页三处（见 ChatScreen 的草稿接线），不逐键写。
+
+    /** 存某会话的输入草稿（空串也存 —— 语义是"清空草稿"，与 remove 等价且免判空） */
+    fun saveDraft(id: String, text: String) {
+        val ctx = appContext ?: return
+        ctx.getSharedPreferences(STATE_PREFS, Context.MODE_PRIVATE)
+            .edit().putString("chat_draft_$id", text.take(DRAFT_MAX_CHARS)).apply()
+    }
+
+    /** 取某会话的输入草稿（无 = 空串） */
+    fun loadDraft(id: String): String {
+        val ctx = appContext ?: return ""
+        return ctx.getSharedPreferences(STATE_PREFS, Context.MODE_PRIVATE)
+            .getString("chat_draft_$id", null).orEmpty()
+    }
+
+    /** 删会话时回收草稿桶（否则删除-重建同 id 概率极低，但 prefs 里的僵尸 key 会一直留着） */
+    fun clearDraft(id: String) {
+        val ctx = appContext ?: return
+        ctx.getSharedPreferences(STATE_PREFS, Context.MODE_PRIVATE)
+            .edit().remove("chat_draft_$id").apply()
     }
 }

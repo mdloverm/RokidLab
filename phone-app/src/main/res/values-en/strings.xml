@@ -506,9 +506,11 @@
     <string name="chat_generating_gate_hint">Still generating — tap stop first, then send</string>
     <!-- Busy-send chooser (borrowed from DSH Go: queue / stop-and-send) -->
     <string name="chat_busy_send_title">Still generating — send this how?</string>
-    <string name="chat_busy_send_hint">The reply is still generating. Queue = send automatically after it finishes; Stop &amp; send = interrupt the current reply and send the new message now.</string>
+    <string name="chat_busy_send_hint">The reply is still generating. Queue = send automatically after it finishes; Interject = add context without interrupting, folded into the ongoing reply; Stop &amp; send = interrupt the current reply and send the new message now.</string>
     <string name="chat_busy_queue">Queue</string>
     <string name="chat_busy_interrupt">Stop &amp; send</string>
+    <string name="chat_busy_interject">Interject (don\'t interrupt)</string>
+    <string name="chat_interject_sent">Sent as an interjection — current reply not interrupted</string>
     <string name="chat_queued_bar">Queued · sends when the reply finishes</string>
     <string name="chat_think_on">Think On</string>
     <string name="chat_think_off">Think Off</string>
@@ -2311,11 +2313,35 @@
     <string name="permission_channel_name">Permission alerts</string>
     <string name="permission_channel_desc">Reminds you when a feature is unavailable because a system permission is missing</string>
 
+    <!-- Long-task completion notification (DSH-inspired): fires when a turn ran ≥ 60s while the app was backgrounded -->
+    <string name="agent_done_notif_title">Task finished</string>
+    <string name="agent_done_notif_body">Long task finished (took %1$s), tap to view the reply</string>
+    <string name="agent_done_glass_line">✅ Task done in %1$s</string>
+    <string name="agent_done_channel_name">Task completion</string>
+    <string name="agent_done_channel_desc">Notifies you when a long-running AI task finishes</string>
+
+    <!-- Voice node announcements (DSH-inspired): a short glasses TTS line when key tools finish -->
+    <string name="voice_node_file_saved">File is ready</string>
+    <string name="voice_node_file_saved_named">%1$s is ready</string>
+    <string name="voice_node_research_done">Research done</string>
+    <string name="voice_node_long_tool_done">This step is done</string>
+
+    <!-- Pause/resume (long-press stop = pause): banner above the input bar after a round-boundary suspension -->
+    <string name="chat_paused_banner">Paused, progress saved</string>
+    <string name="chat_paused_resume">Resume</string>
+
+    <!-- Live execution card (process-card stream): persistent status line above the input bar -->
+    <string name="chat_live_thinking">Thinking…</string>
+    <string name="chat_live_awaiting">Awaiting your confirmation</string>
+    <string name="chat_live_plan">Plan %1$d/%2$d</string>
+    <string name="chat_live_tokens">≈%1$d tokens</string>
+
     <!-- Tool confirmation dialog (phone-side confirm channel): used when the glasses are
          unavailable, so external-side-effect tools (e.g. sending SMS) can still ask once. -->
     <string name="tool_confirm_title">Confirmation needed</string>
     <string name="tool_confirm_message">%1$s\n\nThis action needs your approval before the AI runs it.</string>
     <string name="tool_confirm_allow">Allow</string>
+    <string name="tool_confirm_always_allow">Always allow</string>
     <string name="tool_confirm_deny">Cancel</string>
     <string name="tool_confirm_expired">This confirmation timed out; no action was taken</string>
 
