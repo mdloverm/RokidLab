@@ -219,6 +219,17 @@ class LabApplication : Application() {
         // 音色与播报三态（VoicePrefs）：ChatBubble / AiConversationService 首次读取前必须就绪
         com.rokidlab.phone.store.VoicePrefs.ensure(this)
 
+        // 插件桌宠单例预热（2026-11-22 闪退修复）：DshPetOverlayState / PetSkinStore 是
+        // Kotlin object，其 mutableStateOf 字段在类**首次触碰**时才创建。若首次触碰发生在
+        // Compose AnimatedContent 的子组合投机快照里（ChatModule 读 liveEnabled、ChatPet
+        // 读 activeSkin 正是这种场景），快照被丢弃后这些状态就"出生在未应用的快照中"，
+        // 此后任何读取都炸 IllegalStateException。这里在启动期（无快照上下文）强制类
+        // 初始化，一劳永逸。新增 object+snapshot state 单例时务必在此登记。
+        runCatching { Class.forName("com.rokidlab.phone.store.DshPetOverlayState") }
+            .onFailure { Log.w(TAG, "DshPetOverlayState pre-init failed", it) }
+        runCatching { Class.forName("com.rokidlab.phone.ai.dsh.PetSkinStore") }
+            .onFailure { Log.w(TAG, "PetSkinStore pre-init failed", it) }
+
         // 启动自检：工具风险表是否漏登记（漏登记会让该工具被误判为外部副作用而被拦下，
         // 历史事故：save_code_file 漏登记 → AIUI 生成整链路失败）。应为空。
         runCatching {
