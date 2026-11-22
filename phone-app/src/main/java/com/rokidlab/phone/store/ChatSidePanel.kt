@@ -393,10 +393,11 @@ internal fun ChatSidePanel(
                     // 面板本体消费点击（无动作）：否则点面板空白处会透传给遮罩把面板关掉
                     .pointerInput(Unit) { detectTapGestures {} },
             ) {
-                // 版头（2026-11-22 三改，A+C 合体 / 商店配色 / 无 ✕）：宠物头像（右下角
-                // 状态点：空闲绿 / 生成中琥珀，读 DshPetOverlayState.labBusy）+ 品牌名
-                // 粗体 + 副标当前会话名（品牌绿）。关闭走点遮罩/右滑手势，右上角不再放
-                // ✕（用户反馈没用）。配色对齐插件中心版头：主标 BrewTextBright、副标 BrewChat。
+                // 版头（2026-11-22 四改）：头像=当前激活宠物皮肤（精灵图裁 idle 首帧 /
+                // 静态皮肤 idle 图，无皮肤回落 SmartToy）+ 右下角状态点（空闲绿 / 生成中
+                // 琥珀，读 DshPetOverlayState.labBusy）；品牌字对齐商店 ModuleHeader 排版
+                // （Black 字重 + letterSpacing 4sp + 模块色 BrewChat，20sp 为面板等比缩放）；
+                // 副标 = 当前会话名 + 分组/对话统计。关闭走点遮罩/右滑手势，无 ✕。
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -412,12 +413,50 @@ internal fun ChatSidePanel(
                                 .border(1.5.dp, BrewChat, RoundedCornerShape(19.dp)),
                             contentAlignment = Alignment.Center,
                         ) {
-                            Icon(
-                                imageVector = Icons.Filled.SmartToy,
-                                contentDescription = null,
-                                tint = BrewChat,
-                                modifier = Modifier.size(22.dp),
-                            )
+                            val skin = PetSkinStore.activeSkin
+                            when {
+                                // Codex 精灵图：取 idle 行首帧（与桌宠同协议、同图集）
+                                skin?.spriteSheetPath != null -> {
+                                    val sheet = remember(skin.id) {
+                                        decodeSpriteSheet(skin.spriteSheetPath)
+                                    }
+                                    val face = remember(sheet) {
+                                        sheet?.let {
+                                            // 图集按列均分取首帧（与 CodexPetView 同款列数推导）
+                                            android.graphics.Bitmap.createBitmap(
+                                                it, 0, 0, it.width / 8, it.height / 9,
+                                            )
+                                        }
+                                    }
+                                    if (face != null) {
+                                        Image(
+                                            bitmap = face.asImageBitmap(),
+                                            contentDescription = null,
+                                            contentScale = ContentScale.Crop,
+                                            modifier = Modifier.fillMaxSize(),
+                                        )
+                                    } else {
+                                        PetAvatarFallback()
+                                    }
+                                }
+                                // 静态两态皮肤：idle 图（异步解码，失败回落）
+                                skin != null -> {
+                                    var face by remember(skin.id) { mutableStateOf<android.graphics.Bitmap?>(null) }
+                                    LaunchedEffect(skin.id) { face = decodeSkinImage(skin.idlePath) }
+                                    val f = face
+                                    if (f != null) {
+                                        Image(
+                                            bitmap = f.asImageBitmap(),
+                                            contentDescription = null,
+                                            contentScale = ContentScale.Crop,
+                                            modifier = Modifier.fillMaxSize(),
+                                        )
+                                    } else {
+                                        PetAvatarFallback()
+                                    }
+                                }
+                                else -> PetAvatarFallback()
+                            }
                         }
                         // 状态点：空闲绿 / 生成中琥珀（与桌宠忙碌态同一数据源）
                         Spacer(
@@ -435,24 +474,49 @@ internal fun ChatSidePanel(
                         )
                     }
                     Spacer(Modifier.width(12.dp))
-                    Column {
+                    Column(Modifier.weight(1f)) {
                         Text(
-                            // 品牌名：工作区规则豁免（品牌名不进语言包）
-                            text = "RokidLab",
-                            color = BrewTextBright,
-                            fontSize = 17.sp,
-                            fontWeight = FontWeight.Bold,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        Text(
-                            text = currentSessionTitle,
+                            // 品牌名：排版对齐商店 ModuleHeader（Black + 4sp 字距 + 模块色）；
+                            // 文本为品牌名，工作区规则豁免语言包
+                            text = "ROKID LAB",
                             color = BrewChat,
-                            fontSize = 11.sp,
+                            fontSize = 20.sp,
+                            fontWeight = FontWeight.Black,
+                            letterSpacing = 4.sp,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.padding(top = 2.dp),
                         )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.padding(top = 2.dp),
+                        ) {
+                            if (currentSessionTitle.isNotBlank()) {
+                                Text(
+                                    text = currentSessionTitle,
+                                    color = BrewChat,
+                                    fontSize = 11.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f, fill = false),
+                                )
+                                Text(
+                                    text = " · ",
+                                    color = BrewMuted,
+                                    fontSize = 11.sp,
+                                )
+                            }
+                            Text(
+                                text = stringResource(
+                                    R.string.side_header_stats, groups.size, sessions.size,
+                                ),
+                                color = BrewMuted,
+                                fontSize = 11.sp,
+                                maxLines = 1,
+                                style = androidx.compose.ui.text.TextStyle(
+                                    fontFeatureSettings = "tnum",
+                                ),
+                            )
+                        }
                     }
                 }
                 if (runningSection == null) {
@@ -1177,6 +1241,17 @@ private fun SessionRow(meta: ChatSessionMeta, current: Boolean, onClick: () -> U
             modifier = Modifier.padding(start = 8.dp),
         )
     }
+}
+
+/** 版头头像回落：无皮肤或素材解码失败时的默认图标。 */
+@Composable
+private fun PetAvatarFallback() {
+    Icon(
+        imageVector = Icons.Filled.SmartToy,
+        contentDescription = null,
+        tint = BrewChat,
+        modifier = Modifier.size(20.dp),
+    )
 }
 
 /** 历史页时间戳展示：本地格式（日期部分非 UI 文案，随系统 locale）。 */
