@@ -4,6 +4,7 @@ import android.content.Context
 import android.util.Log
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import java.io.File
 import java.io.FilterInputStream
 import java.io.InputStream
 import java.net.HttpURLConnection
@@ -91,6 +92,12 @@ internal object DshThemeImporter {
     /** 立绘词根（basename 命中即优先）；命中不了兜底取最大的 PNG 候选。 */
     private val PET_ROOTS = listOf("mascot", "rope", "maid", "pet", "char", "figure", "stand", "illust")
 
+    /** 主题图标词根（basename 命中即取，路径序第一个）；命中不了不兜底——图标必须名正言顺 */
+    private val ICON_ROOTS = listOf("icon", "logo")
+
+    /** 主题图标字节天花板：eva 实测 icon.svg 533B，512KB 顶到头像级大图 */
+    const val MAX_ICON_BYTES = 512 * 1024
+
     /** README 截图目录（同 DshWallpaperImporter 的排除词：全是误报样板） */
     private val EXCLUDE_DIR_WORDS = listOf(
         "previews", "preview", "readme", "about", "doc", "docs", "screenshots", "screenshot",
@@ -121,6 +128,25 @@ internal object DshThemeImporter {
         }.minByOrNull { it.path }
         return named ?: candidates.filter { it.path.lowercase().substringAfterLast('/').endsWith(".png") }
             .maxByOrNull { it.bytes.size }
+    }
+
+    /**
+     * 主题图标挑选（纯函数可单测，2026-11-24 主题图标通道）：候选 = 图片扩展名
+     * + basename 命中 icon/logo 词根 + 64B..512KB + 不在排除目录。
+     * SVG 允许（运行时经 ThemeStore.decodeIcon 栅格化，与壁纸通道同款能力）。
+     * 没命中词根不兜底随便拿图——避免误抓大立绘/截图当图标。没有候选 → null。
+     */
+    fun pickIcon(entries: List<TarReader.Entry>): TarReader.Entry? {
+        return entries.filter { e ->
+            val lower = e.path.lowercase()
+            val base = lower.substringAfterLast('/')
+            base.length > 1 && lower.split('/').none { it.startsWith(".") } &&
+                !"/$lower".contains("/node_modules/") &&
+                lower.split('/').none { seg -> EXCLUDE_DIR_WORDS.any { it == seg } } &&
+                IMAGE_EXTS.any { base.endsWith(it) } &&
+                ICON_ROOTS.any { base.contains(it) } &&
+                e.bytes.size in 64..MAX_ICON_BYTES
+        }.minByOrNull { it.path }
     }
 
     /**
@@ -201,6 +227,21 @@ internal object DshThemeImporter {
                     is PetSkinStore.ImportResult.Fail -> Log.w(TAG, "pet skin save failed: ${r.reason}")
                 }
             }
+            // ── 3.5) 顺带提取主题图标（2026-11-24 主题图标通道）：落 `<themeDir>/icon.img`
+            //    原始字节（SVG/位图统一），渲染端经 ThemeStore.decodeIcon 解码。
+            //    先于 meta 落盘写入——saveImported 失败会整目录回收，不残留孤儿文件 ──
+            var iconPath: String? = null
+            pickIcon(entries)?.let { iconEntry ->
+                try {
+                    val dir = File(ThemeStore.rootDir(ctx), id)
+                    dir.mkdirs()
+                    val f = File(dir, "icon.img")
+                    f.writeBytes(iconEntry.bytes)
+                    iconPath = f.absolutePath
+                } catch (t: Throwable) {
+                    Log.w(TAG, "icon save failed: ${t.message}")
+                }
+            }
             // ── 4) 主题落盘（记录附带资产 id）→ 一整套激活（装完即生效）──
             val profile = ThemeProfile(
                 id = id,
@@ -210,6 +251,7 @@ internal object DshThemeImporter {
                 importedAt = System.currentTimeMillis(),
                 wallpaperId = wallpaperId,
                 petSkinId = petSkinId,
+                iconPath = iconPath,
             )
             when (val r = ThemeStore.saveImported(ctx, profile)) {
                 is ThemeStore.ImportResult.Ok -> ThemeStore.activateBundle(ctx, profile)

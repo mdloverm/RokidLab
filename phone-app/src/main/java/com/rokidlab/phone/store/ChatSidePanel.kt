@@ -70,6 +70,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.findRootCoordinates
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLifecycleOwner
@@ -462,6 +463,46 @@ internal fun ChatSidePanel(
                     // 面板本体消费点击（无动作）：否则点面板空白处会透传给遮罩把面板关掉
                     .pointerInput(Unit) { detectTapGestures {} },
             ) {
+                // ── 主题版头（2026-11-23 主题改造）：激活主题带包图标时整块替换为
+                //    主题版头图（宽 = 屏宽 3/5，Contain），隐藏原头像+品牌字+统计行；
+                //    无主题 / 无图标 / 解码失败回落旧版头（原样保留在 else 分支）。
+                val activeTheme = themes.firstOrNull { it.id == BrewThemeManager.activeCustomId }
+                var themeHeaderBmp by remember(activeTheme?.id) { mutableStateOf<android.graphics.Bitmap?>(null) }
+                var themeHeaderFailed by remember(activeTheme?.id) { mutableStateOf(false) }
+                LaunchedEffect(activeTheme?.id, activeTheme?.iconPath) {
+                    themeHeaderBmp = null
+                    themeHeaderFailed = false
+                    val p = activeTheme?.iconPath
+                    if (p != null) {
+                        val b = withContext(Dispatchers.IO) { ThemeStore.decodeIcon(p, 640) }
+                        themeHeaderBmp = b
+                        if (b == null) themeHeaderFailed = true
+                    }
+                }
+                val themeHeader = themeHeaderBmp
+                if (themeHeader != null) {
+                    val headerWidthDp = LocalConfiguration.current.screenWidthDp * 3 / 5
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 10.dp),
+                        contentAlignment = Alignment.CenterStart,
+                    ) {
+                        Image(
+                            bitmap = themeHeader.asImageBitmap(),
+                            contentDescription = null,
+                            modifier = Modifier.width(headerWidthDp.dp),
+                            contentScale = ContentScale.Fit,
+                        )
+                    }
+                } else if (activeTheme?.iconPath != null && !themeHeaderFailed) {
+                    // 主题版头解码中的占位：防止旧版头先渲染、图标就位后再跳变
+                    Spacer(
+                        Modifier
+                            .fillMaxWidth()
+                            .height(64.dp),
+                    )
+                } else {
                 // 版头（2026-11-22 四改）：头像=当前激活宠物皮肤（精灵图裁 idle 首帧 /
                 // 静态皮肤 idle 图，无皮肤回落 SmartToy）+ 右下角状态点（空闲绿 / 生成中
                 // 琥珀，读 DshPetOverlayState.labBusy）；品牌字对齐商店 ModuleHeader 排版
@@ -595,6 +636,7 @@ internal fun ChatSidePanel(
                             )
                         }
                     }
+                }
                 }
                 if (runningSection == null) {
                     // 新对话（dsh 控制台侧栏顶部同位入口）：确认后开新会话，当前会话保留在记录里

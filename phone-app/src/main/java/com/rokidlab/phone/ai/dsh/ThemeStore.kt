@@ -1,7 +1,11 @@
 package com.rokidlab.phone.ai.dsh
 
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Canvas
 import android.util.Log
+import com.caverock.androidsvg.SVG
 import org.json.JSONObject
 import java.io.File
 
@@ -30,6 +34,12 @@ data class ThemeProfile(
     val wallpaperId: String? = null,
     /** 附带桌宠立绘 id（hidden 资产，同上） */
     val petSkinId: String? = null,
+    /**
+     * 主题包图标绝对路径（2026-11-24 主题图标通道）：basename 命中 icon/logo 的图片资产，
+     * SVG/位图统一落 `icon.img` 原始字节，渲染端经 [decodeIcon] 解码。
+     * null = 包里没有图标（UI 回落既有样式）。
+     */
+    val iconPath: String? = null,
 )
 
 object ThemeStore {
@@ -43,6 +53,7 @@ object ThemeStore {
     private const val KEY_AT = "importedAt"
     private const val KEY_WALLPAPER_ID = "wallpaperId"
     private const val KEY_PET_SKIN_ID = "petSkinId"
+    private const val KEY_ICON_PATH = "iconPath"
 
     fun rootDir(ctx: Context): File = File(ctx.filesDir, DIR)
 
@@ -122,6 +133,7 @@ object ThemeStore {
             importedAt = o.optLong(KEY_AT, 0L),
             wallpaperId = o.optString(KEY_WALLPAPER_ID).ifBlank { null },
             petSkinId = o.optString(KEY_PET_SKIN_ID).ifBlank { null },
+            iconPath = o.optString(KEY_ICON_PATH).ifBlank { null },
         )
     } catch (_: Throwable) {
         null
@@ -142,13 +154,66 @@ object ThemeStore {
         put(KEY_COLORS, colors)
         m.wallpaperId?.let { put(KEY_WALLPAPER_ID, it) }
         m.petSkinId?.let { put(KEY_PET_SKIN_ID, it) }
+        m.iconPath?.let { put(KEY_ICON_PATH, it) }
     }
 
     private fun readMeta(ctx: Context, themeId: String): ThemeProfile? {
         if (!isSafeId(themeId)) return null
-        val f = File(File(rootDir(ctx), themeId), "meta.json")
+        val dir = File(rootDir(ctx), themeId)
+        val f = File(dir, "meta.json")
         if (!f.isFile) return null
-        return parseMeta(f.readText())
+        val p = parseMeta(f.readText()) ?: return null
+        // 路径安全：meta 里的 iconPath 必须真在主题自己的目录里（与壁纸通道同款防线，
+        // 防 meta 被外部改动指向别处）
+        val dirPath = dir.canonicalPath + File.separator
+        val iconOk = p.iconPath?.let { File(it).canonicalPath.startsWith(dirPath) } ?: true
+        return if (iconOk) p else null
+    }
+
+    /**
+     * 主题图标解码（渲染端专用，2026-11-24 主题图标通道）：SVG 经 androidsvg 按目标边长
+     * **contain**（等比缩进目标边内，图标不裁切）栅格化；位图走 inSampleSize 降采样。
+     * 解析/解码失败如实返回 null（UI 回落既有样式），不抛。
+     */
+    fun decodeIcon(path: String, targetPx: Int): Bitmap? {
+        return try {
+            val f = File(path)
+            if (!f.isFile || targetPx <= 0) return null
+            val head = f.inputStream().use { it.readNBytes(512) }
+            if (WallpaperStore.isSvg(head)) {
+                val svg = f.inputStream().use { SVG.getFromInputStream(it) }
+                var w = svg.documentWidth
+                var h = svg.documentHeight
+                if (w <= 0f || h <= 0f) {
+                    val vb = svg.documentViewBox
+                    if (vb != null) {
+                        w = vb.width()
+                        h = vb.height()
+                    }
+                }
+                if (w <= 0f || h <= 0f) return null
+                val scale = targetPx / maxOf(w, h)
+                val bw = (w * scale).toInt().coerceIn(1, targetPx)
+                val bh = (h * scale).toInt().coerceIn(1, targetPx)
+                val bmp = Bitmap.createBitmap(bw, bh, Bitmap.Config.ARGB_8888)
+                val canvas = Canvas(bmp)
+                canvas.scale(scale, scale)
+                canvas.drawPicture(svg.renderToPicture(w.toInt().coerceAtLeast(1), h.toInt().coerceAtLeast(1)))
+                bmp
+            } else {
+                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeFile(path, bounds)
+                if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+                var sample = 1
+                while (bounds.outWidth / (sample * 2) >= targetPx && bounds.outHeight / (sample * 2) >= targetPx) {
+                    sample *= 2
+                }
+                BitmapFactory.decodeFile(path, BitmapFactory.Options().apply { inSampleSize = sample })
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "decodeIcon failed: ${t.message}")
+            null
+        }
     }
 
     sealed interface ImportResult {

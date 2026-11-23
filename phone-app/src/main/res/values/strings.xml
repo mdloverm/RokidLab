@@ -604,6 +604,7 @@
     <string name="chat_reply_failed">AI 回复失败</string>
     <string name="chat_empty_hint">和乐奇开始聊天吧，回复将通过眼镜语音播报</string>
     <string name="chat_welcome_title">你好，我是乐奇</string>
+    <string name="chat_theme_switched">已切换主题：%1$s</string>
     <string name="chat_suggest_schedule">今天有什么安排？</string>
     <string name="chat_suggest_weather">看看现在的天气</string>
     <string name="chat_suggest_music">放一首歌</string>

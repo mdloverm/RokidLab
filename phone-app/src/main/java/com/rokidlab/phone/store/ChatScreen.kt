@@ -102,6 +102,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.painterResource
@@ -123,6 +124,8 @@ import com.rokidlab.phone.ai.KnowledgeBase
 import com.rokidlab.phone.ai.PhoneFinder
 import com.rokidlab.phone.ai.SkillRegistry
 import com.rokidlab.phone.ai.dsh.PetSkinStore
+import com.rokidlab.phone.ai.dsh.ThemeProfile
+import com.rokidlab.phone.ai.dsh.ThemeStore
 import com.rokidlab.phone.ai.dsh.WallpaperStore
 import com.rokidlab.phone.aiui.AiuiDemoCard
 import com.rokidlab.phone.aiui.AiuiDemoController
@@ -148,6 +151,7 @@ import com.rokidlab.phone.design.BrewSuccess
 import com.rokidlab.phone.design.BrewText
 import com.rokidlab.phone.design.BrewTextBright
 import com.rokidlab.phone.design.BrewWarning
+import com.rokidlab.phone.design.theme.BrewThemeManager
 import com.rokidlab.phone.glasses.CxrLHiRokidSession
 import com.rokidlab.phone.glasses.PhotoQuizFlow
 import com.rokidlab.phone.platform.InteractiveRunManager
@@ -1637,35 +1641,82 @@ internal fun ChatModule(app: LabApplication) {
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.Center,
             ) {
-                Box(
-                    modifier = Modifier
-                        .size(56.dp)
-                        .clip(RoundedCornerShape(28.dp))
-                        .background(BrewChat),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    // 2026-11-23：欢迎页图标换成桌宠头像（当前激活皮肤的 idle 帧）；
-                    // 没装皮肤时回落闪电
+                // ── 主题图标（2026-11-23 主题改造）：中央图标 = 激活主题的包图标，
+                //    宽 = 屏宽 2/3（Contain 不裁切）；点击循环切换整套主题（配色/壁纸/
+                //    桌宠联动，见 ThemeStore.activateBundle），单主题点击重激活并提示。
+                //    无主题 / 图标未解出 / 解码失败 → 回落原桌宠头像样式（下方分支）。
+                var themes by remember { mutableStateOf<List<ThemeProfile>>(emptyList()) }
+                LaunchedEffect(Unit) {
+                    PetSkinStore.loadActive(ctx)
+                    themes = withContext(Dispatchers.IO) {
+                        runCatching { ThemeStore.list(ctx) }.getOrDefault(emptyList())
+                    }
+                }
+                val activeTheme = themes.firstOrNull { it.id == BrewThemeManager.activeCustomId }
+                var themeIcon by remember(activeTheme?.id) { mutableStateOf<android.graphics.Bitmap?>(null) }
+                LaunchedEffect(activeTheme?.id, activeTheme?.iconPath) {
+                    themeIcon = activeTheme?.iconPath?.let { p ->
+                        withContext(Dispatchers.IO) { ThemeStore.decodeIcon(p, 640) }
+                    }
+                }
+                val icon = themeIcon
+                if (icon != null) {
+                    val iconWidthDp = LocalConfiguration.current.screenWidthDp * 2 / 3
+                    Image(
+                        bitmap = icon.asImageBitmap(),
+                        contentDescription = null,
+                        modifier = Modifier
+                            .width(iconWidthDp.dp)
+                            .combinedClickable(
+                                onClick = {
+                                    hapticTick()
+                                    // 循环切换：当前激活主题的下一个（idx=-1 时落到首个）
+                                    val idx = themes.indexOfFirst { it.id == BrewThemeManager.activeCustomId }
+                                    val next = themes[(idx + 1).mod(themes.size)]
+                                    ThemeStore.activateBundle(ctx, next)
+                                    scope.launch {
+                                        themes = withContext(Dispatchers.IO) { ThemeStore.list(ctx) }
+                                    }
+                                    Toast.makeText(
+                                        ctx,
+                                        ctx.getString(R.string.chat_theme_switched, next.name),
+                                        Toast.LENGTH_SHORT,
+                                    ).show()
+                                },
+                            ),
+                        contentScale = ContentScale.Fit,
+                    )
+                } else {
+                    // 2026-11-23：欢迎页图标回落 = 桌宠头像（当前激活皮肤的 idle 帧）；
+                    // 没装皮肤时回落闪电（主题图标解出前的短暂帧也走这里）
                     LaunchedEffect(Unit) { PetSkinStore.loadActive(ctx) }
                     val skin = PetSkinStore.activeSkin
                     var face by remember(skin?.id) { mutableStateOf<android.graphics.Bitmap?>(null) }
                     LaunchedEffect(skin?.id) {
                         face = skin?.idlePath?.let { decodePetAvatar(it) }
                     }
-                    if (face != null) {
-                        Image(
-                            bitmap = face!!.asImageBitmap(),
-                            contentDescription = null,
-                            modifier = Modifier.size(56.dp),
-                            contentScale = ContentScale.Crop,
-                        )
-                    } else {
-                        Icon(
-                            imageVector = Icons.Filled.Bolt,
-                            contentDescription = null,
-                            tint = BrewBg,
-                            modifier = Modifier.size(30.dp),
-                        )
+                    Box(
+                        modifier = Modifier
+                            .size(56.dp)
+                            .clip(RoundedCornerShape(28.dp))
+                            .background(BrewChat),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        if (face != null) {
+                            Image(
+                                bitmap = face!!.asImageBitmap(),
+                                contentDescription = null,
+                                modifier = Modifier.size(56.dp),
+                                contentScale = ContentScale.Crop,
+                            )
+                        } else {
+                            Icon(
+                                imageVector = Icons.Filled.Bolt,
+                                contentDescription = null,
+                                tint = BrewBg,
+                                modifier = Modifier.size(30.dp),
+                            )
+                        }
                     }
                 }
                 Spacer(Modifier.height(14.dp))
