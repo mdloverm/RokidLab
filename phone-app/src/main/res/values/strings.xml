@@ -922,8 +922,8 @@
     <string name="plugin_target_theme">主题（全局换色）</string>
     <string name="plugin_center_theme_start">正在提取主题…</string>
     <string name="plugin_center_theme_ok">已应用主题「%1$s」（侧栏 → 美化 → 主题可切换/恢复默认）</string>
-    <string name="plugin_center_theme_ok_walls">；顺带提取了 %1$d 张壁纸进壁纸库</string>
-    <string name="plugin_center_theme_ok_pet">；顺带把立绘「%1$s」收进了桌宠造型</string>
+    <string name="plugin_center_theme_ok_walls">；已随主题激活配套壁纸</string>
+    <string name="plugin_center_theme_ok_pet">；已随主题激活配套桌宠「%1$s」</string>
     <string name="plugin_center_theme_fail">主题提取失败：%1$s</string>
     <string name="plugin_center_theme_fail_no_vars">包内无可识别的主题配色变量</string>
     <string name="wallpaper_manage_title">聊天背景</string>

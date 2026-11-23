@@ -826,7 +826,10 @@ internal fun ChatSidePanel(
                                             name = stringResource(R.string.side_theme_default_colors),
                                             source = "",
                                             active = !BrewThemeManager.isCustom,
-                                            onPick = { BrewThemeManager.restoreDefault() },
+                                            onPick = {
+                                                // 一整套恢复默认：配色回冰蓝，主题包配套壁纸/立绘一并卸下（自装的保留）
+                                                ThemeStore.restoreBundleDefault(ctx)
+                                            },
                                         )
                                     }
                                     if (themes.isEmpty()) {
@@ -851,23 +854,14 @@ internal fun ChatSidePanel(
                                                 source = t.source,
                                                 active = BrewThemeManager.isCustom && BrewThemeManager.activeCustomId == t.id,
                                                 onPick = {
-                                                    BrewThemeManager.applyCustomTheme(t.id, t.name, t.colors)
+                                                    // 一整套激活（2026-11-24 用户拍板）：配色 + 配套壁纸/立绘一起生效
+                                                    ThemeStore.activateBundle(ctx, t)
                                                 },
                                                 onDelete = {
-                                                    // 联动删除（2026-11-24 用户拍板）：主题包顺带提取的
-                                                    // 壁纸/立绘与主题同 source（pkg@ver），删主题一并清掉，
-                                                    // 避免侧栏三组残留同包碎片
+                                                    // 联动删除：主题目录 + 配套壁纸/立绘（hidden 按 id、旧版散落按 source）一并清掉
                                                     scope.launch {
                                                         withContext(Dispatchers.IO) {
-                                                            runCatching {
-                                                                WallpaperStore.list(ctx)
-                                                                    .filter { it.source == t.source }
-                                                                    .forEach { WallpaperStore.remove(ctx, it.id) }
-                                                                PetSkinStore.list(ctx)
-                                                                    .filter { it.source == t.source }
-                                                                    .forEach { PetSkinStore.remove(ctx, it.id) }
-                                                                ThemeStore.remove(ctx, t.id)
-                                                            }
+                                                            runCatching { ThemeStore.removeBundle(ctx, t) }
                                                         }
                                                         themes = withContext(Dispatchers.IO) {
                                                             runCatching { ThemeStore.list(ctx) }.getOrDefault(emptyList())

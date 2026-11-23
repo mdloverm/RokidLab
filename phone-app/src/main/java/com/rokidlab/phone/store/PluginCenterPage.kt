@@ -463,14 +463,14 @@ internal fun PluginCenterPage(
             // 单轨道 BrewPanel 承载五段，选中段实心药丸反白。四级：全部 / MCP / 技能 /
             // 桌宠 / 侧栏（= PluginClassifier.Target 四条安装通道）。
             if (tab == 0) {
-                val typeSegments = listOf(
-                    null to "✦",
-                    PluginClassifier.Target.MCP to "🔌",
-                    PluginClassifier.Target.SKILL to "📚",
-                    PluginClassifier.Target.PET_SKIN to "🐱",
-                    PluginClassifier.Target.SIDEBAR to "🧩",
-                    PluginClassifier.Target.WALLPAPER to "🖼",
-                    PluginClassifier.Target.THEME to "🎨",
+                val typeSegments = listOf<PluginClassifier.Target?>(
+                    null,
+                    PluginClassifier.Target.MCP,
+                    PluginClassifier.Target.SKILL,
+                    PluginClassifier.Target.PET_SKIN,
+                    PluginClassifier.Target.SIDEBAR,
+                    PluginClassifier.Target.WALLPAPER,
+                    PluginClassifier.Target.THEME,
                 )
                 val typeLabelRes = { t: PluginClassifier.Target ->
                     when (t) {
@@ -491,12 +491,13 @@ internal fun PluginCenterPage(
                         .padding(3.dp),
                     horizontalArrangement = Arrangement.spacedBy(2.dp),
                 ) {
-                    typeSegments.forEach { (target, emoji) ->
+                    typeSegments.forEach { target ->
                         val selected = typeFilter == target
-                        val label = emoji + " " + (
-                            target?.let { stringResource(typeLabelRes(it)) }
-                                ?: stringResource(R.string.plugin_center_cat_all)
-                            )
+                        // 2026-11-24 用户反馈「MCP 的字看不到」根因：emoji+空格+文字在分段宽度下
+                        // 恰好折行，maxLines=1 裁掉第二行只剩 emoji（emoji 字体行高还把首行撑大）。
+                        // 类型签去 emoji 只留彩色文字（与项目记忆里「类型签移除 emoji」决策同源）。
+                        val label = target?.let { stringResource(typeLabelRes(it)) }
+                            ?: stringResource(R.string.plugin_center_cat_all)
                         // 选中段底色与卡片类型签同源（2026-11-23 五改）：
                         // MCP=青 / 技能=绿 / 桌宠=橙 / 侧栏=紫 / 壁纸=珊瑚 / 配色=洋红，全部=主题青
                         val segColor = when (target) {
@@ -523,6 +524,7 @@ internal fun PluginCenterPage(
                                 fontSize = 12.sp,
                                 fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
                                 maxLines = 1,
+                                softWrap = false,
                             )
                         }
                     }
@@ -1010,11 +1012,11 @@ internal fun PluginCenterPage(
                                 importingTheme = false
                                 when (result) {
                                     is ThemeImportResult.Ok -> {
-                                        // 主题包 = 换色 + 换背景 + 换桌宠：成功 toast 把顺带提取的资产一并告知
+                                        // 主题包 = 一整套（换色 + 配套壁纸/桌宠）：成功 toast 告知附带资产
                                         val msg = buildString {
                                             append(ctx.getString(R.string.plugin_center_theme_ok, result.name))
                                             if (result.wallpaperCount > 0) {
-                                                append(ctx.getString(R.string.plugin_center_theme_ok_walls, result.wallpaperCount))
+                                                append(ctx.getString(R.string.plugin_center_theme_ok_walls))
                                             }
                                             result.petSkinName?.let {
                                                 append(ctx.getString(R.string.plugin_center_theme_ok_pet, it))

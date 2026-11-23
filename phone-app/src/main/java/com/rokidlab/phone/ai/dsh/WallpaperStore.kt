@@ -32,6 +32,8 @@ data class Wallpaper(
     /** 图片文件绝对路径（filesDir 内） */
     val imagePath: String,
     val importedAt: Long,
+    /** 主题包附带资产（2026-11-24 用户拍板「一整套只显示一个主题条目」）：不进任何列表，只随主题激活/删除 */
+    val hidden: Boolean = false,
 )
 
 object WallpaperStore {
@@ -44,6 +46,7 @@ object WallpaperStore {
     private const val KEY_SOURCE = "source"
     private const val KEY_IMAGE = "image"
     private const val KEY_AT = "importedAt"
+    private const val KEY_HIDDEN = "hidden"
 
     /** 单图字节天花板：壁纸包实测单张 0.1~7.5MB，超过 8MB 的"壁纸"必是别的用途 */
     const val MAX_IMAGE_BYTES = 8 * 1024 * 1024
@@ -68,8 +71,11 @@ object WallpaperStore {
         activeWallpaper = wallpaperId?.let { readMeta(ctx, wallpaperId) }
     }
 
-    /** 列出已导入壁纸（文件读取走调用方的 IO 线程）。 */
-    fun list(ctx: Context): List<Wallpaper> = rootDir(ctx).listFiles()
+    /** 列出用户可见壁纸（文件读取走调用方的 IO 线程）。主题包附带的 hidden 资产不进列表。 */
+    fun list(ctx: Context): List<Wallpaper> = listAll(ctx).filter { !it.hidden }
+
+    /** 全量列出（含主题包附带的 hidden 资产）：主题删除联动清理用。 */
+    fun listAll(ctx: Context): List<Wallpaper> = rootDir(ctx).listFiles()
         ?.filter { it.isDirectory }
         ?.mapNotNull { readMeta(ctx, it.name) }
         .orEmpty()
@@ -110,6 +116,7 @@ object WallpaperStore {
             source = o.optString(KEY_SOURCE),
             imagePath = image,
             importedAt = o.optLong(KEY_AT, 0L),
+            hidden = o.optBoolean(KEY_HIDDEN, false),
         )
     } catch (_: Throwable) {
         null
@@ -143,6 +150,7 @@ object WallpaperStore {
         put(KEY_SOURCE, m.source)
         put(KEY_IMAGE, m.imagePath)
         put(KEY_AT, m.importedAt)
+        if (m.hidden) put(KEY_HIDDEN, true)
     }
 
     private fun readMeta(ctx: Context, wallpaperId: String): Wallpaper? {

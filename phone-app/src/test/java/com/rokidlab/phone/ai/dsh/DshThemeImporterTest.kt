@@ -91,11 +91,33 @@ class DshThemeImporterTest {
     }
 
     @Test
-    fun `主题包整体编排：壁纸挑选 capped 到 4 张`() {
+    fun `主题包整体编排：配套壁纸只取首张（一整套语义）`() {
         val walls = (0 until 8).map { entry("package/assets/%02d-narrow.webp".format(it), size = 1024 * 1024) }
-        assertEquals(
-            DshThemeImporter.MAX_WALLPAPERS,
-            DshWallpaperImporter.pickWallpapers(walls).take(DshThemeImporter.MAX_WALLPAPERS).size,
+        assertEquals(1, DshWallpaperImporter.pickWallpapers(walls).take(1).size)
+    }
+
+    @Test
+    fun `主题 meta 往返：附带壁纸与立绘 id 不丢`() {
+        val meta = ThemeProfile(
+            id = "dsh-theme-x",
+            name = "Holo",
+            source = "Holo@1.0.0",
+            colors = mapOf("bg" to "#111111", "panel" to "#222222", "chat" to "#333333"),
+            importedAt = 42L,
+            wallpaperId = "dsh-wall-x",
+            petSkinId = "dsh-pet-x",
         )
+        val round = ThemeStore.parseMeta(
+            """{"id":"dsh-theme-x","name":"Holo","source":"Holo@1.0.0","importedAt":42,
+                "wallpaperId":"dsh-wall-x","petSkinId":"dsh-pet-x",
+                "colors":{"bg":"#111111","panel":"#222222","chat":"#333333"}}""".trimIndent(),
+        )
+        assertEquals(meta, round)
+        // 旧版 meta（无附带资产）兼容
+        val legacy = ThemeStore.parseMeta(
+            """{"id":"dsh-theme-y","name":"T","source":"T@1","importedAt":1,
+                "colors":{"bg":"#111111","panel":"#222222","chat":"#333333"}}""".trimIndent(),
+        )
+        assertTrue(legacy?.wallpaperId == null && legacy?.petSkinId == null)
     }
 }

@@ -918,8 +918,8 @@
     <string name="plugin_target_theme">Themes (global recolor)</string>
     <string name="plugin_center_theme_start">Extracting theme…</string>
     <string name="plugin_center_theme_ok">Applied theme "%1$s" (switch/restore in Side panel → Style → Themes)</string>
-    <string name="plugin_center_theme_ok_walls">; extracted %1$d wallpaper(s) into the wallpaper library</string>
-    <string name="plugin_center_theme_ok_pet">; saved illustration "%1$s" as a pet skin</string>
+    <string name="plugin_center_theme_ok_walls">; bundled wallpaper activated with the theme</string>
+    <string name="plugin_center_theme_ok_pet">; bundled pet skin "%1$s" activated with the theme</string>
     <string name="plugin_center_theme_fail">Theme extraction failed: %1$s</string>
     <string name="plugin_center_theme_fail_no_vars">No recognizable theme color variables in package</string>
     <string name="wallpaper_manage_title">Chat background</string>

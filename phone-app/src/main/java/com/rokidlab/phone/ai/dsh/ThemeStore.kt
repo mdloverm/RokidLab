@@ -26,6 +26,10 @@ data class ThemeProfile(
     /** 色板：槽位名（BrewColors 字段名）→ #RRGGBB，17 个槽位全量 */
     val colors: Map<String, String>,
     val importedAt: Long,
+    /** 附带壁纸 id（hidden 资产，2026-11-24「一整套」：激活主题时随配色一起生效，列表不可见） */
+    val wallpaperId: String? = null,
+    /** 附带桌宠立绘 id（hidden 资产，同上） */
+    val petSkinId: String? = null,
 )
 
 object ThemeStore {
@@ -37,6 +41,8 @@ object ThemeStore {
     private const val KEY_SOURCE = "source"
     private const val KEY_COLORS = "colors"
     private const val KEY_AT = "importedAt"
+    private const val KEY_WALLPAPER_ID = "wallpaperId"
+    private const val KEY_PET_SKIN_ID = "petSkinId"
 
     fun rootDir(ctx: Context): File = File(ctx.filesDir, DIR)
 
@@ -70,6 +76,37 @@ object ThemeStore {
         }
     }
 
+    // ── 一整套主题（2026-11-24 用户拍板：主题 = 配色 + 配套壁纸 + 配套桌宠立绘，
+    //    侧栏/已装里只显示一个主题条目，配套资产 hidden 不单独展示）──────────
+
+    /** 激活整套主题：配色 + 附带壁纸/立绘一起生效。 */
+    fun activateBundle(ctx: Context, profile: ThemeProfile) {
+        com.rokidlab.phone.design.theme.BrewThemeManager.applyCustomTheme(profile.id, profile.name, profile.colors)
+        profile.wallpaperId?.let { WallpaperStore.setActive(ctx, it) }
+        profile.petSkinId?.let { PetSkinStore.setActive(ctx, it) }
+    }
+
+    /** 恢复默认主题：配色回冰蓝；当前壁纸/桌宠若是任何主题包的附带资产则一并卸下（用户自装的保留）。 */
+    fun restoreBundleDefault(ctx: Context) {
+        val profiles = list(ctx)
+        val wallIds = profiles.mapNotNull { it.wallpaperId }.toSet()
+        val petIds = profiles.mapNotNull { it.petSkinId }.toSet()
+        com.rokidlab.phone.design.theme.BrewThemeManager.restoreDefault()
+        if (WallpaperStore.activeWallpaper?.id in wallIds) WallpaperStore.setActive(ctx, null)
+        if (PetSkinStore.activeSkin?.id in petIds) PetSkinStore.setActive(ctx, null)
+    }
+
+    /** 删除整套主题：主题目录 + 附带壁纸/立绘（hidden 资产按 id、旧版散落条目按 source 兜底清理）。 */
+    fun removeBundle(ctx: Context, profile: ThemeProfile) {
+        WallpaperStore.listAll(ctx)
+            .filter { it.source == profile.source || it.id == profile.wallpaperId }
+            .forEach { WallpaperStore.remove(ctx, it.id) }
+        PetSkinStore.listAllImported(ctx)
+            .filter { it.source == profile.source || it.id == profile.petSkinId }
+            .forEach { PetSkinStore.remove(ctx, it.id) }
+        remove(ctx, profile.id)
+    }
+
     /** meta.json 解析（纯函数可测）。坏 meta / 槽位不足返回 null，list 会跳过。 */
     fun parseMeta(json: String): ThemeProfile? = try {
         val o = JSONObject(json)
@@ -83,6 +120,8 @@ object ThemeStore {
             source = o.optString(KEY_SOURCE),
             colors = colors,
             importedAt = o.optLong(KEY_AT, 0L),
+            wallpaperId = o.optString(KEY_WALLPAPER_ID).ifBlank { null },
+            petSkinId = o.optString(KEY_PET_SKIN_ID).ifBlank { null },
         )
     } catch (_: Throwable) {
         null
@@ -101,6 +140,8 @@ object ThemeStore {
         val colors = JSONObject()
         m.colors.forEach { (k, v) -> colors.put(k, v) }
         put(KEY_COLORS, colors)
+        m.wallpaperId?.let { put(KEY_WALLPAPER_ID, it) }
+        m.petSkinId?.let { put(KEY_PET_SKIN_ID, it) }
     }
 
     private fun readMeta(ctx: Context, themeId: String): ThemeProfile? {

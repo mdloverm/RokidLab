@@ -44,6 +44,8 @@ data class PetSkin(
      * 2026-11-21 引入：完全复刻 dsh-desktop-pet 官方素材协议。
      */
     val spriteSheetPath: String? = null,
+    /** 主题包附带立绘（2026-11-24 用户拍板「一整套只显示一个主题条目」）：不进任何列表，只随主题激活/删除 */
+    val hidden: Boolean = false,
 )
 
 /**
@@ -229,6 +231,7 @@ object PetSkinStore {
     private const val KEY_BUSY = "busy"
     private const val KEY_SHEET = "sheet"
     private const val KEY_AT = "importedAt"
+    private const val KEY_HIDDEN = "hidden"
 
     /** 单图字节数天花板：桌宠 36dp 渲染，超过 2MB 的"形象"必是别的用途（壁纸/贴包） */
     const val MAX_IMAGE_BYTES = 2 * 1024 * 1024
@@ -257,12 +260,9 @@ object PetSkinStore {
         activeSkin = skinId?.let { readMeta(ctx, it) }
     }
 
-    /** 列出已导入皮肤 + 进程内登记的皮肤（去重按 id，store 优先）。 */
+    /** 列出用户可见皮肤（已导入 + 进程内登记，去重按 id，store 优先）。主题包附带的 hidden 立绘不进列表。 */
     fun list(ctx: Context): List<PetSkin> {
-        val imported = rootDir(ctx).listFiles()
-            ?.filter { it.isDirectory }
-            ?.mapNotNull { readMeta(ctx, it.name) }
-            .orEmpty()
+        val imported = listAllImported(ctx).filter { !it.hidden }
         val registered = PluginServiceRegistry.runCatching {
             PluginServiceRegistry.readOnlyMeta(PluginServiceKeys.PET_SKIN)
         }.getOrNull()
@@ -270,6 +270,12 @@ object PetSkinStore {
         val extra = listOfNotNull(registered).filter { seen.add(it.id) }
         return imported + extra
     }
+
+    /** 全量列出已导入皮肤（含主题包附带的 hidden 立绘）：主题删除联动清理用。 */
+    fun listAllImported(ctx: Context): List<PetSkin> = rootDir(ctx).listFiles()
+        ?.filter { it.isDirectory }
+        ?.mapNotNull { readMeta(ctx, it.name) }
+        .orEmpty()
 
     /** 导入落盘：先解码校验再写文件，全成功才写 meta.json（半成品不留目录）。
      *  精灵图皮肤（sheetBytes 非空）：idle/busy 字节忽略，idlePath 记 sheet 路径占位。 */
@@ -333,6 +339,7 @@ object PetSkinStore {
             busyPath = o.optString(KEY_BUSY).ifBlank { null },
             importedAt = o.optLong(KEY_AT, 0L),
             spriteSheetPath = o.optString(KEY_SHEET).ifBlank { null },
+            hidden = o.optBoolean(KEY_HIDDEN, false),
         )
     } catch (_: Throwable) {
         null
@@ -346,6 +353,7 @@ object PetSkinStore {
         m.busyPath?.let { put(KEY_BUSY, it) }
         m.spriteSheetPath?.let { put(KEY_SHEET, it) }
         put(KEY_AT, m.importedAt)
+        if (m.hidden) put(KEY_HIDDEN, true)
     }
 
     private fun readMeta(ctx: Context, skinId: String): PetSkin? {

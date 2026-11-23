@@ -2,7 +2,6 @@ package com.rokidlab.phone.ai.dsh
 
 import android.content.Context
 import android.util.Log
-import com.rokidlab.phone.design.theme.BrewThemeManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.FilterInputStream
@@ -13,8 +12,10 @@ import java.net.URL
 /**
  * dsh 主题/皮肤插件「主题提取器」（2026-11-24，配色通道；同日三改：文本扫描兜底 + 顺带提取壁纸/立绘）：
  * 把包里的 **CSS 变量** 解析成 Lab 全局色板（见 [CssThemeParser]），落盘 + 立即激活（装完即生效）；
- * 包里的 **背景图资产** 顺带提取进壁纸库（首张激活）、**透明立绘** 顺带收进桌宠造型——
- * 用户预期「主题包 = 换色 + 换背景 + 换桌宠」一装全生效，而不是只有预览。
+ * 包里的 **背景图资产** 与 **透明立绘** 顺带提取为**隐藏资产**（2026-11-24 用户拍板「一整套」：
+ * 主题 = 配色 + 配套壁纸 + 配套桌宠，侧栏/已装里只有一个主题条目，配套资产随主题
+ * 激活/删除联动，不在壁纸/桌宠列表单独展示）——用户预期「主题包 = 换色 + 换背景 + 换桌宠」
+ * 一装全生效，而不是只有预览。
  *
  * 🚨 边界（与 DshWallpaperImporter 同一条诚实边界）：只解析文本/搬图片文件，不执行包内任何
  * JS/Cordis 代码。形象类皮肤（client-ui-skin）的 UI 需要 webgui 宿主搬不动——
@@ -40,8 +41,6 @@ internal object DshThemeImporter {
     /** 文本扫描兜底：最多扫描的文件数 / 总字节 */
     const val MAX_TEXT_FILES = 32
     const val MAX_TEXT_TOTAL_BYTES = 4 * 1024 * 1024
-    /** 主题包顺带提取的壁纸张数天花板（整包壁纸通道是 12；主题包背景图通常 1~4 张） */
-    const val MAX_WALLPAPERS = 4
 
     private val CSS_EXTS = listOf(".css", ".scss")
     private val TEXT_EXTS = listOf(".js", ".cjs", ".mjs", ".ts", ".json", ".yml", ".yaml", ".md", ".html", ".txt")
@@ -150,48 +149,33 @@ internal object DshThemeImporter {
                     CssThemeParser.mapTheme(textVars)?.takeIf { it.matched >= 2 }
                 }
                 ?: return@runCatching ThemeImportResult.Fail("no recognizable theme variables")
-            val sourceTag = "$pkgName@$version"
+            val sourceTag = "${DshPluginCenterSupport.prettyPkgName(pkgName)}@$version"
             val id = "dsh-theme-" + sourceTag.hashCode().toUInt().toString(16).take(10)
-            val profile = ThemeProfile(
-                id = id,
-                name = displayName.ifBlank { pkgName },
-                source = sourceTag,
-                colors = mapped.slots,
-                importedAt = System.currentTimeMillis(),
-            )
-            val themeName = when (val r = ThemeStore.saveImported(ctx, profile)) {
-                is ThemeStore.ImportResult.Ok -> {
-                    // 用户预期：装完即生效——立即激活为全局配色
-                    BrewThemeManager.applyCustomTheme(profile.id, profile.name, profile.colors)
-                    profile.name
-                }
-                is ThemeStore.ImportResult.Fail -> return@runCatching ThemeImportResult.Fail(r.reason)
-            }
-            // ── 2) 顺带提取背景图 → 壁纸库（首张激活，与壁纸包行为一致）──
-            var wallpaperCount = 0
-            val wallPicks = DshWallpaperImporter.pickWallpapers(entries).take(MAX_WALLPAPERS)
-            if (wallPicks.isNotEmpty()) {
-                val idBase = "dsh-wall-" + sourceTag.hashCode().toUInt().toString(16).take(10)
-                wallPicks.forEachIndexed { i, entry ->
-                    val meta = Wallpaper(
-                        id = if (wallPicks.size == 1) idBase else "$idBase-$i",
-                        name = themeName + if (wallPicks.size > 1) " · ${i + 1}" else "",
-                        source = sourceTag,
-                        imagePath = "",
-                        importedAt = System.currentTimeMillis(),
-                    )
-                    when (val r = WallpaperStore.saveImported(ctx, meta, entry.bytes)) {
-                        is WallpaperStore.ImportResult.Ok -> {
-                            if (wallpaperCount == 0) WallpaperStore.setActive(ctx, meta.id)
-                            wallpaperCount++
-                        }
-                        is WallpaperStore.ImportResult.Fail -> Log.w(TAG, "wallpaper save failed: ${r.reason}")
+            val themeName = displayName.ifBlank { pkgName }
+            // ── 2) 顺带提取背景图 → 隐藏壁纸（一整套：不进壁纸列表，只随主题激活/删除）──
+            val idBase = "dsh-wall-" + sourceTag.hashCode().toUInt().toString(16).take(10)
+            var wallpaperId: String? = null
+            var wallpaperSrcPath: String? = null
+            DshWallpaperImporter.pickWallpapers(entries).firstOrNull()?.let { entry ->
+                val meta = Wallpaper(
+                    id = idBase,
+                    name = themeName,
+                    source = sourceTag,
+                    imagePath = "",
+                    importedAt = System.currentTimeMillis(),
+                    hidden = true,
+                )
+                when (val r = WallpaperStore.saveImported(ctx, meta, entry.bytes)) {
+                    is WallpaperStore.ImportResult.Ok -> {
+                        wallpaperId = r.wallpaper.id
+                        wallpaperSrcPath = entry.path
                     }
+                    is WallpaperStore.ImportResult.Fail -> Log.w(TAG, "wallpaper save failed: ${r.reason}")
                 }
             }
-            // ── 3) 顺带提取立绘 → 桌宠造型（挑 1 张，装完即换装）──
-            var petSkinName: String? = null
-            pickPetIllustration(entries, wallPicks.map { it.path }.toSet())?.let { illu ->
+            // ── 3) 顺带提取立绘 → 隐藏桌宠皮肤（同上，一整套）──
+            var petSkinId: String? = null
+            pickPetIllustration(entries, excludePaths = wallpaperSrcPath?.let { setOf(it) } ?: emptySet())?.let { illu ->
                 val meta = PetSkin(
                     id = "dsh-pet-" + sourceTag.hashCode().toUInt().toString(16).take(10),
                     name = themeName,
@@ -199,16 +183,29 @@ internal object DshThemeImporter {
                     idlePath = "",
                     busyPath = null,
                     importedAt = System.currentTimeMillis(),
+                    hidden = true,
                 )
                 when (val r = PetSkinStore.saveImported(ctx, meta, illu.bytes, null)) {
-                    is PetSkinStore.ImportResult.Ok -> {
-                        PetSkinStore.setActive(ctx, r.skin.id)
-                        petSkinName = r.skin.name
-                    }
+                    is PetSkinStore.ImportResult.Ok -> petSkinId = r.skin.id
                     is PetSkinStore.ImportResult.Fail -> Log.w(TAG, "pet skin save failed: ${r.reason}")
                 }
             }
-            ThemeImportResult.Ok(themeName, wallpaperCount, petSkinName)
+            // ── 4) 主题落盘（记录附带资产 id）→ 一整套激活（装完即生效）──
+            val profile = ThemeProfile(
+                id = id,
+                name = themeName,
+                source = sourceTag,
+                colors = mapped.slots,
+                importedAt = System.currentTimeMillis(),
+                wallpaperId = wallpaperId,
+                petSkinId = petSkinId,
+            )
+            when (val r = ThemeStore.saveImported(ctx, profile)) {
+                is ThemeStore.ImportResult.Ok -> ThemeStore.activateBundle(ctx, profile)
+                is ThemeStore.ImportResult.Fail -> return@runCatching ThemeImportResult.Fail(r.reason)
+            }
+            ThemeImportResult.Ok(themeName, if (wallpaperId != null) 1 else 0,
+                petSkinId?.let { themeName })
         }.getOrElse { t ->
             Log.w(TAG, "import failed: $pkgName@$version → ${t.message}")
             ThemeImportResult.Fail(t.message ?: t.javaClass.simpleName)
