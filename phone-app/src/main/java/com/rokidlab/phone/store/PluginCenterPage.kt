@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -286,51 +287,106 @@ internal fun PluginCenterPage(
                 .background(BrewBg)
                 .padding(20.dp),
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                // 版头（2026-11-23 对齐应用商店 ModuleHeader 字标）：Rokid(珊瑚)+Lab(青)
-                // 双色 + Bold + 4sp 字距 + 小副题；「插件中心」降为副题，说明文字下移。
-                Row(verticalAlignment = Alignment.Bottom, modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = "Rokid",
-                        color = BrewCoral,
-                        fontSize = 20.sp,
-                        fontWeight = FontWeight.Black,
-                        letterSpacing = 4.sp,
-                    )
-                    Text(
-                        text = " Lab",
-                        color = BrewCyan,
-                        fontSize = 20.sp,
-                        fontWeight = FontWeight.Black,
-                        letterSpacing = 4.sp,
-                    )
-                    Text(
-                        text = stringResource(R.string.plugin_center_title),
-                        color = BrewMuted,
-                        fontSize = 11.sp,
-                        modifier = Modifier.padding(start = 10.dp, bottom = 2.dp),
-                    )
+            Box(Modifier.fillMaxWidth()) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    // 版头字标（2026-11-23 五改对齐侧栏/商店）：Bold + 4sp 字距 + 22sp——
+                    // 原 Black 20sp 字重与侧栏不一致且偏小（用户反馈）
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Rokid",
+                            color = BrewCoral,
+                            fontSize = 22.sp,
+                            fontWeight = FontWeight.Bold,
+                            letterSpacing = 4.sp,
+                        )
+                        Text(
+                            text = " Lab",
+                            color = BrewCyan,
+                            fontSize = 22.sp,
+                            fontWeight = FontWeight.Bold,
+                            letterSpacing = 4.sp,
+                        )
+                        Text(
+                            text = stringResource(R.string.plugin_center_title),
+                            color = BrewMuted,
+                            fontSize = 11.sp,
+                            modifier = Modifier.padding(start = 10.dp),
+                        )
+                    }
+                    // 右上双图标（2026-11-23 设计稿）：🔍 弹出搜索框 / ⚙ 进设置（管理源+已装）
+                    //（2026-11-23 修：删掉多余的 weight Spacer——它把版头劈成两半，字标被挤到换行）
+                    IconButton(onClick = {
+                        searchOpen = !searchOpen
+                        if (!searchOpen) query = ""
+                    }) {
+                        Icon(
+                            Icons.Filled.Search,
+                            contentDescription = stringResource(R.string.plugin_center_search),
+                            tint = BrewChat,
+                            modifier = Modifier.size(22.dp),
+                        )
+                    }
+                    IconButton(onClick = { tab = 2 }) {
+                        Icon(
+                            Icons.Outlined.Settings,
+                            contentDescription = stringResource(R.string.plugin_center_sources_title),
+                            tint = BrewChat,
+                            modifier = Modifier.size(22.dp),
+                        )
+                    }
                 }
-                // 右上双图标（2026-11-23 设计稿）：🔍 弹出搜索框 / ⚙ 进设置（管理源+已装）
-                //（2026-11-23 修：删掉多余的 weight Spacer——它把版头劈成两半，字标被挤到换行）
-                IconButton(onClick = {
-                    searchOpen = !searchOpen
-                    if (!searchOpen) query = ""
-                }) {
-                    Icon(
-                        Icons.Filled.Search,
-                        contentDescription = stringResource(R.string.plugin_center_search),
-                        tint = BrewChat,
-                        modifier = Modifier.size(22.dp),
-                    )
-                }
-                IconButton(onClick = { tab = 2 }) {
-                    Icon(
-                        Icons.Outlined.Settings,
-                        contentDescription = stringResource(R.string.plugin_center_sources_title),
-                        tint = BrewChat,
-                        modifier = Modifier.size(22.dp),
-                    )
+                // 悬浮搜索栏（2026-11-23 五改）：从内容层上移到版头 Box 内，TopEnd +
+                // offset 下移 47dp——正好贴在 🔍 图标正下方，不再隔着一整行提示文字
+                if (searchOpen && tab == 0) {
+                    val focusRequester = remember { FocusRequester() }
+                    LaunchedEffect(Unit) { focusRequester.requestFocus() }
+                    Row(
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .offset(y = 47.dp)
+                            .width(240.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(BrewPanelHi.copy(alpha = 0.97f))
+                            .border(1.dp, BrewBorder, RoundedCornerShape(12.dp))
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Icon(Icons.Filled.Search, null, tint = BrewMuted, modifier = Modifier.size(14.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Box(Modifier.weight(1f)) {
+                            if (query.isEmpty()) {
+                                Text(
+                                    stringResource(R.string.plugin_center_search),
+                                    color = BrewMuted,
+                                    fontSize = 11.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            BasicTextField(
+                                value = query,
+                                onValueChange = { query = it },
+                                singleLine = true,
+                                textStyle = TextStyle(color = BrewTextBright, fontSize = 12.sp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .focusRequester(focusRequester),
+                            )
+                        }
+                        Spacer(Modifier.width(6.dp))
+                        Icon(
+                            Icons.Filled.Close,
+                            contentDescription = null,
+                            tint = BrewMuted,
+                            modifier = Modifier
+                                .size(14.dp)
+                                .clip(CircleShape)
+                                .clickable {
+                                    searchOpen = false
+                                    query = ""
+                                },
+                        )
+                    }
                 }
             }
             // 系统返回键：子页（已装/设置）先退回首页
@@ -383,11 +439,20 @@ internal fun PluginCenterPage(
                             target?.let { stringResource(typeLabelRes(it)) }
                                 ?: stringResource(R.string.plugin_center_cat_all)
                             )
+                        // 选中段底色与卡片类型签同源（2026-11-23 五改）：
+                        // MCP=青 / 技能=绿 / 桌宠=橙 / 侧栏=紫，全部=主题青
+                        val segColor = when (target) {
+                            PluginClassifier.Target.MCP -> BrewCyan
+                            PluginClassifier.Target.SKILL -> BrewSuccess
+                            PluginClassifier.Target.PET_SKIN -> BrewWarning
+                            PluginClassifier.Target.SIDEBAR -> BrewPurple
+                            else -> BrewChat
+                        }
                         Box(
                             modifier = Modifier
                                 .weight(1f)
                                 .clip(RoundedCornerShape(999.dp))
-                                .background(if (selected) BrewChat else Color.Transparent)
+                                .background(if (selected) segColor else Color.Transparent)
                                 .clickable { typeFilter = target }
                                 .padding(vertical = 7.dp),
                             contentAlignment = Alignment.Center,
@@ -469,11 +534,6 @@ internal fun PluginCenterPage(
                                                     FeaturedCard(
                                                         e,
                                                         funcCategory = funcCategoryByName[e.plugin.name],
-                                                        badge = if (boards.indexOf(e) == 0) {
-                                                            stringResource(R.string.plugin_center_badge_top)
-                                                        } else {
-                                                            stringResource(R.string.plugin_center_badge_featured)
-                                                        },
                                                         onClick = { detail = e.plugin },
                                                         onInstall = { route ->
                                                             confirm = e.plugin to route
@@ -643,58 +703,6 @@ internal fun PluginCenterPage(
                 }
                 }
             }
-                // 悬浮搜索栏（2026-11-23 五改）：叠在内容层之上不占布局，对齐右上 🔍
-                if (searchOpen && tab == 0) {
-                    val focusRequester = remember { FocusRequester() }
-                    LaunchedEffect(Unit) { focusRequester.requestFocus() }
-                    Row(
-                        modifier = Modifier
-                            .align(Alignment.TopEnd)
-                            .padding(top = 2.dp, end = 2.dp)
-                            .width(240.dp)
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(BrewPanelHi.copy(alpha = 0.97f))
-                            .border(1.dp, BrewBorder, RoundedCornerShape(12.dp))
-                            .padding(horizontal = 10.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Icon(Icons.Filled.Search, null, tint = BrewMuted, modifier = Modifier.size(14.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Box(Modifier.weight(1f)) {
-                            if (query.isEmpty()) {
-                                Text(
-                                    stringResource(R.string.plugin_center_search),
-                                    color = BrewMuted,
-                                    fontSize = 11.sp,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                            BasicTextField(
-                                value = query,
-                                onValueChange = { query = it },
-                                singleLine = true,
-                                textStyle = TextStyle(color = BrewTextBright, fontSize = 12.sp),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .focusRequester(focusRequester),
-                            )
-                        }
-                        Spacer(Modifier.width(6.dp))
-                        Icon(
-                            Icons.Filled.Close,
-                            contentDescription = null,
-                            tint = BrewMuted,
-                            modifier = Modifier
-                                .size(14.dp)
-                                .clip(CircleShape)
-                                .clickable {
-                                    searchOpen = false
-                                    query = ""
-                                },
-                        )
-                    }
-                }
         }
     }
     }
@@ -1562,14 +1570,14 @@ private fun ChipBox(label: String, selected: Boolean, onClick: () -> Unit) {
 }
 
 /**
- * ③ 精选大卡（2026-11-23 版一化，Chrome 商店式）：分类 emoji 大图标 + 榜单徽章 +
+ * ③ 精选大卡（2026-11-23 版一化，Chrome 商店式）：分类 emoji 大图标 +
  * 名称 + 两行简介 + 热度 meta + 尾随安装药丸。点卡进详情，药丸直接走安装确认。
+ * （2026-11-23 五改：右上角榜一/精选徽章撤下——用户反馈不需要）
  */
 @Composable
 private fun FeaturedCard(
     entry: DshPluginCenterSupport.FeaturedEntry,
     funcCategory: String?,
-    badge: String,
     onClick: () -> Unit,
     onInstall: (PluginClassifier.Route) -> Unit,
 ) {
@@ -1662,23 +1670,7 @@ private fun FeaturedCard(
             }
         }
     }
-        // 榜单徽章（2026-11-23 设计稿）：右上角半透明胶囊，覆盖在卡片之上
-        Box(
-            modifier = Modifier
-                .align(Alignment.TopEnd)
-                .padding(6.dp)
-                .clip(RoundedCornerShape(50))
-                .background(BrewBg.copy(alpha = 0.78f))
-                .border(1.dp, BrewBorder, RoundedCornerShape(50))
-                .padding(horizontal = 8.dp, vertical = 3.dp),
-        ) {
-            Text(
-                badge,
-                color = BrewMuted,
-                fontSize = 10.sp,
-                fontWeight = FontWeight.Medium,
-            )
-        }
+        // 2026-11-23 五改：榜单徽章（榜一/精选胶囊）撤下
     }
 }
 
