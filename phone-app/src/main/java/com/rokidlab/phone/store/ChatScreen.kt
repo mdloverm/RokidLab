@@ -440,6 +440,8 @@ internal fun ChatModule(app: LabApplication) {
     var showThinkPanel by remember { mutableStateOf(false) }
     // 从输入栏面板的「管理供应商」进入设置页时直落供应商子页
     var settingsOpenProvider by remember { mutableStateOf(false) }
+    // 侧栏底部入口直达插件中心（2026-11-24）：进设置弹窗时直落插件中心子页
+    var settingsOpenPluginCenter by remember { mutableStateOf(false) }
     // 输入栏「发送给大模型」上拉菜单
     var showAttachSheet by remember { mutableStateOf(false) }
     // 待发送附件（选完先挂在这里，等用户写完问题一起发）
@@ -2707,13 +2709,15 @@ internal fun ChatModule(app: LabApplication) {
                 showSettings = false
                 // 下次从齿轮进入时回到设置页首页
                 settingsOpenProvider = false
+                settingsOpenPluginCenter = false
             },
             openProviderPage = settingsOpenProvider,
+            openPluginCenter = settingsOpenPluginCenter,
         )
     }
 
     // 快捷面板（侧边栏）：桌宠点击唤起。技能行点击 = 把使用指引填进输入框（与「/」菜单同款
-    // 语义，模型按技能名调 load_skill）；「管理」跳 AI 设置。
+    // 语义，模型按技能名调 load_skill）；底部入口直达插件中心（2026-11-24）。
     // 历史页（2026-11-22 升级）：全部分组会话目录，直传 ChatStateHolder 可观察列表，
     // 点会话切换（此前只列当前会话内轮次，新建对话后旧对话看不到——用户反馈）。
     val sessionsForPanel = ChatStateHolder.sessions
@@ -2751,6 +2755,7 @@ internal fun ChatModule(app: LabApplication) {
             bootTitle = bootProfile?.bootTitle,
             bootSubtitle = bootProfile?.bootSubtitle,
             bootVoice = bootProfile?.bootVoice,
+            markPath = bootProfile?.markPath ?: bootProfile?.iconPath,
             onDone = { showBoot = false },
         )
     }
@@ -2764,7 +2769,9 @@ internal fun ChatModule(app: LabApplication) {
         onUseSkill = { name ->
             input = ctx.getString(R.string.chat_slash_skill_insert, name)
         },
-        onOpenSettings = {
+        onOpenPluginCenter = {
+            // 直达插件中心（2026-11-24）：不再套壳设置页
+            settingsOpenPluginCenter = true
             showSettings = true
         },
         sessions = sessionsForPanel,
@@ -3469,9 +3476,12 @@ private fun DrawScope.drawHexagon(cx: Float, cy: Float, r: Float, color: Color, 
 }
 
 /**
- * 主题开机动画（2026-11-23 主题改造；2026-11-24 补全）：进聊天页且激活整套主题时
- * 播一次的全屏覆盖层。硬切序列（EVA 起动意象，段间无过渡）：警告条 → 插入栓 → LCL
- * 注水 → A10 连接 → 同步率爬升 → 标题卡 → 淡出，全程约 5s。
+ * 主题开机动画（2026-11-23 主题改造；2026-11-24 补全为多幕完整剧本）：进聊天页且
+ * 激活整套主题时播一次的全屏覆盖层。硬切序列（EVA 起动意象，段间无过渡）：
+ * ① 警告条 → ② 终端读出逐行追加（插入栓/LCL/A10/神经接续）→ ③ 同步率爬升 2s
+ * → ④ 100% 保持 + 起动序列完成 → ⑤ 标题卡（主题 mark 徽章 + boot 剧本文案）→ 淡出，
+ * 全程约 11s（对齐 DSH 剧本时间轴的完整感，long-press 随时可跳）。
+ * 全程上下两道警示斜纹压边（EVA 监视器意象）。
  * 标题卡两级：主题自带 boot 剧本（title.ja/en）→ 用主题文案；没定义 → 语言包通用
  * 「<主题名> 起動」（所有主题都完整）。台词（title.voice）走系统 TTS 尽力播——
  * 引擎初始化失败 / 无日语音色就静音，不阻塞动画。
@@ -3484,6 +3494,7 @@ private fun ThemeBootOverlay(
     bootTitle: String?,
     bootSubtitle: String?,
     bootVoice: String?,
+    markPath: String?,
     onDone: () -> Unit,
 ) {
     Dialog(
@@ -3526,22 +3537,34 @@ private fun ThemeBootOverlay(
         val fade = remember { Animatable(1f) }
         // 长按跳过：按住时长 / 1.2s 的进度（0 = 未按）
         var skipProgress by remember { mutableStateOf(0f) }
+        // 标题卡 mark 徽章：markPath → iconPath 降采样解码（失败不画，不影响序列）
+        var markBmp by remember(markPath) { mutableStateOf<android.graphics.Bitmap?>(null) }
+        LaunchedEffect(markPath) {
+            markBmp = withContext(Dispatchers.IO) {
+                runCatching { markPath?.let { ThemeStore.decodeIcon(it, 192) } }.getOrNull()
+            }
+        }
         LaunchedEffect(Unit) {
-            // 段间硬切：到点直接切下一帧（EVA 风格）
-            delay(600); phase = 1
+            // 段间硬切：到点直接切下一帧（EVA 风格）。多幕完整剧本（2026-11-24）：
+            // 警告 → 终端读出 4 行 → 同步率爬升 2s → 100% 保持 → 标题卡 → 淡出
+            delay(900); phase = 1
             delay(700); phase = 2
             delay(700); phase = 3
             delay(700); phase = 4
-            // 同步率爬升：约 1.2s 从 0 到 100
+            delay(700); phase = 5
+            // 同步率爬升：约 2s 从 0 到 100
             val t0 = withFrameNanos { System.nanoTime() }
             while (syncRate < 100) {
                 withFrameNanos { }
                 val elapsed = (System.nanoTime() - t0) / 1_000_000
-                syncRate = (elapsed * 100 / 1200).toInt().coerceAtMost(100)
+                syncRate = (elapsed * 100 / 2000).toInt().coerceAtMost(100)
             }
-            phase = 5
-            delay(900)
-            fade.animateTo(0f, tween(400))
+            // 100% 保持：起动序列完成确认行
+            phase = 6
+            delay(1100)
+            phase = 7
+            delay(2600)
+            fade.animateTo(0f, tween(500))
             onDone()
         }
         Box(
@@ -3591,15 +3614,17 @@ private fun ThemeBootOverlay(
                         Spacer(Modifier.height(18.dp))
                         BootHazardStripe(accent)
                     }
-                    in 1..3 -> {
+                    in 1..4 -> {
                         // 终端读出：逐段追加（硬切，出现即定格）
                         val l1 = stringResource(R.string.boot_entry_plug)
                         val l2 = stringResource(R.string.boot_lcl)
                         val l3 = stringResource(R.string.boot_a10)
+                        val l4 = stringResource(R.string.boot_nerve)
                         val lines = buildList {
                             if (phase >= 1) add(l1)
                             if (phase >= 2) add(l2)
                             if (phase >= 3) add(l3)
+                            if (phase >= 4) add(l4)
                         }
                         lines.forEach { line ->
                             Text(
@@ -3611,7 +3636,7 @@ private fun ThemeBootOverlay(
                             )
                         }
                     }
-                    4 -> {
+                    in 5..6 -> {
                         Text(
                             text = stringResource(R.string.boot_sync_rate),
                             color = accent,
@@ -3626,9 +3651,29 @@ private fun ThemeBootOverlay(
                             fontSize = 44.sp,
                             fontWeight = FontWeight.Black,
                         )
+                        if (phase == 6) {
+                            Spacer(Modifier.height(14.dp))
+                            Text(
+                                text = stringResource(R.string.boot_seq_complete),
+                                color = accent.copy(alpha = 0.8f),
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                letterSpacing = 4.sp,
+                            )
+                        }
                     }
                     else -> {
-                        // 标题卡：主题自带 boot 剧本（title.ja）→ 语言包通用「<主题名> 起動」
+                        // 标题卡：主题 mark 徽章（没有就不画）+ boot 剧本（title.ja）→ 通用「<主题名> 起動」
+                        markBmp?.let { bmp ->
+                            Image(
+                                bitmap = bmp.asImageBitmap(),
+                                contentDescription = null,
+                                modifier = Modifier
+                                    .size(88.dp)
+                                    .padding(bottom = 14.dp),
+                                contentScale = ContentScale.Fit,
+                            )
+                        }
                         Text(
                             text = bootTitle ?: stringResource(R.string.boot_activate, themeName),
                             color = accent,
@@ -3661,6 +3706,19 @@ private fun ThemeBootOverlay(
                     }
                 }
             }
+            // 全程警示压边（EVA 监视器意象）：上下两道斜纹贯穿整个序列，不随 fade 退场
+            BootHazardStripe(
+                accent.copy(alpha = 0.55f),
+                Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(top = 22.dp),
+            )
+            BootHazardStripe(
+                accent.copy(alpha = 0.55f),
+                Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(bottom = 46.dp),
+            )
             // 长按跳过进度条：按住时在底部出现细条
             if (skipProgress > 0f) {
                 Box(
@@ -3692,11 +3750,11 @@ private fun ThemeBootOverlay(
     }
 }
 
-/** 开机动画警告斜纹条：黑底上等距 accent 斜块，充满宽度。 */
+/** 开机动画警告斜纹条：黑底上等距 accent 斜块，充满宽度（modifier 可外定位压边）。 */
 @Composable
-private fun BootHazardStripe(accent: Color) {
+private fun BootHazardStripe(accent: Color, modifier: Modifier = Modifier) {
     Canvas(
-        Modifier
+        modifier
             .fillMaxWidth(0.7f)
             .height(8.dp),
     ) {

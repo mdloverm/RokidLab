@@ -82,6 +82,7 @@ import com.rokidlab.phone.ai.dsh.PetSkinStore
 import com.rokidlab.phone.ai.dsh.WallpaperImportResult
 import com.rokidlab.phone.ai.dsh.WallpaperStore
 import com.rokidlab.phone.ai.dsh.ThemeImportResult
+import com.rokidlab.phone.ai.dsh.ThemeStore
 import com.rokidlab.phone.ai.mcp.McpServerStore
 import com.rokidlab.phone.app.LabApplication
 import com.rokidlab.phone.design.BrewAmber
@@ -698,6 +699,8 @@ internal fun PluginCenterPage(
                         val skills = remember(reloadTick) { SkillRegistry.listSkills(ctx) }
                         val skins = remember(reloadTick) { PetSkinStore.list(ctx) }
                         val sections = remember(reloadTick) { SidePanelSectionStore.list(ctx) }
+                        // 主题通道（2026-11-24 用户反馈「已安装没有主题」）：配色主题包也在此列出
+                        val themes = remember(reloadTick) { runCatching { ThemeStore.list(ctx) }.getOrDefault(emptyList()) }
                         InstalledGroup(stringResource(R.string.plugin_center_installed_mcp, servers.size)) {
                             servers.forEach { InstalledRow(label = it.name) }
                             if (servers.isEmpty()) InstalledEmpty()
@@ -705,6 +708,23 @@ internal fun PluginCenterPage(
                         InstalledGroup(stringResource(R.string.plugin_center_installed_skill, skills.size)) {
                             skills.forEach { InstalledRow(label = it.name) }
                             if (skills.isEmpty()) InstalledEmpty()
+                        }
+                        InstalledGroup(stringResource(R.string.plugin_center_installed_theme, themes.size)) {
+                            themes.forEach { t ->
+                                InstalledRow(label = t.name, onRemove = {
+                                    scope.launch {
+                                        // 联动删除：主题目录 + 配套壁纸/立绘一并清掉（与美化页签同款语义）
+                                        withContext(Dispatchers.IO) { runCatching { ThemeStore.removeBundle(ctx, t) } }
+                                        reloadTick++
+                                        Toast.makeText(
+                                            ctx,
+                                            ctx.getString(R.string.plugin_center_uninstall_ok, t.name),
+                                            Toast.LENGTH_SHORT,
+                                        ).show()
+                                    }
+                                })
+                            }
+                            if (themes.isEmpty()) InstalledEmpty()
                         }
                         InstalledGroup(stringResource(R.string.plugin_center_installed_pet, skins.size)) {
                             skins.forEach { s ->

@@ -305,8 +305,8 @@ internal fun ChatSidePanel(
     onDismiss: () -> Unit,
     /** 点技能行：把使用指引填进输入框并关面板 */
     onUseSkill: (String) -> Unit,
-    /** 「管理」：关面板并打开 AI 设置 */
-    onOpenSettings: () -> Unit,
+    /** 底部管理入口（2026-11-24 用户拍板）：关面板并**直接进插件中心**（不再套壳设置页） */
+    onOpenPluginCenter: () -> Unit,
     /** 全部会话（含历史）：ChatScreen 侧直传 ChatStateHolder 的可观察列表 */
     sessions: List<ChatSessionMeta> = emptyList(),
     /** 用户分组（历史页按它分节展示） */
@@ -428,8 +428,9 @@ internal fun ChatSidePanel(
         onUseSkill(it)
         closePanel()
     }
-    val openSettingsClose: () -> Unit = {
-        onOpenSettings()
+    // 底部入口（2026-11-24 用户拍板）：直接进插件中心
+    val openPluginCenterClose: () -> Unit = {
+        onOpenPluginCenter()
         closePanel()
     }
     val switchSessionClose: (String) -> Unit = {
@@ -1008,9 +1009,9 @@ internal fun ChatSidePanel(
                                             val t = themes[i]
                                             BeautifyRow(
                                                 thumb = {
-                                                    ThemeThumb(
-                                                        listOf("bg", "panel", "store", "chat").map { parseHexColor(t.colors[it]) },
-                                                    )
+                                                    // 主题行图标（2026-11-24 用户反馈）：优先 mark 徽章
+                                                    // → 包图标 → 色板缩略图回落
+                                                    ThemeIcon(t)
                                                 },
                                                 name = t.name,
                                                 source = t.source,
@@ -1192,7 +1193,7 @@ internal fun ChatSidePanel(
                     modifier = Modifier
                         .fillMaxWidth()
                         .background(BrewBg.copy(alpha = 0.35f))
-                        .clickable { openSettingsClose() }
+                        .clickable { openPluginCenterClose() }
                         .padding(horizontal = 16.dp, vertical = 12.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
@@ -1486,6 +1487,35 @@ private fun BeautifyRow(
                     .padding(horizontal = 8.dp, vertical = 6.dp),
             )
         }
+    }
+}
+
+/**
+ * 主题行图标（2026-11-24 用户反馈「各主题用的不是对应图标而是色板」）：
+ * mark 徽章（皮肤意象图）→ 包图标 → 色板缩略图三级回落；IO 降采样解码失败静默回落。
+ */
+@Composable
+private fun ThemeIcon(profile: ThemeProfile) {
+    var bmp by remember(profile.id, profile.markPath, profile.iconPath) {
+        mutableStateOf<android.graphics.Bitmap?>(null)
+    }
+    LaunchedEffect(profile.id, profile.markPath, profile.iconPath) {
+        bmp = withContext(Dispatchers.IO) {
+            runCatching {
+                (profile.markPath ?: profile.iconPath)?.let { ThemeStore.decodeIcon(it, 128) }
+            }.getOrNull()
+        }
+    }
+    val b = bmp
+    if (b != null) {
+        Image(
+            bitmap = b.asImageBitmap(),
+            contentDescription = null,
+            modifier = Modifier.fillMaxSize(),
+            contentScale = ContentScale.Fit,
+        )
+    } else {
+        ThemeThumb(listOf("bg", "panel", "store", "chat").map { parseHexColor(profile.colors[it]) })
     }
 }
 

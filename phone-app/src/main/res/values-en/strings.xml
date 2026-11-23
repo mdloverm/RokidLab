@@ -608,7 +608,9 @@
     <string name="boot_entry_plug">Entry Plug · Inserted</string>
     <string name="boot_lcl">LCL flooding</string>
     <string name="boot_a10">A10 link · nominal</string>
+    <string name="boot_nerve">Nerve link · nominal</string>
     <string name="boot_sync_rate">SYNC RATE</string>
+    <string name="boot_seq_complete">BOOT SEQUENCE · COMPLETE</string>
     <string name="boot_activate">「%1$s」activating</string>
     <string name="boot_skip_hint">Hold to skip</string>
     <string name="chat_suggest_schedule">What\'s my schedule today?</string>
@@ -853,6 +855,7 @@
     <string name="plugin_center_installed_empty">None yet</string>
     <string name="plugin_center_installed_mcp">External MCP (%1$d)</string>
     <string name="plugin_center_installed_skill">AI Skills (%1$d)</string>
+    <string name="plugin_center_installed_theme">Themes (%1$d)</string>
     <string name="plugin_center_installed_pet">Pet skins (%1$d)</string>
     <string name="plugin_center_installed_side">Side panels (%1$d)</string>
     <string name="plugin_center_uninstall_ok">Uninstalled %1$s</string>

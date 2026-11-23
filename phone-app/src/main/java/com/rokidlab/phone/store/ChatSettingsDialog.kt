@@ -87,6 +87,8 @@ internal fun ChatSettingsDialog(
     onDismiss: () -> Unit,
     /** 直接落在「模型供应商」页（输入栏面板的「管理供应商」入口用，省掉一次点击） */
     openProviderPage: Boolean = false,
+    /** 直接落在「插件中心」页（2026-11-24 侧栏底部入口直达：关中心即退出，不再回设置首页） */
+    openPluginCenter: Boolean = false,
 ) {
     val ctx = LocalContext.current
     val session = try {
@@ -128,7 +130,8 @@ internal fun ChatSettingsDialog(
     // 外部 MCP 服务器管理子页面（连第三方 MCP，工具动态注入工具清单）
     var showMcpServers by remember { mutableStateOf(false) }
     // dsh 插件中心子页面（浏览 dsh 插件索引，落到 MCP/Skill 受管通道）
-    var showPluginCenter by remember { mutableStateOf(false) }
+    // 直达模式（2026-11-24）：侧栏底部入口进来时直接落插件中心，返回即整体退出
+    var showPluginCenter by remember { mutableStateOf(openPluginCenter) }
     // Agent 会话记忆子页面
     var showAgentSection by remember { mutableStateOf(false) }
     // 音色管理子页面（对话播报音色：默认眼镜端离线 / 云萌双端同步）
@@ -1037,7 +1040,11 @@ internal fun ChatSettingsDialog(
     if (showPluginCenter) {
         PluginCenterPage(
             app = app,
-            onBack = { showPluginCenter = false },
+            onBack = {
+                showPluginCenter = false
+                // 直达模式（2026-11-24）：关掉插件中心 = 整体退出（不露设置页底）
+                if (openPluginCenter) onDismiss()
+            },
         )
     }
 
