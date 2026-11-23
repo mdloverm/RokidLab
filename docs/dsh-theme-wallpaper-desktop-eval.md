@@ -99,3 +99,32 @@
 - **其余 56 个**（checkin/credits/pool/2api-panel）：dsh node 服务端签到/账号池脚本 → 基本不可能（同 3.3 host-profile 类）。
 
 **结论增量**：T1 缺口清单新增「Lab AI 设置支持自定义 OpenAI 兼容端点」；「缺口 vs 不可能」总判定修正——provider 类生态整体从「不可用」改判为「Lab 原生能力缺口（T1/T2）」。
+
+## 八、workbuddy2api 接入可行性评估（2026-11-23）
+
+**结论：可行，Lab 侧零代码改动（debug 包今天就能用）；风险在 PC 侧运维与账号合规。**
+
+### 8.1 证据链
+
+- 适配器文档（本地解包 `dsh-llm-workbuddy-wb/README.md`，作者亲写）：代理 = Python（`uv tool install workbuddy2api`），监听 `127.0.0.1:8787`，暴露 `GET /health`、`GET /v1/models`（glm-5.3-flash / glm-5.2 / deepseek-v4-pro…）、`POST /v1/chat/completions`（OpenAI 兼容 + SSE），**无需 API Key**；凭据 = WorkBuddy/CodeBuddy 设备流登录（session.json/JWT，包内 `login_workbuddy.py`）。
+- Lab 宿主：`ProviderCatalog` 已有「自定义（OpenAI 兼容）」槽位；`AiConfigService` baseUrl/apiKey 可配；`OpenAiService` 流式 SSE/tool_calls 完整支持（`Authorization: Bearer $apiKey` 无条件发送，空 key 时代理忽略）。
+- 网络策略：debug 变体 NSC 全放开明文（`src/debug/res/xml/network_security_config.xml`）；release 白名单仅 localhost + 眼镜 IP，**LAN IP 会被平台拒**。
+- 外部情报：WorkBuddy 为腾讯系 AI Agent（workbuddy.cn，Coding Plan 订阅制）；另有更成熟的 Go 网关 **buddy-proxy**（管理台/OAuth 托管/CodeBuddy↔WorkBuddy 切换），同 OpenAI 兼容协议可作备选。
+
+### 8.2 接入路径（用户 PC 侧一次性）
+
+1. PC 装 WorkBuddy/CodeBuddy 并登录（需 Coding Plan 订阅）；
+2. `uv tool install workbuddy2api` → 设备流登录 → 启动代理（8787）；
+3. 端口暴露：`netsh interface portproxy` 8787→127.0.0.1:8787（或验证代理 `--host` 参数）+ Windows 防火墙放行（建议限源 IP）；
+4. Lab：AI 设置 → 自定义 provider → baseUrl 填 `http://<PC-IP>:8787/v1`，key 任意占位。
+
+### 8.3 风险与边界
+
+- **协议失效风险**：逆向私有协议，官方改版即挂（README 自曝源码版本坑；社区项目，npm 无包、GitHub 国内直连被墙）。
+- **暴露风险**：`0.0.0.0` 模式下 LAN 内任何人可白嫖额度（`--desensitize` 仅脱敏日志）→ 防火墙限源。
+- **合规风险**：Coding Plan 额度转 API 属灰色地带，账号有风控可能。
+- **release 包障碍**：NSC 明文白名单不含 LAN IP，需产品决策（静态加条目不可行——IP 不固定；可选：引导走既有 localhost 隧道机制，或 release 侧明确不支持 LAN 自建服务）。
+
+### 8.4 Lab 可选增强（T2 小活）
+
+custom provider 设置页加「局域网代理」提示文案 + 连通性自检按钮（探测 `/health` 返回 `{status, authenticated}` 展示代理状态与登录态）。
