@@ -857,6 +857,7 @@
     <string name="plugin_type_skill">Skills</string>
     <string name="plugin_type_pet">Pets</string>
     <string name="plugin_type_sidebar">Panels</string>
+    <string name="plugin_type_wallpaper">Wallpaper</string>
     <string name="plugin_cat_knowledge">Knowledge</string>
     <string name="plugin_cat_office">Office</string>
     <string name="plugin_cat_appearance">Looks</string>
@@ -892,6 +893,7 @@
     <string name="dsh_side_open_homepage">Open plugin homepage ↗</string>
     <string name="plugin_center_fail_not_found">Package not found on mirror or official registry (404); it may have been unpublished</string>
     <string name="plugin_center_fail_no_image">No usable static image in the package (Live2D/animated pets are not supported yet)</string>
+    <string name="plugin_center_fail_no_wallpaper">No usable wallpaper image in the package (may be a plain color theme)</string>
     <string name="plugin_center_fail_too_large">Package too large (over 48MB after decompression)</string>
     <string name="plugin_center_fail_generic">Download or parse error: %1$s</string>
     <string name="plugin_center_side_fail_no_client">No client.js in the package; not a sidebar panel plugin</string>
@@ -900,6 +902,18 @@
     <string name="plugin_target_guard">Policy mapping (manual)</string>
     <string name="plugin_target_desktop">Desktop only</string>
     <string name="plugin_target_unknown">Unknown</string>
+    <string name="plugin_target_wallpaper">Wallpaper (extract image assets)</string>
+    <string name="plugin_center_wall_start">Extracting wallpapers…</string>
+    <string name="plugin_center_wall_ok">Imported %1$d wallpapers and set as chat background (switch in Settings → Chat background)</string>
+    <string name="plugin_center_wall_fail">Wallpaper extraction failed: %1$s</string>
+    <string name="wallpaper_manage_title">Chat background</string>
+    <string name="wallpaper_manage_desc">Wallpapers extracted in Plugin Center; tap one to apply</string>
+    <string name="wallpaper_manage_default">Restore default</string>
+    <string name="wallpaper_manage_reset_done">Restored default background</string>
+    <string name="wallpaper_manage_empty">No wallpapers yet — go to AI Tools → Plugin Center and extract from wallpaper/theme plugins</string>
+    <string name="wallpaper_manage_active">Active</string>
+    <string name="wallpaper_manage_delete">Delete</string>
+    <string name="wallpaper_manage_applied">Set as chat background</string>
     <string name="plugin_conf_high">high</string>
     <string name="plugin_conf_medium">medium</string>
     <string name="plugin_conf_low">low</string>

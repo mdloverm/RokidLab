@@ -139,6 +139,8 @@ internal fun ChatSettingsDialog(
     var showAiuiManage by remember { mutableStateOf(false) }
     // HUD 主题管理子页面（生成式 HUD 主题库，AIUI 同款形态）
     var showHudThemeManage by remember { mutableStateOf(false) }
+    // 聊天背景（壁纸）管理子页面：插件中心壁纸通道提取的壁纸在这里选/恢复默认
+    var showWallpaperManage by remember { mutableStateOf(false) }
     // 联网搜索子页面（商用搜索 API 配置）
     // （2026-10-02 摘除）联网搜索商用 API 设置页：用户不买 key，UI 入口与页面已整体移除。
     // 本地模型管理子页面（Termux + Ollama 离线推理）
@@ -960,6 +962,36 @@ internal fun ChatSettingsDialog(
                 Text(text = "›", color = BrewMuted, fontSize = 20.sp)
             }
 
+            Spacer(Modifier.height(10.dp))
+            // 聊天背景（壁纸）入口：紧跟 HUD 主题之后——都是"外观怎么呈现"的配置
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(BrewPanelHi.copy(alpha = 0.5f))
+                    .border(1.dp, BrewBorder, RoundedCornerShape(12.dp))
+                    .clickable { showWallpaperManage = true }
+                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = stringResource(R.string.wallpaper_manage_title),
+                        color = BrewTextBright,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
+                    Text(
+                        text = stringResource(R.string.wallpaper_manage_desc),
+                        color = BrewMuted,
+                        fontSize = 11.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                Text(text = "›", color = BrewMuted, fontSize = 20.sp)
+            }
+
             Spacer(Modifier.height(16.dp))
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -1019,6 +1051,10 @@ internal fun ChatSettingsDialog(
 
     if (showHudThemeManage) {
         HudThemeManagePage(onBack = { showHudThemeManage = false })
+    }
+
+    if (showWallpaperManage) {
+        WallpaperManagePage(onBack = { showWallpaperManage = false })
     }
 
     if (showLocalModel) {

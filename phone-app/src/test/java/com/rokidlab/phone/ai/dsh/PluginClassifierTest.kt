@@ -264,4 +264,80 @@ class PluginClassifierTest {
         )
         assertEquals(PluginClassifier.Target.PET_SKIN, r.target)
     }
+
+    // ═══════════════════ 壁纸资产通道（2026-11-23 P0）═══════════════════
+
+    @Test
+    fun `包名含 wallpaper token 命中 WALLPAPER 且先于桌面词`() {
+        // theme/wallpaper 都在 DESKTOP_WORDS 里——壁纸判定必须先于桌面词，
+        // 否则 dsh-wallpaper-bg 这类真壁纸包全被错杀成"仅桌面"
+        val r = PluginClassifier.fromIndex(plugin("dsh-wallpaper-bg"), "beautiful wallpapers for dsh")
+        assertEquals(PluginClassifier.Target.WALLPAPER, r.target)
+        assertEquals(PluginClassifier.Confidence.MEDIUM, r.confidence)
+    }
+
+    @Test
+    fun `wallpapers 复数 token 也命中`() {
+        val r = PluginClassifier.fromIndex(plugin("dsh-anime-wallpapers"))
+        assertEquals(PluginClassifier.Target.WALLPAPER, r.target)
+    }
+
+    @Test
+    fun `名含 mcp 的 wallpaper 包不判壁纸`() {
+        // wallpaper-mcp 不是壁纸包：token 含 mcp 时壁纸判定拒绝（宁可落到桌面判定
+        // 也不给错误的提取按钮；MCP 名判定在桌面词之后是既有顺序，此处不越权改）
+        val r = PluginClassifier.fromIndex(plugin("dsh-wallpaper-mcp"))
+        assertTrue(r.target != PluginClassifier.Target.WALLPAPER)
+    }
+
+    @Test
+    fun `theme 包的 hint 提壁纸可救回 WALLPAPER`() {
+        // dsh-arknights-theme：包名只有 theme token（在桌面词里），npm 描述明说壁纸
+        // → LOW 置信壁纸线索，真伪由提取器解包后定性
+        val r = PluginClassifier.fromIndex(
+            plugin("dsh-arknights-theme"),
+            "arknights theme with wallpapers and backgrounds",
+        )
+        assertEquals(PluginClassifier.Target.WALLPAPER, r.target)
+        assertEquals(PluginClassifier.Confidence.LOW, r.confidence)
+    }
+
+    @Test
+    fun `hint 无壁纸信号时 theme 包维持桌面判定`() {
+        val r = PluginClassifier.fromIndex(plugin("dsh-dark-theme"), "a dark theme for dsh")
+        assertEquals(PluginClassifier.Target.DESKTOP_ONLY, r.target)
+    }
+
+    @Test
+    fun `manifest 提壁纸且无 MCP 声明时判 WALLPAPER`() {
+        val r = PluginClassifier.fromManifest(
+            plugin("dsh-wallpaper-bg"),
+            """{"name":"dsh-wallpaper-bg","keywords":["wallpaper","theme"]}""",
+            patchText = null,
+        )
+        assertEquals(PluginClassifier.Target.WALLPAPER, r.target)
+        assertEquals(PluginClassifier.Confidence.MEDIUM, r.confidence)
+    }
+
+    @Test
+    fun `manifest 壁纸线索先于桌面宿主硬否定`() {
+        // 真壁纸主题包本身经 ctx.slots 挂进 dsh 桌面——壁纸线索必须先判，
+        // 否则整条壁纸通道被 ctx.slots 硬否定堵死
+        val r = PluginClassifier.fromManifest(
+            plugin("dsh-arknights-theme"),
+            """{"name":"dsh-arknights-theme","description":"arknights wallpapers"}""",
+            patchText = "ctx.slots.register('desktop.wallpaper')",
+        )
+        assertEquals(PluginClassifier.Target.WALLPAPER, r.target)
+    }
+
+    @Test
+    fun `manifest 同时声明 MCP 时 MCP 优先于壁纸字样`() {
+        val r = PluginClassifier.fromManifest(
+            plugin("dsh-wallpaper-mcp"),
+            """{"name":"dsh-wallpaper-mcp","description":"fetch wallpapers","dependencies":{"@modelcontextprotocol/sdk":"1.0"}}""",
+            patchText = null,
+        )
+        assertEquals(PluginClassifier.Target.MCP, r.target)
+    }
 }

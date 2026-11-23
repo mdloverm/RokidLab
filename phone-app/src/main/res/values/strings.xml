@@ -861,6 +861,7 @@
     <string name="plugin_type_skill">技能</string>
     <string name="plugin_type_pet">桌宠</string>
     <string name="plugin_type_sidebar">侧栏</string>
+    <string name="plugin_type_wallpaper">壁纸</string>
     <string name="plugin_cat_knowledge">知识库</string>
     <string name="plugin_cat_office">办公</string>
     <string name="plugin_cat_appearance">外观</string>
@@ -896,6 +897,7 @@
     <string name="dsh_panel_fallback_empty">此插件没有注册可渲染的侧栏面板</string>
     <string name="plugin_center_fail_not_found">该包在镜像与官方源都不存在（404），可能已下架</string>
     <string name="plugin_center_fail_no_image">包内没有可用的静态图片素材（Live2D/动画类桌宠暂不支持）</string>
+    <string name="plugin_center_fail_no_wallpaper">包内没有可用的壁纸图片（可能只是纯色主题包）</string>
     <string name="plugin_center_fail_too_large">包体过大（解压后超过 48MB）</string>
     <string name="plugin_center_fail_generic">下载或解析出错：%1$s</string>
     <string name="plugin_center_side_fail_no_client">包内没有 client.js，不是侧栏面板插件</string>
@@ -904,6 +906,18 @@
     <string name="plugin_target_guard">策略映射（需人工）</string>
     <string name="plugin_target_desktop">仅桌面端</string>
     <string name="plugin_target_unknown">未知</string>
+    <string name="plugin_target_wallpaper">壁纸（提取图片资产）</string>
+    <string name="plugin_center_wall_start">正在提取壁纸…</string>
+    <string name="plugin_center_wall_ok">已导入 %1$d 张壁纸并设为聊天背景（设置 → 聊天背景可切换）</string>
+    <string name="plugin_center_wall_fail">壁纸提取失败：%1$s</string>
+    <string name="wallpaper_manage_title">聊天背景</string>
+    <string name="wallpaper_manage_desc">插件中心提取的壁纸，点一张设为聊天背景</string>
+    <string name="wallpaper_manage_default">恢复默认</string>
+    <string name="wallpaper_manage_reset_done">已恢复默认背景</string>
+    <string name="wallpaper_manage_empty">还没有壁纸——去 AI 工具 → 插件中心，找壁纸/主题类插件提取</string>
+    <string name="wallpaper_manage_active">当前</string>
+    <string name="wallpaper_manage_delete">删除</string>
+    <string name="wallpaper_manage_applied">已设为聊天背景</string>
     <string name="plugin_conf_high">高</string>
     <string name="plugin_conf_medium">中</string>
     <string name="plugin_conf_low">低</string>

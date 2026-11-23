@@ -35,6 +35,12 @@ internal object PluginClassifier {
          * 与 [DESKTOP_ONLY] 的区别：这类插件至少有一块静态可提取的价值，不装就是纯损失。
          */
         SIDEBAR,
+        /**
+         * 壁纸资产型（2026-11-23，壁纸通道 P0）：包内含真壁纸图片资产（narrow/full/background
+         * 命名的大图），可提取为 Lab 聊天背景（见 DshWallpaperImporter）。
+         * 与 [DESKTOP_ONLY] 的区别同 [PET_SKIN]/[SIDEBAR]：价值在资产本身，不在 Cordis UI。
+         */
+        WALLPAPER,
         /** hook/策略型 → 人工映射成 ToolGuard，不自动执行 Cordis 代码 */
         GUARD_MAPPING,
         /** 桌面 UI / 皮肤 / 面板 → 明确标「仅桌面端」，不接 */
@@ -90,6 +96,27 @@ internal object PluginClassifier {
             return Route(
                 Target.SIDEBAR, Confidence.MEDIUM,
                 "侧边栏面板插件：可提取身份/说明为 Lab 侧边栏信息卡（实时交互面板需 dsh web 宿主）", hint,
+            )
+        }
+        // 壁纸线索也必须先于桌面词判定（2026-11-23）：theme/wallpaper 都在 DESKTOP_WORDS 里，
+        // 真壁纸资产包（dsh-arknights-theme 等）会被桌面词错杀成"仅桌面"。
+        // 排除名含 mcp 的包（wallpaper-mcp 是 MCP 服务器，不是壁纸包）。
+        val nameTokens = p.name.lowercase().split('-', '_', '.')
+        val nameIsWallpaper = nameTokens.any { it == "wallpaper" || it == "wallpapers" } &&
+            !nameTokens.contains("mcp")
+        if (nameIsWallpaper) {
+            return Route(
+                Target.WALLPAPER, Confidence.MEDIUM,
+                "包名含壁纸标识：可提取包内图片资产为 Lab 聊天背景（提取时验证真壁纸）", hint,
+            )
+        }
+        // npm 描述里的壁纸正信号（hint 只参与正信号，见上）：描述明说壁纸才给低置信线索。
+        if (hintLower != null && containsAny(hintLower, WALLPAPER_HINT_WORDS) &&
+            !containsAny(hintLower, MCP_WORDS)
+        ) {
+            return Route(
+                Target.WALLPAPER, Confidence.LOW,
+                "npm 描述含壁纸信号：可提取包内图片资产为聊天背景（提取时验证真壁纸）", hint,
             )
         }
         if (containsAny(baseHaystack, DESKTOP_WORDS)) {
@@ -152,6 +179,15 @@ internal object PluginClassifier {
             return Route(
                 Target.SIDEBAR, Confidence.HIGH,
                 "client.js 注册侧栏插槽（sidebar.panellist / sidebarRightTabs 等）；可提取为 Lab 侧边栏信息卡", hint,
+            )
+        }
+        // 壁纸资产线索（2026-11-23）：必须先于桌面宿主硬否定——真壁纸主题包本身就是经
+        // ctx.slots 挂进 dsh 桌面的，先判桌面会把整个壁纸通道堵死。同时声明 MCP 的除外
+        // （wallpaper 下载型 MCP 服务器比壁纸字样更具体）。
+        if (containsAny(text, WALLPAPER_WORDS) && !containsAny(text, MCP_WORDS)) {
+            return Route(
+                Target.WALLPAPER, Confidence.MEDIUM,
+                "包内声明壁纸资产线索；提取为聊天背景（提取时验证真壁纸）", hint,
             )
         }
         // 桌面宿主服务：命中即为硬否定，不因为同时出现 mcp 而放行。
@@ -222,6 +258,10 @@ internal object PluginClassifier {
     )
 
     private val MCP_WORDS = listOf("ctx.mcp", "@modelcontextprotocol", "dsh-mcp", "mcp-server", "mcp_server")
+    /** 壁纸正信号：包名 token（wallpaper/wallpapers）或 npm 描述明说壁纸 */
+    private val WALLPAPER_HINT_WORDS = listOf("壁纸", "wallpaper", "wallpapers")
+    /** manifest 级壁纸线索：package.json/patch 文本提到壁纸（真伪由提取器解包后定性） */
+    private val WALLPAPER_WORDS = listOf("wallpaper", "壁纸")
     private val SKILL_WORDS = listOf("skill.md", "ctx.skills", "dsh-tool-skill")
     private val GUARD_WORDS = listOf("tools/pre-execute", "tools/post-execute", "agent/turn-stopping", "ctx.guard")
     private val DESKTOP_WORDS = listOf("desktop", "桌宠", "皮肤", "theme", "wallpaper", "slot", "panel")

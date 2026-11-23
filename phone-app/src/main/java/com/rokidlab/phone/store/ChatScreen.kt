@@ -123,6 +123,7 @@ import com.rokidlab.phone.ai.KnowledgeBase
 import com.rokidlab.phone.ai.PhoneFinder
 import com.rokidlab.phone.ai.SkillRegistry
 import com.rokidlab.phone.ai.dsh.PetSkinStore
+import com.rokidlab.phone.ai.dsh.WallpaperStore
 import com.rokidlab.phone.aiui.AiuiDemoCard
 import com.rokidlab.phone.aiui.AiuiDemoController
 import com.rokidlab.phone.app.LabApplication
@@ -1479,10 +1480,12 @@ internal fun ChatModule(app: LabApplication) {
     // 左边缘右滑唤起侧栏（2026-11-21，对齐 dsh 侧栏手势）：整页包一层 Box，左缘
     // 16dp 隐形热区监听右滑——独立热区不占布局、不干扰列表滚动，只吃从左缘起的横向拖动
     Box(modifier = Modifier.fillMaxSize()) {
+    // 聊天背景层（2026-11-23 壁纸通道）：无壁纸 = 原纯色 BrewBg；有壁纸 = 降采样图片 +
+    // 阅读保护 scrim（压暗一层，气泡文字仍可读）。壁纸经 WallpaperStore 管理。
+    ChatWallpaperLayer()
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(BrewBg)
             .imePadding()
             .navigationBarsPadding(),
     ) {
@@ -2589,6 +2592,8 @@ internal fun ChatModule(app: LabApplication) {
     // 进聊天页先无条件恢复持久化状态（prefs 开关 + 侧栏插件勾选）——之前 sync 藏在
     // DshPetOverlay 里、而它只在 liveEnabled=true 时才组合，重启后永远读不回开关（死锁）。
     LaunchedEffect(Unit) { DshPetOverlayState.sync(ctx) }
+    // 聊天背景壁纸：进页恢复激活壁纸（prefs → snapshot state，壁纸层据此重组）
+    LaunchedEffect(Unit) { WallpaperStore.loadActive(ctx) }
     if (DshPetOverlayState.liveEnabled) {
         DshPetOverlay(Modifier.fillMaxSize())
     }
@@ -3107,3 +3112,41 @@ private suspend fun decodePetAvatar(path: String): android.graphics.Bitmap? =
     withContext(Dispatchers.IO) {
         runCatching { BitmapFactory.decodeFile(path) }.getOrNull()
     }
+
+/**
+ * 聊天背景层（2026-11-23 壁纸通道 P0）：
+ * - 无激活壁纸：原样铺 BrewBg 纯色（观感零变化）；
+ * - 有激活壁纸：按屏幕尺寸**降采样**解码（5MB jpg 直接全尺寸解码会吃掉几十 MB 堆内存，
+ *   inSampleSize 是硬要求），ContentScale.Crop 铺满，再压一层 BrewBg scrim——
+ *   气泡文字的可读性优先于壁纸的显示效果。
+ */
+@Composable
+private fun ChatWallpaperLayer() {
+    val wall = WallpaperStore.activeWallpaper
+    if (wall == null) {
+        Box(Modifier.fillMaxSize().background(BrewBg))
+        return
+    }
+    val ctx = LocalContext.current
+    var bmp by remember(wall.id) { mutableStateOf<android.graphics.Bitmap?>(null) }
+    LaunchedEffect(wall.id) {
+        bmp = withContext(Dispatchers.IO) {
+            val dm = ctx.resources.displayMetrics
+            runCatching { WallpaperStore.decodeScaled(wall.imagePath, dm.widthPixels, dm.heightPixels) }.getOrNull()
+        }
+    }
+    val bitmap = bmp
+    if (bitmap == null) {
+        // 解码中 / 解码失败：回落纯色（壁纸坏了就当没有，与桌宠皮肤同一条边界）
+        Box(Modifier.fillMaxSize().background(BrewBg))
+    } else {
+        Image(
+            bitmap = bitmap.asImageBitmap(),
+            contentDescription = null,
+            modifier = Modifier.fillMaxSize(),
+            contentScale = ContentScale.Crop,
+        )
+        // 阅读保护 scrim：压暗一层，聊天气泡文字仍可读
+        Box(Modifier.fillMaxSize().background(BrewBg.copy(alpha = 0.55f)))
+    }
+}
