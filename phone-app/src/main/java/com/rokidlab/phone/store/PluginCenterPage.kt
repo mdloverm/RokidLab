@@ -24,6 +24,7 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Search
@@ -118,8 +119,13 @@ internal fun PluginCenterPage(
     val scope = rememberCoroutineScope()
 
     var sources by remember { mutableStateOf(DshIndexSourceStore.load(ctx)) }
+    // 进程级解析缓存预热（2026-11-23 用户反馈「每次进中心都要加载一次」）：Dialog 每次开关
+    // 都整页卸载、重解析 10MB 索引太浪费——进页先把上次解析结果直接摆出来（零等待），
+    // 后台走既有 etag/6h 协商静默刷新。
     var results by remember {
-        mutableStateOf<Map<String, DshPluginIndex.Result>>(emptyMap())
+        mutableStateOf<Map<String, DshPluginIndex.Result>>(
+            sources.mapNotNull { s -> DshIndexMemCache.get(s.url)?.let { s.url to it } }.toMap(),
+        )
     }
     // 页面路由（2026-11-23 设计稿三改）：0=HOME 发现/精选/列表；1=INSTALLED 已装
     // （主页面风格，从设置页进）；2=SOURCES 设置（管理索引源 + 查看已装入口）。
@@ -150,7 +156,9 @@ internal fun PluginCenterPage(
     // ② 插件详情二级页：当前打开的插件
     var detail by remember { mutableStateOf<DshPluginIndex.Plugin?>(null) }
     // ③ 精选榜单（dsh.so top-rank，固定 URL）：null = 还没拉到/拉取失败
-    var topRank by remember { mutableStateOf<DshPluginIndex.Result?>(null) }
+    var topRank by remember {
+        mutableStateOf<DshPluginIndex.Result?>(DshIndexMemCache.get(DshPluginCenterSupport.TOP_RANK_URL))
+    }
     var topRankAt by remember { mutableStateOf(0L) }
     // ④ 已装状态快照：安装成功后 reloadTick++ 触发重读（MCP/皮肤/侧栏三个 store）
     var reloadTick by remember { mutableStateOf(0) }
@@ -162,7 +170,8 @@ internal fun PluginCenterPage(
             results = emptyMap()
             return@LaunchedEffect
         }
-        busy = true
+        // 已有缓存内容时静默刷新（不闪 loading），首次进入才显示加载态
+        if (results.isEmpty()) busy = true
         val next = HashMap<String, DshPluginIndex.Result>()
         val errs = HashMap<String, String?>()
         val loadedAt = HashMap<String, Long>()
@@ -179,6 +188,7 @@ internal fun PluginCenterPage(
         }
         DshIndexSourceStore.save(ctx, updated)
         sources = updated
+        next.forEach { (u, r) -> DshIndexMemCache.put(u, r) }
         results = next
         busy = false
     }
@@ -186,6 +196,7 @@ internal fun PluginCenterPage(
     // 精选榜单：固定 URL，与索引源共用同一套缓存/协商/回退策略（loadIndexUrl）。
     LaunchedEffect(Unit) {
         val o = loadIndexUrl(ctx, DshPluginCenterSupport.TOP_RANK_URL, topRankAt)
+        DshIndexMemCache.put(DshPluginCenterSupport.TOP_RANK_URL, o.result)
         topRank = o.result
         topRankAt = o.loadedAt
     }
@@ -300,8 +311,8 @@ internal fun PluginCenterPage(
                         modifier = Modifier.padding(start = 10.dp, bottom = 2.dp),
                     )
                 }
-                Spacer(Modifier.weight(1f))
                 // 右上双图标（2026-11-23 设计稿）：🔍 弹出搜索框 / ⚙ 进设置（管理源+已装）
+                //（2026-11-23 修：删掉多余的 weight Spacer——它把版头劈成两半，字标被挤到换行）
                 IconButton(onClick = {
                     searchOpen = !searchOpen
                     if (!searchOpen) query = ""
@@ -333,36 +344,63 @@ internal fun PluginCenterPage(
             )
             Spacer(Modifier.height(10.dp))
 
-            // 搜索框（2026-11-23 设计稿：点 🔍 才弹出，带关闭钮；自动聚焦）
+            // 小搜索栏（2026-11-23 四改）：点 🔍 在图标正下方弹出一条 240dp 小栏，
+            // 不再通栏占满——搜索是偶发操作，不该常驻也不该喧宾夺主。
             if (searchOpen && tab == 0) {
                 val focusRequester = remember { FocusRequester() }
                 LaunchedEffect(Unit) { focusRequester.requestFocus() }
-                OutlinedTextField(
-                    value = query,
-                    onValueChange = { query = it },
+                Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .focusRequester(focusRequester)
-                        .padding(vertical = 4.dp),
-                    singleLine = true,
-                    placeholder = { Text(stringResource(R.string.plugin_center_search), color = BrewMuted, fontSize = 12.sp) },
-                    textStyle = TextStyle(color = BrewTextBright, fontSize = 13.sp),
-                    trailingIcon = {
-                        IconButton(onClick = {
-                            searchOpen = false
-                            query = ""
-                        }) {
-                            Icon(Icons.Filled.Close, contentDescription = null, tint = BrewMuted, modifier = Modifier.size(18.dp))
+                        .padding(top = 6.dp),
+                    horizontalArrangement = Arrangement.End,
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .width(240.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(BrewPanelHi.copy(alpha = 0.7f))
+                            .border(1.dp, BrewBorder, RoundedCornerShape(12.dp))
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Icon(Icons.Filled.Search, null, tint = BrewMuted, modifier = Modifier.size(14.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Box(Modifier.weight(1f)) {
+                            if (query.isEmpty()) {
+                                Text(
+                                    stringResource(R.string.plugin_center_search),
+                                    color = BrewMuted,
+                                    fontSize = 11.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            BasicTextField(
+                                value = query,
+                                onValueChange = { query = it },
+                                singleLine = true,
+                                textStyle = TextStyle(color = BrewTextBright, fontSize = 12.sp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .focusRequester(focusRequester),
+                            )
                         }
-                    },
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedBorderColor = BrewChat,
-                        unfocusedBorderColor = BrewBorder,
-                        focusedTextColor = BrewTextBright,
-                        unfocusedTextColor = BrewTextBright,
-                        cursorColor = BrewChat,
-                    ),
-                )
+                        Spacer(Modifier.width(6.dp))
+                        Icon(
+                            Icons.Filled.Close,
+                            contentDescription = null,
+                            tint = BrewMuted,
+                            modifier = Modifier
+                                .size(14.dp)
+                                .clip(CircleShape)
+                                .clickable {
+                                    searchOpen = false
+                                    query = ""
+                                },
+                        )
+                    }
+                }
             }
 
             // ⑤ 类型 Tab（2026-11-23，一级分类）：分段控件，与侧栏页签同款视觉语言——
@@ -977,7 +1015,6 @@ private fun PluginCard(
     val route = remember(plugin) { PluginClassifier.fromIndex(plugin) }
     val rec = remember(plugin) { DshPluginIndex.recommended(plugin) }
     val installable = isInstallable(plugin)
-    val tier = remember(plugin) { DshPluginCenterSupport.trustTier(plugin) }
 
     Row(
         modifier = Modifier
@@ -989,27 +1026,7 @@ private fun PluginCard(
             .padding(horizontal = 12.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        // 头像：分类 emoji 图标（100% 覆盖，2026-11-23 从首字符升级）；未收录分类兜底首字符
-        Box(
-            modifier = Modifier
-                .size(38.dp)
-                .clip(RoundedCornerShape(10.dp))
-                .background(BrewInfo.copy(alpha = 0.14f)),
-            contentAlignment = Alignment.Center,
-        ) {
-            val catIcon = DshCategorySupport.icon(plugin.category)
-            if (catIcon != DshCategorySupport.FALLBACK_ICON) {
-                Text(text = catIcon, fontSize = 17.sp)
-            } else {
-                Text(
-                    text = (plugin.title?.display("zh") ?: plugin.name).take(1).uppercase(),
-                    color = BrewChat,
-                    fontSize = 16.sp,
-                    fontWeight = FontWeight.Bold,
-                )
-            }
-        }
-        Spacer(Modifier.size(10.dp))
+        // 2026-11-23 用户反馈：卡片左侧分类小图标撤下（信息量低还挤占宽度）
         Column(Modifier.weight(1f)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
@@ -1061,29 +1078,20 @@ private fun PluginCard(
                     modifier = Modifier.padding(top = 2.dp),
                 )
             }
-            // 徽标行（最多一条）：可更新 > 信任等级；已装交给尾随药丸表达
+            // 徽标行（2026-11-23 用户反馈撤下「社区/官方/未验证」tier——全是启发式
+            // 推断、每个卡都写「社区」毫无信息量）：只保留「可更新」提示
             val updateText = installed?.takeIf { it.updateAvailable }?.let {
                 rec?.let { r -> stringResource(R.string.plugin_center_update_badge, r.version) }
             }
-            val trustText = stringResource(
-                when (tier) {
-                    DshPluginCenterSupport.TrustTier.OFFICIAL -> R.string.plugin_center_trust_official
-                    DshPluginCenterSupport.TrustTier.COMMUNITY -> R.string.plugin_center_trust_community
-                    DshPluginCenterSupport.TrustTier.UNVERIFIED -> R.string.plugin_center_trust_unverified
-                },
-            )
-            Text(
-                updateText ?: trustText,
-                color = when {
-                    installed?.updateAvailable == true -> BrewWarning
-                    tier == DshPluginCenterSupport.TrustTier.OFFICIAL -> BrewInfo
-                    tier == DshPluginCenterSupport.TrustTier.UNVERIFIED -> BrewWarning
-                    else -> BrewChat
-                },
-                fontSize = 10.sp,
-                fontWeight = if (installed?.updateAvailable == true) FontWeight.Medium else FontWeight.Normal,
-                modifier = Modifier.padding(top = 2.dp),
-            )
+            updateText?.let {
+                Text(
+                    it,
+                    color = BrewWarning,
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Medium,
+                    modifier = Modifier.padding(top = 2.dp),
+                )
+            }
         }
         Spacer(Modifier.size(8.dp))
         // 尾随安装控件：安装实心药丸 / 更新警示药丸 / 已装描边药丸；不可装不给按钮（点卡看详情）
@@ -1372,6 +1380,25 @@ private fun InstalledRow(label: String, onRemove: (() -> Unit)? = null) {
                     .padding(horizontal = 8.dp, vertical = 6.dp),
             )
         }
+    }
+}
+
+/**
+ * 进程级解析缓存（2026-11-23 用户反馈「每次进中心都要加载一次」）：
+ * PluginCenterPage 是 Dialog，每次开关整页卸载、remember 全部丢弃；
+ * 重读 + 重解析 10MB 索引要好几秒。这里把解析结果按 URL 存进程单例，
+ * 重新进页时零等待先展示，后台再按 etag/6h 协商静默刷新。
+ * 只存 Ok；Invalid/离线回退不进缓存，失败态每次如实重试。
+ */
+private object DshIndexMemCache {
+    private val map = HashMap<String, DshPluginIndex.Result.Ok>()
+
+    @Synchronized
+    fun get(url: String): DshPluginIndex.Result.Ok? = map[url]
+
+    @Synchronized
+    fun put(url: String, r: DshPluginIndex.Result) {
+        if (r is DshPluginIndex.Result.Ok) map[url] = r
     }
 }
 
