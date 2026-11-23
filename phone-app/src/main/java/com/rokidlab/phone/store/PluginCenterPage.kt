@@ -67,10 +67,13 @@ import com.rokidlab.phone.design.BrewAmber
 import com.rokidlab.phone.design.BrewBg
 import com.rokidlab.phone.design.BrewBorder
 import com.rokidlab.phone.design.BrewChat
+import com.rokidlab.phone.design.BrewCoral
+import com.rokidlab.phone.design.BrewCyan
 import com.rokidlab.phone.design.BrewInfo
 import com.rokidlab.phone.design.BrewMuted
 import com.rokidlab.phone.design.BrewPanel
 import com.rokidlab.phone.design.BrewPanelHi
+import com.rokidlab.phone.design.BrewPurple
 import com.rokidlab.phone.design.BrewSuccess
 import com.rokidlab.phone.design.BrewTextBright
 import com.rokidlab.phone.design.BrewWarning
@@ -234,6 +237,20 @@ internal fun PluginCenterPage(
         )
     }
 
+    // ⑥ 功能分类反查表（2026-11-23）：top-rank 索引的 metadata.category 是榜单名
+    //    （stars/npm-week…）不是功能分类，精选卡要按包名从功能索引（sources 的结果）
+    //    反查 16 类——既修精选图标，也让精选区跟随分类过滤。
+    val funcCategoryByName = remember(results, sourceUrls) {
+        val map = HashMap<String, String?>()
+        sources.forEach { src ->
+            if (src.url == DshPluginCenterSupport.TOP_RANK_URL) return@forEach
+            (results[src.url] as? DshPluginIndex.Result.Ok)?.index?.plugins?.forEach { p ->
+                map.putIfAbsent(p.name, p.category)
+            }
+        }
+        map
+    }
+
     Dialog(
         onDismissRequest = onBack,
         properties = DialogProperties(usePlatformDefaultWidth = false),
@@ -245,13 +262,30 @@ internal fun PluginCenterPage(
                 .padding(20.dp),
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    text = stringResource(R.string.plugin_center_title),
-                    color = BrewTextBright,
-                    fontSize = 18.sp,
-                    fontWeight = FontWeight.Bold,
-                    modifier = Modifier.weight(1f),
-                )
+                // 版头（2026-11-23 对齐应用商店 ModuleHeader 字标）：Rokid(珊瑚)+Lab(青)
+                // 双色 + Bold + 4sp 字距 + 小副题；「插件中心」降为副题，说明文字下移。
+                Row(verticalAlignment = Alignment.Bottom, modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Rokid",
+                        color = BrewCoral,
+                        fontSize = 20.sp,
+                        fontWeight = FontWeight.Black,
+                        letterSpacing = 4.sp,
+                    )
+                    Text(
+                        text = " Lab",
+                        color = BrewCyan,
+                        fontSize = 20.sp,
+                        fontWeight = FontWeight.Black,
+                        letterSpacing = 4.sp,
+                    )
+                    Text(
+                        text = stringResource(R.string.plugin_center_title),
+                        color = BrewMuted,
+                        fontSize = 11.sp,
+                        modifier = Modifier.padding(start = 10.dp, bottom = 2.dp),
+                    )
+                }
                 TextButton(onClick = onBack) {
                     Text(stringResource(R.string.done), color = BrewChat, fontWeight = FontWeight.Bold)
                 }
@@ -341,12 +375,20 @@ internal fun PluginCenterPage(
             // 桌宠 / 侧栏（= PluginClassifier.Target 四条安装通道）。
             if (tab == 0) {
                 val typeSegments = listOf(
-                    null to stringResource(R.string.plugin_center_cat_all),
-                    PluginClassifier.Target.MCP to stringResource(R.string.plugin_type_mcp),
-                    PluginClassifier.Target.SKILL to stringResource(R.string.plugin_type_skill),
-                    PluginClassifier.Target.PET_SKIN to stringResource(R.string.plugin_type_pet),
-                    PluginClassifier.Target.SIDEBAR to stringResource(R.string.plugin_type_sidebar),
+                    null to "✦",
+                    PluginClassifier.Target.MCP to "🔌",
+                    PluginClassifier.Target.SKILL to "📚",
+                    PluginClassifier.Target.PET_SKIN to "🐱",
+                    PluginClassifier.Target.SIDEBAR to "🧩",
                 )
+                val typeLabelRes = { t: PluginClassifier.Target ->
+                    when (t) {
+                        PluginClassifier.Target.MCP -> R.string.plugin_type_mcp
+                        PluginClassifier.Target.SKILL -> R.string.plugin_type_skill
+                        PluginClassifier.Target.PET_SKIN -> R.string.plugin_type_pet
+                        else -> R.string.plugin_type_sidebar
+                    }
+                }
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -356,8 +398,12 @@ internal fun PluginCenterPage(
                         .padding(3.dp),
                     horizontalArrangement = Arrangement.spacedBy(2.dp),
                 ) {
-                    typeSegments.forEach { (target, label) ->
+                    typeSegments.forEach { (target, emoji) ->
                         val selected = typeFilter == target
+                        val label = emoji + " " + (
+                            target?.let { stringResource(typeLabelRes(it)) }
+                                ?: stringResource(R.string.plugin_center_cat_all)
+                            )
                         Box(
                             modifier = Modifier
                                 .weight(1f)
@@ -400,22 +446,38 @@ internal fun PluginCenterPage(
                         )
                     }
                     // ③ 精选榜单（2026-11-23 版一化：Chrome 商店式 2 列网格大卡）：
-                    // 榜单顺序 = 榜优先级 + 名次，取前 4 条排 2×2；点卡进详情，药丸直装。
+                    // 榜单顺序 = 榜优先级 + 名次；**跟随类型/分类过滤**（2026-11-23 用户反馈
+                    // 「选分类后精选区纹丝不动 = 没重新显示」）——先取 60 条再过滤再截 4 条。
                     val topOk = topRank as? DshPluginIndex.Result.Ok
                     if (topOk != null) {
                         item(key = "featured") {
-                            val boards = remember(topOk) {
-                                DshPluginCenterSupport.featured(topOk.index, ::isInstallable, limit = 4)
+                            val boards = remember(topOk, funcCategoryByName, selectedCategory, typeFilter) {
+                                DshPluginCenterSupport
+                                    .featured(topOk.index, ::isInstallable, limit = 60)
+                                    .filter { e ->
+                                        val funcCat = funcCategoryByName[e.plugin.name]
+                                        (selectedCategory == null || funcCat == selectedCategory) &&
+                                            (typeFilter == null ||
+                                                PluginClassifier.fromIndex(e.plugin).target == typeFilter)
+                                    }
+                                    .take(4)
                             }
                             if (boards.isNotEmpty()) {
                                 Column {
-                                    Text(
-                                        stringResource(R.string.plugin_center_featured),
-                                        color = BrewTextBright,
-                                        fontSize = 14.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                                    )
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Text(
+                                            stringResource(R.string.plugin_center_featured),
+                                            color = BrewTextBright,
+                                            fontSize = 14.sp,
+                                            fontWeight = FontWeight.Bold,
+                                        )
+                                        Spacer(Modifier.weight(1f))
+                                        Text(
+                                            stringResource(R.string.plugin_center_featured_src),
+                                            color = BrewMuted,
+                                            fontSize = 10.sp,
+                                        )
+                                    }
                                     boards.chunked(2).forEach { rowCards ->
                                         Row(
                                             modifier = Modifier
@@ -427,6 +489,7 @@ internal fun PluginCenterPage(
                                                 Box(Modifier.weight(1f)) {
                                                     FeaturedCard(
                                                         e,
+                                                        funcCategory = funcCategoryByName[e.plugin.name],
                                                         onClick = { detail = e.plugin },
                                                         onInstall = { route ->
                                                             confirm = e.plugin to route
@@ -900,14 +963,25 @@ private fun PluginCard(
         }
         Spacer(Modifier.size(10.dp))
         Column(Modifier.weight(1f)) {
-            Text(
-                text = plugin.title?.display("zh") ?: plugin.name,
-                color = BrewTextBright,
-                fontSize = 13.sp,
-                fontWeight = FontWeight.Medium,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    text = plugin.title?.display("zh") ?: plugin.name,
+                    color = BrewTextBright,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
+                )
+                // 类型签（2026-11-23 demo 对齐）：仅四条可装通道显示，色随通道
+                when (route.target) {
+                    PluginClassifier.Target.MCP -> TypeTag("🔌", R.string.plugin_type_mcp, BrewCyan)
+                    PluginClassifier.Target.SKILL -> TypeTag("📚", R.string.plugin_type_skill, BrewSuccess)
+                    PluginClassifier.Target.PET_SKIN -> TypeTag("🐱", R.string.plugin_type_pet, BrewWarning)
+                    PluginClassifier.Target.SIDEBAR -> TypeTag("🧩", R.string.plugin_type_sidebar, BrewPurple)
+                    else -> {}
+                }
+            }
             // 一行元信息：作者 · 分类 · ★热度 · 版本（取代旧的作者行+元信息行两行碎文本）
             val meta = buildList {
                 plugin.author?.let { add(it) }
@@ -994,6 +1068,28 @@ private fun PluginCard(
 }
 
 /** 商店行尾随药丸：实心（可点）或描边（纯状态展示）。 */
+/** 类型小色签（2026-11-23）：全宽卡标题旁的通道徽章，色随安装通道。 */
+@Composable
+private fun TypeTag(icon: String, labelRes: Int, color: Color) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier
+            .padding(start = 6.dp)
+            .clip(RoundedCornerShape(999.dp))
+            .background(color.copy(alpha = 0.16f))
+            .padding(horizontal = 6.dp, vertical = 1.dp),
+    ) {
+        Text(icon, fontSize = 9.sp)
+        Text(
+            stringResource(labelRes),
+            color = color,
+            fontSize = 9.sp,
+            fontWeight = FontWeight.SemiBold,
+            modifier = Modifier.padding(start = 2.dp),
+        )
+    }
+}
+
 @Composable
 private fun ActionPill(
     label: String,
@@ -1378,6 +1474,7 @@ private fun ChipBox(label: String, selected: Boolean, onClick: () -> Unit) {
 @Composable
 private fun FeaturedCard(
     entry: DshPluginCenterSupport.FeaturedEntry,
+    funcCategory: String?,
     onClick: () -> Unit,
     onInstall: (PluginClassifier.Route) -> Unit,
 ) {
@@ -1393,7 +1490,13 @@ private fun FeaturedCard(
             .padding(12.dp),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            // 分类 emoji 大图标（真实数据：索引 icon 字段≈不存在，分类图标 100% 覆盖）
+            // 图标三级兜底（2026-11-23 修「精选没图标」）：功能索引反查 16 类 emoji
+            // → 榜单专属图标 → 标题首字符。top-rank 的 category 是榜单名，不是功能分类。
+            val icon = remember(p, funcCategory, entry.boardKey) {
+                funcCategory?.let { DshCategorySupport.icon(it).takeIf { ic -> ic != DshCategorySupport.FALLBACK_ICON } }
+                    ?: DshCategorySupport.topRankIcon(entry.boardKey)
+                    ?: (p.title?.display("zh") ?: p.name).take(1).uppercase()
+            }
             Box(
                 modifier = Modifier
                     .size(46.dp)
@@ -1401,7 +1504,7 @@ private fun FeaturedCard(
                     .background(BrewInfo.copy(alpha = 0.16f)),
                 contentAlignment = Alignment.Center,
             ) {
-                Text(text = DshCategorySupport.icon(p.category), fontSize = 22.sp)
+                Text(text = icon, fontSize = if (icon.length == 1 && icon[0].code < 0x2B00) 17.sp else 22.sp)
             }
             Spacer(Modifier.width(8.dp))
             Text(

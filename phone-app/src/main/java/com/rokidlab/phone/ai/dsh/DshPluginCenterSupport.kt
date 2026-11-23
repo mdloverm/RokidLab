@@ -124,8 +124,13 @@ internal object DshPluginCenterSupport {
      */
     const val TOP_RANK_URL = "https://cdn.dsh.so/market/top-rank.json"
 
-    /** 精选卡条目：[board] 是该条目录入的榜单分类的本地化标题（活跃榜/Star 总榜…）。 */
-    data class FeaturedEntry(val plugin: DshPluginIndex.Plugin, val board: String)
+    /**
+     * 精选卡条目：[board] 是该条目录入的榜单分类的本地化标题（活跃榜/Star 总榜…）；
+     * [boardKey] 是榜单原始 key（stars/star-gain/npm-total/npm-week/active/new-arrivals，
+     * 2026-11-23 新增——top-rank 索引的 metadata.category 就是榜单名而非功能分类，
+     * UI 用它挑榜单专属图标）。
+     */
+    data class FeaturedEntry(val plugin: DshPluginIndex.Plugin, val board: String, val boardKey: String = board)
 
     /**
      * 精选卡数据：保持榜单顺序（榜优先级 + 名次），只取能进 Lab 受管通道的条目，
@@ -139,8 +144,10 @@ internal object DshPluginCenterSupport {
         val out = ArrayList<FeaturedEntry>(limit)
         for (p in index.plugins) {
             if (!isInstallable(p)) continue
-            val board = p.category?.let { index.categories[it]?.display("zh") } ?: p.category.orEmpty()
-            out += FeaturedEntry(p, board)
+            val boardKey = p.category.orEmpty()
+            val board = boardKey.takeIf { it.isNotEmpty() }
+                ?.let { index.categories[it]?.display("zh") } ?: boardKey
+            out += FeaturedEntry(p, board, boardKey)
             if (out.size >= limit) break
         }
         return out

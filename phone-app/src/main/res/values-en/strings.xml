@@ -808,7 +808,8 @@
     <string name="plugin_center_author">Author: %1$s</string>
     <string name="plugin_center_verified">Verified</string>
     <string name="plugin_center_cat_all">All</string>
-    <string name="plugin_center_featured">Featured</string>
+    <string name="plugin_center_featured">⚡ Featured</string>
+    <string name="plugin_center_featured_src">from the DSH.SO ranking</string>
     <string name="plugin_center_trust_official">Official</string>
     <string name="plugin_center_trust_community">Community</string>
     <string name="plugin_center_trust_unverified">Unverified</string>

@@ -56,6 +56,23 @@ internal object DshCategorySupport {
 
     const val FALLBACK_ICON = "🔷"
 
+    /**
+     * top-rank 榜单原始 key → 榜单图标（2026-11-23）。
+     * ⚠️ top-rank 索引的 metadata.category 是榜单名（stars/npm-week/…），不是功能分类——
+     * 精选卡图标先按包名从功能索引反查 16 类，查不到再用这里的榜单图标兜底。
+     */
+    private val TOP_RANK_ICONS: Map<String, String> = mapOf(
+        "stars" to "⭐", // Star 总榜
+        "star-gain" to "📈", // 涨星榜
+        "npm-total" to "📦", // 下载总榜
+        "npm-week" to "🗓️", // 周下载榜
+        "active" to "🔥", // 活跃榜
+        "new-arrivals" to "🆕", // 新上架
+    )
+
+    /** 榜单专属图标；未知榜单 key 兜底 null（调用方再往首字符兜底）。 */
+    fun topRankIcon(boardKey: String?): String? = boardKey?.let { TOP_RANK_ICONS[it] }
+
     /** 分类 emoji；未知 key 兜底 🔷。 */
     fun icon(key: String?): String = key?.let { ICONS[it] } ?: FALLBACK_ICON
 
