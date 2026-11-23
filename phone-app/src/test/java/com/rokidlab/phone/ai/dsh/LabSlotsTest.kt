@@ -2,6 +2,7 @@ package com.rokidlab.phone.ai.dsh
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
@@ -85,6 +86,22 @@ class LabSlotsTest {
         assertEquals("/files/dsh_pet_skins/x/client.js", with.jsPath)
         val without = PetSkinStore.parseMeta("""{"id":"x","name":"n","source":"s","idle":"/files/idle.png"}""")!!
         assertNull(without.jsPath)
+    }
+
+    // ═══════════════ 2026-11-23 T4：videos（webm 透明视频池）═══════════════
+
+    @Test
+    fun `meta videos 字段可解析且坏值被过滤`() {
+        val skin = PetSkinStore.parseMeta(
+            """{"id":"x","name":"n","source":"s","idle":"/files/idle.png",
+                "videos":{"idle":"/d/x/video_idle.webm","click":"","busy":"/d/x/video_busy.webm"}}""",
+        )!!
+        assertEquals(
+            mapOf("idle" to "/d/x/video_idle.webm", "busy" to "/d/x/video_busy.webm"),
+            skin.videos,
+        )
+        val without = PetSkinStore.parseMeta("""{"id":"x","name":"n","source":"s","idle":"/files/idle.png"}""")!!
+        assertTrue(without.videos.isEmpty())
     }
 
     @Test

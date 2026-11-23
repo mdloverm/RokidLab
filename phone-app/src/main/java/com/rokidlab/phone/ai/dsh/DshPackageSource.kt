@@ -36,7 +36,7 @@ internal data class DshDownloadEvent(
  *   （如 dsh-desktop-pet）同名发布在 npm；git 目标**任意 IOException 都降级**，因为
  *   国内 GitHub 直链大概率连接失败/超时而非 404。
  * - 大包实测：Live2D 模型类桌宠 tarball 解压后可达 20~190MB，全量驻留内存必 OOM →
- *   流式 + [TarReader.readFiltered] 只保留素材条目，解压总量超 48MB 才拒。
+ *   流式 + [TarReader.readFiltered] 只保留素材条目，解压总量超 96MB 才拒。
  *
  * 纯逻辑与 IO 分离：URL 解析可单测；[fetchEntries] 只碰 packument + tarball 字节，
  * 沿用两个导入器的诚实边界——零代码执行。
@@ -46,9 +46,10 @@ internal object DshPackageSource {
     const val NPM_MIRROR = "https://registry.npmmirror.com"
     const val NPM_OFFICIAL = "https://registry.npmjs.org"
 
-    /** 字节 cap：packument 1MB / tar 解压后 48MB（实测 6 个超 48MB 最大 190MB 的包直接拒，其余可救） */
+    /** 字节 cap：packument 1MB / tar 解压后 96MB（T4 放宽 48→96MB：官方 dsh-pet 106 个
+     *  webm 解压后 ~67MB，48MB 会拒；实测 190MB 的 Live2D 巨包仍拒） */
     const val MAX_PACKUMENT_BYTES = 1 * 1024 * 1024
-    const val MAX_TARBALL_BYTES = 48 * 1024 * 1024
+    const val MAX_TARBALL_BYTES = 96 * 1024 * 1024
 
     /**
      * 单源整体时间预算（2026-11-24 用户反馈：git 直链慢速滴流可拖几分钟、忙标志全程被占）：

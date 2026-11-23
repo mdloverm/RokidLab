@@ -1921,6 +1921,19 @@ internal fun ChatPet(
             contentAlignment = Alignment.Center,
         ) {
             when {
+                // webm 透明视频皮肤（2026-11-23 T4）：dsh-pet 官方 VP9 alpha 视频池，
+                // Chromium WebView 播放（media3 无可发布的 vp9 软解扩展，硬解丢 alpha）
+                skin?.videos?.isNotEmpty() == true -> WebmPetView(
+                    skin = skin,
+                    phase = when {
+                        transient == "jumping" -> "click"
+                        transient == "failed" -> "failed"
+                        transient == "review" -> "done"
+                        busy || dragging -> "busy"
+                        else -> "idle"
+                    },
+                    scale = petVals.petScale,
+                )
                 // in-frame 帧序列皮肤（2026-11-23）：Lab 事件 → 清单状态名，逐帧轮播
                 skin?.framesPath != null -> InFramePetView(
                     skin = skin,
@@ -2206,6 +2219,60 @@ private fun InFramePetView(skin: PetSkin, labState: String, scale: Float) {
 
 /** 桌宠拖动钳制的几何快照（锚点 + 窗口尺寸）。 */
 private data class PetGeo(val baseX: Float = 0f, val baseY: Float = 0f, val rootW: Float = 0f, val rootH: Float = 0f)
+
+/**
+ * webm 透明视频皮肤渲染（2026-11-23 T4，dsh-pet 官方 VP9 alpha 视频池）：
+ * Chromium WebView 原生支持 VP9 alpha 合成（media3 无可发布的 vp9 软解扩展，
+ * MediaCodec 硬解 VP9 会丢 alpha 通道黑底）——透明背景 &lt;video&gt; 直播落盘 webm，
+ * 零桥接零 JS。idle/busy 循环，click/done/failed 播一轮由上层 phase 切回 idle。
+ */
+@Composable
+private fun WebmPetView(skin: PetSkin, phase: String, scale: Float) {
+    val path = skin.videos[phase] ?: skin.videos["idle"]
+    if (path == null) {
+        Icon(
+            imageVector = Icons.Filled.SmartToy,
+            contentDescription = stringResource(R.string.chat_pet_desc),
+            tint = BrewChat,
+            modifier = Modifier.size(48.dp),
+        )
+        return
+    }
+    val loop = phase == "idle" || phase == "busy"
+    val html = remember(path, loop) { petVideoHtml(path, loop) }
+    AndroidView(
+        modifier = Modifier.size(96.dp * scale, 128.dp * scale),
+        factory = { ctx ->
+            android.webkit.WebView(ctx).apply {
+                setBackgroundColor(android.graphics.Color.TRANSPARENT)
+                settings.allowFileAccess = true
+                settings.javaScriptEnabled = false
+                settings.mediaPlaybackRequiresUserGesture = false
+                // 触摸穿透：点击/拖拽归外层宠物容器，WebView 只当显示器
+                isEnabled = false
+                isClickable = false
+                isFocusable = false
+            }
+        },
+        update = { wv ->
+            if (wv.tag != html) {
+                wv.tag = html
+                val dir = File(path).parent ?: "/"
+                wv.loadDataWithBaseURL("file://$dir/", html, "text/html", "utf-8", null)
+            }
+        },
+    )
+}
+
+/** 透明背景 <video> 宿主页：src 用相对名（baseURL 指向皮肤目录），loop 由相位决定。 */
+private fun petVideoHtml(videoPath: String, loop: Boolean): String {
+    val name = File(videoPath).name
+    return "<!DOCTYPE html><html><head><meta name='viewport' content='width=device-width,initial-scale=1'>" +
+        "<style>html,body{margin:0;padding:0;background:transparent;overflow:hidden;height:100%}" +
+        "video{width:100%;height:100%;object-fit:contain;background:transparent}</style></head><body>" +
+        "<video src='" + name + "' autoplay muted playsinline" + (if (loop) " loop" else "") +
+        "></video></body></html>"
+}
 
 /** 解码皮肤素材：压到 384px 长边（96dp 渲染足够），失败静默回落默认图标。 */
 private suspend fun decodeSkinImage(path: String?): android.graphics.Bitmap? = path?.let {

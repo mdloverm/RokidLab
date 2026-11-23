@@ -313,4 +313,55 @@ class DshPetSkinImporterTest {
         val out = bundle(js)
         assertTrue(out.sounds.isEmpty())
     }
+
+    // ── 2026-11-23 T4 dsh-pet webm 透明视频 ─────────────────────
+
+    private val WEBM_BYTES = ByteArray(200).also {
+        it[0] = 0x1A.toByte(); it[1] = 0x45.toByte()
+        it[2] = 0xDF.toByte(); it[3] = 0xA3.toByte()
+    }
+
+    @Test
+    fun `webm_config_jsonc 池映射五相位`() {
+        val cfg = """
+            { // 行注释应被剥离
+              "animations": { "idle": ["待机呼吸休闲"], "clicks": ["点击回应-开心跃动"] },
+              "events": { "workStatus": [
+                "工作状态-思考冒泡", "工作状态-忙碌点按", "工作状态-清点归档",
+                "工作状态-原地踱步张望", "工作状态-雀跃庆祝", "工作状态-垂头叹气冒汗"
+              ] }
+            }
+        """.trimIndent()
+        val entries = listOf(
+            TarReader.Entry("assets/config.jsonc", cfg.toByteArray()),
+            TarReader.Entry("assets/webm/待机呼吸休闲.webm", WEBM_BYTES),
+            TarReader.Entry("assets/webm/点击回应-开心跃动.webm", WEBM_BYTES),
+            TarReader.Entry("assets/webm/工作状态-忙碌点按.webm", WEBM_BYTES),
+            TarReader.Entry("assets/webm/工作状态-雀跃庆祝.webm", WEBM_BYTES),
+            TarReader.Entry("assets/webm/工作状态-垂头叹气冒汗.webm", WEBM_BYTES),
+        )
+        val out = DshPetSkinImporter.pickWebmAnim(entries)!!
+        assertEquals(setOf("idle", "click", "busy", "done", "failed"), out.videos.keys)
+        assertEquals("assets/webm/待机呼吸休闲.webm", out.videos["idle"]?.path)
+        assertEquals("assets/webm/工作状态-垂头叹气冒汗.webm", out.videos["failed"]?.path)
+    }
+
+    @Test
+    fun `webm 无 config 时按文件名关键词兜底`() {
+        val entries = listOf(
+            TarReader.Entry("anim/stand_breath.webm", WEBM_BYTES),
+            TarReader.Entry("anim/working.webm", WEBM_BYTES),
+            TarReader.Entry("anim/tap_response.webm", WEBM_BYTES),
+        )
+        val out = DshPetSkinImporter.pickWebmAnim(entries)!!
+        assertEquals("anim/stand_breath.webm", out.videos["idle"]?.path)
+        assertEquals("anim/working.webm", out.videos["busy"]?.path)
+        assertEquals("anim/tap_response.webm", out.videos["click"]?.path)
+    }
+
+    @Test
+    fun `webm 坏字节被魔数丢弃且无 idle 返回 null`() {
+        val entries = listOf(TarReader.Entry("anim/idle.webm", ByteArray(200)))
+        assertNull(DshPetSkinImporter.pickWebmAnim(entries))
+    }
 }

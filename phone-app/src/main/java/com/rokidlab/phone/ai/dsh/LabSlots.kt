@@ -64,6 +64,14 @@ data class PetSkin(
      * 覆盖层取数顺序：激活皮肤的 jsPath 优先于侧栏可运行插件（DshPetOverlay）。
      */
     val jsPath: String? = null,
+    /**
+     * dsh-pet webm 透明视频池（2026-11-23 T4）：phase → webm 绝对路径，
+     * phase ∈ VIDEO_PHASES（idle/busy/click/done/failed）。dsh 官方 dsh-pet 包
+     * 106 个 VP9 alpha webm（config.jsonc animations.idle/clicks +
+     * events.workStatus 档位）。渲染走 Chromium WebView（VP9 alpha 原生支持，
+     * media3 无 vp9 扩展可发布）。
+     */
+    val videos: Map<String, String> = emptyMap(),
     /** 主题包附带立绘（2026-11-24 用户拍板「一整套只显示一个主题条目」）：不进任何列表，只随主题激活/删除 */
     val hidden: Boolean = false,
 )
@@ -252,6 +260,7 @@ object PetSkinStore {
     private const val KEY_SHEET = "sheet"
     private const val KEY_SOUNDS = "sounds"
     private const val KEY_FRAMES = "frames"
+    private const val KEY_VIDEOS = "videos"
     private const val KEY_JS = "js"
     private const val KEY_AT = "importedAt"
     private const val KEY_HIDDEN = "hidden"
@@ -266,6 +275,12 @@ object PetSkinStore {
     const val MAX_SOUND_BYTES = 5 * 1024 * 1024
     /** 单皮肤音效条数天花板（done/failed/click 三相位也用不完 8 条） */
     const val MAX_SOUND_COUNT = 8
+    /** webm 透明视频相位全集（原生状态名，与渲染端 WebmPetView 对齐） */
+    val VIDEO_PHASES = setOf("idle", "busy", "click", "done", "failed")
+    /** 单个 webm 字节数天花板：官方最大 1.3MB，放宽到 8MB 兜大分辨率包 */
+    const val MAX_VIDEO_BYTES = 8 * 1024 * 1024
+    /** 单皮肤 webm 条数天花板：5 相位 + 余量 */
+    const val MAX_VIDEO_COUNT = 8
     /** in-frame 帧序列帧数天花板（原 32） */
     const val MAX_FRAMES = 64
     /** 解码尺寸天花板（长边像素，原 512）：渲染前就压住内存 */
@@ -349,6 +364,18 @@ object PetSkinStore {
             if (!ext.matches(Regex("\\.[a-z0-9]{2,5}"))) return ImportResult.Fail("bad sound ext: $ext")
             soundPaths[phase] = "sound_$phase$ext" // 相对名，落盘后转绝对路径
         }
+        // webm 透明视频第二道防线：相位白名单 + EBML 魔数 + 尺寸 + 条数（T4）
+        val videoPaths = mutableMapOf<String, String>()
+        for ((phase, pair) in extra?.videos.orEmpty()) {
+            val (ext, bytes) = pair
+            if (phase !in VIDEO_PHASES) return ImportResult.Fail("bad video phase: $phase")
+            if (bytes.size !in 65..MAX_VIDEO_BYTES || !isWebmBytes(bytes)) {
+                return ImportResult.Fail("bad video bytes: $phase")
+            }
+            if (!ext.matches(Regex("\\.[a-z0-9]{2,5}"))) return ImportResult.Fail("bad video ext: $ext")
+            videoPaths[phase] = "video_$phase$ext"
+        }
+        if (videoPaths.size > MAX_VIDEO_COUNT) return ImportResult.Fail("too many videos: ${videoPaths.size}")
         // 帧序列第二道防线：清单尺寸 + 帧图逐一过 decodeCheck + 文件名白名单
         var framesRelPath: String? = null
         if (extra?.framesJson != null) {
@@ -385,6 +412,7 @@ object PetSkinStore {
                 if (busyBytes != null) File(dir, busyName).writeBytes(busyBytes)
             }
             for ((phase, rel) in soundPaths) File(dir, rel).writeBytes(extra!!.sounds.getValue(phase).second)
+            for ((phase, rel) in videoPaths) File(dir, rel).writeBytes(extra!!.videos.getValue(phase).second)
             if (extra?.framesJson != null) {
                 for ((name, bytes) in extra.frameImages) File(dir, name).writeBytes(bytes)
                 File(dir, FRAMES_JSON).writeBytes(extra.framesJson)
@@ -397,6 +425,7 @@ object PetSkinStore {
                 else busyBytes?.let { File(dir, busyName).absolutePath },
                 spriteSheetPath = sheetBytes?.let { File(dir, sheetName).absolutePath },
                 sounds = soundPaths.mapValues { (_, rel) -> File(dir, rel).absolutePath },
+                videos = videoPaths.mapValues { (_, rel) -> File(dir, rel).absolutePath },
                 framesPath = framesRelPath?.let { File(dir, it).absolutePath },
                 jsPath = jsRelPath?.let { File(dir, it).absolutePath },
             )
@@ -433,6 +462,11 @@ object PetSkinStore {
                 for (key in so.keys()) m[key] = so.optString(key)
                 m.filterValues { it.isNotBlank() }
             } ?: emptyMap(),
+            videos = o.optJSONObject(KEY_VIDEOS)?.let { vo ->
+                val m = mutableMapOf<String, String>()
+                for (key in vo.keys()) m[key] = vo.optString(key)
+                m.filterValues { it.isNotBlank() }
+            } ?: emptyMap(),
             framesPath = o.optString(KEY_FRAMES).ifBlank { null },
             jsPath = o.optString(KEY_JS).ifBlank { null },
             hidden = o.optBoolean(KEY_HIDDEN, false),
@@ -453,6 +487,11 @@ object PetSkinStore {
             for ((phase, path) in m.sounds) so.put(phase, path)
             put(KEY_SOUNDS, so)
         }
+        if (m.videos.isNotEmpty()) {
+            val vo = JSONObject()
+            for ((phase, path) in m.videos) vo.put(phase, path)
+            put(KEY_VIDEOS, vo)
+        }
         m.framesPath?.let { put(KEY_FRAMES, it) }
         m.jsPath?.let { put(KEY_JS, it) }
         put(KEY_AT, m.importedAt)
@@ -463,16 +502,17 @@ object PetSkinStore {
         val f = File(File(rootDir(ctx), skinId), "meta.json")
         if (!f.isFile) return null
         val skin = parseMeta(f.readText()) ?: return null
-        // 路径安全：meta 里的 idle/busy/sounds/frames/js 必须真在它自己的目录里（防 meta 被外部改动指向别处）
+        // 路径安全：meta 里的 idle/busy/sounds/frames/videos/js 必须真在它自己的目录里（防 meta 被外部改动指向别处）
         val dirPath = File(rootDir(ctx), skinId).canonicalPath + File.separator
         fun inDir(path: String) = File(path).canonicalPath.startsWith(dirPath)
         val idleOk = inDir(skin.idlePath)
         val busyOk = skin.busyPath == null || inDir(skin.busyPath)
         val sheetOk = skin.spriteSheetPath == null || inDir(skin.spriteSheetPath)
         val soundsOk = skin.sounds.values.all { inDir(it) }
+        val videosOk = skin.videos.values.all { inDir(it) }
         val framesOk = skin.framesPath == null || inDir(skin.framesPath)
         val jsOk = skin.jsPath == null || inDir(skin.jsPath)
-        return if (idleOk && busyOk && sheetOk && soundsOk && framesOk && jsOk) skin else null
+        return if (idleOk && busyOk && sheetOk && soundsOk && videosOk && framesOk && jsOk) skin else null
     }
 
     /** 解码校验结果：isFailure=true 时 failureReason 才有意义。 */
@@ -517,6 +557,12 @@ data class ExtraAssets(
      * DshPetOverlay 全屏透明 WebView 宿主真实运行（插件自绘桌宠，Lab 零改动承载）。
      */
     val clientJs: ByteArray? = null,
+    /**
+     * webm 透明视频池（T4）：phase ∈ idle/busy/click/done/failed → (".webm", 字节)。
+     * dsh-pet 官方协议（config.jsonc 池 → 相位映射）。渲染走 Chromium WebView
+     * VP9 alpha（media3 无可发布的 vp9 扩展）。
+     */
+    val videos: Map<String, Pair<String, ByteArray>> = emptyMap(),
 )
 
 /** 图片字节 → 落盘扩展名（决定渲染端走动图还是静态解码路径；认不出就 .bin 走静态） */
@@ -540,3 +586,8 @@ internal fun isAudioBytes(b: ByteArray): Boolean = b.size > 64 && (
         b[0] == 'I'.code.toByte() && b[1] == 'D'.code.toByte() && b[2] == '3'.code.toByte() ||
         b[0] == 0xFF.toByte() && (b[1].toInt() and 0xE0) == 0xE0
     )
+
+/** webm/matroska 字节魔数判据（EBML 头 0x1A45DFA3，T4 透明视频第二道防线）。 */
+internal fun isWebmBytes(b: ByteArray): Boolean = b.size > 64 &&
+    b[0] == 0x1A.toByte() && b[1] == 0x45.toByte() &&
+    b[2] == 0xDF.toByte() && b[3] == 0xA3.toByte()

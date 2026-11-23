@@ -34,15 +34,17 @@ internal object DshPetSkinImporter {
 
     private val IMAGE_EXT = listOf(".png", ".webp", ".gif", ".jpg", ".jpeg")
     private val AUDIO_EXT = listOf(".mp3", ".wav", ".ogg")
+    private val VIDEO_EXT = listOf(".webm")
 
-    /** 流式拉取的条目过滤器：图片/音频素材 + dsh 官方 pet.json（精灵图）+ in-frame manifest.json
-     *  + JS/JSON 文本条目（T1 内嵌 base64 资产的数据源；总 tar 48MB cap 兜底内存） */
+    /** 流式拉取的条目过滤器：图片/音频/webm 素材 + dsh 官方 pet.json（精灵图）+ in-frame manifest.json
+     *  + JS/JSON 文本条目（T1 内嵌 base64 资产的数据源；总 tar 96MB cap 兜底内存） */
     private fun isImageEntry(path: String): Boolean {
         val lower = path.lowercase()
         val base = lower.substringAfterLast('/')
         return base.length > 1 && lower.split('/').none { it.startsWith(".") } &&
             !"/$lower".contains("/node_modules/") &&
             (IMAGE_EXT.any { base.endsWith(it) } || AUDIO_EXT.any { base.endsWith(it) } ||
+                VIDEO_EXT.any { base.endsWith(it) } ||
                 base.endsWith(".js") || base.endsWith(".json"))
     }
     private val BUSY_WORDS = listOf("busy", "working", "thinking", "talking", "active", "run")
@@ -346,6 +348,87 @@ internal object DshPetSkinImporter {
         else -> null
     }
 
+    // ── 纯逻辑：dsh-pet webm 透明视频协议（2026-11-23，T4）──────────
+    // dsh 官方 dsh-pet：assets/config.jsonc 的 animations 池（idle/turn/drag/clicks/
+    // moves/categories）+ events.workStatus 档位（0=thinking,1=working,2=result,
+    // 3=waiting,4=success,5=error）→ assets/webm/<动作名>.webm（VP9 alpha）。
+    // Lab 映射到五相位（idle/busy/click/done/failed）；渲染走 Chromium WebView
+    // （Chromium 原生支持 VP9 alpha；media3 无可发布的 vp9 软解扩展）。
+
+    class WebmBundle(val videos: Map<String, TarReader.Entry>)
+
+    /** 兜底用：无 config.jsonc 时按 webm 文件名关键词映射相位（中英都收） */
+    private val VIDEO_KEYWORDS = mapOf(
+        "idle" to listOf("idle", "stand", "breath", "wait", "待机", "呼吸", "漂浮"),
+        "busy" to listOf("work", "busy", "think", "工作", "忙碌", "思考", "点按"),
+        "click" to listOf("click", "tap", "press", "点击", "回应", "挠痒"),
+        "done" to listOf("success", "done", "celebrat", "result", "成功", "庆祝", "雀跃", "归档"),
+        "failed" to listOf("error", "fail", "失败", "叹气", "错误"),
+    )
+
+    /** JSONC → JSON：去掉块注释（斜杠星号）与行注释（双斜杠）。池值都是动作名，无 URL 场景。 */
+    private fun stripJsonComments(s: String): String =
+        s.replace(Regex("/\\*[\\s\\S]*?\\*/"), "")
+            .replace(Regex("(?m)//[^\\n\\r]*"), "")
+
+    fun pickWebmAnim(
+        entries: List<TarReader.Entry>,
+        maxPerFile: Int = PetSkinStore.MAX_VIDEO_BYTES,
+        maxCount: Int = PetSkinStore.MAX_VIDEO_COUNT,
+    ): WebmBundle? {
+        val videos = LinkedHashMap<String, TarReader.Entry>()
+        fun webmFiles() = entries.filter {
+            it.path.lowercase().endsWith(".webm") &&
+                it.bytes.size in 65..maxPerFile && isWebmBytes(it.bytes)
+        }
+        // 主路径：config.jsonc（官方协议，池里取首个动作）
+        val config = entries.firstOrNull { e ->
+            val lower = e.path.lowercase()
+            val base = lower.substringAfterLast('/')
+            (base == "config.jsonc" || base == "config.json") &&
+                lower.split('/').none { it.startsWith(".") } &&
+                !"/$lower".contains("/node_modules/") && e.bytes.size in 1..MAX_TEXT_ENTRY_BYTES
+        }
+        if (config != null) {
+            val o = runCatching { stripJsonComments(String(config.bytes, Charsets.UTF_8)) }
+                .getOrNull()?.let { runCatching { org.json.JSONObject(it) }.getOrNull() }
+            if (o != null) {
+                val anims = o.optJSONObject("animations")
+                val work = o.optJSONObject("events")?.optJSONArray("workStatus")
+                fun firstOf(arr: org.json.JSONArray?): String? {
+                    if (arr == null) return null
+                    for (i in 0 until arr.length()) arr.optString(i).takeIf { it.isNotBlank() }?.let { return it }
+                    return null
+                }
+                val wants = listOfNotNull(
+                    firstOf(anims?.optJSONArray("idle"))?.let { "idle" to it },
+                    firstOf(anims?.optJSONArray("clicks"))?.let { "click" to it },
+                    work?.optString(1)?.takeIf { it.isNotBlank() }?.let { "busy" to it },
+                    work?.optString(4)?.takeIf { it.isNotBlank() }?.let { "done" to it },
+                    work?.optString(5)?.takeIf { it.isNotBlank() }?.let { "failed" to it },
+                )
+                val webm = webmFiles()
+                for ((phase, name) in wants) {
+                    if (videos.size >= maxCount) break
+                    webm.firstOrNull { it.path.lowercase().substringAfterLast('/') == "${name.lowercase()}.webm" }
+                        ?.let { videos[phase] = it }
+                }
+            }
+        }
+        // 兜底：无 config（或 config 里没抽全）时按文件名关键词映射，相位互不重复用图
+        val fallback = webmFiles().filter { e -> videos.values.none { it.path == e.path } }
+        for ((phase, words) in VIDEO_KEYWORDS) {
+            if (videos.size >= maxCount) break
+            if (videos.containsKey(phase)) continue
+            fallback.firstOrNull { e ->
+                val base = e.path.lowercase().substringAfterLast('/')
+                words.any { base.contains(it) }
+            }?.let { videos[phase] = it }
+        }
+        // idle 是底座：没有 idle 视频就不能当视频皮肤（回退静态挑选）
+        return if ("idle" in videos) WebmBundle(videos) else null
+    }
+
     // ── T2：包内 client.js（dsh 插件 web 客户端）──────────────
 
     /** 1×1 透明 PNG（JS-only 桌宠包的原生占位：真形象由 WebView 插件自绘） */
@@ -428,6 +511,29 @@ internal object DshPetSkinImporter {
                         sounds = sounds,
                         framesJson = inframe.framesJson,
                         frameImages = inframe.images.mapValues { (_, e) -> e.bytes },
+                        clientJs = clientJs,
+                    ),
+                )
+                if (result is PetSkinStore.ImportResult.Ok) PetSkinStore.setActive(ctx, result.skin.id)
+                return@runCatching result
+            }
+            // 优先 3：dsh-pet webm 透明视频协议（config.jsonc 池 + VP9 alpha webm）→
+            // Chromium WebView 播放。idle 用 1×1 占位 PNG 承载——真形象是透明视频。
+            val webm = pickWebmAnim(entries)
+            if (webm != null) {
+                val meta = PetSkin(
+                    id = skinId,
+                    name = displayName.ifBlank { pkgName },
+                    source = "$pkgName@$version",
+                    idlePath = "",
+                    busyPath = null,
+                    importedAt = System.currentTimeMillis(),
+                )
+                val result = PetSkinStore.saveImported(
+                    ctx, meta, PLACEHOLDER_PNG, null, null,
+                    ExtraAssets(
+                        sounds = sounds,
+                        videos = webm.videos.mapValues { (_, e) -> ".webm" to e.bytes },
                         clientJs = clientJs,
                     ),
                 )
