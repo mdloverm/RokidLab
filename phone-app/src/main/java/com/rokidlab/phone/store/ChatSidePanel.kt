@@ -103,7 +103,6 @@ import com.rokidlab.phone.design.BrewTextBright
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.LinearOutSlowInEasing
 import androidx.compose.animation.core.tween
 import java.io.File
 import java.text.SimpleDateFormat
@@ -381,8 +380,8 @@ internal fun ChatSidePanel(
         if (closing) return
         closing = true
         scope.launch {
-            val slideJob = launch { slide.animateTo(-1f, tween(600, easing = LinearOutSlowInEasing)) }
-            val scrimJob = launch { scrim.animateTo(0f, tween(600, easing = LinearOutSlowInEasing)) }
+            val slideJob = launch { slide.animateTo(-1f, tween(240, easing = FastOutSlowInEasing)) }
+            val scrimJob = launch { scrim.animateTo(0f, tween(240, easing = FastOutSlowInEasing)) }
             slideJob.join()
             scrimJob.join()
             onDismiss()
