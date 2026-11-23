@@ -14,8 +14,10 @@ import java.net.URL
  * 提取成 Lab 的 [PetSkin]（插座契约见 LabSlots.kt）。
  *
  * 🚨 边界（与「跑 dsh 插件」划清界限）：
- * - 只搬**素材文件**（图片/音频/帧清单），不执行包内任何 JS/Cordis 代码——形象与动画帧
- *   能搬，交互动效由 Lab 原生复刻（PetStateMachine / InFramePetView / PetSoundPlayer）；
+ * - 搬**素材文件**（图片/音频/帧清单）+ 从包内 JS/JSON 文本提取 **base64 内嵌资产**
+ *   （T1，2026-11-23：dsh-whale-pet-plugin 实证 40 个 wav 藏在配置 JS 里）——
+ *   只做数据解码按魔数分类，绝不执行包内任何 JS/Cordis 代码，形象与动画帧由
+ *   Lab 原生复刻（PetStateMachine / InFramePetView / PetSoundPlayer）；
  * - 下载只碰 registry 的 packument + tarball（或 GitHub tarball 直链），字节只进
  *   [TarReader]（素材提取器）→ [PetSkinStore.decodeCheck]（真图校验）→ store 落盘，
  *   绝无代码执行路径；
@@ -33,14 +35,15 @@ internal object DshPetSkinImporter {
     private val IMAGE_EXT = listOf(".png", ".webp", ".gif", ".jpg", ".jpeg")
     private val AUDIO_EXT = listOf(".mp3", ".wav", ".ogg")
 
-    /** 流式拉取的条目过滤器：图片/音频素材 + dsh 官方 pet.json（精灵图）+ in-frame manifest.json */
+    /** 流式拉取的条目过滤器：图片/音频素材 + dsh 官方 pet.json（精灵图）+ in-frame manifest.json
+     *  + JS/JSON 文本条目（T1 内嵌 base64 资产的数据源；总 tar 48MB cap 兜底内存） */
     private fun isImageEntry(path: String): Boolean {
         val lower = path.lowercase()
         val base = lower.substringAfterLast('/')
         return base.length > 1 && lower.split('/').none { it.startsWith(".") } &&
             !"/$lower".contains("/node_modules/") &&
             (IMAGE_EXT.any { base.endsWith(it) } || AUDIO_EXT.any { base.endsWith(it) } ||
-                base == "pet.json" || base == "manifest.json")
+                base.endsWith(".js") || base.endsWith(".json"))
     }
     private val BUSY_WORDS = listOf("busy", "working", "thinking", "talking", "active", "run")
     private val IDLE_WORDS = listOf("idle", "normal", "stand", "default", "wait", "rest", "calm", "static")
@@ -226,6 +229,123 @@ internal object DshPetSkinImporter {
         return InFrameBundle(norm.toString().toByteArray(), images)
     }
 
+    // ── 纯逻辑：包内 JS/JSON 内嵌 base64 资产提取（2026-11-23，T1）──────────
+    // dsh-whale-pet-plugin 实证形态：`new Audio('data:audio/wav;base64,'+b64)`——
+    // 完整 data URI 与「前缀+裸 base64 块拼接」两种都要抓。只提取数据不执行代码：
+    // 解码后按魔数分类（isAudioBytes / sniffImageExt），垃圾字节（长 hex token 等）直接丢弃。
+
+    /** 单个文本条目字节数天花板：再大就不是「带内嵌素材的配置 JS」了 */
+    const val MAX_TEXT_ENTRY_BYTES = 16 * 1024 * 1024
+    /** 内嵌图片伪条目数天花板 */
+    const val MAX_EMBEDDED_IMAGES = 16
+
+    private val DATA_URI = Regex("data:(audio|image)/[a-z0-9.+-]{2,10};base64,([A-Za-z0-9+/=\\r\\n]{64,})")
+    private val BARE_B64 = Regex("[A-Za-z0-9+/=]{256,}")
+    private const val SOUND_CONTEXT_WINDOW = 160
+
+    /** 内嵌资产提取结果：图片伪条目（喂 pickSkinAssets）+ 相位音效（喂 ExtraAssets.sounds） */
+    class EmbeddedBundle(
+        val imageEntries: List<TarReader.Entry>,
+        val sounds: Map<String, Pair<String, ByteArray>>,
+    )
+
+    /**
+     * 扫描包内 .js/.json 文本条目，提取 base64 内嵌的音频/图片。确定性规则（可单测）：
+     * 1. 完整 data URI（`data:audio|image/<mime>;base64,<payload>`）先抓并消费；
+     * 2. 裸 base64 块（≥256 字符）后抓——已消费的 data URI 区间置空防重复；
+     * 3. 解码后按魔数分类：音频 → 相位（匹配点前 160 字符窗口内的相位词根，
+     *    全不命中进 unmatched，结束时兜底当 done，对齐 pickSounds 语义）；
+     *    图片 → 伪条目 `embedded/<idle|busy|img>_<n>.<ext>`（同样按上下文词根命名，
+     *    喂给 pickSkinAssets 时真实文件在前、伪条目在后，关键词命中真实文件优先）。
+     */
+    fun pickEmbeddedAssets(
+        entries: List<TarReader.Entry>,
+        maxTextBytes: Int = MAX_TEXT_ENTRY_BYTES,
+        maxImages: Int = MAX_EMBEDDED_IMAGES,
+        maxSounds: Int = PetSkinStore.MAX_SOUND_COUNT,
+    ): EmbeddedBundle {
+        val images = mutableListOf<TarReader.Entry>()
+        val sounds = LinkedHashMap<String, Pair<String, ByteArray>>()
+        val unmatchedAudio = mutableListOf<Pair<String, ByteArray>>()
+        for (e in entries) {
+            if (images.size >= maxImages && sounds.size >= maxSounds) break
+            val lower = e.path.lowercase()
+            val base = lower.substringAfterLast('/')
+            if (!(base.endsWith(".js") || base.endsWith(".json"))) continue
+            if (lower.split('/').any { it.startsWith(".") } || "/$lower".contains("/node_modules/")) continue
+            if (e.bytes.size !in 1..maxTextBytes) continue
+            val text = runCatching { String(e.bytes, Charsets.UTF_8) }.getOrNull() ?: continue
+            // 第一遍：完整 data URI
+            val spans = mutableListOf<IntRange>()
+            for (m in DATA_URI.findAll(text)) {
+                if (images.size >= maxImages && sounds.size >= maxSounds) break
+                spans += m.range
+                handleEmbedded(m.groupValues[2], m.groupValues[1], text, m.range.first, images, sounds, unmatchedAudio, maxImages, maxSounds)
+            }
+            // 第二遍：裸 base64 块（已消费的 data URI 区间置空，避免同一份数据抓两次）
+            val chars = text.toCharArray()
+            for (r in spans) for (i in r) if (i < chars.size) chars[i] = ' '
+            val blanked = String(chars)
+            for (m in BARE_B64.findAll(blanked)) {
+                if (images.size >= maxImages && sounds.size >= maxSounds) break
+                handleEmbedded(m.value, null, text, m.range.first, images, sounds, unmatchedAudio, maxImages, maxSounds)
+            }
+        }
+        if (!sounds.containsKey("done")) unmatchedAudio.firstOrNull()?.let { sounds["done"] = it }
+        return EmbeddedBundle(images, sounds)
+    }
+
+    /** 单个 base64 块的处理：解码 → 魔数分类 → 归位（音效相位 / 图片伪条目）。 */
+    private fun handleEmbedded(
+        b64: String,
+        mimeLabel: String?,
+        text: String,
+        matchStart: Int,
+        images: MutableList<TarReader.Entry>,
+        sounds: MutableMap<String, Pair<String, ByteArray>>,
+        unmatchedAudio: MutableList<Pair<String, ByteArray>>,
+        maxImages: Int,
+        maxSounds: Int,
+    ) {
+        val bytes = runCatching { java.util.Base64.getMimeDecoder().decode(b64) }.getOrNull() ?: return
+        if (bytes.size < 65) return
+        val context = text.substring(maxOf(0, matchStart - SOUND_CONTEXT_WINDOW), matchStart).lowercase()
+        if (isAudioBytes(bytes)) {
+            val pair = audioExt(bytes, mimeLabel) to bytes
+            when (val phase = phaseFromContext(context)) {
+                null -> unmatchedAudio += pair
+                else -> if (phase !in sounds && sounds.size < maxSounds) sounds[phase] = pair
+            }
+        } else {
+            val ext = sniffImageExt(bytes)
+            if (ext == ".bin" || images.size >= maxImages) return
+            val keyword = when {
+                BUSY_WORDS.any { context.contains(it) } -> "busy"
+                IDLE_WORDS.any { context.contains(it) } -> "idle"
+                else -> "img"
+            }
+            images += TarReader.Entry("embedded/$keyword${images.size}$ext", bytes)
+        }
+    }
+
+    /** 音频落盘扩展名：魔数（RIFF....WAVE / OggS）优先，mime 标签兜底，缺省 .mp3。 */
+    private fun audioExt(b: ByteArray, label: String?): String = when {
+        b.size > 12 && b[8] == 'W'.code.toByte() && b[9] == 'A'.code.toByte() &&
+            b[10] == 'V'.code.toByte() && b[11] == 'E'.code.toByte() -> ".wav"
+        b[0] == 'O'.code.toByte() && b[1] == 'g'.code.toByte() -> ".ogg"
+        label == "wav" -> ".wav"
+        label == "ogg" -> ".ogg"
+        else -> ".mp3"
+    }
+
+    /** 匹配点前窗口文本 → 相位（failed > done > click，与 pickSounds 词根同序）。 */
+    private fun phaseFromContext(ctx: String): String? = when {
+        SOUND_FAILED_WORDS.any { ctx.contains(it) } -> "failed"
+        SOUND_DONE_WORDS.any { ctx.contains(it) } -> "done"
+        SOUND_CLICK_WORDS.any { ctx.contains(it) } -> "click"
+        else -> null
+    }
+
     // ── 网络 + 编排 ────────────────────────────────────────────
 
     /**
@@ -244,12 +364,18 @@ internal object DshPetSkinImporter {
     ): PetSkinStore.ImportResult = withContext(Dispatchers.IO) {
         Log.i(TAG, "import start: $pkgName@$version source=$source")
         runCatching {
-            val entries = DshPackageSource.fetchEntries(pkgName, version, source, ::stream, ::isImageEntry, onEvent)
+            val fetched = DshPackageSource.fetchEntries(pkgName, version, source, ::stream, ::isImageEntry, onEvent)
+            // T1：包内 JS/JSON 内嵌 base64 资产（音频/图片）——只提取数据不执行代码；
+            // 伪条目排真实文件之后，两态挑选与协议命中都以真实文件优先
+            val embedded = pickEmbeddedAssets(fetched)
+            val entries = fetched + embedded.imageEntries
             val skinId = "dsh-pet-" + "$pkgName@$version".hashCode().toUInt().toString(16).take(10)
-            // 音效（三种 dsh 协议共用）：phase → (ext, bytes)，落盘走 store 第二道防线
+            // 音效（三种 dsh 协议共用）：phase → (ext, bytes)，文件音效优先，内嵌音效补位
             val sounds = pickSounds(entries).mapValues { (_, e) ->
                 val ext = "." + e.path.substringAfterLast('/').substringAfterLast('.', "bin").lowercase()
                 ext to e.bytes
+            }.let { fileSounds ->
+                LinkedHashMap(fileSounds).apply { embedded.sounds.forEach { (phase, pair) -> putIfAbsent(phase, pair) } }
             }
             // 优先 1：dsh 官方 Codex 精灵图协议（pet.json + spritesheet）→ 完整逐帧动画
             val codex = pickCodexSpritesheet(entries)

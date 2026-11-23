@@ -2,6 +2,7 @@ package com.rokidlab.phone.ai.dsh
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /** 桌宠素材挑选纯逻辑：确定性规则逐条钉死（关键词优先、兜底、排除项）。 */
@@ -202,5 +203,114 @@ class DshPetSkinImporterTest {
         )
         val frames = (0 until count).map { entry("assets/f$it.webp", size = 500) }
         assertNull(DshPetSkinImporter.pickInFrame(listOf(manifest) + frames))
+    }
+
+    // ── 2026-11-23 T1 包内 JS/JSON 内嵌 base64 资产提取 ─────────
+
+    private val WAV_BYTES = ByteArray(200).also {
+        it[0] = 'R'.code.toByte(); it[1] = 'I'.code.toByte()
+        it[2] = 'F'.code.toByte(); it[3] = 'F'.code.toByte()
+        it[8] = 'W'.code.toByte(); it[9] = 'A'.code.toByte()
+        it[10] = 'V'.code.toByte(); it[11] = 'E'.code.toByte()
+    }
+    private val PNG_BYTES = ByteArray(200).also {
+        it[0] = 0x89.toByte(); it[1] = 'P'.code.toByte()
+        it[2] = 'N'.code.toByte(); it[3] = 'G'.code.toByte()
+    }
+
+    private fun b64(b: ByteArray) = java.util.Base64.getEncoder().encodeToString(b)
+
+    private fun bundle(vararg entries: TarReader.Entry) =
+        DshPetSkinImporter.pickEmbeddedAssets(entries.toList())
+
+    @Test
+    fun `data_URI 音频按上下文归相位`() {
+        val js = TarReader.Entry("config.js", "var clickSnd = 'data:audio/wav;base64,${b64(WAV_BYTES)}';".toByteArray())
+        val out = bundle(js)
+        assertEquals("click", out.sounds.keys.single())
+        assertEquals(".wav", out.sounds["click"]?.first)
+    }
+
+    @Test
+    fun `拼接形态裸 base64 音频提取（whale 模式）且无词根兜底 done`() {
+        val js = TarReader.Entry(
+            "config.js",
+            "new Audio('data:audio/wav;base64,'+b64); var b64 = \"${b64(WAV_BYTES)}\";".toByteArray(),
+        )
+        val out = bundle(js)
+        // 前缀后面跟的是 `'+b64)` 非法字符，data URI 正则不命中；裸块命中后按魔数归类
+        assertEquals("done", out.sounds.keys.single())
+        assertTrue(out.sounds["done"]?.second?.contentEquals(WAV_BYTES) == true)
+    }
+
+    @Test
+    fun `data URI 与裸块不重复提取`() {
+        val js = TarReader.Entry("config.js", "var s='data:audio/mpeg;base64,${b64(WAV_BYTES)}';".toByteArray())
+        val out = bundle(js)
+        assertEquals(1, out.sounds.size)
+        assertEquals("done", out.sounds.keys.single())
+        // 魔数优先于 mime 标签：字节是真 wav（RIFF....WAVE），mime 却写 mpeg → .wav 落盘
+        assertEquals(".wav", out.sounds["done"]?.first)
+    }
+
+    @Test
+    fun `data URI 图片变伪条目且可被两态挑选`() {
+        val js = TarReader.Entry("config.js", "var img = \"data:image/png;base64,${b64(PNG_BYTES)}\";".toByteArray())
+        val out = bundle(js)
+        assertEquals(1, out.imageEntries.size)
+        val pseudo = out.imageEntries.single()
+        assert(pseudo.path.startsWith("embedded/")) { pseudo.path }
+        assert(pseudo.path.endsWith(".png")) { pseudo.path }
+        val pick = DshPetSkinImporter.pickSkinAssets(out.imageEntries)
+        assertEquals(pseudo.path, pick?.first?.path)
+    }
+
+    @Test
+    fun `裸块图片按上下文词根命名供两态挑选`() {
+        val js = TarReader.Entry(
+            "config.js",
+            "var busyImg = \"${b64(PNG_BYTES)}\"; var normalPic = \"${b64(PNG_BYTES)}\";".toByteArray(),
+        )
+        val out = bundle(js)
+        // busyImg 命中 busy 词根 → busy 态；normalPic 命中 normal 词根 → idle 态
+        assertEquals(2, out.imageEntries.size)
+        val pick = DshPetSkinImporter.pickSkinAssets(out.imageEntries)
+        assertEquals("embedded/busy0.png", pick?.second?.path)
+        assertEquals("embedded/idle1.png", pick?.first?.path)
+    }
+
+    @Test
+    fun `垃圾 base64（超长 hex）被魔数检查丢弃`() {
+        val js = TarReader.Entry("config.js", "var token = \"${"abcdef0123456789".repeat(32)}\";".toByteArray())
+        val out = bundle(js)
+        assertTrue(out.imageEntries.isEmpty())
+        assertTrue(out.sounds.isEmpty())
+    }
+
+    @Test
+    fun `音效条数 cap 生效`() {
+        val js = TarReader.Entry(
+            "config.js",
+            listOf("done", "click", "failed").joinToString("") { phase ->
+                "var ${phase}Snd = \"${b64(WAV_BYTES)}\";"
+            }.toByteArray(),
+        )
+        val out = DshPetSkinImporter.pickEmbeddedAssets(listOf(js), maxSounds = 2)
+        assertEquals(2, out.sounds.size)
+    }
+
+    @Test
+    fun `文本条目过大跳过`() {
+        val big = TarReader.Entry("config.js", ByteArray(200).also { it[0] = 'a'.code.toByte() })
+        val out = DshPetSkinImporter.pickEmbeddedAssets(listOf(big), maxTextBytes = 100)
+        assertTrue(out.imageEntries.isEmpty())
+        assertTrue(out.sounds.isEmpty())
+    }
+
+    @Test
+    fun `坏 base64 解码失败静默跳过`() {
+        val js = TarReader.Entry("config.js", "var s = 'data:audio/wav;base64,!!notb64!!';".toByteArray())
+        val out = bundle(js)
+        assertTrue(out.sounds.isEmpty())
     }
 }

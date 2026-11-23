@@ -247,20 +247,22 @@ object PetSkinStore {
     private const val KEY_AT = "importedAt"
     private const val KEY_HIDDEN = "hidden"
 
-    /** 单图字节数天花板：桌宠 36dp 渲染，超过 2MB 的"形象"必是别的用途（壁纸/贴包） */
-    const val MAX_IMAGE_BYTES = 2 * 1024 * 1024
-    /** 精灵图集字节天花板：官方 Codex 图集 1536×1872 webp 可到数 MB */
-    const val MAX_SHEET_BYTES = 8 * 1024 * 1024
-    /** 单条音效字节数天花板：SoundPool 短音效场景，超过 2MB 的"音效"必是别的用途 */
-    const val MAX_SOUND_BYTES = 2 * 1024 * 1024
+    // 2026-11-23 T3 全线放宽（用户口径：必须保证功能，边界放宽）——渲染端有 384px 解码
+    // 天花板 + SoundPool 失败静默兜底，导入上限不再是功能的敌人。
+    /** 单图字节数天花板（原 2MB） */
+    const val MAX_IMAGE_BYTES = 8 * 1024 * 1024
+    /** 精灵图集字节天花板（原 8MB）：官方 Codex 图集 1536×1872 webp 可到数 MB */
+    const val MAX_SHEET_BYTES = 16 * 1024 * 1024
+    /** 单条音效字节数天花板（原 2MB） */
+    const val MAX_SOUND_BYTES = 5 * 1024 * 1024
     /** 单皮肤音效条数天花板（done/failed/click 三相位也用不完 8 条） */
     const val MAX_SOUND_COUNT = 8
-    /** in-frame 帧序列帧数天花板 */
-    const val MAX_FRAMES = 32
-    /** 解码尺寸天花板（长边像素）：渲染前就压住内存 */
-    const val MAX_DIMENSION = 512
-    /** 帧序列清单 JSON 字节数天花板 */
-    const val MAX_FRAMES_JSON_BYTES = 64 * 1024
+    /** in-frame 帧序列帧数天花板（原 32） */
+    const val MAX_FRAMES = 64
+    /** 解码尺寸天花板（长边像素，原 512）：渲染前就压住内存 */
+    const val MAX_DIMENSION = 768
+    /** 帧序列清单 JSON 字节数天花板（原 64KB） */
+    const val MAX_FRAMES_JSON_BYTES = 256 * 1024
     /** 合法音效相位（渲染端 PetSoundPlayer 只消费这三个） */
     val SOUND_PHASES = setOf("done", "failed", "click")
     /** 帧序列清单文件名（皮肤目录内） */
