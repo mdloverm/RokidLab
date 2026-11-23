@@ -1,0 +1,101 @@
+package com.rokidlab.phone.ai.dsh
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/**
+ * 主题提取器纯逻辑（2026-11-24 三改）：文本扫描兜底候选 caps + 立绘挑选词根/排除。
+ * 配色映射本身由 CssThemeParserTest 覆盖，这里钉死挑选层。
+ */
+class DshThemeImporterTest {
+
+    private fun entry(path: String, size: Int = 64 * 1024) =
+        TarReader.Entry(path, ByteArray(size))
+
+    private val acidNoirYml = """
+        theme:
+          name: acid-noir
+        css:
+          --an-accent: "#B4FF39"
+          --an-structure: "#111111"
+          --an-event: "#FF3EA5"
+          --an-warning: "#FFB347"
+    """.trimIndent()
+
+    // ── 文本扫描兜底 ─────────────────────────────────────────
+
+    @Test
+    fun `无 CSS 时文本文件可扫描出配色变量`() {
+        val vars = CssThemeParser.extractVars(acidNoirYml)
+        val mapped = CssThemeParser.mapTheme(vars)
+        assertTrue(mapped != null && mapped.matched >= 2)
+        assertTrue(mapped!!.slots.values.all { it.matches(Regex("#[0-9A-F]{6}")) })
+    }
+
+    @Test
+    fun `pickTextFiles 只收文本扩展名且确定性排序`() {
+        val yml = entry("package/theme/theme.yml")
+        val js = entry("package/src/index.js")
+        val css = entry("package/style.css")
+        val png = entry("package/assets/a.png")
+        val pick = DshThemeImporter.pickTextFiles(listOf(png, js, yml, css))
+        // css 不进文本兜底候选（css 走优先路径），png 不参与
+        assertEquals(listOf(js.path, yml.path), pick.map { it.path })
+    }
+
+    @Test
+    fun `pickTextFiles capped：单文件超限剔除 总量封顶`() {
+        val big = entry("package/a.js", size = DshThemeImporter.MAX_CSS_BYTES + 1) // 单文件超限
+        val many = (0 until 40).map { entry("package/b%02d.json".format(it), size = 100 * 1024) }
+        val pick = DshThemeImporter.pickTextFiles(listOf(big) + many)
+        assertEquals(DshThemeImporter.MAX_TEXT_FILES, pick.size) // 32×100KB=3.2MB 未触总量顶
+        assertEquals("package/b00.json", pick.first().path)
+        // 总量封顶：300KB/个，4MB 只装得下 13 个
+        val fat = (0 until 20).map { entry("package/c%02d.json".format(it), size = 300 * 1024) }
+        assertEquals(13, DshThemeImporter.pickTextFiles(fat).size)
+    }
+
+    // ── 立绘挑选 ─────────────────────────────────────────────
+
+    @Test
+    fun `立绘词根命中优先（路径序）`() {
+        val rope = entry("package/assets/rope.png")
+        val maid = entry("package/assets/maid.png")
+        val wall = entry("package/assets/bg.jpg", size = 3 * 1024 * 1024)
+        val pick = DshThemeImporter.pickPetIllustration(listOf(wall, maid, rope))
+        assertEquals(maid.path, pick?.path) // maid < rope 字典序，取路径序第一个
+    }
+
+    @Test
+    fun `立绘兜底取最大 PNG 且排除壁纸撞图`() {
+        val wall = entry("package/assets/best.png", size = 2 * 1024 * 1024)
+        val other = entry("package/assets/illust.png", size = 100 * 1024)
+        val pick = DshThemeImporter.pickPetIllustration(listOf(wall, other), excludePaths = setOf(wall.path))
+        assertEquals(other.path, pick?.path)
+    }
+
+    @Test
+    fun `立绘候选过小或全排除时返回 null`() {
+        val icon = entry("package/assets/icon.png", size = 1024) // < 32KB 不配当立绘
+        assertNull(DshThemeImporter.pickPetIllustration(listOf(icon)))
+        val cand = entry("package/assets/char.png")
+        assertNull(DshThemeImporter.pickPetIllustration(listOf(cand), excludePaths = setOf(cand.path)))
+    }
+
+    @Test
+    fun `previews 截图目录不进立绘候选`() {
+        val shot = entry("package/previews/char-1.png", size = 512 * 1024)
+        assertNull(DshThemeImporter.pickPetIllustration(listOf(shot)))
+    }
+
+    @Test
+    fun `主题包整体编排：壁纸挑选 capped 到 4 张`() {
+        val walls = (0 until 8).map { entry("package/assets/%02d-narrow.webp".format(it), size = 1024 * 1024) }
+        assertEquals(
+            DshThemeImporter.MAX_WALLPAPERS,
+            DshWallpaperImporter.pickWallpapers(walls).take(DshThemeImporter.MAX_WALLPAPERS).size,
+        )
+    }
+}

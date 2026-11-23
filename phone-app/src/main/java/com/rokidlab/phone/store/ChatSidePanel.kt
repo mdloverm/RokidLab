@@ -771,7 +771,8 @@ internal fun ChatSidePanel(
                                     // 恢复默认背景（有激活壁纸才出）
                                     if (WallpaperStore.activeWallpaper != null) {
                                         item(key = "wall-default") {
-                                            PetSkinRow(
+                                            BeautifyRow(
+                                                thumb = { Box(Modifier.fillMaxSize().background(BrewBg)) },
                                                 name = stringResource(R.string.wallpaper_manage_default),
                                                 source = "",
                                                 active = false,
@@ -815,9 +816,13 @@ internal fun ChatSidePanel(
                                             modifier = Modifier.padding(start = 4.dp, top = 12.dp),
                                         )
                                     }
-                                    // 默认配色行：点击退出第三方模式回内置冰蓝（一键兜底）
+                                    // 默认主题行：点击退出第三方模式回内置冰蓝（一键兜底）
                                     item(key = "theme-default") {
-                                        PetSkinRow(
+                                        BeautifyRow(
+                                            thumb = {
+                                                // 内置冰蓝四色（运行时 getter，跟随当前默认色板）
+                                                ThemeThumb(listOf(BrewBg, BrewPanel, BrewChat, BrewInfo))
+                                            },
                                             name = stringResource(R.string.side_theme_default_colors),
                                             source = "",
                                             active = !BrewThemeManager.isCustom,
@@ -836,8 +841,14 @@ internal fun ChatSidePanel(
                                     } else {
                                         items(themes.size, key = { "theme-${themes[it].id}" }) { i ->
                                             val t = themes[i]
-                                            ThemeRow(
-                                                profile = t,
+                                            BeautifyRow(
+                                                thumb = {
+                                                    ThemeThumb(
+                                                        listOf("bg", "panel", "store", "chat").map { parseHexColor(t.colors[it]) },
+                                                    )
+                                                },
+                                                name = t.name,
+                                                source = t.source,
                                                 active = BrewThemeManager.isCustom && BrewThemeManager.activeCustomId == t.id,
                                                 onPick = {
                                                     BrewThemeManager.applyCustomTheme(t.id, t.name, t.colors)
@@ -875,7 +886,15 @@ internal fun ChatSidePanel(
                                     }
                                     // 宠物目录（petdex 轻量版）：形象清单 + 默认图标兜底，点击切换
                                     item(key = "pet-default") {
-                                        PetSkinRow(
+                                        BeautifyRow(
+                                            thumb = {
+                                                Icon(
+                                                    imageVector = Icons.Filled.SmartToy,
+                                                    contentDescription = null,
+                                                    tint = BrewMuted,
+                                                    modifier = Modifier.size(28.dp),
+                                                )
+                                            },
                                             name = stringResource(R.string.side_pet_default),
                                             source = "",
                                             active = PetSkinStore.activeSkin == null,
@@ -894,11 +913,20 @@ internal fun ChatSidePanel(
                                     }
                                     items(petSkins.size, key = { "skin-${petSkins[it].id}" }) { i ->
                                         val skin = petSkins[i]
-                                        PetSkinRow(
+                                        BeautifyRow(
+                                            thumb = { PetSkinThumb(skin) },
                                             name = skin.name,
                                             source = skin.source,
                                             active = PetSkinStore.activeSkin?.id == skin.id,
                                             onPick = { PetSkinStore.setActive(ctx, skin.id) },
+                                            onDelete = {
+                                                PetSkinStore.remove(ctx, skin.id)
+                                                scope.launch {
+                                                    petSkins = withContext(Dispatchers.IO) {
+                                                        runCatching { PetSkinStore.list(ctx) }.getOrDefault(emptyList())
+                                                    }
+                                                }
+                                            },
                                         )
                                     }
                                 }
@@ -1212,102 +1240,134 @@ private fun PetOverlaySwitchRow(enabled: Boolean, pluginName: String?, onToggle:
     }
 }
 
-/** 宠物形象行（petdex 轻量版）：点击切换激活皮肤，当前项打勾。 */
+/**
+ * 美化行通用容器（2026-11-24 三改）：与 WallpaperRow 同款视觉——56dp 缩略图 + 名称/来源
+ * + 当前徽标 + 删除。壁纸/主题/桌宠三个分组的行与默认行共用，保证三组样式一致。
+ */
 @Composable
-private fun PetSkinRow(name: String, source: String, active: Boolean, onPick: () -> Unit) {
+private fun BeautifyRow(
+    thumb: @Composable () -> Unit,
+    name: String,
+    source: String,
+    active: Boolean,
+    onPick: () -> Unit,
+    onDelete: (() -> Unit)? = null,
+) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(BrewShapeStandard)
-            .background(BrewBg.copy(alpha = 0.45f))
-            .border(1.dp, BrewBorder, BrewShapeStandard)
+            .clip(RoundedCornerShape(12.dp))
+            .background(BrewPanel)
+            .border(1.dp, if (active) BrewChat else BrewBorder, RoundedCornerShape(12.dp))
             .clickable(onClick = onPick)
-            .padding(horizontal = 12.dp, vertical = 10.dp),
+            .padding(10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Text(
-            text = name,
-            color = BrewTextBright,
-            fontSize = 13.sp,
-            fontWeight = FontWeight.Medium,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f),
-        )
-        if (active) {
-            Text(text = "✓", color = BrewSuccess, fontSize = 13.sp)
-        } else if (source.isNotEmpty()) {
-            Text(
-                text = source,
-                color = BrewMuted,
-                fontSize = 10.sp,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-        }
-    }
-}
-
-/** 配色主题行（2026-11-24 配色通道）：色板预览圆点 + 名称/来源 + 当前徽标 + 删除。 */
-@Composable
-private fun ThemeRow(profile: ThemeProfile, active: Boolean, onPick: () -> Unit, onDelete: () -> Unit) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(BrewShapeStandard)
-            .background(BrewBg.copy(alpha = 0.45f))
-            .border(1.dp, if (active) BrewChat else BrewBorder, BrewShapeStandard)
-            .clickable(onClick = onPick)
-            .padding(horizontal = 12.dp, vertical = 10.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        // 色板预览：bg/panel/store/chat 四圆点（该槽位缺失则跳过）
-        Row(
-            horizontalArrangement = Arrangement.spacedBy(3.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            listOf("bg", "panel", "store", "chat").forEach { key ->
-                parseHexColor(profile.colors[key])?.let { c ->
-                    Box(
-                        modifier = Modifier
-                            .size(12.dp)
-                            .clip(CircleShape)
-                            .background(c)
-                            .border(0.5.dp, BrewBorder, CircleShape),
+        Box(
+            modifier = Modifier
+                .size(56.dp)
+                .clip(RoundedCornerShape(10.dp))
+                .background(BrewPanelHi),
+            contentAlignment = Alignment.Center,
+        ) { thumb() }
+        Spacer(Modifier.width(10.dp))
+        Column(Modifier.weight(1f)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    text = name,
+                    color = BrewTextBright,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
+                )
+                if (active) {
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        stringResource(R.string.wallpaper_manage_active),
+                        color = BrewSuccess,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
                     )
                 }
             }
-        }
-        Spacer(Modifier.width(10.dp))
-        Column(Modifier.weight(1f)) {
-            Text(
-                text = profile.name,
-                color = BrewTextBright,
-                fontSize = 13.sp,
-                fontWeight = FontWeight.Medium,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            if (profile.source.isNotEmpty()) {
+            if (source.isNotEmpty()) {
                 Text(
-                    text = profile.source,
+                    text = source,
                     color = BrewMuted,
-                    fontSize = 10.sp,
+                    fontSize = 11.sp,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
             }
         }
-        if (active) {
-            Text(text = "✓", color = BrewSuccess, fontSize = 13.sp)
+        if (onDelete != null) {
+            Spacer(Modifier.width(8.dp))
+            Text(
+                text = stringResource(R.string.wallpaper_manage_delete),
+                color = BrewCoral,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(8.dp))
+                    .clickable(onClick = onDelete)
+                    .padding(horizontal = 8.dp, vertical = 6.dp),
+            )
         }
-        Text(
-            text = "✕",
-            color = BrewMuted,
-            fontSize = 13.sp,
-            modifier = Modifier
-                .clickable(onClick = onDelete)
-                .padding(start = 8.dp, top = 6.dp, bottom = 6.dp, end = 2.dp),
+    }
+}
+
+/** 主题色板缩略图：bg/panel/store/chat 四色 2×2 圆点（缺槽位留 BrewPanelHi 底色）。 */
+@Composable
+private fun ThemeThumb(colors: List<Color?>) {
+    Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+        colors.chunked(2).forEach { rowColors ->
+            Row(horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+                rowColors.forEach { c ->
+                    Box(
+                        modifier = Modifier
+                            .size(12.dp)
+                            .clip(CircleShape)
+                            .background(c ?: BrewPanelHi)
+                            .border(0.5.dp, BrewBorder, CircleShape),
+                    )
+                }
+            }
+        }
+    }
+}
+
+/** 桌宠皮肤缩略图：idle 图降采样解码（与 WallpaperRow 同款 128px 折半），失败回落默认图标。 */
+@Composable
+private fun PetSkinThumb(skin: PetSkin) {
+    var thumb by remember(skin.id) { mutableStateOf<android.graphics.Bitmap?>(null) }
+    LaunchedEffect(skin.id) {
+        thumb = withContext(Dispatchers.IO) {
+            runCatching {
+                val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeFile(skin.idlePath, opts)
+                if (opts.outWidth <= 0) return@runCatching null
+                var sample = 1
+                while (opts.outWidth / (sample * 2) >= 128 && opts.outHeight / (sample * 2) >= 128) sample *= 2
+                BitmapFactory.decodeFile(skin.idlePath, BitmapFactory.Options().apply { inSampleSize = sample })
+            }.getOrNull()
+        }
+    }
+    val t = thumb
+    if (t != null) {
+        Image(
+            bitmap = t.asImageBitmap(),
+            contentDescription = null,
+            modifier = Modifier.fillMaxSize(),
+            contentScale = ContentScale.Crop,
+        )
+    } else {
+        Icon(
+            imageVector = Icons.Filled.SmartToy,
+            contentDescription = null,
+            tint = BrewMuted,
+            modifier = Modifier.size(28.dp),
         )
     }
 }

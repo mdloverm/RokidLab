@@ -1010,11 +1010,17 @@ internal fun PluginCenterPage(
                                 importingTheme = false
                                 when (result) {
                                     is ThemeImportResult.Ok -> {
-                                        Toast.makeText(
-                                            ctx,
-                                            ctx.getString(R.string.plugin_center_theme_ok, result.name),
-                                            Toast.LENGTH_LONG,
-                                        ).show()
+                                        // 主题包 = 换色 + 换背景 + 换桌宠：成功 toast 把顺带提取的资产一并告知
+                                        val msg = buildString {
+                                            append(ctx.getString(R.string.plugin_center_theme_ok, result.name))
+                                            if (result.wallpaperCount > 0) {
+                                                append(ctx.getString(R.string.plugin_center_theme_ok_walls, result.wallpaperCount))
+                                            }
+                                            result.petSkinName?.let {
+                                                append(ctx.getString(R.string.plugin_center_theme_ok_pet, it))
+                                            }
+                                        }
+                                        Toast.makeText(ctx, msg, Toast.LENGTH_LONG).show()
                                         reloadTick++
                                     }
                                     is ThemeImportResult.Fail -> Toast.makeText(
@@ -1060,7 +1066,6 @@ internal fun PluginCenterPage(
 private fun localizeFailReason(ctx: android.content.Context, reason: String): String = when {
     reason.contains("no usable image") -> ctx.getString(R.string.plugin_center_fail_no_image)
     reason.contains("no usable wallpaper") -> ctx.getString(R.string.plugin_center_fail_no_wallpaper)
-    reason.contains("no css theme files") -> ctx.getString(R.string.plugin_center_theme_fail_no_css)
     reason.contains("no recognizable theme") -> ctx.getString(R.string.plugin_center_theme_fail_no_vars)
     reason.contains("no client.js") -> ctx.getString(R.string.plugin_center_side_fail_no_client)
     reason.contains("registers no sidebar slot") -> ctx.getString(R.string.plugin_center_side_fail_no_slot)

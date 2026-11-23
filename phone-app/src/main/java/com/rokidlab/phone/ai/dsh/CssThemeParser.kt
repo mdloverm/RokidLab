@@ -44,14 +44,16 @@ internal object CssThemeParser {
     /**
      * 提取 `--name: value`（纯函数可测）：去注释 → 正则扫描。同名变量**后者覆盖**
      * （CSS 级联语义）。返回 name（不含 `--`，小写）→ 原始值。
+     * 值不含换行（颜色声明不跨行；跨行渐变本就被 parseColor 跳过）且剥掉引号——
+     * 后者让文本扫描兜底（yml/json 里 `--x: "#hex"`）与 CSS 共用同一条解析路径。
      */
     fun extractVars(css: String): Map<String, String> {
         val cleaned = css.replace(Regex("/\\*.*?\\*/", RegexOption.DOT_MATCHES_ALL), " ")
         val out = LinkedHashMap<String, String>()
-        val re = Regex("--([A-Za-z0-9_-]+)\\s*:\\s*([^;{}]+)")
+        val re = Regex("--([A-Za-z0-9_-]+)\\s*:\\s*([^;{}\\n]+)")
         for (m in re.findAll(cleaned)) {
             val name = m.groupValues[1].lowercase()
-            val value = m.groupValues[2].trim()
+            val value = m.groupValues[2].trim().trim('\'', '"')
             if (value.isNotEmpty()) out[name] = value
         }
         return out
