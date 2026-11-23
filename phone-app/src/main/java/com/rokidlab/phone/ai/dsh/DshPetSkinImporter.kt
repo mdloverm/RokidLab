@@ -14,7 +14,8 @@ import java.net.URL
  * 提取成 Lab 的 [PetSkin]（插座契约见 LabSlots.kt）。
  *
  * 🚨 边界（与「跑 dsh 插件」划清界限）：
- * - 只搬**图片文件**，不执行包内任何 JS/Cordis 代码——形象能搬，动画帧与交互是 Lab 原生实现；
+ * - 只搬**素材文件**（图片/音频/帧清单），不执行包内任何 JS/Cordis 代码——形象与动画帧
+ *   能搬，交互动效由 Lab 原生复刻（PetStateMachine / InFramePetView / PetSoundPlayer）；
  * - 下载只碰 registry 的 packument + tarball（或 GitHub tarball 直链），字节只进
  *   [TarReader]（素材提取器）→ [PetSkinStore.decodeCheck]（真图校验）→ store 落盘，
  *   绝无代码执行路径；
@@ -30,14 +31,16 @@ internal object DshPetSkinImporter {
     // ── 纯逻辑：素材挑选（可单测）──────────────────────────────
 
     private val IMAGE_EXT = listOf(".png", ".webp", ".gif", ".jpg", ".jpeg")
+    private val AUDIO_EXT = listOf(".mp3", ".wav", ".ogg")
 
-    /** 流式拉取的条目过滤器：图片素材 + dsh 官方 pet.json 清单（精灵图协议入口） */
+    /** 流式拉取的条目过滤器：图片/音频素材 + dsh 官方 pet.json（精灵图）+ in-frame manifest.json */
     private fun isImageEntry(path: String): Boolean {
         val lower = path.lowercase()
         val base = lower.substringAfterLast('/')
         return base.length > 1 && lower.split('/').none { it.startsWith(".") } &&
             !"/$lower".contains("/node_modules/") &&
-            (IMAGE_EXT.any { base.endsWith(it) } || base == "pet.json")
+            (IMAGE_EXT.any { base.endsWith(it) } || AUDIO_EXT.any { base.endsWith(it) } ||
+                base == "pet.json" || base == "manifest.json")
     }
     private val BUSY_WORDS = listOf("busy", "working", "thinking", "talking", "active", "run")
     private val IDLE_WORDS = listOf("idle", "normal", "stand", "default", "wait", "rest", "calm", "static")
@@ -99,6 +102,130 @@ internal object DshPetSkinImporter {
         return idle to busy.takeIf { it !== idle }
     }
 
+    // ── 纯逻辑：音效相位挑选（2026-11-23，对齐 dsh 生态三种音效协议）──────────
+
+    /** 相位词根：done/failed/click（PetSoundPlayer 只消费这三个相位） */
+    private val SOUND_DONE_WORDS = listOf("done", "finish", "complete", "success", "ok")
+    private val SOUND_FAILED_WORDS = listOf("fail", "error", "oops", "sad")
+    private val SOUND_CLICK_WORDS = listOf("click", "tap", "pet", "touch", "press")
+
+    /**
+     * 从 tar 条目里挑相位音效。确定性规则（可单测）：
+     * 1. 候选 = 音频扩展名 + 大小在 (64, maxBytes] + 排除隐藏/node_modules；
+     * 2. 词根分类：failed > done > click（一个文件只归一个相位，每相位取第一个）；
+     * 3. 词根全不命中且没有 done 音效 → 第一个候选当 done
+     *    （dsh-ikun-pet voice.mp3 模式：playVoiceAtDone + playCooldownMs，完成音是唯一音效）；
+     * 4. 总条数 cap maxCount。
+     */
+    fun pickSounds(
+        entries: List<TarReader.Entry>,
+        maxBytes: Int = PetSkinStore.MAX_SOUND_BYTES,
+        maxCount: Int = PetSkinStore.MAX_SOUND_COUNT,
+    ): Map<String, TarReader.Entry> {
+        val candidates = entries.filter { e ->
+            val lower = e.path.lowercase()
+            val base = lower.substringAfterLast('/')
+            base.length > 4 && lower.split('/').none { it.startsWith(".") } &&
+                !"/$lower".contains("/node_modules/") &&
+                AUDIO_EXT.any { base.endsWith(it) } &&
+                e.bytes.size in 65..maxBytes
+        }
+        if (candidates.isEmpty()) return emptyMap()
+        fun classify(e: TarReader.Entry): String? {
+            val base = e.path.substringAfterLast('/').lowercase()
+            return when {
+                SOUND_FAILED_WORDS.any { base.contains(it) } -> "failed"
+                SOUND_DONE_WORDS.any { base.contains(it) } -> "done"
+                SOUND_CLICK_WORDS.any { base.contains(it) } -> "click"
+                else -> null
+            }
+        }
+        val out = mutableMapOf<String, TarReader.Entry>()
+        var firstUnmatched: TarReader.Entry? = null
+        for (e in candidates) {
+            if (out.size >= maxCount) break
+            val phase = classify(e)
+            if (phase != null) out.putIfAbsent(phase, e) else if (firstUnmatched == null) firstUnmatched = e
+        }
+        if (!out.containsKey("done")) firstUnmatched?.let { out["done"] = it }
+        return out.toMap()
+    }
+
+    // ── 纯逻辑：in-frame 帧序列协议（2026-11-23，复刻 dsh-pet-in-frame manifest.json）──────
+
+    private const val FRAMES_DELAY_DEFAULT = 500
+
+    /** in-frame 提取结果：归一化清单 JSON + 帧图（本地文件名 → tar 条目） */
+    class InFrameBundle(val framesJson: ByteArray, val images: Map<String, TarReader.Entry>)
+
+    /**
+     * dsh-pet-in-frame 协议提取：manifest.json（state → 单图字符串 或 {imgs:[...], delay}）。
+     * 命中判据：manifest 存在且至少一个键 conforming；**帧图必须全部找到**（缺帧 = 残废协议，
+     * 宁可放弃回退静态挑选，不给用户一个播一半的皮肤）。帧图总量 cap maxFrames。
+     */
+    fun pickInFrame(
+        entries: List<TarReader.Entry>,
+        maxFrameBytes: Int = PetSkinStore.MAX_IMAGE_BYTES,
+        maxFrames: Int = PetSkinStore.MAX_FRAMES,
+    ): InFrameBundle? {
+        val manifest = entries.firstOrNull {
+            it.path.substringAfterLast('/').equals("manifest.json", ignoreCase = true) &&
+                it.path.split('/').none { seg -> seg.startsWith(".") } &&
+                !it.path.contains("node_modules")
+        } ?: return null
+        val o = runCatching { org.json.JSONObject(manifest.bytes.toString(Charsets.UTF_8)) }.getOrNull()
+            ?: return null
+        // 收集 conforming 状态（值是字符串或 {imgs,delay}；其他键忽略——manifest 可能混注释性字段）
+        val states = mutableListOf<Triple<String, List<String>, Int>>()
+        val frameNames = LinkedHashSet<String>()
+        for (key in o.keys()) {
+            val v = o.opt(key) ?: continue
+            val frames: List<String>
+            val delay: Int
+            when (v) {
+                is String -> { frames = listOf(v); delay = FRAMES_DELAY_DEFAULT }
+                is org.json.JSONObject -> {
+                    val imgs = v.optJSONArray("imgs") ?: continue
+                    frames = (0 until imgs.length()).mapNotNull { i -> imgs.optString(i).takeIf { it.isNotBlank() } }
+                    if (frames.isEmpty()) continue
+                    delay = v.optInt("delay", FRAMES_DELAY_DEFAULT).coerceIn(50, 2000)
+                }
+                else -> continue
+            }
+            states += Triple(key, frames, delay)
+            frameNames += frames
+        }
+        if (states.isEmpty() || frameNames.size > maxFrames) return null
+        // 帧图按 basename 匹配（manifest 里的名字不带路径）
+        val imageByBase = entries.filter { e ->
+            val lower = e.path.lowercase()
+            val base = lower.substringAfterLast('/')
+            base.length > 1 && lower.split('/').none { it.startsWith(".") } &&
+                !"/$lower".contains("/node_modules/") &&
+                IMAGE_EXT.any { base.endsWith(it) } &&
+                e.bytes.size in 65..maxFrameBytes
+        }.associateBy { it.path.substringAfterLast('/').lowercase() }
+        // 本地文件名重排为 frame_<序>_<原名>，避免包内名字带路径/非常规字符
+        val images = mutableMapOf<String, TarReader.Entry>()
+        val nameToLocal = mutableMapOf<String, String>()
+        for (n in frameNames) {
+            val img = imageByBase[n.lowercase()] ?: return null // 缺帧 = 不完整协议，放弃
+            val local = "frame_${nameToLocal.size}_${n.lowercase()}"
+            nameToLocal[n] = local
+            images[local] = img
+        }
+        // 归一化清单：本地文件名 + 状态表（渲染端 InFrameManifest.parse 消费）
+        val norm = org.json.JSONObject()
+        val st = org.json.JSONObject()
+        for ((key, frames, delay) in states) {
+            val arr = org.json.JSONArray()
+            frames.forEach { arr.put(nameToLocal.getValue(it)) }
+            st.put(key, org.json.JSONObject().put("frames", arr).put("delay", delay))
+        }
+        norm.put("states", st)
+        return InFrameBundle(norm.toString().toByteArray(), images)
+    }
+
     // ── 网络 + 编排 ────────────────────────────────────────────
 
     /**
@@ -119,7 +246,12 @@ internal object DshPetSkinImporter {
         runCatching {
             val entries = DshPackageSource.fetchEntries(pkgName, version, source, ::stream, ::isImageEntry, onEvent)
             val skinId = "dsh-pet-" + "$pkgName@$version".hashCode().toUInt().toString(16).take(10)
-            // 优先：dsh 官方 Codex 精灵图协议（pet.json + spritesheet）→ 完整逐帧动画
+            // 音效（三种 dsh 协议共用）：phase → (ext, bytes)，落盘走 store 第二道防线
+            val sounds = pickSounds(entries).mapValues { (_, e) ->
+                val ext = "." + e.path.substringAfterLast('/').substringAfterLast('.', "bin").lowercase()
+                ext to e.bytes
+            }
+            // 优先 1：dsh 官方 Codex 精灵图协议（pet.json + spritesheet）→ 完整逐帧动画
             val codex = pickCodexSpritesheet(entries)
             if (codex != null) {
                 val (manifestName, sheet) = codex
@@ -131,7 +263,34 @@ internal object DshPetSkinImporter {
                     busyPath = null,
                     importedAt = System.currentTimeMillis(),
                 )
-                val result = PetSkinStore.saveImported(ctx, meta, null, null, sheet.bytes)
+                val result = PetSkinStore.saveImported(
+                    ctx, meta, null, null, sheet.bytes,
+                    ExtraAssets(sounds = sounds),
+                )
+                if (result is PetSkinStore.ImportResult.Ok) PetSkinStore.setActive(ctx, result.skin.id)
+                return@runCatching result
+            }
+            // 优先 2：in-frame 帧序列协议（manifest.json 状态→帧序列）→ 多状态逐帧动画
+            val inframe = pickInFrame(entries)
+            if (inframe != null) {
+                // idle 传首帧：静态兜底渲染也成立；帧序列走 extra
+                val firstFrame = inframe.images.values.first()
+                val meta = PetSkin(
+                    id = skinId,
+                    name = displayName.ifBlank { pkgName },
+                    source = "$pkgName@$version",
+                    idlePath = "",
+                    busyPath = null,
+                    importedAt = System.currentTimeMillis(),
+                )
+                val result = PetSkinStore.saveImported(
+                    ctx, meta, firstFrame.bytes, null, null,
+                    ExtraAssets(
+                        sounds = sounds,
+                        framesJson = inframe.framesJson,
+                        frameImages = inframe.images.mapValues { (_, e) -> e.bytes },
+                    ),
+                )
                 if (result is PetSkinStore.ImportResult.Ok) PetSkinStore.setActive(ctx, result.skin.id)
                 return@runCatching result
             }
@@ -146,7 +305,7 @@ internal object DshPetSkinImporter {
                 busyPath = null,
                 importedAt = System.currentTimeMillis(),
             )
-            val result = PetSkinStore.saveImported(ctx, meta, idle.bytes, busy?.bytes)
+            val result = PetSkinStore.saveImported(ctx, meta, idle.bytes, busy?.bytes, null, ExtraAssets(sounds = sounds))
             if (result is PetSkinStore.ImportResult.Ok) {
                 // 用户预期：装完即换装（「安装后能不能直接用」的正答）
                 PetSkinStore.setActive(ctx, result.skin.id)

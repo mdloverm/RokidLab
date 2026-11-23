@@ -44,6 +44,62 @@ class LabSlotsTest {
         assertNull(PetSkinStore.parseMeta("not json at all"))
     }
 
+    // ═══════════════ 2026-11-23 动态扩展：sounds / framesPath ═══════════════
+
+    @Test
+    fun `meta sounds 与 frames 字段可解析`() {
+        val json = """
+            {"id":"x","name":"n","source":"s","idle":"/files/idle.gif",
+             "sounds":{"done":"/files/sound_done.mp3","failed":"/files/sound_failed.wav"},
+             "frames":"/files/frames.json","importedAt":1}
+        """.trimIndent()
+        val skin = PetSkinStore.parseMeta(json)!!
+        assertEquals(mapOf("done" to "/files/sound_done.mp3", "failed" to "/files/sound_failed.wav"), skin.sounds)
+        assertEquals("/files/frames.json", skin.framesPath)
+    }
+
+    @Test
+    fun `sounds 与 frames 缺省为空`() {
+        val json = """{"id":"x","name":"n","source":"s","idle":"/files/idle.png"}"""
+        val skin = PetSkinStore.parseMeta(json)!!
+        assertEquals(emptyMap<String, String>(), skin.sounds)
+        assertNull(skin.framesPath)
+    }
+
+    @Test
+    fun `sounds 值为空串的相位被丢弃`() {
+        val json = """{"id":"x","name":"n","source":"s","idle":"/files/idle.png",
+            "sounds":{"done":"","click":"/files/sound_click.mp3"}}"""
+        val skin = PetSkinStore.parseMeta(json)!!
+        assertEquals(mapOf("click" to "/files/sound_click.mp3"), skin.sounds)
+    }
+
+    @Test
+    fun `sniffImageExt 魔数判据`() {
+        assertEquals(".png", sniffImageExt(byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0, 0, 0, 0, 0)))
+        assertEquals(".webp", sniffImageExt("RIFF\u0000\u0000\u0000\u0000WEBP".toByteArray()))
+        assertEquals(".gif", sniffImageExt("GIF89a".toByteArray()))
+        assertEquals(".jpg", sniffImageExt(byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0x10)))
+        assertEquals(".bin", sniffImageExt("whatever".toByteArray()))
+        assertEquals(".bin", sniffImageExt(ByteArray(0)))
+    }
+
+    @Test
+    fun `isAudioBytes 魔数判据`() {
+        // wav: RIFF 头
+        assertEquals(true, isAudioBytes(("RIFF" + "\u0000".repeat(80)).toByteArray()))
+        // ogg: OggS 头
+        assertEquals(true, isAudioBytes(("OggS" + "\u0000".repeat(80)).toByteArray()))
+        // mp3: ID3 头
+        assertEquals(true, isAudioBytes(("ID3" + "\u0000".repeat(80)).toByteArray()))
+        // mp3: 裸帧同步头 0xFFEx
+        assertEquals(true, isAudioBytes(byteArrayOf(0xFF.toByte(), 0xFB.toByte()) + ByteArray(80)))
+        // 非音频（png 头）
+        assertEquals(false, isAudioBytes(byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47) + ByteArray(80)))
+        // 太短
+        assertEquals(false, isAudioBytes("RIFF".toByteArray()))
+    }
+
     // ═══════════════ SidePanelSectionStore.parseSection ═══════════════
 
     @Test

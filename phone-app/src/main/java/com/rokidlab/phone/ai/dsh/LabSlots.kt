@@ -44,6 +44,18 @@ data class PetSkin(
      * 2026-11-21 引入：完全复刻 dsh-desktop-pet 官方素材协议。
      */
     val spriteSheetPath: String? = null,
+    /**
+     * 相位音效（2026-11-23，phase → 音频文件绝对路径）：done（一轮回答收尾）/ failed（失败）/
+     * click（点击）。渲染端 SoundPool 播放 + 2.5s 冷却（官方 dsh-ikun-pet playCooldownMs 同款）。
+     * 空 map = 静默皮肤。
+     */
+    val sounds: Map<String, String> = emptyMap(),
+    /**
+     * in-frame 帧序列清单（frames.json 绝对路径；state → {frames:[文件名], delay}）。
+     * 2026-11-23 引入：dsh-pet-in-frame 协议（manifest.json 状态→帧序列映射）的 Kotlin 复刻。
+     * 非空 = 帧序列皮肤（ChatPet InFramePetView 渲染）；null = 其他协议。
+     */
+    val framesPath: String? = null,
     /** 主题包附带立绘（2026-11-24 用户拍板「一整套只显示一个主题条目」）：不进任何列表，只随主题激活/删除 */
     val hidden: Boolean = false,
 )
@@ -230,6 +242,8 @@ object PetSkinStore {
     private const val KEY_IDLE = "idle"
     private const val KEY_BUSY = "busy"
     private const val KEY_SHEET = "sheet"
+    private const val KEY_SOUNDS = "sounds"
+    private const val KEY_FRAMES = "frames"
     private const val KEY_AT = "importedAt"
     private const val KEY_HIDDEN = "hidden"
 
@@ -237,8 +251,20 @@ object PetSkinStore {
     const val MAX_IMAGE_BYTES = 2 * 1024 * 1024
     /** 精灵图集字节天花板：官方 Codex 图集 1536×1872 webp 可到数 MB */
     const val MAX_SHEET_BYTES = 8 * 1024 * 1024
+    /** 单条音效字节数天花板：SoundPool 短音效场景，超过 2MB 的"音效"必是别的用途 */
+    const val MAX_SOUND_BYTES = 2 * 1024 * 1024
+    /** 单皮肤音效条数天花板（done/failed/click 三相位也用不完 8 条） */
+    const val MAX_SOUND_COUNT = 8
+    /** in-frame 帧序列帧数天花板 */
+    const val MAX_FRAMES = 32
     /** 解码尺寸天花板（长边像素）：渲染前就压住内存 */
     const val MAX_DIMENSION = 512
+    /** 帧序列清单 JSON 字节数天花板 */
+    const val MAX_FRAMES_JSON_BYTES = 64 * 1024
+    /** 合法音效相位（渲染端 PetSoundPlayer 只消费这三个） */
+    val SOUND_PHASES = setOf("done", "failed", "click")
+    /** 帧序列清单文件名（皮肤目录内） */
+    private const val FRAMES_JSON = "frames.json"
 
     /** 当前激活皮肤（null = 默认 SmartToy 图标）。导入/切换/删除时刷新。 */
     var activeSkin by mutableStateOf<PetSkin?>(null)
@@ -278,17 +304,20 @@ object PetSkinStore {
         .orEmpty()
 
     /** 导入落盘：先解码校验再写文件，全成功才写 meta.json（半成品不留目录）。
-     *  精灵图皮肤（sheetBytes 非空）：idle/busy 字节忽略，idlePath 记 sheet 路径占位。 */
+     *  精灵图皮肤（sheetBytes 非空）：idle/busy 字节忽略，idlePath 记 sheet 路径占位。
+     *  in-frame 帧序列皮肤：idleBytes 传首帧（静态兜底渲染也成立），framesJson+frameImages 走 extra。
+     *  [extra] 音效：phase → (扩展名含点, 字节)，导入器已做魔数/尺寸校验，store 只做第二道防线。 */
     fun saveImported(
         ctx: Context,
         meta: PetSkin,
         idleBytes: ByteArray?,
         busyBytes: ByteArray?,
         sheetBytes: ByteArray? = null,
+        extra: ExtraAssets? = null,
     ): ImportResult {
         val dir = File(rootDir(ctx), meta.id)
-        val idleName = "idle.bin"
-        val busyName = "busy.bin"
+        val idleName = "idle" + sniffImageExt(idleBytes ?: ByteArray(0))
+        val busyName = "busy" + sniffImageExt(busyBytes ?: ByteArray(0))
         val sheetName = "sheet.img"
         val sheetCheck = sheetBytes?.let { decodeCheck(it, MAX_SHEET_BYTES) }
         if (sheetCheck?.isFailure == true) return ImportResult.Fail(sheetCheck.failureReason)
@@ -296,6 +325,35 @@ object PetSkinStore {
         if (idleCheck?.isFailure == true) return ImportResult.Fail(idleCheck.failureReason)
         val busyCheck = busyBytes?.let { decodeCheck(it) }
         if (busyCheck?.isFailure == true) return ImportResult.Fail(busyCheck.failureReason)
+        // 音效第二道防线：相位白名单 + 魔数 + 尺寸（导入器已过一遍，这里不信任任何上游）
+        val soundPaths = mutableMapOf<String, String>()
+        for ((phase, pair) in extra?.sounds.orEmpty()) {
+            val (ext, bytes) = pair
+            if (phase !in SOUND_PHASES) return ImportResult.Fail("bad sound phase: $phase")
+            if (bytes.size !in 65..MAX_SOUND_BYTES || !isAudioBytes(bytes)) {
+                return ImportResult.Fail("bad sound bytes: $phase")
+            }
+            if (!ext.matches(Regex("\\.[a-z0-9]{2,5}"))) return ImportResult.Fail("bad sound ext: $ext")
+            soundPaths[phase] = "sound_$phase$ext" // 相对名，落盘后转绝对路径
+        }
+        // 帧序列第二道防线：清单尺寸 + 帧图逐一过 decodeCheck + 文件名白名单
+        var framesRelPath: String? = null
+        if (extra?.framesJson != null) {
+            if (extra.framesJson.size !in 1..MAX_FRAMES_JSON_BYTES) {
+                return ImportResult.Fail("frames manifest size ${extra.framesJson.size}")
+            }
+            if (extra.frameImages.size !in 1..MAX_FRAMES) {
+                return ImportResult.Fail("bad frame count: ${extra.frameImages.size}")
+            }
+            for ((name, bytes) in extra.frameImages) {
+                if (!name.matches(Regex("[a-z0-9_.\\-]{3,64}")) || name.contains("..")) {
+                    return ImportResult.Fail("bad frame name: $name")
+                }
+                val check = decodeCheck(bytes)
+                if (check.isFailure) return ImportResult.Fail("frame $name: ${check.failureReason}")
+            }
+            framesRelPath = FRAMES_JSON
+        }
         return try {
             dir.mkdirs()
             if (sheetBytes != null) {
@@ -304,12 +362,19 @@ object PetSkinStore {
                 File(dir, idleName).writeBytes(idleBytes ?: ByteArray(0))
                 if (busyBytes != null) File(dir, busyName).writeBytes(busyBytes)
             }
+            for ((phase, rel) in soundPaths) File(dir, rel).writeBytes(extra!!.sounds.getValue(phase).second)
+            if (extra?.framesJson != null) {
+                for ((name, bytes) in extra.frameImages) File(dir, name).writeBytes(bytes)
+                File(dir, FRAMES_JSON).writeBytes(extra.framesJson)
+            }
             val finalMeta = meta.copy(
                 idlePath = if (sheetBytes != null) File(dir, sheetName).absolutePath
                 else File(dir, idleName).absolutePath,
                 busyPath = if (sheetBytes != null) null
                 else busyBytes?.let { File(dir, busyName).absolutePath },
                 spriteSheetPath = sheetBytes?.let { File(dir, sheetName).absolutePath },
+                sounds = soundPaths.mapValues { (_, rel) -> File(dir, rel).absolutePath },
+                framesPath = framesRelPath?.let { File(dir, it).absolutePath },
             )
             File(dir, "meta.json").writeText(toMetaJson(finalMeta).toString())
             ImportResult.Ok(finalMeta)
@@ -339,6 +404,12 @@ object PetSkinStore {
             busyPath = o.optString(KEY_BUSY).ifBlank { null },
             importedAt = o.optLong(KEY_AT, 0L),
             spriteSheetPath = o.optString(KEY_SHEET).ifBlank { null },
+            sounds = o.optJSONObject(KEY_SOUNDS)?.let { so ->
+                val m = mutableMapOf<String, String>()
+                for (key in so.keys()) m[key] = so.optString(key)
+                m.filterValues { it.isNotBlank() }
+            } ?: emptyMap(),
+            framesPath = o.optString(KEY_FRAMES).ifBlank { null },
             hidden = o.optBoolean(KEY_HIDDEN, false),
         )
     } catch (_: Throwable) {
@@ -352,6 +423,12 @@ object PetSkinStore {
         put(KEY_IDLE, m.idlePath)
         m.busyPath?.let { put(KEY_BUSY, it) }
         m.spriteSheetPath?.let { put(KEY_SHEET, it) }
+        if (m.sounds.isNotEmpty()) {
+            val so = JSONObject()
+            for ((phase, path) in m.sounds) so.put(phase, path)
+            put(KEY_SOUNDS, so)
+        }
+        m.framesPath?.let { put(KEY_FRAMES, it) }
         put(KEY_AT, m.importedAt)
         if (m.hidden) put(KEY_HIDDEN, true)
     }
@@ -360,12 +437,15 @@ object PetSkinStore {
         val f = File(File(rootDir(ctx), skinId), "meta.json")
         if (!f.isFile) return null
         val skin = parseMeta(f.readText()) ?: return null
-        // 路径安全：meta 里的 idle/busy 必须真在它自己的目录里（防 meta 被外部改动指向别处）
+        // 路径安全：meta 里的 idle/busy/sounds/frames 必须真在它自己的目录里（防 meta 被外部改动指向别处）
         val dirPath = File(rootDir(ctx), skinId).canonicalPath + File.separator
-        val idleOk = File(skin.idlePath).canonicalPath.startsWith(dirPath)
-        val busyOk = skin.busyPath == null || File(skin.busyPath).canonicalPath.startsWith(dirPath)
-        val sheetOk = skin.spriteSheetPath == null || File(skin.spriteSheetPath).canonicalPath.startsWith(dirPath)
-        return if (idleOk && busyOk && sheetOk) skin else null
+        fun inDir(path: String) = File(path).canonicalPath.startsWith(dirPath)
+        val idleOk = inDir(skin.idlePath)
+        val busyOk = skin.busyPath == null || inDir(skin.busyPath)
+        val sheetOk = skin.spriteSheetPath == null || inDir(skin.spriteSheetPath)
+        val soundsOk = skin.sounds.values.all { inDir(it) }
+        val framesOk = skin.framesPath == null || inDir(skin.framesPath)
+        return if (idleOk && busyOk && sheetOk && soundsOk && framesOk) skin else null
     }
 
     /** 解码校验结果：isFailure=true 时 failureReason 才有意义。 */
@@ -393,3 +473,38 @@ object PetSkinStore {
         data class Fail(val reason: String) : ImportResult
     }
 }
+
+/**
+ * 皮肤扩展资产（2026-11-23）：相位音效 + in-frame 帧序列。
+ * 字节都已过导入器的魔数/尺寸校验，[PetSkinStore.saveImported] 再做一道防线后落盘。
+ */
+data class ExtraAssets(
+    /** 相位 → (扩展名含点如 ".mp3", 音频字节)：phase ∈ done/failed/click */
+    val sounds: Map<String, Pair<String, ByteArray>> = emptyMap(),
+    /** 归一化帧序列清单（frames.json 内容：states[state] = {frames:[本地文件名], delay}） */
+    val framesJson: ByteArray? = null,
+    /** 帧图：本地文件名（store 端白名单 [a-z0-9_.\-]）→ 图片字节 */
+    val frameImages: Map<String, ByteArray> = emptyMap(),
+)
+
+/** 图片字节 → 落盘扩展名（决定渲染端走动图还是静态解码路径；认不出就 .bin 走静态） */
+internal fun sniffImageExt(b: ByteArray): String = when {
+    b.size > 8 && b[0] == 0x89.toByte() && b[1] == 'P'.code.toByte() &&
+        b[2] == 'N'.code.toByte() && b[3] == 'G'.code.toByte() -> ".png"
+    b.size >= 12 && b[0] == 'R'.code.toByte() && b[1] == 'I'.code.toByte() &&
+        b[8] == 'W'.code.toByte() && b[9] == 'E'.code.toByte() -> ".webp"
+    b.size > 4 && b[0] == 'G'.code.toByte() && b[1] == 'I'.code.toByte() &&
+        b[2] == 'F'.code.toByte() -> ".gif"
+    b.size > 2 && b[0] == 0xFF.toByte() && b[1] == 0xD8.toByte() -> ".jpg"
+    else -> ".bin"
+}
+
+/** 音频字节魔数判据：wav(RIFF)/ogg(OggS)/mp3(ID3 或裸帧同步头)。 */
+internal fun isAudioBytes(b: ByteArray): Boolean = b.size > 64 && (
+    b[0] == 'R'.code.toByte() && b[1] == 'I'.code.toByte() &&
+        b[2] == 'F'.code.toByte() && b[3] == 'F'.code.toByte() ||
+        b[0] == 'O'.code.toByte() && b[1] == 'g'.code.toByte() &&
+        b[2] == 'g'.code.toByte() && b[3] == 'S'.code.toByte() ||
+        b[0] == 'I'.code.toByte() && b[1] == 'D'.code.toByte() && b[2] == '3'.code.toByte() ||
+        b[0] == 0xFF.toByte() && (b[1].toInt() and 0xE0) == 0xE0
+    )

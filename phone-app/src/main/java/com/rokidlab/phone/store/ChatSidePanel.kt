@@ -3,7 +3,14 @@ package com.rokidlab.phone.store
 import android.content.Context
 import android.content.Intent
 import android.graphics.BitmapFactory
+import android.graphics.ImageDecoder
+import android.graphics.drawable.AnimatedImageDrawable
+import android.graphics.drawable.Drawable
+import android.media.AudioAttributes
+import android.media.SoundPool
 import android.net.Uri
+import android.util.Log
+import android.widget.ImageView
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -46,6 +53,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
@@ -109,7 +117,11 @@ import com.rokidlab.phone.design.BrewTextBright
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.viewinterop.AndroidView
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -1700,6 +1712,58 @@ internal object PetTurnSignal {
 }
 
 /**
+ * 桌宠相位音效（2026-11-23）：SoundPool 播皮肤目录里的 done/failed/click 音频
+ * （dsh 生态三种音效协议的原生消费端：相位词根命名 / 唯一 voice 当 done / base64 相位音）。
+ * 2.5s 冷却对齐官方 playCooldownMs——连点不糊噪声。加载失败静默跳过（音效是锦上添花）。
+ */
+internal object PetSoundPlayer {
+    private const val TAG = "PetSoundPlayer"
+    private const val COOLDOWN_MS = 2_500L
+
+    private var pool: SoundPool? = null
+    private val soundIds = mutableMapOf<String, Int>() // phase → SoundPool id
+    private var lastPlayedAt = 0L
+
+    /** 换肤时重绑：释放旧池，加载新皮肤全部音效（调用方须在 IO 线程）。 */
+    fun bind(skin: PetSkin?) {
+        release()
+        val sounds = skin?.sounds.orEmpty()
+        if (sounds.isEmpty()) return
+        val p = SoundPool.Builder()
+            .setMaxStreams(2)
+            .setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_ASSISTANCE_SONIFICATION)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                    .build(),
+            )
+            .build()
+        pool = p
+        for ((phase, path) in sounds) {
+            val f = File(path)
+            if (!f.isFile) continue
+            runCatching { soundIds[phase] = p.load(f.absolutePath, 1) }
+                .onFailure { Log.w(TAG, "load $phase failed: ${it.message}") }
+        }
+    }
+
+    /** 播指定相位；冷却期内静默；加载未完成时 play 返回 0 静默跳过。 */
+    fun play(phase: String) {
+        val id = soundIds[phase] ?: return
+        val now = System.currentTimeMillis()
+        if (now - lastPlayedAt < COOLDOWN_MS) return
+        lastPlayedAt = now
+        pool?.play(id, 0.6f, 0.6f, 1, 0, 1f)
+    }
+
+    fun release() {
+        runCatching { pool?.release() }
+        pool = null
+        soundIds.clear()
+    }
+}
+
+/**
  * 桌宠：右下角可拖动的小圆钮，点击唤起快捷面板；AI 忙时换色提示。
  * offset 用 `Modifier.offset {}`（布局层平移，不改自身布局尺寸、不触发重测量）。
  * 皮肤（2026-11-20）：优先渲染激活的 [PetSkin] 两态素材（dsh 桌宠插件提取 / 原生登记），
@@ -1719,6 +1783,9 @@ internal fun ChatPet(
     val ctx = LocalContext.current
     LaunchedEffect(Unit) { PetSkinStore.loadActive(ctx) }
     val skin = PetSkinStore.activeSkin
+    // 相位音效（2026-11-23）：换肤重绑 SoundPool（IO 线程加载），离开组合释放
+    DisposableEffect(skin?.id) { onDispose { PetSoundPlayer.release() } }
+    LaunchedEffect(skin?.id) { withContext(Dispatchers.IO) { PetSoundPlayer.bind(skin) } }
     // dsh 桌宠设置消费端（2026-11-22）：设置卡片写入（bridge bump）时重读 prefs
     var petVals by remember { mutableStateOf(DshPetSettings.read(ctx)) }
     LaunchedEffect(PetSettingsSignal.version) { petVals = DshPetSettings.read(ctx) }
@@ -1753,6 +1820,7 @@ internal fun ChatPet(
     LaunchedEffect(PetTurnSignal.last) {
         val sig = PetTurnSignal.last ?: return@LaunchedEffect
         wake()
+        PetSoundPlayer.play(if (sig.second) "done" else "failed")
         playTransient(if (sig.second) "review" else "failed")
     }
     // 等用户确认（AWAITING_CONFIRM）：进入 waiting 姿态前先唤醒（别让宠物举着手睡觉）
@@ -1773,6 +1841,17 @@ internal fun ChatPet(
     ) {
         return
     }
+    // 出场动画 + 点击弹跳（2026-11-23，dsh JS 宿主通用动效的 Kotlin 复刻，全皮肤通用）：
+    // 入组合弹簧放大（appear 0→1），点击先压扁再弹回（bounce）
+    val appear = remember { Animatable(0f) }
+    val bounce = remember { Animatable(1f) }
+    LaunchedEffect(Unit) {
+        appear.animateTo(
+            1f,
+            spring(dampingRatio = Spring.DampingRatioMediumBouncy, stiffness = Spring.StiffnessMedium),
+        )
+    }
+    val petScope = rememberCoroutineScope()
     Box(
         modifier = modifier
             .offset { IntOffset(offset.x.roundToInt(), offset.y.roundToInt()) }
@@ -1818,25 +1897,53 @@ internal fun ChatPet(
             }
             .clickable {
                 wake()
-                playTransient("waving")
+                PetSoundPlayer.play("click")
+                petScope.launch {
+                    bounce.snapTo(0.82f)
+                    bounce.animateTo(
+                        1f,
+                        spring(dampingRatio = Spring.DampingRatioMediumBouncy, stiffness = Spring.StiffnessMediumLow),
+                    )
+                }
                 onClick()
             },
         contentAlignment = Alignment.Center,
     ) {
-        when {
-            // dsh 官方 Codex 精灵图皮肤：逐帧动画（复刻官方 9 行帧表与每帧时长）
-            skin?.spriteSheetPath != null -> CodexPetView(
-                sheetPath = skin.spriteSheetPath,
-                state = PetStateMachine.resolve(transient, dragging, dragDir, busy, waitingForUser),
-                scale = petVals.petScale,
-            )
-            skin != null -> StaticPetImage(skin = skin, busy = busy)
-            else -> Icon(
-                imageVector = Icons.Filled.SmartToy,
-                contentDescription = stringResource(R.string.chat_pet_desc),
-                tint = BrewChat,
-                modifier = Modifier.size(48.dp),
-            )
+        // 动效缩放施加在内层（外层 Box 的 size/offset 是拖拽与点击的稳定命中区）
+        Box(
+            modifier = Modifier.fillMaxSize().graphicsLayer {
+                val s = appear.value * bounce.value
+                scaleX = s
+                scaleY = s
+            },
+            contentAlignment = Alignment.Center,
+        ) {
+            when {
+                // in-frame 帧序列皮肤（2026-11-23）：Lab 事件 → 清单状态名，逐帧轮播
+                skin?.framesPath != null -> InFramePetView(
+                    skin = skin,
+                    labState = when {
+                        transient == "failed" -> "error"
+                        waitingForUser -> "ask"
+                        busy || dragging -> "think"
+                        else -> "default"
+                    },
+                    scale = petVals.petScale,
+                )
+                // dsh 官方 Codex 精灵图皮肤：逐帧动画（复刻官方 9 行帧表与每帧时长）
+                skin?.spriteSheetPath != null -> CodexPetView(
+                    sheetPath = skin.spriteSheetPath,
+                    state = PetStateMachine.resolve(transient, dragging, dragDir, busy, waitingForUser),
+                    scale = petVals.petScale,
+                )
+                skin != null -> SkinPetImage(skin = skin, busy = busy)
+                else -> Icon(
+                    imageVector = Icons.Filled.SmartToy,
+                    contentDescription = stringResource(R.string.chat_pet_desc),
+                    tint = BrewChat,
+                    modifier = Modifier.size(48.dp),
+                )
+            }
         }
     }
 }
@@ -1928,14 +2035,73 @@ private fun decodeSpriteSheet(path: String): android.graphics.Bitmap? = runCatch
     BitmapFactory.decodeFile(path, BitmapFactory.Options().apply { inSampleSize = sample })
 }.getOrNull()
 
-/** 静态两态皮肤渲染（旧协议皮肤保留兼容）。 */
+/** 皮肤渲染分派（2026-11-23）：gif/动图 webp 走 AnimatedImageDrawable（ImageDecoder，
+ * minSdk 28 正好覆盖），其余走 BitmapFactory 静态解码——动图皮肤不再被压成第一帧。 */
 @Composable
-private fun StaticPetImage(skin: PetSkin, busy: Boolean) {
-    var idleBmp by remember(skin.id) { mutableStateOf<android.graphics.Bitmap?>(null) }
-    LaunchedEffect(skin.id) { idleBmp = decodeSkinImage(skin.idlePath) }
-    var busyBmp by remember(skin.id) { mutableStateOf<android.graphics.Bitmap?>(null) }
-    LaunchedEffect(skin.id) { busyBmp = decodeSkinImage(skin.busyPath) }
-    val face = if (busy) busyBmp ?: idleBmp else idleBmp
+private fun SkinPetImage(skin: PetSkin, busy: Boolean) {
+    val path = if (busy) skin.busyPath ?: skin.idlePath else skin.idlePath
+    if (path.endsWith(".gif", true) || path.endsWith(".webp", true)) {
+        AnimatedPetImage(path = path)
+    } else {
+        StaticBitmapImage(path = path)
+    }
+}
+
+/** gif/动画 webp 逐帧播放（AndroidView + ImageView 承载 AnimatedImageDrawable）；解码失败回落静态。 */
+@Composable
+private fun AnimatedPetImage(path: String) {
+    var drawable by remember(path) { mutableStateOf<Drawable?>(null) }
+    var decodeFailed by remember(path) { mutableStateOf(false) }
+    LaunchedEffect(path) {
+        val d = withContext(Dispatchers.IO) { decodeAnimatedDrawable(path) }
+        drawable = d
+        decodeFailed = d == null
+    }
+    val d = drawable
+    when {
+        d != null -> AndroidView(
+            factory = { ctx ->
+                ImageView(ctx).apply {
+                    setImageDrawable(d)
+                    (d as? AnimatedImageDrawable)?.repeatCount = AnimatedImageDrawable.REPEAT_INFINITE
+                    (d as? AnimatedImageDrawable)?.start()
+                }
+            },
+            update = { iv ->
+                if (iv.drawable !== d) iv.setImageDrawable(d)
+                (d as? AnimatedImageDrawable)?.let { if (!it.isRunning) it.start() }
+            },
+        )
+        decodeFailed -> StaticBitmapImage(path = path)
+        else -> Icon(
+            imageVector = Icons.Filled.SmartToy,
+            contentDescription = stringResource(R.string.chat_pet_desc),
+            tint = BrewChat,
+            modifier = Modifier.size(48.dp),
+        )
+    }
+}
+
+/**
+ * 动图解码：ImageDecoder.decodeDrawable（gif/动画 webp → AnimatedImageDrawable，静图 → BitmapDrawable）。
+ * 长边压到 384（96dp 渲染足够）；任何解码异常返回 null（坏素材当静态处理）。
+ */
+private fun decodeAnimatedDrawable(path: String): Drawable? = runCatching {
+    val source = ImageDecoder.createSource(File(path))
+    ImageDecoder.decodeDrawable(source) { decoder, info, _ ->
+        val w = info.size.width
+        val h = info.size.height
+        val longSide = maxOf(w, h)
+        if (longSide > 384) decoder.setTargetSize(w * 384 / longSide, h * 384 / longSide)
+    }
+}.getOrNull()
+
+/** 静态位图渲染（png/jpg/老皮肤；也是动图解码失败的兜底）。 */
+@Composable
+private fun StaticBitmapImage(path: String) {
+    var bmp by remember(path) { mutableStateOf<android.graphics.Bitmap?>(null) }
+    LaunchedEffect(path) { bmp = decodeSkinImage(path) }
+    val face = bmp
     if (face != null) {
         Image(
             bitmap = face.asImageBitmap(),
@@ -1951,6 +2117,89 @@ private fun StaticPetImage(skin: PetSkin, busy: Boolean) {
             modifier = Modifier.size(48.dp),
         )
     }
+}
+
+/**
+ * in-frame 帧序列清单（frames.json，导入器 pickInFrame 归一化产物）：
+ * states[state] = {frames:[本地文件名], delay}。纯函数可测。
+ */
+internal object InFrameManifest {
+    data class State(val frames: List<String>, val delayMs: Long)
+
+    fun parse(json: String): Map<String, State>? = runCatching {
+        val o = JSONObject(json)
+        val st = o.optJSONObject("states") ?: return null
+        val out = mutableMapOf<String, State>()
+        for (key in st.keys()) {
+            val so = st.optJSONObject(key) ?: continue
+            val arr = so.optJSONArray("frames") ?: continue
+            val frames = (0 until arr.length()).mapNotNull { i -> arr.optString(i).takeIf { it.isNotBlank() } }
+            if (frames.isNotEmpty()) {
+                out[key] = State(frames, so.optLong("delay", 500L).coerceIn(50L, 2000L))
+            }
+        }
+        out.ifEmpty { null }
+    }.getOrNull()
+}
+
+/**
+ * in-frame 帧序列皮肤渲染（2026-11-23，dsh-pet-in-frame 协议的 Kotlin 复刻）：
+ * Lab 事件映射清单状态名（缺状态落 default，再缺落第一个），帧位图逐帧轮播。
+ */
+@Composable
+private fun InFramePetView(skin: PetSkin, labState: String, scale: Float) {
+    val dir = remember(skin.id) { File(skin.framesPath ?: "").parentFile }
+    // 清单读取走 IO（readText 不许在主线程）
+    var states by remember(skin.framesPath) { mutableStateOf<Map<String, InFrameManifest.State>?>(null) }
+    LaunchedEffect(skin.framesPath) {
+        states = withContext(Dispatchers.IO) {
+            skin.framesPath?.let { p -> runCatching { InFrameManifest.parse(File(p).readText()) }.getOrNull() }
+        }
+    }
+    val st = states?.let { m ->
+        m[labState] ?: m["default"] ?: m.values.firstOrNull()
+    }
+    if (dir == null || st == null) {
+        Icon(
+            imageVector = Icons.Filled.SmartToy,
+            contentDescription = stringResource(R.string.chat_pet_desc),
+            tint = BrewChat,
+            modifier = Modifier.size(48.dp),
+        )
+        return
+    }
+    // 帧位图按需解码（IO 线程，384px 天花板，帧 ≤32 张内存可控）
+    val bitmaps by produceState<List<android.graphics.Bitmap>>(
+        initialValue = emptyList(),
+        key1 = st,
+    ) {
+        value = withContext(Dispatchers.IO) {
+            st.frames.mapNotNull { f -> decodeSkinImage(File(dir, f).absolutePath) }
+        }
+    }
+    val frames = bitmaps
+    if (frames.isEmpty()) {
+        Icon(
+            imageVector = Icons.Filled.SmartToy,
+            contentDescription = stringResource(R.string.chat_pet_desc),
+            tint = BrewChat,
+            modifier = Modifier.size(48.dp),
+        )
+        return
+    }
+    var frame by remember(st) { mutableStateOf(0) }
+    LaunchedEffect(st, frames.size) {
+        while (true) {
+            delay(st.delayMs)
+            frame = (frame + 1) % frames.size
+        }
+    }
+    Image(
+        bitmap = frames[frame % frames.size].asImageBitmap(),
+        contentDescription = stringResource(R.string.chat_pet_desc),
+        contentScale = ContentScale.Fit,
+        modifier = Modifier.size(96.dp * scale),
+    )
 }
 
 /** 桌宠拖动钳制的几何快照（锚点 + 窗口尺寸）。 */

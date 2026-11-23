@@ -100,4 +100,107 @@ class DshPetSkinImporterTest {
         val bad = TarReader.Entry("package/pet.json", "not-json{{{".toByteArray())
         assertNull(DshPetSkinImporter.pickCodexSpritesheet(listOf(bad, entry("package/spritesheet.webp"))))
     }
+
+    // ── 2026-11-23 音效相位挑选 ────────────────────────────────
+
+    private fun audio(path: String, size: Int = 1000) = TarReader.Entry(path, ByteArray(size))
+
+    @Test
+    fun `音效词根各归相位`() {
+        val pick = DshPetSkinImporter.pickSounds(
+            listOf(audio("assets/fail.mp3"), audio("assets/complete.wav"), audio("assets/tap.ogg")),
+        )
+        assertEquals("assets/fail.mp3", pick["failed"]?.path)
+        assertEquals("assets/complete.wav", pick["done"]?.path)
+        assertEquals("assets/tap.ogg", pick["click"]?.path)
+    }
+
+    @Test
+    fun `唯一无词根音频当 done（ikun voice_mp3 模式）`() {
+        val pick = DshPetSkinImporter.pickSounds(listOf(audio("assets/voice.mp3")))
+        assertEquals(mapOf("done" to "assets/voice.mp3").keys, pick.keys)
+        assertEquals("assets/voice.mp3", pick["done"]?.path)
+    }
+
+    @Test
+    fun `音效排除 node_modules 与隐藏目录`() {
+        val pick = DshPetSkinImporter.pickSounds(
+            listOf(audio("node_modules/lib/done.mp3"), audio(".git/done.mp3")),
+        )
+        assertEquals(emptyMap<String, TarReader.Entry>().keys, pick.keys)
+    }
+
+    @Test
+    fun `过大音效被排除`() {
+        val huge = audio("assets/done.mp3", size = PetSkinStore.MAX_SOUND_BYTES + 1)
+        val ok = audio("assets/done.wav")
+        val pick = DshPetSkinImporter.pickSounds(listOf(huge, ok))
+        assertEquals("assets/done.wav", pick["done"]?.path)
+    }
+
+    @Test
+    fun `音效条数 cap`() {
+        val entries = (0 until 20).map { audio("assets/done$it.mp3") }
+        val pick = DshPetSkinImporter.pickSounds(entries)
+        assertEquals(1, pick.size) // 词根全命中 done，putIfAbsent 只留第一个
+    }
+
+    // ── 2026-11-23 in-frame 帧序列协议 ─────────────────────────
+
+    private fun inFrameManifest() = """
+        {"default":"default.webp",
+         "think":{"imgs":["think1.webp","think2.webp"],"delay":400},
+         "error":"oops.webp"}
+    """.toByteArray()
+
+    @Test
+    fun `inframe_manifest 加全帧图命中`() {
+        val manifest = TarReader.Entry("assets/manifest.json", inFrameManifest())
+        val frames = listOf(
+            entry("assets/default.webp", size = 500),
+            entry("assets/think1.webp", size = 500),
+            entry("assets/think2.webp", size = 500),
+            entry("assets/oops.webp", size = 500),
+        )
+        val pick = DshPetSkinImporter.pickInFrame(listOf(manifest) + frames)
+        assertEquals(4, pick?.images?.size)
+        // 归一化清单：本地 frame_N_ 前缀文件名（org.json HashMap 无序，不断言具体序号）
+        val json = pick?.framesJson?.toString(Charsets.UTF_8) ?: ""
+        assert(json.contains("\"think\"")) { json }
+        assert(json.contains("delay\":400")) { json }
+        assert(json.contains("_think1.webp")) { json }
+        assert(json.contains("frame_")) { json }
+    }
+
+    @Test
+    fun `inframe_缺帧放弃（宁可退化也不残废）`() {
+        val manifest = TarReader.Entry("assets/manifest.json", inFrameManifest())
+        val partial = listOf(entry("assets/default.webp", size = 500))
+        assertNull(DshPetSkinImporter.pickInFrame(listOf(manifest) + partial))
+    }
+
+    @Test
+    fun `inframe_无 manifest 回退 null`() {
+        assertNull(DshPetSkinImporter.pickInFrame(listOf(entry("assets/pet.png"))))
+    }
+
+    @Test
+    fun `inframe_坏 JSON 回退 null`() {
+        val bad = TarReader.Entry("assets/manifest.json", "not-json{{{".toByteArray())
+        assertNull(DshPetSkinImporter.pickInFrame(listOf(bad)))
+    }
+
+    @Test
+    fun `inframe_帧数超 cap 放弃`() {
+        val count = PetSkinStore.MAX_FRAMES + 2
+        val manifest = TarReader.Entry(
+            "assets/manifest.json",
+            org.json.JSONObject().put(
+                "default",
+                org.json.JSONObject().put("imgs", org.json.JSONArray((0 until count).map { "f$it.webp" })),
+            ).toString().toByteArray(),
+        )
+        val frames = (0 until count).map { entry("assets/f$it.webp", size = 500) }
+        assertNull(DshPetSkinImporter.pickInFrame(listOf(manifest) + frames))
+    }
 }
