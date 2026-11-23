@@ -89,3 +89,13 @@
 ## 六、与插件主评估的关系
 
 本报告覆盖 452/13832（3.3%）的「桌面系」插件；插件主评估（同日）覆盖其余 95%+：可装 647（4.7%）已由方案 A+B 解锁中，UNKNOWN 主体是索引无描述问题（非宿主问题）。两份评估合起来：**dsh 生态在 Lab 上的最终可用面 ≈ 4.7% 安装通道 + ~3% 壁纸资产 + 已跑通的侧栏 client.js**，其余 92% 是真宿主差异（dsh Web GUI/DSH Desktop 专属）或索引无类型字段的历史包袱。
+
+## 七、附：WorkBuddy 生态插件专项（58 个，2026-11-23 解包实证）
+
+索引中 58 个 workbuddy 相关插件（npm 源 9 / git 源 49），本质是**把 WorkBuddy/CodeBuddy 额度当作 LLM 源**的生态（provider 接入、credit 代理、签到、账号池）。解包两个代表：
+
+- **`dsh-llm-workbuddy`**（0.1.27）：依赖本机 `workbuddy2api` 代理（github.com/hawklithm/workbuddy2api）把 WorkBuddy 私有协议转成**标准 OpenAI chat completions**，适配器本身只是 fetch+SSE 客户端。🟢 **对 Lab = AI 设置加「自定义 OpenAI 兼容 provider」即可原生吃掉同款能力**——provider 类插件是协议问题不是宿主问题，凡标准协议（OpenAI 兼容/MCP）对外提供能力的插件，Lab 都能原生接入而不装 dsh 插件本体。
+- **`dsh-connect-workbuddy`**（5.31.0，776KB 服务端）：读取**本机 WorkBuddy 桌面 app 的加密凭据**直连（凭据存储/可执行文件探测/多账号池/签到）。🔴 手机端平台错位（无 WorkBuddy 桌面 app），现实走法仍是 PC 跑代理 + 手机连（回到上一种）。
+- **其余 56 个**（checkin/credits/pool/2api-panel）：dsh node 服务端签到/账号池脚本 → 基本不可能（同 3.3 host-profile 类）。
+
+**结论增量**：T1 缺口清单新增「Lab AI 设置支持自定义 OpenAI 兼容端点」；「缺口 vs 不可能」总判定修正——provider 类生态整体从「不可用」改判为「Lab 原生能力缺口（T1/T2）」。
