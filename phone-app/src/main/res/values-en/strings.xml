@@ -795,6 +795,8 @@
     <!-- dsh plugin center (POC): same shell, native core; index is third-party content -->
     <string name="plugin_center_title">Plugin Center</string>
     <string name="plugin_center_hint">Browse dsh plugin indexes; sources are third-party claims, verify before installing</string>
+    <string name="plugin_center_meta_progress">Enriching plugin metadata %1$d/%2$d…</string>
+    <string name="plugin_center_probing">Querying npm metadata to confirm install channel…</string>
     <string name="plugin_center_discover">Discover</string>
     <string name="plugin_center_installed">Installed</string>
     <string name="plugin_center_add_source">Add index source</string>

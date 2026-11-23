@@ -1,0 +1,199 @@
+package com.rokidlab.phone.ai.dsh
+
+import android.content.Context
+import android.util.Log
+import com.rokidlab.phone.util.HttpClient
+import java.io.File
+import java.net.URLEncoder
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withContext
+import org.json.JSONObject
+
+/**
+ * dsh 插件元数据补全缓存（2026-11-23 方案 A+B，评估结论见项目记忆）。
+ *
+ * 🚨 背景事实：cdn.dsh.so 的审计索引（format:1）**所有插件 title/description 全空**
+ * （13832 条实证）——[PluginClassifier.fromIndex] 只剩包名可看，92% 插件被判 UNKNOWN。
+ * npm 源插件在 registry 上有完整描述与自定义字段（`dsh.bundle`），可以补全；
+ * PC 抽样 60/60 可达。git 源（~1 万条）raw.githubusercontent.com 国内网络 36/40 超时，
+ * 本期不拉——它们留给「探测安装」（方案 D，下载 tarball 后包内定性）。
+ *
+ * **为后期全面兼容留位**：
+ * - [Meta] 同时存 `description`（喂 [PluginClassifier.fromIndex] 的 descriptionHint）
+ *   与 `packageJson`（喂 [PluginClassifier.fromManifest] 的二级定性）——一个请求两用；
+ * - [probeManifest] 按 source 分策略：npm → registry /latest（本期）；git → 预留，
+ *   后续接 tarball 内探测（方案 D）后同一个缓存槽直接复用。
+ *
+ * 存储格式：`{filesDir}/dsh_meta_cache.json`，`{"name": {"d": 描述, "pj": package.json 原文}}`。
+ * description 为 null 且无 pj 的「负缓存」条目表示「拉过但没有」（404/无描述），下次会话不再重试。
+ */
+internal object DshPluginMetaCache {
+
+    private const val TAG = "DshPluginMetaCache"
+    private const val FILE = "dsh_meta_cache.json"
+    private const val CONCURRENCY = 8
+
+    /** 单条元数据。两个槽位都可空：全空 = 负缓存（拉过但没拿到）。 */
+    data class Meta(val description: String? = null, val packageJson: String? = null)
+
+    private val mem = ConcurrentHashMap<String, Meta>()
+    @Volatile private var loaded = false
+    @Volatile private var dirty = false
+    /** 首次加载时记住 app context，供 [peek] 无 ctx 快捷读。 */
+    @Volatile private var appCtx: Context? = null
+
+    // ── 存取 ──────────────────────────────────────────────────────────────
+
+    private fun fileOf(ctx: Context) = File(ctx.filesDir, FILE)
+
+    private fun ensureLoaded(ctx: Context) {
+        if (loaded) return
+        synchronized(this) {
+            if (loaded) return
+            appCtx = ctx.applicationContext
+            runCatching {
+                val f = fileOf(ctx)
+                if (f.exists()) {
+                    val root = JSONObject(f.readText())
+                    for (key in root.keys()) {
+                        val o = root.optJSONObject(key) ?: continue
+                        mem[key] = Meta(
+                            description = o.optString("d").takeIf { it.isNotEmpty() },
+                            packageJson = o.optString("pj").takeIf { it.isNotEmpty() },
+                        )
+                    }
+                }
+            }.onFailure { Log.w(TAG, "meta cache load failed, start empty: ${it.message}") }
+            loaded = true
+        }
+    }
+
+    private fun flush(ctx: Context) {
+        if (!dirty) return
+        synchronized(this) {
+            if (!dirty) return
+            runCatching {
+                val root = JSONObject()
+                for ((name, m) in mem) {
+                    root.put(
+                        name,
+                        JSONObject().put("d", m.description ?: "").put("pj", m.packageJson ?: ""),
+                    )
+                }
+                val tmp = File(fileOf(ctx).parentFile, "$FILE.tmp")
+                tmp.writeText(root.toString())
+                if (!tmp.renameTo(fileOf(ctx))) {
+                    fileOf(ctx).writeText(root.toString())
+                    tmp.delete()
+                }
+                dirty = false
+            }.onFailure { Log.w(TAG, "meta cache flush failed: ${it.message}") }
+        }
+    }
+
+    /** 只读（UI/分类用）。不触发磁盘加载之外的动作。 */
+    fun cached(ctx: Context, name: String): Meta? {
+        ensureLoaded(ctx)
+        return mem[name]
+    }
+
+    /**
+     * 无 ctx 快捷读（UI 卡片/详情页用）：依赖本会话已发生过一次 [cached]/[enrichBatch]。
+     * 还没加载过时返回 null——调用方拿 null 会让 UI 走「未补全」分支，语义安全。
+     */
+    fun peek(name: String): Meta? = appCtx?.let { cached(it, name) }
+
+    private fun put(ctx: Context, name: String, meta: Meta) {
+        mem[name] = meta
+        dirty = true
+    }
+
+    // ── 方案 A：批量补全描述 ──────────────────────────────────────────────
+
+    /**
+     * 批量拉 npm registry 描述（并发 [CONCURRENCY]，只补 npm 源 + 内存里没有的插件）。
+     * 每 200 条落盘一次；进度经 [onProgress]（已完成/总数）回传 UI。
+     * 单条失败只影响该条（记负缓存），不中断批次。
+     */
+    suspend fun enrichBatch(
+        ctx: Context,
+        plugins: List<DshPluginIndex.Plugin>,
+        onProgress: (done: Int, total: Int) -> Unit = { _, _ -> },
+    ): Unit = withContext(Dispatchers.IO) {
+        ensureLoaded(ctx)
+        val targets = plugins
+            .filter { it.versions.firstOrNull()?.source is DshPluginIndex.Source.Npm }
+            .distinctBy { it.name }
+            .filter { mem[it.name] == null }
+        if (targets.isEmpty()) return@withContext
+        Log.i(TAG, "enrichBatch: ${targets.size} npm plugins to fetch")
+        val sem = Semaphore(CONCURRENCY)
+        val done = AtomicInteger(0)
+        onProgress(0, targets.size)
+        coroutineScope {
+            targets.map { p ->
+                async {
+                    sem.withPermit {
+                        fetchNpmMeta(ctx, p.name)
+                        val n = done.incrementAndGet()
+                        if (n % 50 == 0 || n == targets.size) {
+                            flush(ctx)
+                            onProgress(n, targets.size)
+                        }
+                    }
+                }
+            }
+        }.awaitAll()
+        flush(ctx)
+        Log.i(TAG, "enrichBatch done: ${targets.size}")
+    }
+
+    // ── 方案 B：单个懒探测（详情页用） ────────────────────────────────────
+
+    /**
+     * 单插件探测：npm 源拉 registry /latest（描述 + package.json 原文一次拿全）；
+     * git 源本期直接给负缓存（网络不可达），为方案 D 留 tarball 内探测的扩展位。
+     * 返回本次探测后的最新 [Meta]（可能仍全空 = 负缓存）。
+     */
+    suspend fun probeManifest(ctx: Context, plugin: DshPluginIndex.Plugin): Meta = withContext(Dispatchers.IO) {
+        ensureLoaded(ctx)
+        val name = plugin.name
+        mem[name]?.let { return@withContext it }
+        val meta = when (plugin.versions.firstOrNull()?.source) {
+            is DshPluginIndex.Source.Npm -> fetchNpmMeta(ctx, name)
+            else -> Meta() // git 源：负缓存（方案 D 接手）
+        }
+        flush(ctx)
+        meta
+    }
+
+    /**
+     * 拉一条 npm 元数据并写缓存（失败也写负缓存，避免每会话重试死包）。
+     * 返回写入的 [Meta]。
+     */
+    private fun fetchNpmMeta(ctx: Context, name: String): Meta {
+        val url = "https://registry.npmjs.org/" + URLEncoder.encode(name, "UTF-8") + "/latest"
+        val meta = runCatching {
+            // 描述 + package.json 原文（registry /latest 返回的就是该版本 manifest，
+            // 含 dsh.bundle 等自定义字段）——一个请求同时喂 fromIndex/fromManifest。
+            val raw = HttpClient.getString(url, connectTimeout = 8000, readTimeout = 12000)
+            val o = JSONObject(raw)
+            Meta(
+                description = o.optString("description").takeIf { it.isNotBlank() },
+                packageJson = raw.takeIf { it.length <= 64 * 1024 },
+            )
+        }.getOrElse {
+            Log.d(TAG, "npm meta fetch failed: $name ${it.message}")
+            Meta()
+        }
+        put(ctx, name, meta)
+        return meta
+    }
+}

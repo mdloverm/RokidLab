@@ -799,6 +799,8 @@
     <!-- dsh 插件中心（POC）：同款外壳 + 原生内核，索引为第三方内容 -->
     <string name="plugin_center_title">插件中心</string>
     <string name="plugin_center_hint">浏览 dsh 插件索引；来源为第三方声明，安装前务必核对</string>
+    <string name="plugin_center_meta_progress">正在补全插件描述 %1$d/%2$d…</string>
+    <string name="plugin_center_probing">正在查询 npm 元数据以确认安装通道…</string>
     <string name="plugin_center_discover">发现</string>
     <string name="plugin_center_installed">已安装</string>
     <string name="plugin_center_add_source">添加索引源</string>

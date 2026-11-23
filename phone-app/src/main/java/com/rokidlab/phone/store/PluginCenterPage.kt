@@ -66,6 +66,7 @@ import com.rokidlab.phone.ai.dsh.DshIndexCache
 import com.rokidlab.phone.ai.dsh.DshIndexSourceStore
 import com.rokidlab.phone.ai.dsh.DshPetSkinImporter
 import com.rokidlab.phone.ai.dsh.DshPluginCenterSupport
+import com.rokidlab.phone.ai.dsh.DshPluginMetaCache
 import com.rokidlab.phone.ai.dsh.DshSidePanelImporter
 import com.rokidlab.phone.ai.dsh.McpTarballInstaller
 import com.rokidlab.phone.ai.dsh.DshSkillTarballInstaller
@@ -165,6 +166,12 @@ internal fun PluginCenterPage(
     // ④ 已装状态快照：安装成功后 reloadTick++ 触发重读（MCP/皮肤/侧栏三个 store）
     var reloadTick by remember { mutableStateOf(0) }
 
+    // ⑦ 元数据补全（2026-11-23 方案 A+B）：审计索引 title/description 全空
+    //    （13832 条实证），npm registry 补全描述 + package.json 原文（DshPluginMetaCache）。
+    //    metaTick 驱动列表过滤/卡片路由/详情页重算；enrichProgress 显示补全进度。
+    var metaTick by remember { mutableStateOf(0) }
+    var enrichProgress by remember { mutableStateOf<Pair<Int, Int>?>(null) }
+
     // 只在「源 URL 集合」变化时重载，避免 lastError 落盘回写 sources 后自触发无限循环。
     val sourceUrls = sources.map { it.url }.toSet()
     LaunchedEffect(sourceUrls) {
@@ -203,6 +210,22 @@ internal fun PluginCenterPage(
         topRankAt = o.loadedAt
     }
 
+    // 方案 A：npm 描述批量补全（2026-11-23，并发 8，内存+磁盘缓存，只拉内存里没有的；
+    // 失败条目记负缓存不重试）。onProgress 每 50 条推进 metaTick，
+    // 让列表过滤/卡片安装钮/描述行在补全过程中逐步亮起。
+    LaunchedEffect(sourceUrls) {
+        if (results.isEmpty()) return@LaunchedEffect
+        val all = results.values
+            .filterIsInstance<DshPluginIndex.Result.Ok>()
+            .flatMap { it.index.plugins }
+        DshPluginMetaCache.enrichBatch(ctx, all) { done, total ->
+            enrichProgress = done to total
+            metaTick++
+        }
+        enrichProgress = null
+        metaTick++
+    }
+
     // ④ 已装通道快照（小数据，安装成功后随 reloadTick 重读一次）：
     // MCP 配置 id 即 McpTarballInstaller.serverId(包名)；dsh MCP 的已装版本在解包目录 package.json 里。
     val mcpAll = remember(reloadTick) { McpServerStore.load(ctx) }
@@ -222,7 +245,10 @@ internal fun PluginCenterPage(
     // Compose 节点会瞬间吃光 256MB 堆（真机 OOM 实证）。
     // typeFilter != null 时 fromIndex 全量跑一遍（1.5 万次纯字符串启发式，毫秒级）：
     // 用户点名要看某类，绕开「仅可安装」滤网，让 DESKTOP_ONLY 桌宠/侧栏类也能看见。
-    val filteredBySource = remember(results, query, sourceUrls, showUninstallable, selectedCategory, typeFilter) {
+    // 元数据补全 hint（2026-11-23 方案 A）：审计索引描述全空 → npm registry 补全。
+    val metaHint: (DshPluginIndex.Plugin) -> String? =
+        { DshPluginMetaCache.cached(ctx, it.name)?.description }
+    val filteredBySource = remember(results, query, sourceUrls, showUninstallable, selectedCategory, typeFilter, metaTick) {
         val q = query.trim().lowercase()
         sources.associate { src ->
             val ok = results[src.url] as? DshPluginIndex.Result.Ok
@@ -230,20 +256,26 @@ internal fun PluginCenterPage(
             val matched = all.filter { p ->
                 (q.isBlank() || listOfNotNull(
                     p.name, p.author, p.title?.display("zh"), p.description?.display("zh"),
+                    metaHint(p),
                 ).any { it.contains(q, ignoreCase = true) }) &&
                     (selectedCategory == null || p.category == selectedCategory) &&
-                    (typeFilter == null || PluginClassifier.fromIndex(p).target == typeFilter)
+                    (typeFilter == null ||
+                        PluginClassifier.fromIndex(p, metaHint(p)).target == typeFilter)
             }
             // 默认只展示能进 MCP/SKILL 通道的插件；其余类型没有安装出口，留着只是噪音。
             // 「显示全部」开关打开或用户选了具体类型 Tab 时才保留全部——判据与卡片
             // 是否给安装按钮共用同一个函数。
-            val list = if (showUninstallable || typeFilter != null) matched else matched.filter(::isInstallable)
+            val list = if (showUninstallable || typeFilter != null) {
+                matched
+            } else {
+                matched.filter { isInstallable(it, metaHint(it)) }
+            }
             src.url to list
         }
     }
 
     // 每个源被隐藏的条数，用于列表头提示「已隐藏 N 个无法安装的插件」。
-    val hiddenCountBySource = remember(results, showUninstallable, selectedCategory, typeFilter) {
+    val hiddenCountBySource = remember(results, showUninstallable, selectedCategory, typeFilter, metaTick) {
         if (showUninstallable || typeFilter != null) {
             emptyMap()
         } else {
@@ -252,7 +284,7 @@ internal fun PluginCenterPage(
                 val matched = ok?.index?.plugins
                     ?.filter { selectedCategory == null || it.category == selectedCategory }
                     ?: emptyList()
-                src.url to matched.count { !isInstallable(it) }
+                src.url to matched.count { !isInstallable(it, metaHint(it)) }
             }
         }
     }
@@ -399,6 +431,17 @@ internal fun PluginCenterPage(
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
             )
+            // 方案 A 补全进度（2026-11-23）：后台拉 npm 描述时轻提示，完成后消失
+            enrichProgress?.let { (done, total) ->
+                Text(
+                    text = stringResource(R.string.plugin_center_meta_progress, done, total),
+                    color = BrewMuted,
+                    fontSize = 11.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(top = 2.dp),
+                )
+            }
             Spacer(Modifier.height(10.dp))
 
             // 内容层 + 悬浮搜索（2026-11-23 五改）：搜索栏不再挤占布局（此前弹出让
@@ -496,14 +539,14 @@ internal fun PluginCenterPage(
                     val topOk = topRank as? DshPluginIndex.Result.Ok
                     if (topOk != null) {
                         item(key = "featured") {
-                            val boards = remember(topOk, funcCategoryByName, selectedCategory, typeFilter) {
+                            val boards = remember(topOk, funcCategoryByName, selectedCategory, typeFilter, metaTick) {
                                 DshPluginCenterSupport
-                                    .featured(topOk.index, ::isInstallable, limit = 60)
+                                    .featured(topOk.index, { p -> isInstallable(p, metaHint(p)) }, limit = 60)
                                     .filter { e ->
                                         val funcCat = funcCategoryByName[e.plugin.name]
                                         (selectedCategory == null || funcCat == selectedCategory) &&
                                             (typeFilter == null ||
-                                                PluginClassifier.fromIndex(e.plugin).target == typeFilter)
+                                                PluginClassifier.fromIndex(e.plugin, metaHint(e.plugin)).target == typeFilter)
                                     }
                                     .take(4)
                             }
@@ -914,6 +957,8 @@ internal fun PluginCenterPage(
             plugin = detailPlugin,
             funcCategory = funcCategoryByName[detailPlugin.name],
             installed = installed,
+            metaTick = metaTick,
+            onMetaChanged = { metaTick++ },
             onDismiss = { detail = null },
             onInstall = { route -> confirm = detailPlugin to route },
         )
@@ -1021,9 +1066,14 @@ private fun PluginCard(
     onInstall: (DshPluginIndex.Plugin, PluginClassifier.Route) -> Unit,
     onOpen: (DshPluginIndex.Plugin) -> Unit,
 ) {
-    val route = remember(plugin) { PluginClassifier.fromIndex(plugin) }
+    // 方案 A/B（2026-11-23）：卡片路由随补全缓存刷新——peek 的 Meta 对象作 remember key，
+    // npm 描述到位后 UNKNOWN → MCP/SKILL 的卡片安装钮自动亮起
+    val cardMeta = DshPluginMetaCache.peek(plugin.name)
+    val route = remember(plugin, cardMeta) {
+        PluginClassifier.fromIndex(plugin, cardMeta?.description)
+    }
     val rec = remember(plugin) { DshPluginIndex.recommended(plugin) }
-    val installable = isInstallable(plugin)
+    val installable = isInstallable(plugin, cardMeta?.description)
 
     Row(
         modifier = Modifier
@@ -1322,8 +1372,8 @@ private fun InstallConfirmDialog(
  * 或侧栏面板可提取信息卡（sidepanel.section 插座）。
  * 🚨 单一判据：过滤列表和卡片按钮共用它，避免「列表里出现了却没有安装按钮」的割裂。
  */
-private fun isInstallable(p: DshPluginIndex.Plugin): Boolean {
-    val t = PluginClassifier.fromIndex(p).target
+private fun isInstallable(p: DshPluginIndex.Plugin, descriptionHint: String? = null): Boolean {
+    val t = PluginClassifier.fromIndex(p, descriptionHint).target
     return t == PluginClassifier.Target.MCP || t == PluginClassifier.Target.SKILL ||
         t == PluginClassifier.Target.PET_SKIN || t == PluginClassifier.Target.SIDEBAR
 }
@@ -1583,7 +1633,9 @@ private fun FeaturedCard(
     onInstall: (PluginClassifier.Route) -> Unit,
 ) {
     val p = entry.plugin
-    val route = remember(p) { PluginClassifier.fromIndex(p) }
+    // 方案 A（2026-11-23）：peek 的 Meta 对象作为 remember key——补全到位后路由/安装钮随之刷新
+    val cardMeta = DshPluginMetaCache.peek(p.name)
+    val route = remember(p, cardMeta) { PluginClassifier.fromIndex(p, cardMeta?.description) }
     Box {
         Column(
             modifier = Modifier
@@ -1642,6 +1694,17 @@ private fun FeaturedCard(
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.padding(top = 2.dp),
             )
+        } ?: cardMeta?.description?.let { desc ->
+            // 审计索引描述为空 → npm registry 补全的描述兜底（2026-11-23 方案 A）
+            Text(
+                desc,
+                color = BrewMuted,
+                fontSize = 11.sp,
+                lineHeight = 15.sp,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.padding(top = 2.dp),
+            )
         }
         val meta = buildList {
             p.sortValues["stars"]?.let { add("★ ${formatCount(it)}") }
@@ -1661,7 +1724,7 @@ private fun FeaturedCard(
                     modifier = Modifier.weight(1f),
                 )
             }
-            if (isInstallable(p)) {
+            if (isInstallable(p, cardMeta?.description)) {
                 ActionPill(
                     label = stringResource(R.string.plugin_center_install),
                     container = BrewChat,
@@ -1688,12 +1751,40 @@ private fun PluginDetailPage(
     plugin: DshPluginIndex.Plugin,
     funcCategory: String?,
     installed: DshPluginCenterSupport.InstalledState?,
+    metaTick: Int,
+    onMetaChanged: () -> Unit = {},
     onDismiss: () -> Unit,
     onInstall: (PluginClassifier.Route) -> Unit,
 ) {
-    val route = remember(plugin) { PluginClassifier.fromIndex(plugin) }
+    val ctx = LocalContext.current
+    // 方案 A/B（2026-11-23）：meta = npm 补全的描述 + package.json 原文。
+    // 详情页懒探测：内存里还没有该插件的 meta 时拉一次 registry，probeManifest
+    // 结果（含负缓存）经 metaTick 触发 route 重算——UNKNOWN 被二级定性后，
+    // 可装目标的安装钮直接亮起，桌面独占硬否定照旧隐藏。
+    val meta = remember(plugin.name, metaTick) { DshPluginMetaCache.peek(plugin.name) }
+    val route = remember(plugin, meta) {
+        val manifestRoute = meta?.packageJson?.let {
+            PluginClassifier.fromManifest(plugin, it, null)
+        }
+        val base = PluginClassifier.fromIndex(plugin, meta?.description)
+        if (manifestRoute != null && manifestRoute.target != PluginClassifier.Target.UNKNOWN) {
+            manifestRoute
+        } else {
+            base
+        }
+    }
     val rec = remember(plugin) { DshPluginIndex.recommended(plugin) }
-    val installable = isInstallable(plugin)
+    // 安装钮判据与列表同口径（四条安装通道），但用本页二级定性后的 route
+    val installable = route.target == PluginClassifier.Target.MCP ||
+        route.target == PluginClassifier.Target.SKILL ||
+        route.target == PluginClassifier.Target.PET_SKIN ||
+        route.target == PluginClassifier.Target.SIDEBAR
+    LaunchedEffect(plugin.name) {
+        if (meta == null && plugin.versions.firstOrNull()?.source is DshPluginIndex.Source.Npm) {
+            DshPluginMetaCache.probeManifest(ctx, plugin)
+            onMetaChanged()
+        }
+    }
     val dateFormat = remember { SimpleDateFormat("yyyy-MM-dd", Locale.US) }
     // 图标三级兜底（与 FeaturedCard 同款）：功能索引反查分类 → 索引自带 category → 标题首字符
     val heroIcon = remember(plugin, funcCategory) {
@@ -1813,7 +1904,7 @@ private fun PluginDetailPage(
                         }
                     }
                 }
-                plugin.description?.display("zh")?.let { desc ->
+                (plugin.description?.display("zh") ?: meta?.description)?.let { desc ->
                     item(key = "desc") {
                         Text(
                             desc,
@@ -1840,6 +1931,17 @@ private fun PluginDetailPage(
                             color = BrewChat,
                             fontSize = 12.sp,
                             modifier = Modifier.padding(top = 4.dp),
+                        )
+                    }
+                }
+                if (meta == null) {
+                    // 方案 B 懒探测进行中（2026-11-23）：npm manifest 拉取与定性需要一两秒
+                    item(key = "probing") {
+                        Text(
+                            stringResource(R.string.plugin_center_probing),
+                            color = BrewMuted,
+                            fontSize = 12.sp,
+                            modifier = Modifier.padding(top = 10.dp),
                         )
                     }
                 }

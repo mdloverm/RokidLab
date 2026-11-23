@@ -60,15 +60,24 @@ internal object PluginClassifier {
     /**
      * 第一级：只看索引。⚠️ 这是启发式，官方索引没有类型字段。
      * 规则刻意保守——名字含 `mcp` 也只给 MEDIUM，因为 npm 上叫 mcp 的包可能是别的东西。
+     *
+     * [descriptionHint]（2026-11-23 方案 A）：审计索引 title/description 全空，
+     * 这里可传入从 npm registry 补全的描述（见 DshPluginMetaCache）参与正信号判定。
+     * ⚠️ hint **只用于正信号**（MCP/技能/桌宠），桌面词扫描仍只看索引原文——
+     * 描述里出现「面板/桌面」是正常叙述（如"结果显示在侧边栏面板"），
+     * 混进桌面词扫描会把大量可装插件错杀成 DESKTOP_ONLY（PC 全量统计实证过该误报率）。
      */
-    fun fromIndex(p: DshPluginIndex.Plugin): Route {
-        val haystack = listOfNotNull(p.name, p.title?.display(), p.description?.display())
+    fun fromIndex(p: DshPluginIndex.Plugin, descriptionHint: String? = null): Route {
+        val baseHaystack = listOfNotNull(p.name, p.title?.display(), p.description?.display())
             .joinToString(" ").lowercase()
+        val hintLower = descriptionHint?.takeIf { it.isNotBlank() }?.lowercase()
+        val haystack = listOfNotNull(baseHaystack, hintLower).joinToString(" ")
         val hint = p.versions.firstOrNull()?.let { sourceHintOf(it.source, p.name) }
 
         // 桌面独占信号优先：这些在手机上没有宿主（Cordis ctx.slots / forgePanel），装了就是坏的。
         // ⚠️ 桌宠造型要先于桌面判定：包名/描述同时含桌面词和桌宠词（如 "desktop-pet"）时，
         // 它的价值在素材而不在 Cordis UI——走 PET_SKIN（素材提取）而不是 DESKTOP_ONLY。
+        // hint 参与桌宠判定（描述提到桌宠是强信号），但不参与桌面词判定（见上）。
         if (isPetSkin(p, haystack)) {
             return Route(
                 Target.PET_SKIN, Confidence.MEDIUM,
@@ -83,18 +92,36 @@ internal object PluginClassifier {
                 "侧边栏面板插件：可提取身份/说明为 Lab 侧边栏信息卡（实时交互面板需 dsh web 宿主）", hint,
             )
         }
-        if (containsAny(haystack, DESKTOP_WORDS)) {
+        if (containsAny(baseHaystack, DESKTOP_WORDS)) {
             return Route(Target.DESKTOP_ONLY, Confidence.MEDIUM, "索引描述含桌面 UI/皮肤关键词，Lab 无对应宿主", hint)
         }
         // 名字直接带 mcp → 中等置信线索
         if (containsAny(p.name.lowercase(), listOf("mcp-server", "mcp_server", "dsh-mcp", "-mcp"))) {
             return Route(Target.MCP, Confidence.MEDIUM, "插件名含 MCP 标识；需查包内 dsh.bundle 确认", hint)
         }
+        // npm 描述里的 MCP 正信号（2026-11-23 方案 A）：registry 描述比包名可靠，
+        // 但裸 "mcp" 不算（MCP 客户端库也会说兼容 MCP）——要求服务端语境词。
+        if (hintLower != null && containsAny(
+                hintLower,
+                listOf("@modelcontextprotocol", "mcp server", "mcp-server", "mcp 服务", "mcp 服务器", "model context protocol"),
+            )
+        ) {
+            return Route(Target.MCP, Confidence.MEDIUM, "npm 描述含 MCP 服务端信号；需查包内 dsh.bundle 确认", hint)
+        }
         // 名字带 skill / 仓库路径含 skills/ → 低置信线索
         if (containsAny(p.name.lowercase(), listOf("skill", "skills")) ||
             (p.repository?.directory ?: p.repository?.legacyPath ?: "").contains("skill", ignoreCase = true)
         ) {
             return Route(Target.SKILL, Confidence.LOW, "名字/仓库路径含 skill 线索；需确认包内确有 SKILL.md", hint)
+        }
+        // npm 描述里的技能正信号：明确说 SKILL.md / 技能包 / skill plugin 才给，
+        // 避免"侧栏技能面板"这类叙述误报。
+        if (hintLower != null && containsAny(
+                hintLower,
+                listOf("skill.md", "技能包", "skill 插件", "skill plugin", "skills plugin"),
+            )
+        ) {
+            return Route(Target.SKILL, Confidence.MEDIUM, "npm 描述含技能包信号；需确认包内确有 SKILL.md", hint)
         }
         return Route(Target.UNKNOWN, Confidence.LOW, "索引无类型字段，无法从元数据判断插件能力", hint)
     }

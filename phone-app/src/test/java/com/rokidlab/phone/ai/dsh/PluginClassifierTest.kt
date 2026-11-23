@@ -212,4 +212,56 @@ class PluginClassifierTest {
         assertEquals(PluginClassifier.Target.DESKTOP_ONLY, r.target)
         assertEquals(PluginClassifier.Confidence.HIGH, r.confidence)
     }
+
+    // ═══════════════════ 方案 A：npm 描述补全 hint（2026-11-23） ═══════════════════
+
+    @Test
+    fun `npm 描述的 MCP 服务端信号可把 UNKNOWN 拉成 MCP`() {
+        val r = PluginClassifier.fromIndex(
+            plugin("dsh-plugin-remote-access"),
+            "Remote-access plugin: exposes an MCP server on LAN",
+        )
+        assertEquals(PluginClassifier.Target.MCP, r.target)
+        assertEquals(PluginClassifier.Confidence.MEDIUM, r.confidence)
+    }
+
+    @Test
+    fun `npm 描述的技能包信号可把 UNKNOWN 拉成 SKILL`() {
+        val r = PluginClassifier.fromIndex(
+            plugin("dsh-data-insight"),
+            "data-insight skill plugin for dsh",
+        )
+        assertEquals(PluginClassifier.Target.SKILL, r.target)
+        assertEquals(PluginClassifier.Confidence.MEDIUM, r.confidence)
+    }
+
+    @Test
+    fun `裸 mcp 词不算服务端信号`() {
+        val r = PluginClassifier.fromIndex(
+            plugin("dsh-plugin-configreader"),
+            "a client that reads MCP-compatible configs",
+        )
+        // 描述只有裸 "mcp"（客户端语境），不算服务端 → 仍是 UNKNOWN
+        assertEquals(PluginClassifier.Target.UNKNOWN, r.target)
+    }
+
+    @Test
+    fun `补全描述不参与桌面词扫描以免误杀`() {
+        // 描述里出现「面板」是正常叙述（结果显示在侧边栏面板）——
+        // hint 只进正信号，不进 DESKTOP_WORDS 扫描，否则整批插件被错杀
+        val r = PluginClassifier.fromIndex(
+            plugin("dsh-usage-reporter"),
+            "结果显示在侧边栏面板，支持深色主题与桌面小组件",
+        )
+        assertEquals(PluginClassifier.Target.UNKNOWN, r.target)
+    }
+
+    @Test
+    fun `索引描述全空时 hint 也能命中桌宠判定`() {
+        val r = PluginClassifier.fromIndex(
+            plugin("dsh-companion-a"),
+            "a cute desktop pet living in your dsh desktop",
+        )
+        assertEquals(PluginClassifier.Target.PET_SKIN, r.target)
+    }
 }
