@@ -928,6 +928,7 @@
     <string name="plugin_center_theme_ok_walls">; bundled wallpaper activated with the theme</string>
     <string name="plugin_center_theme_ok_pet">; bundled pet skin "%1$s" activated with the theme</string>
     <string name="plugin_center_theme_fail">Theme extraction failed: %1$s</string>
+    <string name="plugin_center_theme_wall_only">No recognizable theme colors in package; imported %1$d wallpaper(s) to the wallpaper library instead</string>
     <string name="plugin_center_theme_fail_no_vars">No recognizable theme color variables in package</string>
     <string name="wallpaper_manage_title">Chat background</string>
     <string name="wallpaper_manage_desc">Wallpapers extracted in Plugin Center; tap one to apply</string>

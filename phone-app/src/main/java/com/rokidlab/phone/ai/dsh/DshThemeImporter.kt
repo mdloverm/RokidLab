@@ -44,7 +44,9 @@ internal object DshThemeImporter {
 
     private val CSS_EXTS = listOf(".css", ".scss")
     private val TEXT_EXTS = listOf(".js", ".cjs", ".mjs", ".ts", ".json", ".yml", ".yaml", ".md", ".html", ".txt")
-    private val IMAGE_EXTS = listOf(".png", ".webp", ".jpg", ".jpeg")
+    // .svg（2026-11-24 全量审计缺口修复）：songgrid 等包的背景是 SVG 矢量图，
+    // 之前上游过滤把它丢掉导致主题通道拿不到背景（壁纸通道有、主题通道没有的怪象）
+    private val IMAGE_EXTS = listOf(".png", ".webp", ".jpg", ".jpeg", ".svg")
 
     /** 流式拉取的条目过滤器：CSS/文本/图片全收（挑选/caps 在 pick 阶段做，可单测） */
     private fun isThemeEntry(path: String): Boolean {
@@ -106,6 +108,8 @@ internal object DshThemeImporter {
             base.length > 1 && lower.split('/').none { it.startsWith(".") } &&
                 !"/$lower".contains("/node_modules/") &&
                 lower.split('/').none { seg -> EXCLUDE_DIR_WORDS.any { seg == it } } &&
+                // 立绘渲染走 BitmapFactory 解码，SVG 不在能力内（壁纸通道才支持）
+                !base.endsWith(".svg") &&
                 IMAGE_EXTS.any { base.endsWith(it) } &&
                 e.bytes.size in 32 * 1024..PetSkinStore.MAX_IMAGE_BYTES &&
                 e.path !in excludePaths
@@ -149,7 +153,13 @@ internal object DshThemeImporter {
                     }
                     CssThemeParser.mapTheme(textVars)?.takeIf { it.matched >= 2 }
                 }
-                ?: return@runCatching ThemeImportResult.Fail("no recognizable theme variables")
+            // ── 1.5) 主题兜底（2026-11-24 全量审计拍板）：配色提不出来但包里有壁纸 →
+            //    不硬拒，降级为壁纸导入（救回「无配色仅图」类 50 包）；连壁纸都没有才如实拒
+            if (mapped == null) {
+                ThemeImportFallback.themeBundleOrNull(ctx, entries, pkgName, version, displayName)
+                    ?.let { return@runCatching it }
+                return@runCatching ThemeImportResult.Fail("no recognizable theme variables")
+            }
             val sourceTag = "${DshPluginCenterSupport.prettyPkgName(pkgName)}@$version"
             val id = "dsh-theme-" + sourceTag.hashCode().toUInt().toString(16).take(10)
             val themeName = displayName.ifBlank { pkgName }
@@ -251,5 +261,53 @@ sealed interface ThemeImportResult {
         /** 顺带收进桌宠造型的立绘名（null = 包里没有可用立绘） */
         val petSkinName: String? = null,
     ) : ThemeImportResult
+
+    /** 兜底结果（2026-11-24 全量审计拍板）：包内无可识别配色，但壁纸已按壁纸通道语义导入 */
+    data class Partial(val wallpaperCount: Int) : ThemeImportResult
+
     data class Fail(val reason: String) : ThemeImportResult
+}
+
+/**
+ * 主题兜底导入（2026-11-24 全量审计「无配色仅图」桶，50 包）：配色提不出来但包里有
+ * 背景图资产 → 不硬拒，降级为**壁纸通道语义**导入（可见、进壁纸列表、首张激活）。
+ * 与一整套语义（hidden 资产）不同：没有主题可联动，壁纸独立存在、用户可自行删除。
+ */
+internal object ThemeImportFallback {
+
+    private const val TAG = "ThemeImportFallback"
+
+    /** 有壁纸可导入返回 [ThemeImportResult.Partial]，否则 null（调用方如实报 Fail）。 */
+    fun themeBundleOrNull(
+        ctx: Context,
+        entries: List<TarReader.Entry>,
+        pkgName: String,
+        version: String,
+        displayName: String,
+    ): ThemeImportResult.Partial? {
+        val picks = DshWallpaperImporter.pickWallpapers(entries)
+        if (picks.isEmpty()) return null
+        val sourceTag = "$pkgName@$version"
+        val idBase = "dsh-wall-" + sourceTag.hashCode().toUInt().toString(16).take(10)
+        val name = displayName.ifBlank { pkgName }
+        var saved = 0
+        picks.forEachIndexed { i, entry ->
+            val meta = Wallpaper(
+                id = if (picks.size == 1) idBase else "$idBase-$i",
+                name = name + if (picks.size > 1) " · ${i + 1}" else "",
+                source = sourceTag,
+                imagePath = "",
+                importedAt = System.currentTimeMillis(),
+                // hidden 缺省 false：可见，进壁纸列表
+            )
+            when (val r = WallpaperStore.saveImported(ctx, meta, entry.bytes)) {
+                is WallpaperStore.ImportResult.Ok -> saved++
+                is WallpaperStore.ImportResult.Fail -> Log.w(TAG, "wallpaper save failed: ${r.reason}")
+            }
+        }
+        if (saved == 0) return null
+        // 用户预期：装完即生效——首张设为聊天背景
+        WallpaperStore.setActive(ctx, if (picks.size == 1) idBase else "$idBase-0")
+        return ThemeImportResult.Partial(saved)
+    }
 }

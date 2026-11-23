@@ -1074,6 +1074,15 @@ internal fun PluginCenterPage(
                                         Toast.makeText(ctx, msg, Toast.LENGTH_LONG).show()
                                         reloadTick++
                                     }
+                                    is ThemeImportResult.Partial -> {
+                                        // 兜底（2026-11-24 审计）：无可识别配色但包里有壁纸 → 已按壁纸通道导入
+                                        Toast.makeText(
+                                            ctx,
+                                            ctx.getString(R.string.plugin_center_theme_wall_only, result.wallpaperCount),
+                                            Toast.LENGTH_LONG,
+                                        ).show()
+                                        reloadTick++
+                                    }
                                     is ThemeImportResult.Fail -> Toast.makeText(
                                         ctx,
                                         ctx.getString(R.string.plugin_center_theme_fail, localizeFailReason(ctx, result.reason)),

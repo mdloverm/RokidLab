@@ -91,6 +91,20 @@ class DshThemeImporterTest {
     }
 
     @Test
+    fun `SVG 背景可进主题通道但立绘不收 SVG`() {
+        // 2026-11-24 全量审计缺口修复（songgrid 实证）：IMAGE_EXTS 加 .svg 后壁纸候选有了，
+        // 但立绘渲染走 BitmapFactory 解不了 SVG——必须显式排除
+        val svgWall = TarReader.Entry(
+            "package/assets/ink-night.svg",
+            ("<svg xmlns=\"http://www.w3.org/2000/svg\"/>" + "<!-- pad -->").repeat(200).toByteArray(),
+        )
+        val pngChar = entry("package/assets/char.png", size = 100 * 1024)
+        assertTrue(DshWallpaperImporter.pickWallpapers(listOf(svgWall)).map { it.path }.contains(svgWall.path))
+        assertEquals(pngChar.path, DshThemeImporter.pickPetIllustration(listOf(pngChar, svgWall))?.path)
+        assertNull(DshThemeImporter.pickPetIllustration(listOf(svgWall)))
+    }
+
+    @Test
     fun `主题包整体编排：配套壁纸只取首张（一整套语义）`() {
         val walls = (0 until 8).map { entry("package/assets/%02d-narrow.webp".format(it), size = 1024 * 1024) }
         assertEquals(1, DshWallpaperImporter.pickWallpapers(walls).take(1).size)

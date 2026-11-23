@@ -932,6 +932,7 @@
     <string name="plugin_center_theme_ok_walls">；已随主题激活配套壁纸</string>
     <string name="plugin_center_theme_ok_pet">；已随主题激活配套桌宠「%1$s」</string>
     <string name="plugin_center_theme_fail">主题提取失败：%1$s</string>
+    <string name="plugin_center_theme_wall_only">包内没有可识别的主题配色，已将 %1$d 张背景图导入壁纸库</string>
     <string name="plugin_center_theme_fail_no_vars">包内无可识别的主题配色变量</string>
     <string name="wallpaper_manage_title">聊天背景</string>
     <string name="wallpaper_manage_desc">插件中心提取的壁纸，点一张设为聊天背景</string>
