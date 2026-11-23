@@ -854,8 +854,21 @@ internal fun ChatSidePanel(
                                                     BrewThemeManager.applyCustomTheme(t.id, t.name, t.colors)
                                                 },
                                                 onDelete = {
-                                                    ThemeStore.remove(ctx, t.id)
+                                                    // 联动删除（2026-11-24 用户拍板）：主题包顺带提取的
+                                                    // 壁纸/立绘与主题同 source（pkg@ver），删主题一并清掉，
+                                                    // 避免侧栏三组残留同包碎片
                                                     scope.launch {
+                                                        withContext(Dispatchers.IO) {
+                                                            runCatching {
+                                                                WallpaperStore.list(ctx)
+                                                                    .filter { it.source == t.source }
+                                                                    .forEach { WallpaperStore.remove(ctx, it.id) }
+                                                                PetSkinStore.list(ctx)
+                                                                    .filter { it.source == t.source }
+                                                                    .forEach { PetSkinStore.remove(ctx, it.id) }
+                                                                ThemeStore.remove(ctx, t.id)
+                                                            }
+                                                        }
                                                         themes = withContext(Dispatchers.IO) {
                                                             runCatching { ThemeStore.list(ctx) }.getOrDefault(emptyList())
                                                         }

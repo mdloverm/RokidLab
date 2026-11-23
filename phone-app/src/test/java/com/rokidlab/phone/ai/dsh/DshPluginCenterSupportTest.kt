@@ -218,4 +218,21 @@ class DshPluginCenterSupportTest {
         val chips = DshPluginCenterSupport.categoryChips(listOf(ix))
         assertEquals("weird", chips.single().title)
     }
+
+    // ══════════ ② 包名美化（2026-11-24 用户反馈：审计索引落盘名是丑包名）══════════
+
+    @Test
+    fun `pretty pkg name strips scope and role prefixes`() {
+        assertEquals("Holo", DshPluginCenterSupport.prettyPkgName("@1015677515/dsh-theme-holo"))
+        assertEquals("Sunset", DshPluginCenterSupport.prettyPkgName("dsh-theme-sunset"))
+        assertEquals("Whale Pet", DshPluginCenterSupport.prettyPkgName("dsh-whale-pet"))
+        assertEquals("Neon Wall", DshPluginCenterSupport.prettyPkgName("@x/dsh-wall-neon-wall"))
+        assertEquals("Plain Pkg", DshPluginCenterSupport.prettyPkgName("plain_pkg"))
+    }
+
+    @Test
+    fun `pretty pkg name falls back to raw when nothing left`() {
+        assertEquals("", DshPluginCenterSupport.prettyPkgName(""))
+        assertEquals("Dsh", DshPluginCenterSupport.prettyPkgName("dsh"))
+    }
 }

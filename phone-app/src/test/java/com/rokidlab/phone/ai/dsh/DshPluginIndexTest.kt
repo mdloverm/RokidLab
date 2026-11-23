@@ -67,6 +67,31 @@ class DshPluginIndexTest {
     }
 
     @Test
+    fun `空字符串 title 等价于没有 title（渲染回退包名）`() {
+        // 审计索引 13832 条 title 全是 ""——此前包成非空 LocalizedText，
+        // `title?.display() ?: name` 兜底不触发，MCP 分类的插件名渲染成空白
+        val sample = """
+        {
+          "format": 1,
+          "title": { "en": "Audit" },
+          "plugins": [
+            {
+              "name": "dsh-mcp-foo",
+              "title": "",
+              "description": "",
+              "versions": [
+                { "version": "1.0.0", "publishTimestamp": 1790476800, "source": { "type": "npm" } }
+              ]
+            }
+          ]
+        }
+        """.trimIndent()
+        val index = (DshPluginIndex.parse(sample) as DshPluginIndex.Result.Ok).index
+        assertNull(index.plugins[0].title)
+        assertNull(index.plugins[0].description)
+    }
+
+    @Test
     fun `LocalizedText 字符串与对象两种形态都解析`() {
         val index = (DshPluginIndex.parse(officialSample) as DshPluginIndex.Result.Ok).index
         // foo 的 title 是纯字符串

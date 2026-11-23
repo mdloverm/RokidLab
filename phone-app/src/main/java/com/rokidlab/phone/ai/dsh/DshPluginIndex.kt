@@ -221,7 +221,10 @@ internal object DshPluginIndex {
     private fun localized(root: JSONObject?, path: String, key: String, required: Boolean): LocalizedText? {
         if (root == null) return null
         val v = root.opt(key) ?: return null
-        if (v is String) return LocalizedText(v, mapOf("en" to v))
+        // 空字符串 title 等价于没有 title（2026-11-24 用户反馈「MCP 分类字看不到」：
+        // 审计索引 13832 条 title 全是 ""，此前包成非空 LocalizedText，渲染处
+        // `title?.display() ?: name` 兜底不触发 → 插件名渲染成空白）
+        if (v is String) return v.takeIf { it.isNotBlank() }?.let { LocalizedText(it, mapOf("en" to it)) }
         if (v !is JSONObject) bad(path, "must be string or object")
         val map = HashMap<String, String>()
         val itr = v.keys()

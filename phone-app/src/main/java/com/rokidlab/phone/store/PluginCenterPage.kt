@@ -823,7 +823,7 @@ internal fun PluginCenterPage(
                                     plugin.name,
                                     rec?.version.orEmpty(),
                                     rec?.source,
-                                    plugin.title?.display("zh").orEmpty(),
+                                    DshPluginCenterSupport.prettyPkgName(plugin.title?.display("zh") ?: plugin.name),
                                 )
                                 importingMcp = false
                                 when (result) {
@@ -897,7 +897,7 @@ internal fun PluginCenterPage(
                                     plugin.name,
                                     rec?.version.orEmpty(),
                                     rec?.source,
-                                    plugin.title?.display("zh").orEmpty(),
+                                    DshPluginCenterSupport.prettyPkgName(plugin.title?.display("zh") ?: plugin.name),
                                 )
                                 importingSkin = false
                                 when (result) {
@@ -933,7 +933,7 @@ internal fun PluginCenterPage(
                                     plugin.name,
                                     rec?.version.orEmpty(),
                                     rec?.source,
-                                    plugin.title?.display("zh").orEmpty(),
+                                    DshPluginCenterSupport.prettyPkgName(plugin.title?.display("zh") ?: plugin.name),
                                     slotLineLabel = { slots ->
                                         ctx.getString(R.string.dsh_side_slots_line, slots)
                                     },
@@ -970,7 +970,7 @@ internal fun PluginCenterPage(
                                     plugin.name,
                                     rec?.version.orEmpty(),
                                     rec?.source,
-                                    plugin.title?.display("zh").orEmpty(),
+                                    DshPluginCenterSupport.prettyPkgName(plugin.title?.display("zh") ?: plugin.name),
                                 )
                                 importingWallpaper = false
                                 when (result) {
@@ -1005,7 +1005,7 @@ internal fun PluginCenterPage(
                                     plugin.name,
                                     rec?.version.orEmpty(),
                                     rec?.source,
-                                    plugin.title?.display("zh").orEmpty(),
+                                    DshPluginCenterSupport.prettyPkgName(plugin.title?.display("zh") ?: plugin.name),
                                 )
                                 importingTheme = false
                                 when (result) {

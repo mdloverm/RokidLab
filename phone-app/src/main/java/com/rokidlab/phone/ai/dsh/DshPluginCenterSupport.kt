@@ -48,6 +48,26 @@ internal object DshPluginCenterSupport {
 
     // ══════════ ④ 已装状态 ══════════
 
+    // 角色词前缀（dsh-theme-holo / dsh-wallpaper-x / dsh-pet-skin-y …）——剥掉一层，别把中间的词误伤
+    private val ROLE_PREFIXES = listOf("theme-", "wallpaper-", "wall-", "pet-skin-", "pet-", "skin-", "sidebar-", "skill-")
+
+    /**
+     * npm 包名 → 友好显示名（2026-11-24 用户反馈：索引标题全空的审计索引落盘名
+     * 是 `@1015677515/dsh-theme-holo` 这种，侧栏三组里全是丑包名）：
+     * 剥 `@scope/` 与 `dsh-` 前缀 → 剥一层角色词前缀 → 连字符转空格 → 逐词首字母大写。
+     * 纯函数可测；剥完为空回落原名。
+     */
+    fun prettyPkgName(raw: String): String {
+        val trimmed = raw.trim()
+        var s = trimmed.removePrefix("@").substringAfter('/', trimmed.removePrefix("@"))
+        if (s.startsWith("dsh-")) s = s.removePrefix("dsh-")
+        ROLE_PREFIXES.firstOrNull { s.startsWith(it) }?.let { s = s.removePrefix(it) }
+        val pretty = s.split('-', '_', ' ')
+            .filter { it.isNotBlank() }
+            .joinToString(" ") { w -> w.replaceFirstChar { it.uppercase() } }
+        return pretty.ifBlank { trimmed }
+    }
+
     /**
      * 一个插件在 Lab 侧的已装状态。[version] 为 null 表示通道里有它但没记版本（如 MCP 只落 id）；
      * [updateAvailable] = 索引推荐版本严格大于已装版本。
