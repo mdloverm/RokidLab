@@ -2576,10 +2576,8 @@ internal fun ChatModule(app: LabApplication) {
         onDismiss = { showSidePanel = false },
         onUseSkill = { name ->
             input = ctx.getString(R.string.chat_slash_skill_insert, name)
-            showSidePanel = false
         },
         onOpenSettings = {
-            showSidePanel = false
             showSettings = true
         },
         sessions = sessionsForPanel,
@@ -2588,7 +2586,6 @@ internal fun ChatModule(app: LabApplication) {
         currentSessionTitle = sessionsForPanel
             .firstOrNull { it.id == ChatStateHolder.currentSessionId }?.title.orEmpty(),
         onSwitchSession = { id ->
-            showSidePanel = false
             ChatStateHolder.switchTo(id)
         },
     )

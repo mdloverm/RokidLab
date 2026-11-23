@@ -814,6 +814,10 @@
     <string name="plugin_center_cat_all">全部</string>
     <string name="plugin_center_featured">⚡ 精选</string>
     <string name="plugin_center_featured_src">来自 DSH.SO 精选榜单</string>
+    <string name="plugin_center_badge_top">榜一</string>
+    <string name="plugin_center_badge_featured">精选</string>
+    <string name="plugin_center_view_installed">查看已安装</string>
+    <string name="plugin_center_sources_title">管理索引源</string>
     <string name="plugin_center_trust_official">官方</string>
     <string name="plugin_center_trust_community">社区</string>
     <string name="plugin_center_trust_unverified">未验证</string>

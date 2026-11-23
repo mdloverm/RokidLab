@@ -369,15 +369,41 @@ internal fun ChatSidePanel(
         launch { slide.animateTo(0f, tween(240, easing = FastOutSlowInEasing)) }
         launch { scrim.animateTo(1f, tween(240, easing = FastOutSlowInEasing)) }
     }
+    // 收回动画（2026-11-23）：既然是弹出的就应收回——点遮罩/系统返回/动作回调等
+    // 所有关闭路径先播 slide→-1f + scrim→0f（200ms），走完再真正调 onDismiss 卸载。
+    var closing by remember { mutableStateOf(false) }
+    fun closePanel() {
+        if (closing) return
+        closing = true
+        scope.launch {
+            launch { slide.animateTo(-1f, tween(200, easing = FastOutSlowInEasing)) }
+            launch { scrim.animateTo(0f, tween(200, easing = FastOutSlowInEasing)) }
+            onDismiss()
+        }
+    }
+    // 动作回调（用技能/进设置/切会话）：业务由 ChatScreen 处理，面板不再让
+    // ChatScreen 直关（瞬时卸载无动画），改由这里播完收回动画后自关。
+    val useSkillClose: (String) -> Unit = {
+        onUseSkill(it)
+        closePanel()
+    }
+    val openSettingsClose: () -> Unit = {
+        onOpenSettings()
+        closePanel()
+    }
+    val switchSessionClose: (String) -> Unit = {
+        onSwitchSession(it)
+        closePanel()
+    }
     Dialog(
-        onDismissRequest = onDismiss,
+        onDismissRequest = { closePanel() },
         properties = DialogProperties(usePlatformDefaultWidth = false),
     ) {
         Box(
             modifier = Modifier
                 .fillMaxSize()
                 .background(BrewBg.copy(alpha = 0.55f * scrim.value.coerceIn(0f, 1f)))
-                .clickable(onClick = onDismiss),
+                .clickable(onClick = { closePanel() }),
         ) {
             Column(
                 modifier = Modifier
@@ -677,7 +703,7 @@ internal fun ChatSidePanel(
                                             SessionRow(
                                                 meta = s,
                                                 current = s.id == currentSessionId,
-                                                onClick = { onSwitchSession(s.id) },
+                                                onClick = { switchSessionClose(s.id) },
                                             )
                                         }
                                     }
@@ -735,7 +761,7 @@ internal fun ChatSidePanel(
                                     // 技能页（可点）：点一下 = 使用指引填进输入框
                                     items(skills.size, key = { "skill-${skills[it].title}" }) { i ->
                                         val s = skills[i]
-                                        SkillRow(s, onClick = { onUseSkill(s.title) })
+                                        SkillRow(s, onClick = { useSkillClose(s.title) })
                                     }
                                 }
                                 else -> {
@@ -772,7 +798,7 @@ internal fun ChatSidePanel(
                             TextButton(onClick = {
                                 showNewChatConfirm = false
                                 ChatStateHolder.newSession()
-                                onDismiss()
+                                closePanel()
                             }) { Text(stringResource(R.string.side_new_chat_confirm_ok), color = BrewChat) }
                         },
                         dismissButton = {
@@ -822,7 +848,7 @@ internal fun ChatSidePanel(
                     modifier = Modifier
                         .fillMaxWidth()
                         .background(BrewBg.copy(alpha = 0.35f))
-                        .clickable { onOpenSettings() }
+                        .clickable { openSettingsClose() }
                         .padding(horizontal = 16.dp, vertical = 12.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
