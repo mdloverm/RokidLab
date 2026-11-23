@@ -27,6 +27,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowLeft
@@ -87,6 +88,9 @@ import com.rokidlab.phone.ai.dsh.SidePanelSection
 import com.rokidlab.phone.ai.dsh.SidePanelSectionStore
 import com.rokidlab.phone.ai.dsh.Wallpaper
 import com.rokidlab.phone.ai.dsh.WallpaperStore
+import com.rokidlab.phone.ai.dsh.ThemeProfile
+import com.rokidlab.phone.ai.dsh.ThemeStore
+import com.rokidlab.phone.design.theme.BrewThemeManager
 import com.rokidlab.phone.app.LabApplication
 import com.rokidlab.phone.design.BrewBg
 import com.rokidlab.phone.design.BrewPanelHi
@@ -312,6 +316,8 @@ internal fun ChatSidePanel(
     var petSkins by remember { mutableStateOf<List<PetSkin>>(emptyList()) }
     // 美化页签（2026-11-24）：壁纸清单（上下分组布局，壁纸组在上、桌宠组在下）
     var wallpapers by remember { mutableStateOf<List<Wallpaper>>(emptyList()) }
+    // 美化页签（2026-11-24 配色通道）：第三方配色主题清单（CSS 变量映射的 Lab 色板）
+    var themes by remember { mutableStateOf<List<ThemeProfile>>(emptyList()) }
     // 正在运行的插件（非空 = 面板内容切到 WebView 宿主）
     var runningSection by remember { mutableStateOf<SidePanelSection?>(null) }
     val scope = rememberCoroutineScope()
@@ -364,6 +370,9 @@ internal fun ChatSidePanel(
             }
             wallpapers = withContext(Dispatchers.IO) {
                 runCatching { WallpaperStore.list(ctx) }.getOrDefault(emptyList())
+            }
+            themes = withContext(Dispatchers.IO) {
+                runCatching { ThemeStore.list(ctx) }.getOrDefault(emptyList())
             }
         } else {
             runningSection = null
@@ -797,6 +806,53 @@ internal fun ChatSidePanel(
                                             )
                                         }
                                     }
+                                    item(key = "group-colors") {
+                                        Text(
+                                            text = stringResource(R.string.side_theme_sub_theme),
+                                            color = BrewMuted,
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            modifier = Modifier.padding(start = 4.dp, top = 12.dp),
+                                        )
+                                    }
+                                    // 默认配色行：点击退出第三方模式回内置冰蓝（一键兜底）
+                                    item(key = "theme-default") {
+                                        PetSkinRow(
+                                            name = stringResource(R.string.side_theme_default_colors),
+                                            source = "",
+                                            active = !BrewThemeManager.isCustom,
+                                            onPick = { BrewThemeManager.restoreDefault() },
+                                        )
+                                    }
+                                    if (themes.isEmpty()) {
+                                        item(key = "theme-empty") {
+                                            Text(
+                                                text = stringResource(R.string.side_theme_empty_theme),
+                                                color = BrewMuted,
+                                                fontSize = 13.sp,
+                                                modifier = Modifier.padding(16.dp),
+                                            )
+                                        }
+                                    } else {
+                                        items(themes.size, key = { "theme-${themes[it].id}" }) { i ->
+                                            val t = themes[i]
+                                            ThemeRow(
+                                                profile = t,
+                                                active = BrewThemeManager.isCustom && BrewThemeManager.activeCustomId == t.id,
+                                                onPick = {
+                                                    BrewThemeManager.applyCustomTheme(t.id, t.name, t.colors)
+                                                },
+                                                onDelete = {
+                                                    ThemeStore.remove(ctx, t.id)
+                                                    scope.launch {
+                                                        themes = withContext(Dispatchers.IO) {
+                                                            runCatching { ThemeStore.list(ctx) }.getOrDefault(emptyList())
+                                                        }
+                                                    }
+                                                },
+                                            )
+                                        }
+                                    }
                                     item(key = "group-pet") {
                                         Text(
                                             text = stringResource(R.string.side_theme_sub_pet),
@@ -1190,6 +1246,77 @@ private fun PetSkinRow(name: String, source: String, active: Boolean, onPick: ()
             )
         }
     }
+}
+
+/** 配色主题行（2026-11-24 配色通道）：色板预览圆点 + 名称/来源 + 当前徽标 + 删除。 */
+@Composable
+private fun ThemeRow(profile: ThemeProfile, active: Boolean, onPick: () -> Unit, onDelete: () -> Unit) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(BrewShapeStandard)
+            .background(BrewBg.copy(alpha = 0.45f))
+            .border(1.dp, if (active) BrewChat else BrewBorder, BrewShapeStandard)
+            .clickable(onClick = onPick)
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        // 色板预览：bg/panel/store/chat 四圆点（该槽位缺失则跳过）
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(3.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            listOf("bg", "panel", "store", "chat").forEach { key ->
+                parseHexColor(profile.colors[key])?.let { c ->
+                    Box(
+                        modifier = Modifier
+                            .size(12.dp)
+                            .clip(CircleShape)
+                            .background(c)
+                            .border(0.5.dp, BrewBorder, CircleShape),
+                    )
+                }
+            }
+        }
+        Spacer(Modifier.width(10.dp))
+        Column(Modifier.weight(1f)) {
+            Text(
+                text = profile.name,
+                color = BrewTextBright,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (profile.source.isNotEmpty()) {
+                Text(
+                    text = profile.source,
+                    color = BrewMuted,
+                    fontSize = 10.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+        if (active) {
+            Text(text = "✓", color = BrewSuccess, fontSize = 13.sp)
+        }
+        Text(
+            text = "✕",
+            color = BrewMuted,
+            fontSize = 13.sp,
+            modifier = Modifier
+                .clickable(onClick = onDelete)
+                .padding(start = 8.dp, top = 6.dp, bottom = 6.dp, end = 2.dp),
+        )
+    }
+}
+
+/** #RRGGBB → Compose Color（非法/缺失返回 null，预览跳过该槽位）。 */
+private fun parseHexColor(hex: String?): Color? {
+    val h = hex?.removePrefix("#") ?: return null
+    val v = h.toLongOrNull(16) ?: return null
+    return Color(0xFF000000L or (v and 0xFFFFFFL))
 }
 
 /** Agent 长任务卡片（dsh 卡片风）：goal + 状态徽标 + 计划步骤 + 产物计数；右上角 × 手动清除。 */

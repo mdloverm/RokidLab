@@ -41,6 +41,13 @@ internal object PluginClassifier {
          * 与 [DESKTOP_ONLY] 的区别同 [PET_SKIN]/[SIDEBAR]：价值在资产本身，不在 Cordis UI。
          */
         WALLPAPER,
+        /**
+         * 配色/主题型（2026-11-24，配色通道）：包内 CSS 变量可映射成 Lab 色板 17 槽位
+         * 全局换色（见 CssThemeParser/DshThemeImporter）。形象类皮肤（client-ui-skin）
+         * 的 UI 需要 webgui 宿主搬不动，但**配色是纯数据**——同通道提取。
+         * 与 [DESKTOP_ONLY] 的区别：价值在色板数据本身，不在 Cordis UI。
+         */
+        THEME,
         /** hook/策略型 → 人工映射成 ToolGuard，不自动执行 Cordis 代码 */
         GUARD_MAPPING,
         /** 桌面 UI / 皮肤 / 面板 → 明确标「仅桌面端」，不接 */
@@ -119,6 +126,26 @@ internal object PluginClassifier {
                 "npm 描述含壁纸信号：可提取包内图片资产为聊天背景（提取时验证真壁纸）", hint,
             )
         }
+        // 配色/主题线索（2026-11-24 配色通道）：包名 token theme/skin → THEME。
+        // 必须先于桌面词判定——theme/皮肤 都在 DESKTOP_WORDS 里，主题包会被错杀成"仅桌面"。
+        // 排除名含 mcp 的包（theme-mcp 是 MCP 服务器）。skin token 不会误伤桌宠（pet 判定已在前）。
+        if (nameTokens.any { it == "theme" || it == "themes" || it == "skin" } &&
+            !nameTokens.contains("mcp")
+        ) {
+            return Route(
+                Target.THEME, Confidence.MEDIUM,
+                "包名含主题/皮肤标识：可提取包内 CSS 变量为 Lab 全局配色（提取时验证真配色）", hint,
+            )
+        }
+        // npm 描述里的配色正信号（hint 只参与正信号）：明说主题包/皮肤/CSS 配色才给低置信线索。
+        if (hintLower != null && containsAny(hintLower, THEME_HINT_WORDS) &&
+            !containsAny(hintLower, MCP_WORDS)
+        ) {
+            return Route(
+                Target.THEME, Confidence.LOW,
+                "npm 描述含主题/皮肤信号：可提取包内 CSS 变量为全局配色（提取时验证真配色）", hint,
+            )
+        }
         if (containsAny(baseHaystack, DESKTOP_WORDS)) {
             return Route(Target.DESKTOP_ONLY, Confidence.MEDIUM, "索引描述含桌面 UI/皮肤关键词，Lab 无对应宿主", hint)
         }
@@ -188,6 +215,14 @@ internal object PluginClassifier {
             return Route(
                 Target.WALLPAPER, Confidence.MEDIUM,
                 "包内声明壁纸资产线索；提取为聊天背景（提取时验证真壁纸）", hint,
+            )
+        }
+        // 配色/主题线索（2026-11-24 配色通道）：必须先于桌面宿主硬否定——主题包本身就经
+        // ctx.slots 挂进 dsh 桌面的。真伪由导入器解包后定性（无可识别 CSS 变量会如实失败）。
+        if (containsAny(text, THEME_WORDS) && !containsAny(text, MCP_WORDS)) {
+            return Route(
+                Target.THEME, Confidence.MEDIUM,
+                "包内声明主题/皮肤线索；可提取 CSS 变量为 Lab 全局配色（提取时验证真配色）", hint,
             )
         }
         // 桌面宿主服务：命中即为硬否定，不因为同时出现 mcp 而放行。
@@ -262,6 +297,10 @@ internal object PluginClassifier {
     private val WALLPAPER_HINT_WORDS = listOf("壁纸", "wallpaper", "wallpapers")
     /** manifest 级壁纸线索：package.json/patch 文本提到壁纸（真伪由提取器解包后定性） */
     private val WALLPAPER_WORDS = listOf("wallpaper", "壁纸")
+    /** 配色正信号：npm 描述明说主题包/皮肤/CSS 配色（裸 "theme" 太泛不收） */
+    private val THEME_HINT_WORDS = listOf("主题包", "皮肤", "theme pack", "css theme", "color theme", "color scheme")
+    /** manifest 级配色线索：package.json/patch 文本提到 theme/skin（真伪由提取器解包后定性） */
+    private val THEME_WORDS = listOf("theme", "skin", "主题", "皮肤")
     private val SKILL_WORDS = listOf("skill.md", "ctx.skills", "dsh-tool-skill")
     private val GUARD_WORDS = listOf("tools/pre-execute", "tools/post-execute", "agent/turn-stopping", "ctx.guard")
     private val DESKTOP_WORDS = listOf("desktop", "桌宠", "皮肤", "theme", "wallpaper", "slot", "panel")

@@ -68,6 +68,7 @@ import com.rokidlab.phone.ai.dsh.DshPetSkinImporter
 import com.rokidlab.phone.ai.dsh.DshPluginCenterSupport
 import com.rokidlab.phone.ai.dsh.DshPluginMetaCache
 import com.rokidlab.phone.ai.dsh.DshSidePanelImporter
+import com.rokidlab.phone.ai.dsh.DshThemeImporter
 import com.rokidlab.phone.ai.dsh.DshWallpaperImporter
 import com.rokidlab.phone.ai.dsh.McpTarballInstaller
 import com.rokidlab.phone.ai.dsh.DshSkillTarballInstaller
@@ -77,6 +78,7 @@ import com.rokidlab.phone.ai.dsh.PluginClassifier
 import com.rokidlab.phone.ai.dsh.PetSkinStore
 import com.rokidlab.phone.ai.dsh.WallpaperImportResult
 import com.rokidlab.phone.ai.dsh.WallpaperStore
+import com.rokidlab.phone.ai.dsh.ThemeImportResult
 import com.rokidlab.phone.ai.mcp.McpServerStore
 import com.rokidlab.phone.app.LabApplication
 import com.rokidlab.phone.design.BrewAmber
@@ -86,6 +88,7 @@ import com.rokidlab.phone.design.BrewChat
 import com.rokidlab.phone.design.BrewCoral
 import com.rokidlab.phone.design.BrewCyan
 import com.rokidlab.phone.design.BrewInfo
+import com.rokidlab.phone.design.BrewMagenta
 import com.rokidlab.phone.design.BrewMuted
 import com.rokidlab.phone.design.BrewPanel
 import com.rokidlab.phone.design.BrewPanelHi
@@ -148,6 +151,7 @@ internal fun PluginCenterPage(
     var importingSkin by remember { mutableStateOf(false) }
     // 壁纸提取进行中（同一时刻只允许一个）
     var importingWallpaper by remember { mutableStateOf(false) }
+    var importingTheme by remember { mutableStateOf(false) }
     var importingSection by remember { mutableStateOf(false) }
     // MCP tarball 一键装进行中（同一时刻只允许一个）
     var importingMcp by remember { mutableStateOf(false) }
@@ -466,6 +470,7 @@ internal fun PluginCenterPage(
                     PluginClassifier.Target.PET_SKIN to "🐱",
                     PluginClassifier.Target.SIDEBAR to "🧩",
                     PluginClassifier.Target.WALLPAPER to "🖼",
+                    PluginClassifier.Target.THEME to "🎨",
                 )
                 val typeLabelRes = { t: PluginClassifier.Target ->
                     when (t) {
@@ -473,6 +478,7 @@ internal fun PluginCenterPage(
                         PluginClassifier.Target.SKILL -> R.string.plugin_type_skill
                         PluginClassifier.Target.PET_SKIN -> R.string.plugin_type_pet
                         PluginClassifier.Target.WALLPAPER -> R.string.plugin_type_wallpaper
+                        PluginClassifier.Target.THEME -> R.string.plugin_type_theme
                         else -> R.string.plugin_type_sidebar
                     }
                 }
@@ -492,13 +498,14 @@ internal fun PluginCenterPage(
                                 ?: stringResource(R.string.plugin_center_cat_all)
                             )
                         // 选中段底色与卡片类型签同源（2026-11-23 五改）：
-                        // MCP=青 / 技能=绿 / 桌宠=橙 / 侧栏=紫 / 壁纸=珊瑚，全部=主题青
+                        // MCP=青 / 技能=绿 / 桌宠=橙 / 侧栏=紫 / 壁纸=珊瑚 / 配色=洋红，全部=主题青
                         val segColor = when (target) {
                             PluginClassifier.Target.MCP -> BrewCyan
                             PluginClassifier.Target.SKILL -> BrewSuccess
                             PluginClassifier.Target.PET_SKIN -> BrewWarning
                             PluginClassifier.Target.SIDEBAR -> BrewPurple
                             PluginClassifier.Target.WALLPAPER -> BrewCoral
+                            PluginClassifier.Target.THEME -> BrewMagenta
                             else -> BrewChat
                         }
                         Box(
@@ -793,6 +800,7 @@ internal fun PluginCenterPage(
                 PluginClassifier.Target.PET_SKIN -> stringResource(R.string.plugin_target_pet_skin)
                 PluginClassifier.Target.SIDEBAR -> stringResource(R.string.plugin_target_sidebar)
                 PluginClassifier.Target.WALLPAPER -> stringResource(R.string.plugin_target_wallpaper)
+                PluginClassifier.Target.THEME -> stringResource(R.string.plugin_target_theme)
                 else -> route.target.name
             },
             sourceHint = route.sourceHint.orEmpty(),
@@ -983,6 +991,41 @@ internal fun PluginCenterPage(
                             }
                         }
                     }
+                    PluginClassifier.Target.THEME -> {
+                        // 配色提取（2026-11-24）：下载 npm 包 → TarReader 提 CSS 变量 →
+                        // 映射 Lab 色板 17 槽位 → dsh_themes 落盘 + 立即激活全局换色。
+                        // ⚠️ 全程不执行包内任何代码（解析器边界见 CssThemeParser）。
+                        if (!importingTheme) {
+                            importingTheme = true
+                            Toast.makeText(ctx, R.string.plugin_center_theme_start, Toast.LENGTH_SHORT).show()
+                            scope.launch {
+                                val rec = DshPluginIndex.recommended(plugin)
+                                val result = DshThemeImporter.importFromNpm(
+                                    ctx,
+                                    plugin.name,
+                                    rec?.version.orEmpty(),
+                                    rec?.source,
+                                    plugin.title?.display("zh").orEmpty(),
+                                )
+                                importingTheme = false
+                                when (result) {
+                                    is ThemeImportResult.Ok -> {
+                                        Toast.makeText(
+                                            ctx,
+                                            ctx.getString(R.string.plugin_center_theme_ok, result.name),
+                                            Toast.LENGTH_LONG,
+                                        ).show()
+                                        reloadTick++
+                                    }
+                                    is ThemeImportResult.Fail -> Toast.makeText(
+                                        ctx,
+                                        ctx.getString(R.string.plugin_center_theme_fail, localizeFailReason(ctx, result.reason)),
+                                        Toast.LENGTH_LONG,
+                                    ).show()
+                                }
+                            }
+                        }
+                    }
                     else -> Unit // 其余目标不给安装按钮，这里是兜底
                 }
             },
@@ -1017,6 +1060,8 @@ internal fun PluginCenterPage(
 private fun localizeFailReason(ctx: android.content.Context, reason: String): String = when {
     reason.contains("no usable image") -> ctx.getString(R.string.plugin_center_fail_no_image)
     reason.contains("no usable wallpaper") -> ctx.getString(R.string.plugin_center_fail_no_wallpaper)
+    reason.contains("no css theme files") -> ctx.getString(R.string.plugin_center_theme_fail_no_css)
+    reason.contains("no recognizable theme") -> ctx.getString(R.string.plugin_center_theme_fail_no_vars)
     reason.contains("no client.js") -> ctx.getString(R.string.plugin_center_side_fail_no_client)
     reason.contains("registers no sidebar slot") -> ctx.getString(R.string.plugin_center_side_fail_no_slot)
     reason.contains("no package.json") -> ctx.getString(R.string.plugin_center_side_fail_no_manifest)
@@ -1171,6 +1216,7 @@ private fun PluginCard(
                     PluginClassifier.Target.PET_SKIN -> TypeTag("🐱", R.string.plugin_type_pet, BrewWarning)
                     PluginClassifier.Target.SIDEBAR -> TypeTag("🧩", R.string.plugin_type_sidebar, BrewPurple)
                     PluginClassifier.Target.WALLPAPER -> TypeTag("🖼", R.string.plugin_type_wallpaper, BrewCoral)
+                    PluginClassifier.Target.THEME -> TypeTag("🎨", R.string.plugin_type_theme, BrewMagenta)
                     else -> {}
                 }
             }
@@ -1423,7 +1469,7 @@ private fun isInstallable(p: DshPluginIndex.Plugin, descriptionHint: String? = n
     val t = PluginClassifier.fromIndex(p, descriptionHint).target
     return t == PluginClassifier.Target.MCP || t == PluginClassifier.Target.SKILL ||
         t == PluginClassifier.Target.PET_SKIN || t == PluginClassifier.Target.SIDEBAR ||
-        t == PluginClassifier.Target.WALLPAPER
+        t == PluginClassifier.Target.WALLPAPER || t == PluginClassifier.Target.THEME
 }
 
 /** 热度数字缩写：80566 → 80.5k，1169441 → 1.2m；保持短，避免卡片被撑宽。 */
@@ -1599,6 +1645,7 @@ private fun RouteLines(route: PluginClassifier.Route, installable: Boolean) {
                 PluginClassifier.Target.PET_SKIN -> stringResource(R.string.plugin_target_pet_skin)
                 PluginClassifier.Target.SIDEBAR -> stringResource(R.string.plugin_target_sidebar)
                 PluginClassifier.Target.WALLPAPER -> stringResource(R.string.plugin_target_wallpaper)
+                PluginClassifier.Target.THEME -> stringResource(R.string.plugin_target_theme)
                 PluginClassifier.Target.GUARD_MAPPING -> stringResource(R.string.plugin_target_guard)
                 PluginClassifier.Target.DESKTOP_ONLY -> stringResource(R.string.plugin_target_desktop)
                 PluginClassifier.Target.UNKNOWN -> stringResource(R.string.plugin_target_unknown)
@@ -1823,12 +1870,13 @@ private fun PluginDetailPage(
         }
     }
     val rec = remember(plugin) { DshPluginIndex.recommended(plugin) }
-    // 安装钮判据与列表同口径（四条安装通道），但用本页二级定性后的 route
+    // 安装钮判据与列表同口径（六条安装通道），但用本页二级定性后的 route
     val installable = route.target == PluginClassifier.Target.MCP ||
         route.target == PluginClassifier.Target.SKILL ||
         route.target == PluginClassifier.Target.PET_SKIN ||
         route.target == PluginClassifier.Target.SIDEBAR ||
-        route.target == PluginClassifier.Target.WALLPAPER
+        route.target == PluginClassifier.Target.WALLPAPER ||
+        route.target == PluginClassifier.Target.THEME
     LaunchedEffect(plugin.name) {
         if (meta == null && plugin.versions.firstOrNull()?.source is DshPluginIndex.Source.Npm) {
             DshPluginMetaCache.probeManifest(ctx, plugin)

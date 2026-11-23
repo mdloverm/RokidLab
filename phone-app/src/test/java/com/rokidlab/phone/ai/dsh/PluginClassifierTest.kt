@@ -303,9 +303,12 @@ class PluginClassifierTest {
     }
 
     @Test
-    fun `hint 无壁纸信号时 theme 包维持桌面判定`() {
+    fun `hint 无壁纸信号时 theme 包判 THEME（配色通道）`() {
+        // 2026-11-24 配色通道：theme/skin 包名 token → THEME（配色提取），
+        // 不再落到桌面判定——价值在包内 CSS 变量的色板数据
         val r = PluginClassifier.fromIndex(plugin("dsh-dark-theme"), "a dark theme for dsh")
-        assertEquals(PluginClassifier.Target.DESKTOP_ONLY, r.target)
+        assertEquals(PluginClassifier.Target.THEME, r.target)
+        assertEquals(PluginClassifier.Confidence.MEDIUM, r.confidence)
     }
 
     @Test
