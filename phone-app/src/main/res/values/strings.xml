@@ -605,6 +605,7 @@
     <string name="chat_empty_hint">和乐奇开始聊天吧，回复将通过眼镜语音播报</string>
     <string name="chat_welcome_title">你好，我是乐奇</string>
     <string name="chat_theme_switched">已切换主题：%1$s</string>
+    <string name="dsh_theme_skin_name">皮肤 %1$s</string>
     <string name="boot_warning">警告</string>
     <string name="boot_entry_plug">插入栓 · 已插入</string>
     <string name="boot_lcl">LCL 注水</string>

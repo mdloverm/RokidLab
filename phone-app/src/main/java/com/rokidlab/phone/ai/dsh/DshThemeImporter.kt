@@ -2,6 +2,7 @@ package com.rokidlab.phone.ai.dsh
 
 import android.content.Context
 import android.util.Log
+import com.rokidlab.phone.R
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -149,6 +150,103 @@ internal object DshThemeImporter {
         }.minByOrNull { it.path }
     }
 
+    // ── 多皮肤拆包（2026-11-24 通用机制第一批）─────────────────────────────
+
+    /** 皮肤档案规格（落盘前的中间态）：每个皮肤最终长成一个 ThemeProfile。 */
+    internal data class SkinSpec(
+        val id: String,
+        val skinKey: String?,
+        val name: String,
+        val colors: Map<String, String>,
+        val importedAt: Long,
+        val backdropSvg: String?,
+        val backdropLeftSvg: String?,
+        val markSvg: String?,
+    )
+
+    /**
+     * 皮肤表挑选（纯函数可单测）：候选 = js/cjs/mjs + 单文件 ≤ [SkinTableParser.MAX_FILE_BYTES]
+     * + 不在隐藏目录，按路径排序取前 [SkinTableParser.MAX_FILES] 个逐个解析，
+     * 首个解析出皮肤表的即用（解析失败如实返回 null → 单主题行为）。
+     */
+    fun pickSkins(entries: List<TarReader.Entry>): SkinTableParser.Result? {
+        val candidates = entries.filter { e ->
+            val lower = e.path.lowercase()
+            val base = lower.substringAfterLast('/')
+            (base.endsWith(".js") || base.endsWith(".cjs") || base.endsWith(".mjs")) &&
+                e.bytes.size in 1..SkinTableParser.MAX_FILE_BYTES &&
+                lower.split('/').none { it.startsWith(".") } &&
+                !"/$lower".contains("/node_modules/")
+        }.sortedBy { it.path }.take(SkinTableParser.MAX_FILES)
+        for (e in candidates) {
+            val r = runCatching { SkinTableParser.parse(e.bytes.toString(Charsets.UTF_8)) }.getOrNull()
+            if (r != null && r.hasSkins) return r
+        }
+        return null
+    }
+
+    /**
+     * 皮肤 → 档案规格（纯函数可单测）：0 套 = 单档案（既有行为，皮肤字段全空）；
+     * ≥1 套时每套皮肤带各自配色（单位色板映射 → 17 槽位，映射不出回落 CSS 提取色）与
+     * Q1 同款配色替换后的 SVG。多皮肤才改名/改 id——单皮肤包对外行为不变。
+     */
+    internal fun skinSpecs(
+        baseId: String,
+        themeName: String,
+        baseSlots: Map<String, String>,
+        parsed: SkinTableParser.Result?,
+        now: Long,
+        skinNameFallback: (key: String) -> String = { it },
+    ): List<SkinSpec> {
+        val skins = parsed?.skins ?: return listOf(
+            SkinSpec(baseId, null, themeName, baseSlots, now, null, null, null),
+        )
+        return skins.mapIndexed { i, skin ->
+            fun themed(svg: String?) = svg?.let { SkinTableParser.applyPalette(it, skin, parsed.defaultHexes) }
+            val key = skin.key.replace(Regex("[^A-Za-z0-9_-]"), "").ifBlank { i.toString() }
+            // 展示名：单位中文名（初号机）→ 英文名尾段（UNIT-01）→ 语言包兜底；单皮肤不改名
+            val unitName = skin.unitLabelZh
+                ?: skin.unitLabelEn?.trim()?.substringAfterLast(' ')
+                ?: skinNameFallback(skin.key)
+            SkinSpec(
+                id = if (skins.size == 1) baseId else "$baseId-$key",
+                skinKey = skin.key,
+                name = if (skins.size == 1) themeName else "$themeName·$unitName",
+                colors = skinSlots(skin, baseSlots),
+                importedAt = now - i, // 第一套皮肤排最前（列表按导入时间倒序）
+                backdropSvg = themed(skin.backdropSvg),
+                backdropLeftSvg = themed(parsed.backdropLeftSvg),
+                markSvg = themed(skin.markSvg),
+            )
+        }
+    }
+
+    /**
+     * 皮肤单位色板 → Lab 17 槽位（复用 [CssThemeParser.mapTheme] 的词根映射）：
+     * 取 bg/panel/border/text + accent/marking/tint/green/warn/red 等语义键喂给映射器
+     * （HUD/hudText 等显示性键不喂，避免词根误命中）；映射不出回落 CSS 提取色。
+     */
+    internal fun skinSlots(skin: SkinTableParser.Skin, baseSlots: Map<String, String>): Map<String, String> {
+        val p = skin.palette
+        if (!p.containsKey("bg") || !p.containsKey("accent")) return baseSlots
+        val vars = buildMap {
+            p["bg"]?.let { put("bg", it) }
+            p["panel"]?.let { put("panel", it) }
+            p["border"]?.let { put("border", it) }
+            p["text"]?.let { put("text", it) }
+            p["muted"]?.let { put("muted", it) }
+            p["accent"]?.let { put("accent", it) }
+            p["accentHot"]?.let { put("accent-hot", it) }
+            p["marking"]?.let { put("brand", it) }
+            p["markingHot"]?.let { put("brand-hot", it) }
+            p["tint"]?.let { put("highlight", it) }
+            p["green"]?.let { put("info", it) }
+            p["warn"]?.let { put("warning", it) }
+            p["red"]?.let { put("danger", it) }
+        }
+        return CssThemeParser.mapTheme(vars)?.slots ?: baseSlots
+    }
+
     /**
      * 从 npm/git 提取主题并落盘，立即激活（BrewThemeManager.applyCustomTheme）；
      * 成功后顺带提取壁纸（取首张）与立绘（≤1 张）作为**隐藏配套资产**（一整套语义）。
@@ -227,36 +325,72 @@ internal object DshThemeImporter {
                     is PetSkinStore.ImportResult.Fail -> Log.w(TAG, "pet skin save failed: ${r.reason}")
                 }
             }
-            // ── 3.5) 顺带提取主题图标（2026-11-24 主题图标通道）：落 `<themeDir>/icon.img`
-            //    原始字节（SVG/位图统一），渲染端经 ThemeStore.decodeIcon 解码。
-            //    先于 meta 落盘写入——saveImported 失败会整目录回收，不残留孤儿文件 ──
-            var iconPath: String? = null
-            pickIcon(entries)?.let { iconEntry ->
+            // ── 3.5) 多皮肤拆包（2026-11-24 通用机制第一批）：脚本源码静态解析皮肤表，
+            //    每套皮肤拆独立 ThemeProfile（背景线稿/mark/单位色板随皮肤各自落盘）。
+            //    解析不出皮肤表 = 没有这个能力 → 单档案路径与既有行为完全一致 ──
+            val parsedSkins = pickSkins(entries)
+            val skins = parsedSkins?.skins ?: emptyList()
+            val now = System.currentTimeMillis()
+            val iconBytes = pickIcon(entries)?.bytes
+            val layoutStyle = parsedSkins?.takeIf { it.nervTypography }?.let { "nerv" }
+            val specs = skinSpecs(id, themeName, mapped.slots, parsedSkins, now,
+                skinNameFallback = { key -> ctx.getString(R.string.dsh_theme_skin_name, key) })
+
+            // ── 4) 逐档案落盘（皮肤 SVG + 图标 → 档案目录；meta 记录路径）→ 激活第一套 ──
+            val saved = ArrayList<ThemeProfile>()
+            for (spec in specs) {
+                val dir = File(ThemeStore.rootDir(ctx), spec.id)
+                dir.mkdirs()
+                var iconPath: String? = null
+                var backdropPath: String? = null
+                var backdropLeftPath: String? = null
+                var markPath: String? = null
                 try {
-                    val dir = File(ThemeStore.rootDir(ctx), id)
-                    dir.mkdirs()
-                    val f = File(dir, "icon.img")
-                    f.writeBytes(iconEntry.bytes)
-                    iconPath = f.absolutePath
+                    iconBytes?.let {
+                        val f = File(dir, "icon.img")
+                        f.writeBytes(it)
+                        iconPath = f.absolutePath
+                    }
+                    spec.backdropSvg?.let {
+                        val f = File(dir, "skin-${spec.skinKey ?: "main"}-backdrop.img")
+                        f.writeText(it)
+                        backdropPath = f.absolutePath
+                    }
+                    spec.backdropLeftSvg?.let {
+                        val f = File(dir, "backdrop-left.img")
+                        f.writeText(it)
+                        backdropLeftPath = f.absolutePath
+                    }
+                    spec.markSvg?.let {
+                        val f = File(dir, "skin-${spec.skinKey ?: "main"}-mark.img")
+                        f.writeText(it)
+                        markPath = f.absolutePath
+                    }
                 } catch (t: Throwable) {
-                    Log.w(TAG, "icon save failed: ${t.message}")
+                    Log.w(TAG, "skin asset save failed: ${t.message}")
+                }
+                val profile = ThemeProfile(
+                    id = spec.id,
+                    name = spec.name,
+                    source = sourceTag,
+                    colors = spec.colors,
+                    importedAt = spec.importedAt,
+                    wallpaperId = wallpaperId,
+                    petSkinId = petSkinId,
+                    iconPath = iconPath,
+                    skinKey = spec.skinKey,
+                    layoutStyle = layoutStyle,
+                    backdropPath = backdropPath,
+                    backdropLeftPath = backdropLeftPath,
+                    markPath = markPath,
+                )
+                when (val r = ThemeStore.saveImported(ctx, profile)) {
+                    is ThemeStore.ImportResult.Ok -> saved.add(profile)
+                    is ThemeStore.ImportResult.Fail -> return@runCatching ThemeImportResult.Fail(r.reason)
                 }
             }
-            // ── 4) 主题落盘（记录附带资产 id）→ 一整套激活（装完即生效）──
-            val profile = ThemeProfile(
-                id = id,
-                name = themeName,
-                source = sourceTag,
-                colors = mapped.slots,
-                importedAt = System.currentTimeMillis(),
-                wallpaperId = wallpaperId,
-                petSkinId = petSkinId,
-                iconPath = iconPath,
-            )
-            when (val r = ThemeStore.saveImported(ctx, profile)) {
-                is ThemeStore.ImportResult.Ok -> ThemeStore.activateBundle(ctx, profile)
-                is ThemeStore.ImportResult.Fail -> return@runCatching ThemeImportResult.Fail(r.reason)
-            }
+            // 装完即生效：激活第一套皮肤（多皮肤时中央图标点击循环切换其余皮肤）
+            saved.firstOrNull()?.let { ThemeStore.activateBundle(ctx, it) }
             ThemeImportResult.Ok(themeName, if (wallpaperId != null) 1 else 0,
                 petSkinId?.let { themeName })
         }.getOrElse { t ->

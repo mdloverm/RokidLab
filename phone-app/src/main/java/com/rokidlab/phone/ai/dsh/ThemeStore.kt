@@ -40,6 +40,17 @@ data class ThemeProfile(
      * null = 包里没有图标（UI 回落既有样式）。
      */
     val iconPath: String? = null,
+    // ── 多皮肤拆包（2026-11-24 通用机制第一批）：每个皮肤 = 独立 ThemeProfile ──
+    /** 皮肤 key（包内皮肤表的 "01"/"02"…；单皮肤包 / 无皮肤 → null） */
+    val skinKey: String? = null,
+    /** 聊天排版风格："nerv" = EVA 风排版（直角气泡+色条/标题竖条/渐变分隔线）；null = 默认 */
+    val layoutStyle: String? = null,
+    /** 皮肤背景线稿绝对路径（skin-<key>-backdrop.img，SVG 原始字节）；null = 回落程序化背景 */
+    val backdropPath: String? = null,
+    /** 共享角落线稿绝对路径（backdrop-left.img）；null = 不画 */
+    val backdropLeftPath: String? = null,
+    /** mark 徽章绝对路径（skin-<key>-mark.img，48x48 意象）；null = 回落 iconPath */
+    val markPath: String? = null,
 )
 
 object ThemeStore {
@@ -54,6 +65,12 @@ object ThemeStore {
     private const val KEY_WALLPAPER_ID = "wallpaperId"
     private const val KEY_PET_SKIN_ID = "petSkinId"
     private const val KEY_ICON_PATH = "iconPath"
+    // ── 多皮肤拆包（2026-11-24 通用机制第一批）──
+    private const val KEY_SKIN_KEY = "skinKey"
+    private const val KEY_LAYOUT_STYLE = "layoutStyle"
+    private const val KEY_BACKDROP_PATH = "backdropPath"
+    private const val KEY_BACKDROP_LEFT_PATH = "backdropLeftPath"
+    private const val KEY_MARK_PATH = "markPath"
 
     fun rootDir(ctx: Context): File = File(ctx.filesDir, DIR)
 
@@ -107,7 +124,11 @@ object ThemeStore {
         if (PetSkinStore.activeSkin?.id in petIds) PetSkinStore.setActive(ctx, null)
     }
 
-    /** 删除整套主题：主题目录 + 附带壁纸/立绘（hidden 资产按 id、旧版散落条目按 source 兜底清理）。 */
+    /**
+     * 删除整套主题：主题目录（**多皮肤拆包 = 同源整组**：一次导入拆出的所有皮肤档案
+     * 共享同一 source，删除任意一个即整组下架，避免侧栏里残留同包的其他皮肤）+
+     * 附带壁纸/立绘（hidden 资产按 id、旧版散落条目按 source 兜底清理）。
+     */
     fun removeBundle(ctx: Context, profile: ThemeProfile) {
         WallpaperStore.listAll(ctx)
             .filter { it.source == profile.source || it.id == profile.wallpaperId }
@@ -115,7 +136,7 @@ object ThemeStore {
         PetSkinStore.listAllImported(ctx)
             .filter { it.source == profile.source || it.id == profile.petSkinId }
             .forEach { PetSkinStore.remove(ctx, it.id) }
-        remove(ctx, profile.id)
+        list(ctx).filter { it.source == profile.source }.forEach { remove(ctx, it.id) }
     }
 
     /** meta.json 解析（纯函数可测）。坏 meta / 槽位不足返回 null，list 会跳过。 */
@@ -134,6 +155,11 @@ object ThemeStore {
             wallpaperId = o.optString(KEY_WALLPAPER_ID).ifBlank { null },
             petSkinId = o.optString(KEY_PET_SKIN_ID).ifBlank { null },
             iconPath = o.optString(KEY_ICON_PATH).ifBlank { null },
+            skinKey = o.optString(KEY_SKIN_KEY).ifBlank { null },
+            layoutStyle = o.optString(KEY_LAYOUT_STYLE).ifBlank { null },
+            backdropPath = o.optString(KEY_BACKDROP_PATH).ifBlank { null },
+            backdropLeftPath = o.optString(KEY_BACKDROP_LEFT_PATH).ifBlank { null },
+            markPath = o.optString(KEY_MARK_PATH).ifBlank { null },
         )
     } catch (_: Throwable) {
         null
@@ -155,6 +181,11 @@ object ThemeStore {
         m.wallpaperId?.let { put(KEY_WALLPAPER_ID, it) }
         m.petSkinId?.let { put(KEY_PET_SKIN_ID, it) }
         m.iconPath?.let { put(KEY_ICON_PATH, it) }
+        m.skinKey?.let { put(KEY_SKIN_KEY, it) }
+        m.layoutStyle?.let { put(KEY_LAYOUT_STYLE, it) }
+        m.backdropPath?.let { put(KEY_BACKDROP_PATH, it) }
+        m.backdropLeftPath?.let { put(KEY_BACKDROP_LEFT_PATH, it) }
+        m.markPath?.let { put(KEY_MARK_PATH, it) }
     }
 
     private fun readMeta(ctx: Context, themeId: String): ThemeProfile? {
@@ -163,11 +194,12 @@ object ThemeStore {
         val f = File(dir, "meta.json")
         if (!f.isFile) return null
         val p = parseMeta(f.readText()) ?: return null
-        // 路径安全：meta 里的 iconPath 必须真在主题自己的目录里（与壁纸通道同款防线，
+        // 路径安全：meta 里的图片路径必须真在主题自己的目录里（与壁纸通道同款防线，
         // 防 meta 被外部改动指向别处）
         val dirPath = dir.canonicalPath + File.separator
-        val iconOk = p.iconPath?.let { File(it).canonicalPath.startsWith(dirPath) } ?: true
-        return if (iconOk) p else null
+        val pathsOk = listOfNotNull(p.iconPath, p.backdropPath, p.backdropLeftPath, p.markPath)
+            .all { File(it).canonicalPath.startsWith(dirPath) }
+        return if (pathsOk) p else null
     }
 
     /**

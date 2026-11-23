@@ -603,6 +603,7 @@
     <string name="chat_empty_hint">Start chatting with LeQi. Replies will be spoken on your glasses.</string>
     <string name="chat_welcome_title">Hi, I\'m LeQi</string>
     <string name="chat_theme_switched">Theme switched: %1$s</string>
+    <string name="dsh_theme_skin_name">Skin %1$s</string>
     <string name="boot_warning">WARNING</string>
     <string name="boot_entry_plug">Entry Plug · Inserted</string>
     <string name="boot_lcl">LCL flooding</string>
