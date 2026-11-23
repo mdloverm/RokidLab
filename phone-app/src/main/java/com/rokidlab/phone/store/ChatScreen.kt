@@ -6,6 +6,7 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.BitmapFactory
 import android.os.Build
 import android.provider.Settings
 import android.util.Log
@@ -13,6 +14,7 @@ import android.widget.Toast
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
@@ -93,8 +95,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -118,6 +122,7 @@ import com.rokidlab.phone.ai.KbDocInfo
 import com.rokidlab.phone.ai.KnowledgeBase
 import com.rokidlab.phone.ai.PhoneFinder
 import com.rokidlab.phone.ai.SkillRegistry
+import com.rokidlab.phone.ai.dsh.PetSkinStore
 import com.rokidlab.phone.aiui.AiuiDemoCard
 import com.rokidlab.phone.aiui.AiuiDemoController
 import com.rokidlab.phone.app.LabApplication
@@ -1636,12 +1641,29 @@ internal fun ChatModule(app: LabApplication) {
                         .background(BrewChat),
                     contentAlignment = Alignment.Center,
                 ) {
-                    Icon(
-                        imageVector = Icons.Filled.Bolt,
-                        contentDescription = null,
-                        tint = BrewBg,
-                        modifier = Modifier.size(30.dp),
-                    )
+                    // 2026-11-23：欢迎页图标换成桌宠头像（当前激活皮肤的 idle 帧）；
+                    // 没装皮肤时回落闪电
+                    LaunchedEffect(Unit) { PetSkinStore.loadActive(ctx) }
+                    val skin = PetSkinStore.activeSkin
+                    var face by remember(skin?.id) { mutableStateOf<android.graphics.Bitmap?>(null) }
+                    LaunchedEffect(skin?.id) {
+                        face = skin?.idlePath?.let { decodePetAvatar(it) }
+                    }
+                    if (face != null) {
+                        Image(
+                            bitmap = face!!.asImageBitmap(),
+                            contentDescription = null,
+                            modifier = Modifier.size(56.dp),
+                            contentScale = ContentScale.Crop,
+                        )
+                    } else {
+                        Icon(
+                            imageVector = Icons.Filled.Bolt,
+                            contentDescription = null,
+                            tint = BrewBg,
+                            modifier = Modifier.size(30.dp),
+                        )
+                    }
                 }
                 Spacer(Modifier.height(14.dp))
                 Text(
@@ -2992,6 +3014,7 @@ private fun ChatInputField(
                     slashDismissed = false
                 },
             )
+
             // 输入 "/xxx" 时按名字/描述过滤（没打完也能缩小范围）；裸 "/" 列全部
             val visibleCommands = if (slashQuery.isBlank()) {
                 slashCommands
@@ -3078,3 +3101,9 @@ private fun ChatInputField(
         }
     }
 }
+
+/** 解码桌宠皮肤 idle 帧作头像（56dp 足够，不采样直接解码），失败回落闪电图标。 */
+private suspend fun decodePetAvatar(path: String): android.graphics.Bitmap? =
+    withContext(Dispatchers.IO) {
+        runCatching { BitmapFactory.decodeFile(path) }.getOrNull()
+    }

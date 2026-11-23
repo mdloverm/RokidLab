@@ -379,8 +379,8 @@ internal fun ChatSidePanel(
         if (closing) return
         closing = true
         scope.launch {
-            launch { slide.animateTo(-1f, tween(450, easing = LinearOutSlowInEasing)) }
-            launch { scrim.animateTo(0f, tween(450, easing = LinearOutSlowInEasing)) }
+            launch { slide.animateTo(-1f, tween(600, easing = LinearOutSlowInEasing)) }
+            launch { scrim.animateTo(0f, tween(600, easing = LinearOutSlowInEasing)) }
             onDismiss()
         }
     }

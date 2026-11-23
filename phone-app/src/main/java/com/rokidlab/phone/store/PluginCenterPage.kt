@@ -346,7 +346,7 @@ internal fun PluginCenterPage(
                             .offset(y = 47.dp)
                             .width(240.dp)
                             .clip(RoundedCornerShape(12.dp))
-                            .background(BrewPanelHi.copy(alpha = 0.97f))
+                            .background(BrewBg)
                             .border(1.dp, BrewBorder, RoundedCornerShape(12.dp))
                             .padding(horizontal = 10.dp, vertical = 8.dp),
                         verticalAlignment = Alignment.CenterVertically,

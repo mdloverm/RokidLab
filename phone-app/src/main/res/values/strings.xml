@@ -332,7 +332,7 @@
     <string name="side_task_next_in">约 %1$d 分钟后触发</string>
     <string name="side_task_next_soon">即将触发</string>
     <!-- 宠物目录（petdex 轻量版） -->
-    <string name="chat_side_panel_section_pet">宠物</string>
+    <string name="chat_side_panel_section_pet">桌宠</string>
     <string name="side_pet_default">默认图标</string>
     <string name="side_pet_overlay">插件桌宠</string>
     <string name="side_pet_overlay_hint">由 %1$s 提供点击/拖拽/AI 反应</string>
