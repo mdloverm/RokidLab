@@ -344,64 +344,10 @@ internal fun PluginCenterPage(
             )
             Spacer(Modifier.height(10.dp))
 
-            // 小搜索栏（2026-11-23 四改）：点 🔍 在图标正下方弹出一条 240dp 小栏，
-            // 不再通栏占满——搜索是偶发操作，不该常驻也不该喧宾夺主。
-            if (searchOpen && tab == 0) {
-                val focusRequester = remember { FocusRequester() }
-                LaunchedEffect(Unit) { focusRequester.requestFocus() }
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(top = 6.dp),
-                    horizontalArrangement = Arrangement.End,
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .width(240.dp)
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(BrewPanelHi.copy(alpha = 0.7f))
-                            .border(1.dp, BrewBorder, RoundedCornerShape(12.dp))
-                            .padding(horizontal = 10.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Icon(Icons.Filled.Search, null, tint = BrewMuted, modifier = Modifier.size(14.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Box(Modifier.weight(1f)) {
-                            if (query.isEmpty()) {
-                                Text(
-                                    stringResource(R.string.plugin_center_search),
-                                    color = BrewMuted,
-                                    fontSize = 11.sp,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                            BasicTextField(
-                                value = query,
-                                onValueChange = { query = it },
-                                singleLine = true,
-                                textStyle = TextStyle(color = BrewTextBright, fontSize = 12.sp),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .focusRequester(focusRequester),
-                            )
-                        }
-                        Spacer(Modifier.width(6.dp))
-                        Icon(
-                            Icons.Filled.Close,
-                            contentDescription = null,
-                            tint = BrewMuted,
-                            modifier = Modifier
-                                .size(14.dp)
-                                .clip(CircleShape)
-                                .clickable {
-                                    searchOpen = false
-                                    query = ""
-                                },
-                        )
-                    }
-                }
-            }
+            // 内容层 + 悬浮搜索（2026-11-23 五改）：搜索栏不再挤占布局（此前弹出让
+            // 整个列表下坠一截），改为叠在内容层右上角——Box 覆盖层不占布局空间。
+            Box(Modifier.weight(1f).fillMaxWidth()) {
+                Column(Modifier.fillMaxSize()) {
 
             // ⑤ 类型 Tab（2026-11-23，一级分类）：分段控件，与侧栏页签同款视觉语言——
             // 单轨道 BrewPanel 承载五段，选中段实心药丸反白。四级：全部 / MCP / 技能 /
@@ -695,8 +641,62 @@ internal fun PluginCenterPage(
                         }
                     }
                 }
+                }
             }
+                // 悬浮搜索栏（2026-11-23 五改）：叠在内容层之上不占布局，对齐右上 🔍
+                if (searchOpen && tab == 0) {
+                    val focusRequester = remember { FocusRequester() }
+                    LaunchedEffect(Unit) { focusRequester.requestFocus() }
+                    Row(
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(top = 2.dp, end = 2.dp)
+                            .width(240.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(BrewPanelHi.copy(alpha = 0.97f))
+                            .border(1.dp, BrewBorder, RoundedCornerShape(12.dp))
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Icon(Icons.Filled.Search, null, tint = BrewMuted, modifier = Modifier.size(14.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Box(Modifier.weight(1f)) {
+                            if (query.isEmpty()) {
+                                Text(
+                                    stringResource(R.string.plugin_center_search),
+                                    color = BrewMuted,
+                                    fontSize = 11.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            BasicTextField(
+                                value = query,
+                                onValueChange = { query = it },
+                                singleLine = true,
+                                textStyle = TextStyle(color = BrewTextBright, fontSize = 12.sp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .focusRequester(focusRequester),
+                            )
+                        }
+                        Spacer(Modifier.width(6.dp))
+                        Icon(
+                            Icons.Filled.Close,
+                            contentDescription = null,
+                            tint = BrewMuted,
+                            modifier = Modifier
+                                .size(14.dp)
+                                .clip(CircleShape)
+                                .clickable {
+                                    searchOpen = false
+                                    query = ""
+                                },
+                        )
+                    }
+                }
         }
+    }
     }
 
     if (addingSource) {
@@ -1026,7 +1026,28 @@ private fun PluginCard(
             .padding(horizontal = 12.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        // 2026-11-23 用户反馈：卡片左侧分类小图标撤下（信息量低还挤占宽度）
+        // 头像：分类 emoji 图标（2026-11-23 五改恢复——用户说的「小图标」是标题旁
+        // 类型签里的 emoji，不是这个头像；头像保留）
+        Box(
+            modifier = Modifier
+                .size(38.dp)
+                .clip(RoundedCornerShape(10.dp))
+                .background(BrewInfo.copy(alpha = 0.14f)),
+            contentAlignment = Alignment.Center,
+        ) {
+            val catIcon = DshCategorySupport.icon(plugin.category)
+            if (catIcon != DshCategorySupport.FALLBACK_ICON) {
+                Text(text = catIcon, fontSize = 17.sp)
+            } else {
+                Text(
+                    text = (plugin.title?.display("zh") ?: plugin.name).take(1).uppercase(),
+                    color = BrewChat,
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.Bold,
+                )
+            }
+        }
+        Spacer(Modifier.size(10.dp))
         Column(Modifier.weight(1f)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
@@ -1124,7 +1145,7 @@ private fun PluginCard(
 }
 
 /** 商店行尾随药丸：实心（可点）或描边（纯状态展示）。 */
-/** 类型小色签（2026-11-23）：全宽卡标题旁的通道徽章，色随安装通道。 */
+/** 类型小色签（2026-11-23）：全宽卡标题旁的通道徽章，色随安装通道；emoji 小图标已撤下。 */
 @Composable
 private fun TypeTag(icon: String, labelRes: Int, color: Color) {
     Row(
@@ -1135,13 +1156,11 @@ private fun TypeTag(icon: String, labelRes: Int, color: Color) {
             .background(color.copy(alpha = 0.16f))
             .padding(horizontal = 6.dp, vertical = 1.dp),
     ) {
-        Text(icon, fontSize = 9.sp)
         Text(
             stringResource(labelRes),
             color = color,
             fontSize = 9.sp,
             fontWeight = FontWeight.SemiBold,
-            modifier = Modifier.padding(start = 2.dp),
         )
     }
 }

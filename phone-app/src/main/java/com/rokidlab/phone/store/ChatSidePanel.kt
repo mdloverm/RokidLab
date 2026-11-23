@@ -370,15 +370,15 @@ internal fun ChatSidePanel(
         launch { scrim.animateTo(1f, tween(240, easing = FastOutSlowInEasing)) }
     }
     // 收回动画（2026-11-23）：既然是弹出的就应收回——点遮罩/系统返回/动作回调等
-    // 所有关闭路径先播 slide→-1f + scrim→0f（240ms，与滑出等长），走完再真正调
-    // onDismiss 卸载。方向与滑出严格相反：滑出向右展开，收回向左退回边缘。
+    // 所有关闭路径先播 slide→-1f + scrim→0f 再真正调 onDismiss 卸载。收回比滑出
+    // 慢一档（400ms vs 240ms，2026-11-23 用户反馈「滑入太快」），视觉上更从容。
     var closing by remember { mutableStateOf(false) }
     fun closePanel() {
         if (closing) return
         closing = true
         scope.launch {
-            launch { slide.animateTo(-1f, tween(240, easing = FastOutSlowInEasing)) }
-            launch { scrim.animateTo(0f, tween(240, easing = FastOutSlowInEasing)) }
+            launch { slide.animateTo(-1f, tween(400, easing = FastOutSlowInEasing)) }
+            launch { scrim.animateTo(0f, tween(400, easing = FastOutSlowInEasing)) }
             onDismiss()
         }
     }
