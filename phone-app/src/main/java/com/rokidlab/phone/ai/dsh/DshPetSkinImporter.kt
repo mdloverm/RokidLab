@@ -113,10 +113,11 @@ internal object DshPetSkinImporter {
         version: String,
         source: DshPluginIndex.Source?,
         displayName: String,
+        onEvent: ((DshDownloadEvent) -> Unit)? = null,
     ): PetSkinStore.ImportResult = withContext(Dispatchers.IO) {
         Log.i(TAG, "import start: $pkgName@$version source=$source")
         runCatching {
-            val entries = DshPackageSource.fetchEntries(pkgName, version, source, ::stream, ::isImageEntry)
+            val entries = DshPackageSource.fetchEntries(pkgName, version, source, ::stream, ::isImageEntry, onEvent)
             val skinId = "dsh-pet-" + "$pkgName@$version".hashCode().toUInt().toString(16).take(10)
             // 优先：dsh 官方 Codex 精灵图协议（pet.json + spritesheet）→ 完整逐帧动画
             val codex = pickCodexSpritesheet(entries)

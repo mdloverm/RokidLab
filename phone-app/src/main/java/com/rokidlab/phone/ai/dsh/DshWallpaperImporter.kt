@@ -99,10 +99,11 @@ internal object DshWallpaperImporter {
         version: String,
         source: DshPluginIndex.Source?,
         displayName: String,
+        onEvent: ((DshDownloadEvent) -> Unit)? = null,
     ): WallpaperImportResult = withContext(Dispatchers.IO) {
         Log.i(TAG, "import start: $pkgName@$version source=$source")
         runCatching {
-            val entries = DshPackageSource.fetchEntries(pkgName, version, source, ::stream, ::isImageEntry)
+            val entries = DshPackageSource.fetchEntries(pkgName, version, source, ::stream, ::isImageEntry, onEvent)
             val picks = pickWallpapers(entries)
             if (picks.isEmpty()) return@runCatching WallpaperImportResult.Fail("no usable wallpaper image")
             val sourceTag = "$pkgName@$version"

@@ -30,6 +30,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedTextField
@@ -62,6 +63,8 @@ import androidx.compose.ui.zIndex
 import com.rokidlab.phone.R
 import com.rokidlab.phone.ai.SkillRegistry
 import com.rokidlab.phone.ai.dsh.DshCategorySupport
+import com.rokidlab.phone.ai.dsh.DshDownloadEvent
+import com.rokidlab.phone.ai.dsh.DshDownloadPhase
 import com.rokidlab.phone.ai.dsh.DshIndexCache
 import com.rokidlab.phone.ai.dsh.DshIndexSourceStore
 import com.rokidlab.phone.ai.dsh.DshPetSkinImporter
@@ -157,6 +160,10 @@ internal fun PluginCenterPage(
     var importingMcp by remember { mutableStateOf(false) }
     // 技能 tarball 直装进行中（同一时刻只允许一个）
     var importingSkill by remember { mutableStateOf(false) }
+    // ⑧ 安装过程可视反馈（2026-11-24 用户反馈「下载进度、出错原因都没显示」，对齐
+    //    DSH 官方安装详情）：installStatus = 常驻状态行（当前源/已下载字节/失败换源），
+    //    null = 空闲隐藏；忙时点击 toast 提示（此前静默吞点击——「很多时候没反应」主因之一）
+    var installStatus by remember { mutableStateOf<String?>(null) }
     var confirm by remember {
         mutableStateOf<Pair<DshPluginIndex.Plugin, PluginClassifier.Route>?>(null)
     }
@@ -458,6 +465,25 @@ internal fun PluginCenterPage(
             // 整个列表下坠一截），改为叠在内容层右上角——Box 覆盖层不占布局空间。
             Box(Modifier.weight(1f).fillMaxWidth()) {
                 Column(Modifier.fillMaxSize()) {
+
+            // 安装状态行（2026-11-24）：下载中常驻显示「正在连接哪个源 / 已下载多少 /
+            // 失败换源原因」，否则隐藏
+            installStatus?.let { status ->
+                Row(
+                    Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp, color = BrewChat)
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        text = status,
+                        color = BrewMuted,
+                        fontSize = 11.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
 
             // ⑤ 类型 Tab（2026-11-23，一级分类）：分段控件，与侧栏页签同款视觉语言——
             // 单轨道 BrewPanel 承载五段，选中段实心药丸反白。四级：全部 / MCP / 技能 /
@@ -826,8 +852,10 @@ internal fun PluginCenterPage(
                                     rec?.version.orEmpty(),
                                     rec?.source,
                                     DshPluginCenterSupport.prettyPkgName(plugin.title?.display("zh") ?: plugin.name),
+                                    onEvent = { e -> downloadStatusText(ctx, e)?.let { installStatus = it } },
                                 )
                                 importingMcp = false
+                                installStatus = null
                                 when (result) {
                                     is McpTarballInstaller.InstallResult.Ok -> {
                                         Toast.makeText(
@@ -852,6 +880,9 @@ internal fun PluginCenterPage(
                                     ).show()
                                 }
                             }
+                        } else {
+                            // 忙时反馈（2026-11-24）：此前静默吞点击——「很多时候没反应」主因
+                            Toast.makeText(ctx, R.string.plugin_center_busy, Toast.LENGTH_SHORT).show()
                         }
                     }
                     PluginClassifier.Target.SKILL -> {
@@ -869,8 +900,10 @@ internal fun PluginCenterPage(
                                     plugin.name,
                                     rec?.version.orEmpty(),
                                     rec?.source,
+                                    onEvent = { e -> downloadStatusText(ctx, e)?.let { installStatus = it } },
                                 )
                                 importingSkill = false
+                                installStatus = null
                                 when (result) {
                                     is DshSkillTarballInstaller.InstallResult.Ok -> Toast.makeText(
                                         ctx,
@@ -884,6 +917,8 @@ internal fun PluginCenterPage(
                                     ).show()
                                 }
                             }
+                        } else {
+                            Toast.makeText(ctx, R.string.plugin_center_busy, Toast.LENGTH_SHORT).show()
                         }
                     }
                     PluginClassifier.Target.PET_SKIN -> {
@@ -900,8 +935,10 @@ internal fun PluginCenterPage(
                                     rec?.version.orEmpty(),
                                     rec?.source,
                                     DshPluginCenterSupport.prettyPkgName(plugin.title?.display("zh") ?: plugin.name),
+                                    onEvent = { e -> downloadStatusText(ctx, e)?.let { installStatus = it } },
                                 )
                                 importingSkin = false
+                                installStatus = null
                                 when (result) {
                                     is PetSkinStore.ImportResult.Ok -> {
                                         // 换装已生效（importer 内 setActive）；提示装了哪个
@@ -919,6 +956,8 @@ internal fun PluginCenterPage(
                                     ).show()
                                 }
                             }
+                        } else {
+                            Toast.makeText(ctx, R.string.plugin_center_busy, Toast.LENGTH_SHORT).show()
                         }
                     }
                     PluginClassifier.Target.SIDEBAR -> {
@@ -941,8 +980,10 @@ internal fun PluginCenterPage(
                                     },
                                     noteLine = ctx.getString(R.string.dsh_side_note),
                                     runnableNote = ctx.getString(R.string.dsh_side_note_runnable),
+                                    onEvent = { e -> downloadStatusText(ctx, e)?.let { installStatus = it } },
                                 )
                                 importingSection = false
+                                installStatus = null
                                 when (result) {
                                     is SidePanelSectionStore.ImportResult.Ok -> Toast.makeText(
                                         ctx,
@@ -956,6 +997,8 @@ internal fun PluginCenterPage(
                                     ).show()
                                 }
                             }
+                        } else {
+                            Toast.makeText(ctx, R.string.plugin_center_busy, Toast.LENGTH_SHORT).show()
                         }
                     }
                     PluginClassifier.Target.WALLPAPER -> {
@@ -973,8 +1016,10 @@ internal fun PluginCenterPage(
                                     rec?.version.orEmpty(),
                                     rec?.source,
                                     DshPluginCenterSupport.prettyPkgName(plugin.title?.display("zh") ?: plugin.name),
+                                    onEvent = { e -> downloadStatusText(ctx, e)?.let { installStatus = it } },
                                 )
                                 importingWallpaper = false
+                                installStatus = null
                                 when (result) {
                                     is WallpaperImportResult.Ok -> {
                                         Toast.makeText(
@@ -991,6 +1036,8 @@ internal fun PluginCenterPage(
                                     ).show()
                                 }
                             }
+                        } else {
+                            Toast.makeText(ctx, R.string.plugin_center_busy, Toast.LENGTH_SHORT).show()
                         }
                     }
                     PluginClassifier.Target.THEME -> {
@@ -1008,8 +1055,10 @@ internal fun PluginCenterPage(
                                     rec?.version.orEmpty(),
                                     rec?.source,
                                     DshPluginCenterSupport.prettyPkgName(plugin.title?.display("zh") ?: plugin.name),
+                                    onEvent = { e -> downloadStatusText(ctx, e)?.let { installStatus = it } },
                                 )
                                 importingTheme = false
+                                installStatus = null
                                 when (result) {
                                     is ThemeImportResult.Ok -> {
                                         // 主题包 = 一整套（换色 + 配套壁纸/桌宠）：成功 toast 告知附带资产
@@ -1032,6 +1081,8 @@ internal fun PluginCenterPage(
                                     ).show()
                                 }
                             }
+                        } else {
+                            Toast.makeText(ctx, R.string.plugin_center_busy, Toast.LENGTH_SHORT).show()
                         }
                     }
                     else -> Unit // 其余目标不给安装按钮，这里是兜底
@@ -1078,6 +1129,43 @@ private fun localizeFailReason(ctx: android.content.Context, reason: String): St
     reason.contains("404") -> ctx.getString(R.string.plugin_center_fail_not_found)
     reason.contains("too large") -> ctx.getString(R.string.plugin_center_fail_too_large)
     else -> ctx.getString(R.string.plugin_center_fail_generic, reason)
+}
+
+/**
+ * 下载事件 → 状态行文案（2026-11-24 对齐 DSH 安装详情）：TRYING/PROGRESS/FALLBACK
+ * 更新常驻状态行（当前源 / 已下载字节 / 失败换源原因），DONE 返回 null——结果
+ * toast 已足够，状态行随导入结束隐藏。
+ */
+private fun downloadStatusText(ctx: android.content.Context, e: DshDownloadEvent): String? = when (e.phase) {
+    DshDownloadPhase.TRYING -> ctx.getString(R.string.plugin_center_dl_trying, e.source)
+    DshDownloadPhase.PROGRESS -> ctx.getString(R.string.plugin_center_dl_progress, e.source, humanBytes(e.bytes))
+    DshDownloadPhase.FALLBACK -> ctx.getString(
+        R.string.plugin_center_dl_fallback,
+        e.source,
+        briefFailReason(ctx, e.error.orEmpty()),
+    )
+    DshDownloadPhase.DONE -> null
+}
+
+/** 字节人性化：≥1MB 显示一位小数 MB，否则 KB。 */
+private fun humanBytes(bytes: Long): String = when {
+    bytes >= 1024L * 1024 -> String.format(Locale.US, "%.1fMB", bytes / 1024.0 / 1024.0)
+    else -> "${bytes / 1024}KB"
+}
+
+/**
+ * 下载层失败原因压缩：与 [localizeFailReason] 的「导入层语义失败」不同，这里只翻译
+ * 网络层错误（超时/不可达/404），塞进 FALLBACK 状态行短句；未知模式落兜底文案。
+ */
+private fun briefFailReason(ctx: android.content.Context, error: String): String = when {
+    error.contains("budget exceeded") || error.contains("timed out", true) ||
+        error.contains("timeout", true) -> ctx.getString(R.string.plugin_center_fail_timeout)
+    error.contains("Unable to resolve host") || error.contains("Connection refused") ||
+        error.contains("Network is unreachable") || error.contains("Failed to connect") ->
+        ctx.getString(R.string.plugin_center_fail_unreachable)
+    error.contains("404") -> ctx.getString(R.string.plugin_center_fail_not_found)
+    error.isBlank() -> ctx.getString(R.string.plugin_center_fail_unknown)
+    else -> ctx.getString(R.string.plugin_center_fail_generic, error)
 }
 
 /**

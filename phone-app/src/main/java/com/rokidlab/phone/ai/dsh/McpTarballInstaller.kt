@@ -112,10 +112,11 @@ internal object McpTarballInstaller {
         version: String,
         source: DshPluginIndex.Source?,
         displayName: String,
+        onEvent: ((DshDownloadEvent) -> Unit)? = null,
     ): InstallResult = withContext(Dispatchers.IO) {
         Log.i(TAG, "install start: $pkgName@$version source=$source")
         runCatching {
-            val entries = DshPackageSource.fetchEntries(pkgName, version, source, ::stream, ::isPackageEntry)
+            val entries = DshPackageSource.fetchEntries(pkgName, version, source, ::stream, ::isPackageEntry, onEvent)
             if (entries.isEmpty()) return@runCatching InstallResult.Fail("empty package")
             val root = commonRoot(entries.map { it.path })
             val manifestEntry = entries.firstOrNull { stripRoot(it.path, root) == "package.json" }

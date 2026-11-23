@@ -121,7 +121,7 @@ internal object DshThemeImporter {
 
     /**
      * 从 npm/git 提取主题并落盘，立即激活（BrewThemeManager.applyCustomTheme）；
-     * 成功后顺带提取壁纸（≤[MAX_WALLPAPERS] 张，首张激活）与立绘（≤1 张，激活）。
+     * 成功后顺带提取壁纸（取首张）与立绘（≤1 张）作为**隐藏配套资产**（一整套语义）。
      * [pkgName] 形如 `@scope/pkg` 或 `pkg`；[version] 为空则取 latest；
      * [source] 是索引里推荐版本的安装来源，null 时退回镜像+官方源的老行为。
      */
@@ -131,10 +131,11 @@ internal object DshThemeImporter {
         version: String,
         source: DshPluginIndex.Source?,
         displayName: String,
+        onEvent: ((DshDownloadEvent) -> Unit)? = null,
     ): ThemeImportResult = withContext(Dispatchers.IO) {
         Log.i(TAG, "import start: $pkgName@$version source=$source")
         runCatching {
-            val entries = DshPackageSource.fetchEntries(pkgName, version, source, ::stream, ::isThemeEntry)
+            val entries = DshPackageSource.fetchEntries(pkgName, version, source, ::stream, ::isThemeEntry, onEvent)
             // ── 1) 配色：CSS 优先 → 文本扫描兜底（多文件合并，路径序，后文件覆盖前文件）──
             val cssVars = LinkedHashMap<String, String>()
             pickCss(entries).forEach { e ->

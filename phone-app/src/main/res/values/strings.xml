@@ -909,6 +909,13 @@
     <string name="plugin_center_fail_no_wallpaper">包内没有可用的壁纸图片（可能只是纯色主题包）</string>
     <string name="plugin_center_fail_too_large">包体过大（解压后超过 48MB）</string>
     <string name="plugin_center_fail_generic">下载或解析出错：%1$s</string>
+    <string name="plugin_center_busy">正在安装另一个插件，请等它完成</string>
+    <string name="plugin_center_dl_trying">正在连接 %1$s…</string>
+    <string name="plugin_center_dl_progress">正在从 %1$s 下载 %2$s…</string>
+    <string name="plugin_center_dl_fallback">%1$s 连不上（%2$s），换下一个源…</string>
+    <string name="plugin_center_fail_timeout">超时</string>
+    <string name="plugin_center_fail_unreachable">网络不可达</string>
+    <string name="plugin_center_fail_unknown">未知错误</string>
     <string name="plugin_center_side_fail_no_client">包内没有 client.js，不是侧栏面板插件</string>
     <string name="plugin_center_side_fail_no_slot">client.js 未注册侧栏插槽</string>
     <string name="plugin_center_side_fail_no_manifest">包内没有 package.json</string>

@@ -905,6 +905,13 @@
     <string name="plugin_center_fail_no_wallpaper">No usable wallpaper image in the package (may be a plain color theme)</string>
     <string name="plugin_center_fail_too_large">Package too large (over 48MB after decompression)</string>
     <string name="plugin_center_fail_generic">Download or parse error: %1$s</string>
+    <string name="plugin_center_busy">Another install is running; please wait for it to finish</string>
+    <string name="plugin_center_dl_trying">Connecting to %1$s…</string>
+    <string name="plugin_center_dl_progress">Downloading from %1$s… %2$s</string>
+    <string name="plugin_center_dl_fallback">%1$s failed (%2$s); trying next source…</string>
+    <string name="plugin_center_fail_timeout">timed out</string>
+    <string name="plugin_center_fail_unreachable">unreachable</string>
+    <string name="plugin_center_fail_unknown">unknown error</string>
     <string name="plugin_center_side_fail_no_client">No client.js in the package; not a sidebar panel plugin</string>
     <string name="plugin_center_side_fail_no_slot">client.js registers no sidebar slot</string>
     <string name="plugin_center_side_fail_no_manifest">No package.json in the package</string>

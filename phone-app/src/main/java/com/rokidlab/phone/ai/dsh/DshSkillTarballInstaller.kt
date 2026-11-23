@@ -119,11 +119,12 @@ internal object DshSkillTarballInstaller {
         pkgName: String,
         version: String,
         source: DshPluginIndex.Source?,
+        onEvent: ((DshDownloadEvent) -> Unit)? = null,
     ): InstallResult = withContext(Dispatchers.IO) {
         Log.i(TAG, "install start: $pkgName@$version source=$source")
         runCatching {
             val gitPath = (source as? DshPluginIndex.Source.Git)?.path
-            val entries = DshPackageSource.fetchEntries(pkgName, version, source, ::stream, ::isCarryable)
+            val entries = DshPackageSource.fetchEntries(pkgName, version, source, ::stream, ::isCarryable, onEvent)
             when (val pack = packSkillZip(entries, gitPath)) {
                 is PackResult.Fail -> return@runCatching InstallResult.Fail(pack.reason)
                 is PackResult.Ok -> {

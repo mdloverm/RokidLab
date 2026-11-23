@@ -5,6 +5,23 @@ import java.io.IOException
 import java.util.zip.GZIPInputStream
 
 /**
+ * 下载过程事件（2026-11-24 用户反馈「下载进度、出错原因都没显示」——对齐 DSH 官方
+ * 安装详情体验：显示当前源、已下载字节、失败原因链）：
+ * - [DshDownloadPhase.TRYING]：开始连接某源（source=域名，技术术语可直接展示）；
+ * - [DshDownloadPhase.PROGRESS]：tar 流式下载中，bytes=累计原始字节数；
+ * - [DshDownloadPhase.FALLBACK]：该源失败（error=原因）落下一个源；
+ * - [DshDownloadPhase.DONE]：整体完成。
+ */
+internal enum class DshDownloadPhase { TRYING, PROGRESS, FALLBACK, DONE }
+
+internal data class DshDownloadEvent(
+    val source: String,
+    val phase: DshDownloadPhase,
+    val bytes: Long = -1L,
+    val error: String? = null,
+)
+
+/**
  * dsh 插件包「下载源解析」（2026-11-20，修复造型提取 404）：把索引 [DshPluginIndex.Version.source]
  * 翻译成**按序尝试的下载 URL 列表**，并提供两个导入器共用的 tar 条目拉取。
  *
@@ -32,6 +49,16 @@ internal object DshPackageSource {
     /** 字节 cap：packument 1MB / tar 解压后 48MB（实测 6 个超 48MB 最大 190MB 的包直接拒，其余可救） */
     const val MAX_PACKUMENT_BYTES = 1 * 1024 * 1024
     const val MAX_TARBALL_BYTES = 48 * 1024 * 1024
+
+    /**
+     * 单源整体时间预算（2026-11-24 用户反馈：git 直链慢速滴流可拖几分钟、忙标志全程被占）：
+     * readTimeout=60s 只约束单次 read，数据每 29s 滴一个字节就永不超时。git 直链 90s、
+     * npm tarball 240s 预算到点即抛，落 npm 同名包兜底（与 DSH「先探测、失败即换源」同思路）。
+     */
+    const val GIT_TARBALL_BUDGET_MS = 90_000L
+    const val NPM_TARBALL_BUDGET_MS = 240_000L
+    /** 进度事件节流：每 256KB 上报一次 */
+    private const val PROGRESS_STEP_BYTES = 256L * 1024
 
     /** HTTP 状态异常：让降级逻辑能精确识别 404，而不是靠 message 字符串匹配。 */
     internal class HttpStatusException(val code: Int, val url: String) : IOException("HTTP $code for $url")
@@ -99,23 +126,37 @@ internal object DshPackageSource {
         source: DshPluginIndex.Source?,
         openStream: (String) -> java.io.InputStream,
         keep: (path: String) -> Boolean,
+        onEvent: ((DshDownloadEvent) -> Unit)? = null,
     ): List<TarReader.Entry> {
         val targets = downloadTargets(pkgName, version, source)
         var lastError: Exception? = null
         for (target in targets) {
+            val host = java.net.URL(target.url).host
             try {
-                return if (target.isGitTarball) {
-                    readTarCapped(openStream(target.url), keep)
+                onEvent?.invoke(DshDownloadEvent(host, DshDownloadPhase.TRYING))
+                val entries = if (target.isGitTarball) {
+                    readTarCapped(openStream(target.url), keep, GIT_TARBALL_BUDGET_MS) {
+                        onEvent?.invoke(DshDownloadEvent(host, DshDownloadPhase.PROGRESS, it))
+                    }
                 } else {
                     val bytes = readCapped(openStream(target.url), MAX_PACKUMENT_BYTES)
                     val tarball = JSONObject(String(bytes, Charsets.UTF_8)).getJSONObject("dist").getString("tarball")
-                    readTarCapped(openStream(tarball), keep)
+                    val tarHost = java.net.URL(tarball).host
+                    onEvent?.invoke(DshDownloadEvent(tarHost, DshDownloadPhase.TRYING))
+                    readTarCapped(openStream(tarball), keep, NPM_TARBALL_BUDGET_MS) {
+                        onEvent?.invoke(DshDownloadEvent(tarHost, DshDownloadPhase.PROGRESS, it))
+                    }
                 }
+                onEvent?.invoke(DshDownloadEvent(host, DshDownloadPhase.DONE))
+                return entries
             } catch (e: Exception) {
                 val canFallThrough = e is HttpStatusException && e.code == 404 ||
                     (target.isGitTarball && e is IOException)
                 if (canFallThrough) {
                     lastError = e
+                    onEvent?.invoke(
+                        DshDownloadEvent(host, DshDownloadPhase.FALLBACK, error = e.message ?: e.javaClass.simpleName),
+                    )
                     continue
                 }
                 throw e
@@ -131,15 +172,32 @@ internal object DshPackageSource {
         body
     }
 
-    /** 解压流式读 tar：边解压边计数，解压后总量超 [MAX_TARBALL_BYTES] 即抛。 */
-    private fun readTarCapped(raw: java.io.InputStream, keep: (path: String) -> Boolean): List<TarReader.Entry> {
+    /**
+     * 解压流式读 tar：边解压边计数，解压后总量超 [MAX_TARBALL_BYTES] 即抛；
+     * [budgetMs] 单源整体时间预算（慢速滴流防挂死），每 [PROGRESS_STEP_BYTES] 经
+     * [onBytes] 上报累计原始字节（下载进度展示用）。
+     */
+    private fun readTarCapped(
+        raw: java.io.InputStream,
+        keep: (path: String) -> Boolean,
+        budgetMs: Long,
+        onBytes: ((Long) -> Unit)? = null,
+    ): List<TarReader.Entry> {
         var count = 0L
+        var nextMark = PROGRESS_STEP_BYTES
+        val startAt = System.currentTimeMillis()
         val counting = object : java.io.FilterInputStream(raw) {
             override fun read(b: ByteArray, off: Int, len: Int): Int {
                 val n = super.read(b, off, len)
                 if (n > 0) {
                     count += n
+                    if (onBytes != null && count >= nextMark) {
+                        nextMark = count + PROGRESS_STEP_BYTES
+                        onBytes(count)
+                    }
                     if (count > MAX_TARBALL_BYTES) throw IOException("tar too large: >$MAX_TARBALL_BYTES bytes")
+                    val elapsed = System.currentTimeMillis() - startAt
+                    if (elapsed > budgetMs) throw IOException("download budget exceeded: ${budgetMs / 1000}s")
                 }
                 return n
             }
@@ -147,7 +205,13 @@ internal object DshPackageSource {
                 val n = super.read()
                 if (n >= 0) {
                     count++
+                    if (onBytes != null && count >= nextMark) {
+                        nextMark = count + PROGRESS_STEP_BYTES
+                        onBytes(count)
+                    }
                     if (count > MAX_TARBALL_BYTES) throw IOException("tar too large: >$MAX_TARBALL_BYTES bytes")
+                    val elapsed = System.currentTimeMillis() - startAt
+                    if (elapsed > budgetMs) throw IOException("download budget exceeded: ${budgetMs / 1000}s")
                 }
                 return n
             }

@@ -188,10 +188,11 @@ internal object DshSidePanelImporter {
         slotLineLabel: (String) -> String,
         noteLine: String,
         runnableNote: String,
+        onEvent: ((DshDownloadEvent) -> Unit)? = null,
     ): SidePanelSectionStore.ImportResult = withContext(Dispatchers.IO) {
         Log.i(TAG, "import start: $pkgName@$version source=$source")
         runCatching {
-            val entries = DshPackageSource.fetchEntries(pkgName, version, source, ::stream, ::isInfoEntry)
+            val entries = DshPackageSource.fetchEntries(pkgName, version, source, ::stream, ::isInfoEntry, onEvent)
             val extract = when (val r = extract(entries, pkgName)) {
                 is ExtractResult.Ok -> r.extract
                 is ExtractResult.Fail -> return@runCatching SidePanelSectionStore.ImportResult.Fail(r.reason)
