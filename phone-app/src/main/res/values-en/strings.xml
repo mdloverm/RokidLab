@@ -317,7 +317,7 @@
     <string name="chat_sessions_search">Search chats (title or content)</string>
     <!-- Quick panel (sidebar) + pet (2026-11-22 header v3: brand name exempt from i18n; title/close retired) -->
     <string name="chat_side_panel_section_skills">Skills</string>
-    <string name="chat_side_panel_section_plugins">DSH plugins</string>
+    <string name="chat_side_panel_section_plugins">Plugins</string>
     <!-- Sidebar tasks/history sections (2026-11-22, dsh console parity) -->
     <string name="chat_side_panel_section_tasks">Tasks</string>
     <string name="chat_side_panel_section_history">History</string>
@@ -334,6 +334,11 @@
     <string name="side_task_next_soon">Due now</string>
     <!-- Pet collection (lightweight petdex) -->
     <string name="chat_side_panel_section_pet">Pet</string>
+    <string name="chat_side_panel_section_theme">Style</string>
+    <string name="side_theme_sub_wallpaper">Wallpaper</string>
+    <string name="side_theme_sub_pet">Pets</string>
+    <string name="side_theme_empty_wallpaper">No wallpapers yet — go to AI Tools → Plugin Center and extract from wallpaper/theme plugins</string>
+    <string name="side_theme_empty_pet">No pet skins yet — go to AI Tools → Plugin Center and extract from pet plugins</string>
     <string name="side_pet_default">Default icon</string>
     <string name="side_pet_overlay">Plugin pet</string>
     <string name="side_pet_overlay_hint">Click/drag/AI reactions by %1$s</string>

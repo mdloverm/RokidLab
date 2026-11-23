@@ -316,7 +316,7 @@
     <string name="chat_sessions_search">搜索对话（标题或内容）</string>
     <!-- 快捷面板（侧边栏）+ 桌宠（2026-11-22 版头三改：品牌名豁免语言包，title/close 退役） -->
     <string name="chat_side_panel_section_skills">技能</string>
-    <string name="chat_side_panel_section_plugins">dsh 插件</string>
+    <string name="chat_side_panel_section_plugins">插件</string>
     <!-- 侧栏任务/历史区块（2026-11-22 对齐 dsh 控制台） -->
     <string name="chat_side_panel_section_tasks">任务</string>
     <string name="chat_side_panel_section_history">历史对话</string>
@@ -333,6 +333,11 @@
     <string name="side_task_next_soon">即将触发</string>
     <!-- 宠物目录（petdex 轻量版） -->
     <string name="chat_side_panel_section_pet">桌宠</string>
+    <string name="chat_side_panel_section_theme">美化</string>
+    <string name="side_theme_sub_wallpaper">壁纸</string>
+    <string name="side_theme_sub_pet">桌宠</string>
+    <string name="side_theme_empty_wallpaper">还没有壁纸——去 AI 工具 → 插件中心，找壁纸/主题类插件提取</string>
+    <string name="side_theme_empty_pet">还没有桌宠皮肤——去 AI 工具 → 插件中心，找桌宠类插件提取</string>
     <string name="side_pet_default">默认图标</string>
     <string name="side_pet_overlay">插件桌宠</string>
     <string name="side_pet_overlay_hint">由 %1$s 提供点击/拖拽/AI 反应</string>

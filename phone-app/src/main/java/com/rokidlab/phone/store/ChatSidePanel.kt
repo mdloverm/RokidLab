@@ -85,6 +85,8 @@ import com.rokidlab.phone.ai.dsh.PetSkin
 import com.rokidlab.phone.ai.dsh.PetSkinStore
 import com.rokidlab.phone.ai.dsh.SidePanelSection
 import com.rokidlab.phone.ai.dsh.SidePanelSectionStore
+import com.rokidlab.phone.ai.dsh.Wallpaper
+import com.rokidlab.phone.ai.dsh.WallpaperStore
 import com.rokidlab.phone.app.LabApplication
 import com.rokidlab.phone.design.BrewBg
 import com.rokidlab.phone.design.BrewPanelHi
@@ -225,12 +227,18 @@ internal object SidePanelTaskLogic {
 internal object SidePanelTabs {
     const val TAB_HISTORY = "history"
     const val TAB_TASKS = "tasks"
-    const val TAB_PET = "pet"
+
+    /**
+     * 美化页签（2026-11-24 用户拍板）：美化类资产收拢统一切换，内含分项（壁纸/桌宠，
+     * 见 ThemeSub）。原「宠物」页签撤下；「插件」页签保留放**功能类**（侧栏信息卡）——
+     * 美化与功能分家，用户明确纠正过。
+     */
+    const val TAB_THEME = "theme"
     const val TAB_SKILLS = "skills"
     const val TAB_PLUGINS = "plugins"
 
     /** 页签固定顺序（左右滑动扫描的视觉顺序即此序） */
-    val ALL = listOf(TAB_HISTORY, TAB_TASKS, TAB_PET, TAB_SKILLS, TAB_PLUGINS)
+    val ALL = listOf(TAB_HISTORY, TAB_TASKS, TAB_THEME, TAB_SKILLS, TAB_PLUGINS)
 
     /** 默认首页 = 历史会话 */
     const val DEFAULT = TAB_HISTORY
@@ -239,7 +247,7 @@ internal object SidePanelTabs {
     fun labelRes(key: String): Int = when (key) {
         TAB_HISTORY -> R.string.chat_side_panel_section_history
         TAB_TASKS -> R.string.chat_side_panel_section_tasks
-        TAB_PET -> R.string.chat_side_panel_section_pet
+        TAB_THEME -> R.string.chat_side_panel_section_theme
         TAB_SKILLS -> R.string.chat_side_panel_section_skills
         else -> R.string.chat_side_panel_section_plugins
     }
@@ -247,6 +255,12 @@ internal object SidePanelTabs {
     /** 选中页签因数据变化消失时吸附回第一个可见页签；全空返回 null。 */
     fun snap(selected: String?, visible: List<String>): String? =
         if (selected != null && selected in visible) selected else visible.firstOrNull()
+}
+
+/** 美化页签的分项（2026-11-24）：壁纸（聊天背景）/ 桌宠（皮肤+插件桌宠开关）。侧栏信息卡是功能类，归「插件」页签。 */
+internal enum class ThemeSub(val labelRes: Int) {
+    WALLPAPER(R.string.side_theme_sub_wallpaper),
+    PET(R.string.side_theme_sub_pet),
 }
 
 /** 组装快捷面板技能条目（Tab 改版后工具清单已移除，只出技能）。文件读取走 IO。 */
@@ -302,6 +316,9 @@ internal fun ChatSidePanel(
     var timerTasks by remember { mutableStateOf<List<TimerTask>>(emptyList()) }
     // 宠物目录（petdex 轻量版 2026-11-22）：已导入皮肤清单，点击切换激活形象
     var petSkins by remember { mutableStateOf<List<PetSkin>>(emptyList()) }
+    // 美化页签（2026-11-24）：壁纸清单 + 选中分项（壁纸为默认——本页签改造的动因就是壁纸切换）
+    var wallpapers by remember { mutableStateOf<List<Wallpaper>>(emptyList()) }
+    var themeSub by remember { mutableStateOf(ThemeSub.WALLPAPER) }
     // 正在运行的插件（非空 = 面板内容切到 WebView 宿主）
     var runningSection by remember { mutableStateOf<SidePanelSection?>(null) }
     val scope = rememberCoroutineScope()
@@ -351,6 +368,9 @@ internal fun ChatSidePanel(
             }
             petSkins = withContext(Dispatchers.IO) {
                 runCatching { PetSkinStore.list(ctx) }.getOrDefault(emptyList())
+            }
+            wallpapers = withContext(Dispatchers.IO) {
+                runCatching { WallpaperStore.list(ctx) }.getOrDefault(emptyList())
             }
         } else {
             runningSection = null
@@ -663,7 +683,9 @@ internal fun ChatSidePanel(
                     val isEmptyTab = when (activeTab) {
                         SidePanelTabs.TAB_HISTORY -> sessions.isEmpty()
                         SidePanelTabs.TAB_TASKS -> taskCard == null && timerTasks.isEmpty()
-                        SidePanelTabs.TAB_PET -> petSkins.isEmpty()
+                        // 美化页签永远出内容：分项子页签常驻（可发现性优先），各分项
+                        // 空态在列表内部用 side_tab_empty 提示
+                        SidePanelTabs.TAB_THEME -> false
                         SidePanelTabs.TAB_SKILLS -> skills.isEmpty()
                         else -> sections.filter { it.id != pendingRemoval?.id }.isEmpty()
                     }
@@ -732,35 +754,123 @@ internal fun ChatSidePanel(
                                         TimerTaskRow(timerTasks[i])
                                     }
                                 }
-                                SidePanelTabs.TAB_PET -> {
-                                    // 插件桌宠开关（2026-11-22）：开启 = 全屏透明 WebView 跑
-                                    // "可点击桌宠"插件（自绘宠物 + 自带点击/拖拽/AI 反应），
-                                    // 原生宠物隐藏；关闭 = 回归原生 ChatPet
-                                    item(key = "pet-overlay") {
-                                        PetOverlaySwitchRow(
-                                            enabled = DshPetOverlayState.liveEnabled,
-                                            pluginName = DshPetOverlayState.clientPath
-                                                ?.let { java.io.File(it).parentFile?.name },
-                                            onToggle = { DshPetOverlayState.setEnabled(ctx, it) },
-                                        )
+                                SidePanelTabs.TAB_THEME -> {
+                                    // 美化页签（2026-11-24）：壁纸/桌宠两分项，子页签同款
+                                    // 分段控件样式（缩小版）。壁纸为默认分项——本页签改造
+                                    // 的动因就是壁纸装多了切换不便。
+                                    item(key = "theme-sub") {
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(vertical = 2.dp)
+                                                .clip(RoundedCornerShape(12.dp))
+                                                .background(BrewPanelHi)
+                                                .padding(2.dp),
+                                        ) {
+                                            ThemeSub.entries.forEach { sub ->
+                                                val selected = sub == themeSub
+                                                Box(
+                                                    modifier = Modifier
+                                                        .weight(1f)
+                                                        .clip(RoundedCornerShape(10.dp))
+                                                        .background(if (selected) BrewChat else Color.Transparent)
+                                                        .clickable { themeSub = sub }
+                                                        .padding(vertical = 6.dp),
+                                                    contentAlignment = Alignment.Center,
+                                                ) {
+                                                    Text(
+                                                        text = stringResource(sub.labelRes),
+                                                        color = if (selected) BrewBg else BrewMuted,
+                                                        fontSize = 11.sp,
+                                                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                                        maxLines = 1,
+                                                    )
+                                                }
+                                            }
+                                        }
                                     }
-                                    // 宠物目录（petdex 轻量版）：形象清单 + 默认图标兜底，点击切换
-                                    item(key = "pet-default") {
-                                        PetSkinRow(
-                                            name = stringResource(R.string.side_pet_default),
-                                            source = "",
-                                            active = PetSkinStore.activeSkin == null,
-                                            onPick = { PetSkinStore.setActive(ctx, null) },
-                                        )
-                                    }
-                                    items(petSkins.size, key = { "skin-${petSkins[it].id}" }) { i ->
-                                        val skin = petSkins[i]
-                                        PetSkinRow(
-                                            name = skin.name,
-                                            source = skin.source,
-                                            active = PetSkinStore.activeSkin?.id == skin.id,
-                                            onPick = { PetSkinStore.setActive(ctx, skin.id) },
-                                        )
+                                    when (themeSub) {
+                                        ThemeSub.WALLPAPER -> {
+                                            // 恢复默认背景（有激活壁纸才出）
+                                            if (WallpaperStore.activeWallpaper != null) {
+                                                item(key = "wall-default") {
+                                                    PetSkinRow(
+                                                        name = stringResource(R.string.wallpaper_manage_default),
+                                                        source = "",
+                                                        active = false,
+                                                        onPick = { WallpaperStore.setActive(ctx, null) },
+                                                    )
+                                                }
+                                            }
+                                            if (wallpapers.isEmpty()) {
+                                                item(key = "wall-empty") {
+                                                    Text(
+                                                        text = stringResource(R.string.side_theme_empty_wallpaper),
+                                                        color = BrewMuted,
+                                                        fontSize = 13.sp,
+                                                        modifier = Modifier.padding(16.dp),
+                                                    )
+                                                }
+                                            } else {
+                                                items(wallpapers.size, key = { "wall-${wallpapers[it].id}" }) { i ->
+                                                    val wall = wallpapers[i]
+                                                    WallpaperRow(
+                                                        wall = wall,
+                                                        active = WallpaperStore.activeWallpaper?.id == wall.id,
+                                                        onClick = { WallpaperStore.setActive(ctx, wall.id) },
+                                                        onDelete = {
+                                                            WallpaperStore.remove(ctx, wall.id)
+                                                            scope.launch {
+                                                                wallpapers = withContext(Dispatchers.IO) {
+                                                                    runCatching { WallpaperStore.list(ctx) }.getOrDefault(emptyList())
+                                                                }
+                                                            }
+                                                        },
+                                                    )
+                                                }
+                                            }
+                                        }
+                                        ThemeSub.PET -> {
+                                            // 插件桌宠开关（2026-11-22）：开启 = 全屏透明 WebView 跑
+                                            // "可点击桌宠"插件（自绘宠物 + 自带点击/拖拽/AI 反应），
+                                            // 原生宠物隐藏；关闭 = 回归原生 ChatPet
+                                            item(key = "pet-overlay") {
+                                                PetOverlaySwitchRow(
+                                                    enabled = DshPetOverlayState.liveEnabled,
+                                                    pluginName = DshPetOverlayState.clientPath
+                                                        ?.let { java.io.File(it).parentFile?.name },
+                                                    onToggle = { DshPetOverlayState.setEnabled(ctx, it) },
+                                                )
+                                            }
+                                            // 宠物目录（petdex 轻量版）：形象清单 + 默认图标兜底，点击切换
+                                            item(key = "pet-default") {
+                                                PetSkinRow(
+                                                    name = stringResource(R.string.side_pet_default),
+                                                    source = "",
+                                                    active = PetSkinStore.activeSkin == null,
+                                                    onPick = { PetSkinStore.setActive(ctx, null) },
+                                                )
+                                            }
+                                            if (petSkins.isEmpty()) {
+                                                item(key = "pet-empty") {
+                                                    Text(
+                                                        text = stringResource(R.string.side_theme_empty_pet),
+                                                        color = BrewMuted,
+                                                        fontSize = 13.sp,
+                                                        modifier = Modifier.padding(16.dp),
+                                                    )
+                                                }
+                                            }
+                                            items(petSkins.size, key = { "skin-${petSkins[it].id}" }) { i ->
+                                                val skin = petSkins[i]
+                                                PetSkinRow(
+                                                    name = skin.name,
+                                                    source = skin.source,
+                                                    active = PetSkinStore.activeSkin?.id == skin.id,
+                                                    onPick = { PetSkinStore.setActive(ctx, skin.id) },
+                                                )
+                                            }
+                                        }
                                     }
                                 }
                                 SidePanelTabs.TAB_SKILLS -> {

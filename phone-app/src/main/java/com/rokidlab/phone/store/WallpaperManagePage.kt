@@ -147,9 +147,9 @@ internal fun WallpaperManagePage(onBack: () -> Unit) {
     }
 }
 
-/** 壁纸行：缩略图（128px 降采样，IO 线程）+ 名称 + 来源 + 当前徽标 + 删除。 */
+/** 壁纸行：缩略图（128px 降采样，IO 线程）+ 名称 + 来源 + 当前徽标 + 删除。侧栏美化页签与设置页共用。 */
 @Composable
-private fun WallpaperRow(
+internal fun WallpaperRow(
     wall: Wallpaper,
     active: Boolean,
     onClick: () -> Unit,
