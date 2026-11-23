@@ -843,7 +843,7 @@
     <string name="plugin_center_confirm_body">将进入「%1$s」通道继续配置。</string>
     <string name="plugin_center_confirm_warn">索引里的来源与能力都是第三方声明，请核对来源后再继续。</string>
     <string name="plugin_center_mcp_tar_start">正在下载并解包 MCP 插件…</string>
-    <string name="plugin_center_mcp_tar_ok">已装好「%1$s」（默认停用），到 MCP 页启用即可</string>
+    <string name="plugin_center_mcp_tar_ok">已装好「%1$s」并立即启用，工具已可使用</string>
     <string name="plugin_center_mcp_fail_no_entry">包内未找到可执行入口（package.json 缺 bin/main）</string>
     <string name="plugin_center_index_cached">网络失败，已显示上次缓存的索引副本</string>
     <string name="plugin_center_index_unreachable">无法获取索引（网络失败或地址不可达）</string>

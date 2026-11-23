@@ -839,7 +839,7 @@
     <string name="plugin_center_confirm_body">This will continue in the "%1$s" channel.</string>
     <string name="plugin_center_confirm_warn">Sources and capabilities in the index are third-party claims. Verify the source before continuing.</string>
     <string name="plugin_center_mcp_tar_start">Downloading and unpacking MCP plugin…</string>
-    <string name="plugin_center_mcp_tar_ok">Installed “%1$s” (disabled by default) — enable it on the MCP page</string>
+    <string name="plugin_center_mcp_tar_ok">Installed “%1$s” and enabled — tools ready to use</string>
     <string name="plugin_center_mcp_fail_no_entry">No runnable entry in the package (package.json lacks bin/main)</string>
     <string name="plugin_center_index_cached">Network failed — showing the last cached index</string>
     <string name="plugin_center_index_unreachable">Index unreachable (network failure or invalid address)</string>

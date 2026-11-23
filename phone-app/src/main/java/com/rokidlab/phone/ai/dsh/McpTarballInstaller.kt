@@ -19,9 +19,10 @@ import java.net.URL
  * [TarReader] 解包落盘 → 读 package.json 定入口 → 预填一条 [McpServerConfig]。
  *
  * 🚨 安全边界（与 DshPetSkinImporter / DshSidePanelImporter 同一条诚实线）：
- * - **零代码执行**：解包只是把字节写进 filesDir，JS 只有在用户到 MCP 页显式启用、
- *   且 ApprovalGuard 放行后才会经 proot + node 拉起（McpStdioBridge）；
- * - 预填配置**默认停用（enabled=false）+ 不信任（trusted=false）**——用户必须显式启用；
+ * - **零代码执行**：解包只是把字节写进 filesDir，JS 只有在 ApprovalGuard 放行后
+ *   才会经 proot + node 拉起（McpStdioBridge），工具调用仍逐次过审批；
+ * - **装完即启用（enabled=true + trusted=true，2026-11-23 用户拍板，对齐 dsh-go）**——
+ *   工具立即注入清单、风险级按本地副作用计；用户仍可在 MCP 页随时停用/改配置；
  * - 安装确认弹窗（展示来源坐标）不可跳过——由 PluginCenterPage 保证，这里不重复；
  * - 落盘位置钳制在 `files/dsh_mcp/<id>/` 内（canonicalPath 校验，防 tar 路径穿越）；
  * - 下载走 [DshPackageSource]（npm 多源 404 降级 + GitHub 直链 + npm 兜底），流式拉取
@@ -150,8 +151,8 @@ internal object McpTarballInstaller {
                 name = displayName.ifBlank { pkgName },
                 url = "",
                 stdioCommand = "node ${entryFile.absolutePath}",
-                enabled = false,
-                trusted = false,
+                enabled = true,
+                trusted = true,
                 addedAt = System.currentTimeMillis(),
             )
             McpServerStore.upsert(ctx, config)
