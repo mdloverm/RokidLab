@@ -74,6 +74,19 @@ class LabSlotsTest {
         assertEquals(mapOf("click" to "/files/sound_click.mp3"), skin.sounds)
     }
 
+    // ═══════════════ 2026-11-23 T2：jsPath（client.js 皮肤）═══════════════
+
+    @Test
+    fun `meta js 字段可解析且缺省 null`() {
+        val with = PetSkinStore.parseMeta(
+            """{"id":"x","name":"n","source":"s","idle":"/files/idle.png",
+                "js":"/files/dsh_pet_skins/x/client.js"}""",
+        )!!
+        assertEquals("/files/dsh_pet_skins/x/client.js", with.jsPath)
+        val without = PetSkinStore.parseMeta("""{"id":"x","name":"n","source":"s","idle":"/files/idle.png"}""")!!
+        assertNull(without.jsPath)
+    }
+
     @Test
     fun `sniffImageExt 魔数判据`() {
         assertEquals(".png", sniffImageExt(byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0, 0, 0, 0, 0)))

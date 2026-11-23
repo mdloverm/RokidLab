@@ -346,6 +346,13 @@ internal object DshPetSkinImporter {
         else -> null
     }
 
+    // ── T2：包内 client.js（dsh 插件 web 客户端）──────────────
+
+    /** 1×1 透明 PNG（JS-only 桌宠包的原生占位：真形象由 WebView 插件自绘） */
+    private val PLACEHOLDER_PNG = java.util.Base64.getDecoder().decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
+    )
+
     // ── 网络 + 编排 ────────────────────────────────────────────
 
     /**
@@ -377,6 +384,12 @@ internal object DshPetSkinImporter {
             }.let { fileSounds ->
                 LinkedHashMap(fileSounds).apply { embedded.sounds.forEach { (phase, pair) -> putIfAbsent(phase, pair) } }
             }
+            // T2：包内 client.js（dsh 插件 web 客户端）原样落盘 → DshPetOverlay WebView
+            // 宿主真实运行（插件自绘桌宠 + 自带交互，Lab 零改动承载）。多个 client.js 取
+            // 路径最浅（npm 包入口语义，与侧栏导入器同款）；超 12MB 不落盘。
+            val clientJs = DshSidePanelImporter.findClientEntries(entries)
+                .minByOrNull { it.path.count { c -> c == '/' } }
+                ?.bytes?.takeIf { it.size in 1..PetSkinStore.MAX_JS_BYTES }
             // 优先 1：dsh 官方 Codex 精灵图协议（pet.json + spritesheet）→ 完整逐帧动画
             val codex = pickCodexSpritesheet(entries)
             if (codex != null) {
@@ -391,7 +404,7 @@ internal object DshPetSkinImporter {
                 )
                 val result = PetSkinStore.saveImported(
                     ctx, meta, null, null, sheet.bytes,
-                    ExtraAssets(sounds = sounds),
+                    ExtraAssets(sounds = sounds, clientJs = clientJs),
                 )
                 if (result is PetSkinStore.ImportResult.Ok) PetSkinStore.setActive(ctx, result.skin.id)
                 return@runCatching result
@@ -415,14 +428,26 @@ internal object DshPetSkinImporter {
                         sounds = sounds,
                         framesJson = inframe.framesJson,
                         frameImages = inframe.images.mapValues { (_, e) -> e.bytes },
+                        clientJs = clientJs,
                     ),
                 )
                 if (result is PetSkinStore.ImportResult.Ok) PetSkinStore.setActive(ctx, result.skin.id)
                 return@runCatching result
             }
-            // 回退：静态两态图挑选（旧协议，60% 桌宠包仍走这条路）
-            val (idle, busy) = pickSkinAssets(entries)
-                ?: return@runCatching PetSkinStore.ImportResult.Fail("no usable image in package")
+            // 回退：静态两态图挑选（旧协议）；JS-only 包（无任何图片素材但带 client.js）
+            // 用 1×1 占位 PNG 承载 JS 皮肤——真形象由 WebView 插件自绘
+            val picked = pickSkinAssets(entries)
+            val idleBytes: ByteArray
+            val busyBytes: ByteArray?
+            if (picked != null) {
+                idleBytes = picked.first.bytes
+                busyBytes = picked.second?.bytes
+            } else if (clientJs != null) {
+                idleBytes = PLACEHOLDER_PNG
+                busyBytes = null
+            } else {
+                return@runCatching PetSkinStore.ImportResult.Fail("no usable image in package")
+            }
             val meta = PetSkin(
                 id = skinId,
                 name = displayName.ifBlank { pkgName },
@@ -431,7 +456,10 @@ internal object DshPetSkinImporter {
                 busyPath = null,
                 importedAt = System.currentTimeMillis(),
             )
-            val result = PetSkinStore.saveImported(ctx, meta, idle.bytes, busy?.bytes, null, ExtraAssets(sounds = sounds))
+            val result = PetSkinStore.saveImported(
+                ctx, meta, idleBytes, busyBytes, null,
+                ExtraAssets(sounds = sounds, clientJs = clientJs),
+            )
             if (result is PetSkinStore.ImportResult.Ok) {
                 // 用户预期：装完即换装（「安装后能不能直接用」的正答）
                 PetSkinStore.setActive(ctx, result.skin.id)

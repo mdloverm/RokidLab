@@ -56,6 +56,14 @@ data class PetSkin(
      * 非空 = 帧序列皮肤（ChatPet InFramePetView 渲染）；null = 其他协议。
      */
     val framesPath: String? = null,
+    /**
+     * dsh 桌宠插件 web 客户端落盘路径（client.js，filesDir 内绝对路径；null = 无 JS 皮肤）。
+     * 2026-11-23 T2 引入：包内有 client.js（`window.__ModuleLoader__.load({id, factory})`
+     * 自包含 bundle）时原样落盘，DshPetOverlay 全屏透明 WebView 宿主**真实运行**——
+     * 插件自绘 position:fixed 宠物 + 自带点击/拖拽/AI 反应，Lab 零改动承载。
+     * 覆盖层取数顺序：激活皮肤的 jsPath 优先于侧栏可运行插件（DshPetOverlay）。
+     */
+    val jsPath: String? = null,
     /** 主题包附带立绘（2026-11-24 用户拍板「一整套只显示一个主题条目」）：不进任何列表，只随主题激活/删除 */
     val hidden: Boolean = false,
 )
@@ -244,6 +252,7 @@ object PetSkinStore {
     private const val KEY_SHEET = "sheet"
     private const val KEY_SOUNDS = "sounds"
     private const val KEY_FRAMES = "frames"
+    private const val KEY_JS = "js"
     private const val KEY_AT = "importedAt"
     private const val KEY_HIDDEN = "hidden"
 
@@ -263,6 +272,8 @@ object PetSkinStore {
     const val MAX_DIMENSION = 768
     /** 帧序列清单 JSON 字节数天花板（原 64KB） */
     const val MAX_FRAMES_JSON_BYTES = 256 * 1024
+    /** client.js 落盘字节天花板（对齐 DshSidePanelImporter 12MB：web bundle 极端大包） */
+    const val MAX_JS_BYTES = 12 * 1024 * 1024
     /** 合法音效相位（渲染端 PetSoundPlayer 只消费这三个） */
     val SOUND_PHASES = setOf("done", "failed", "click")
     /** 帧序列清单文件名（皮肤目录内） */
@@ -356,6 +367,15 @@ object PetSkinStore {
             }
             framesRelPath = FRAMES_JSON
         }
+        // JS 客户端第二道防线：只有字节天花板（内容不校验——它在 WebView 宿主沙箱里
+        // 运行，见 DshPetOverlay；宿主页不做任何原生桥接注入之外的危险授权）
+        var jsRelPath: String? = null
+        if (extra?.clientJs != null) {
+            if (extra.clientJs.size !in 1..MAX_JS_BYTES) {
+                return ImportResult.Fail("client js size ${extra.clientJs.size}")
+            }
+            jsRelPath = "client.js"
+        }
         return try {
             dir.mkdirs()
             if (sheetBytes != null) {
@@ -369,6 +389,7 @@ object PetSkinStore {
                 for ((name, bytes) in extra.frameImages) File(dir, name).writeBytes(bytes)
                 File(dir, FRAMES_JSON).writeBytes(extra.framesJson)
             }
+            if (extra?.clientJs != null) File(dir, "client.js").writeBytes(extra.clientJs)
             val finalMeta = meta.copy(
                 idlePath = if (sheetBytes != null) File(dir, sheetName).absolutePath
                 else File(dir, idleName).absolutePath,
@@ -377,6 +398,7 @@ object PetSkinStore {
                 spriteSheetPath = sheetBytes?.let { File(dir, sheetName).absolutePath },
                 sounds = soundPaths.mapValues { (_, rel) -> File(dir, rel).absolutePath },
                 framesPath = framesRelPath?.let { File(dir, it).absolutePath },
+                jsPath = jsRelPath?.let { File(dir, it).absolutePath },
             )
             File(dir, "meta.json").writeText(toMetaJson(finalMeta).toString())
             ImportResult.Ok(finalMeta)
@@ -412,6 +434,7 @@ object PetSkinStore {
                 m.filterValues { it.isNotBlank() }
             } ?: emptyMap(),
             framesPath = o.optString(KEY_FRAMES).ifBlank { null },
+            jsPath = o.optString(KEY_JS).ifBlank { null },
             hidden = o.optBoolean(KEY_HIDDEN, false),
         )
     } catch (_: Throwable) {
@@ -431,6 +454,7 @@ object PetSkinStore {
             put(KEY_SOUNDS, so)
         }
         m.framesPath?.let { put(KEY_FRAMES, it) }
+        m.jsPath?.let { put(KEY_JS, it) }
         put(KEY_AT, m.importedAt)
         if (m.hidden) put(KEY_HIDDEN, true)
     }
@@ -439,7 +463,7 @@ object PetSkinStore {
         val f = File(File(rootDir(ctx), skinId), "meta.json")
         if (!f.isFile) return null
         val skin = parseMeta(f.readText()) ?: return null
-        // 路径安全：meta 里的 idle/busy/sounds/frames 必须真在它自己的目录里（防 meta 被外部改动指向别处）
+        // 路径安全：meta 里的 idle/busy/sounds/frames/js 必须真在它自己的目录里（防 meta 被外部改动指向别处）
         val dirPath = File(rootDir(ctx), skinId).canonicalPath + File.separator
         fun inDir(path: String) = File(path).canonicalPath.startsWith(dirPath)
         val idleOk = inDir(skin.idlePath)
@@ -447,7 +471,8 @@ object PetSkinStore {
         val sheetOk = skin.spriteSheetPath == null || inDir(skin.spriteSheetPath)
         val soundsOk = skin.sounds.values.all { inDir(it) }
         val framesOk = skin.framesPath == null || inDir(skin.framesPath)
-        return if (idleOk && busyOk && sheetOk && soundsOk && framesOk) skin else null
+        val jsOk = skin.jsPath == null || inDir(skin.jsPath)
+        return if (idleOk && busyOk && sheetOk && soundsOk && framesOk && jsOk) skin else null
     }
 
     /** 解码校验结果：isFailure=true 时 failureReason 才有意义。 */
@@ -487,6 +512,11 @@ data class ExtraAssets(
     val framesJson: ByteArray? = null,
     /** 帧图：本地文件名（store 端白名单 [a-z0-9_.\-]）→ 图片字节 */
     val frameImages: Map<String, ByteArray> = emptyMap(),
+    /**
+     * dsh 插件 web 客户端（client.js 原样字节）：非空时落盘为 [PetSkin.jsPath]，
+     * DshPetOverlay 全屏透明 WebView 宿主真实运行（插件自绘桌宠，Lab 零改动承载）。
+     */
+    val clientJs: ByteArray? = null,
 )
 
 /** 图片字节 → 落盘扩展名（决定渲染端走动图还是静态解码路径；认不出就 .bin 走静态） */

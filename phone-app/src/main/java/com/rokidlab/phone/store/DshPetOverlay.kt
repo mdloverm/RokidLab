@@ -20,6 +20,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.viewinterop.AndroidView
+import com.rokidlab.phone.ai.dsh.PetSkinStore
 import com.rokidlab.phone.ai.dsh.SidePanelSectionStore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -62,7 +63,8 @@ object DshPetOverlayState {
      */
     var labWaiting by mutableStateOf(false)
 
-    /** 当前覆盖层运行的插件 client 路径（store 里第一个可运行区块；null = 无可运行插件）。 */
+    /** 当前覆盖层运行的插件 client 路径（侧栏 store 里第一个可运行区块；皮肤 JS 不存这里，见 DshPetOverlay）。
+     *  null = 无可运行插件。 */
     var clientPath by mutableStateOf<String?>(null)
 
     /**
@@ -72,10 +74,12 @@ object DshPetOverlayState {
      */
     var overlayHasContent by mutableStateOf(false)
 
-    /** 进入聊天页 / 开关切换时同步：prefs → liveEnabled，store → clientPath。 */
+    /** 进入聊天页 / 开关切换时同步：prefs → liveEnabled，皮肤装载，store → clientPath。 */
     fun sync(ctx: Context) {
         liveEnabled = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .getBoolean("enabled", true)
+        // 皮肤先装载（T2：覆盖层取数依赖 activeSkin.jsPath；ChatPet 也装载但组合有先有后）
+        PetSkinStore.loadActive(ctx)
         clientPath = runCatching {
             SidePanelSectionStore.list(ctx).firstOrNull { it.clientPath != null }?.clientPath
         }.getOrNull()
@@ -197,14 +201,16 @@ private class PetOverlayBridge(private val frame: PetOverlayFrame) {
 }
 
 /**
- * 宠物覆盖层：开关开启且 store 里有可运行插件时挂在聊天页内容之上。
- * client.js 一次性读盘注入（与 DshPluginPanel 同款流程）。
+ * 宠物覆盖层：开关开启且有可运行 client 时挂在聊天页内容之上。
+ * 取数顺序（T2，2026-11-23）：激活皮肤的 jsPath（桌宠插件包自带 client.js）优先，
+ * 回落侧栏可运行插件（DshPetOverlayState.clientPath）。两者都是 snapshot state，
+ * 换肤/切插件即时生效。client.js 一次性读盘注入（与 DshPluginPanel 同款流程）。
  */
 @Composable
 internal fun DshPetOverlay(modifier: Modifier = Modifier) {
     val ctx = LocalContext.current
     LaunchedEffect(Unit) { DshPetOverlayState.sync(ctx) }
-    val clientPath = DshPetOverlayState.clientPath ?: return
+    val clientPath = PetSkinStore.activeSkin?.jsPath ?: DshPetOverlayState.clientPath ?: return
     var clientJs by remember(clientPath) { mutableStateOf<String?>(null) }
     LaunchedEffect(clientPath) {
         clientJs = withContext(Dispatchers.IO) {

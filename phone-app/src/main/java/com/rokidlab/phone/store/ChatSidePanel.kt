@@ -895,10 +895,12 @@ internal fun ChatSidePanel(
                                     // 插件桌宠开关（2026-11-22）：开启 = 全屏透明 WebView 跑
                                     // "可点击桌宠"插件（自绘宠物 + 自带点击/拖拽/AI 反应），
                                     // 原生宠物隐藏；关闭 = 回归原生 ChatPet
+                                    // 来源显示（T2）：激活皮肤自带 client.js 时优先于侧栏插件
                                     item(key = "pet-overlay") {
                                         PetOverlaySwitchRow(
                                             enabled = DshPetOverlayState.liveEnabled,
-                                            pluginName = DshPetOverlayState.clientPath
+                                            pluginName = (PetSkinStore.activeSkin?.jsPath
+                                                ?: DshPetOverlayState.clientPath)
                                                 ?.let { java.io.File(it).parentFile?.name },
                                             onToggle = { DshPetOverlayState.setEnabled(ctx, it) },
                                         )
