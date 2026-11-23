@@ -60,14 +60,36 @@ internal object DshPackageSource {
     /** 进度事件节流：每 256KB 上报一次 */
     private const val PROGRESS_STEP_BYTES = 256L * 1024
 
+    /**
+     * jsdelivr gh 代理（2026-11-24 用户拍板增强①）：codeload 被墙的真兜底——实测大陆
+     * 网络 api.github.com 可通而 codeload 整站 404（git clone 反而能通），此时 npm
+     * 同名包往往不存在（58% 主题包是 git 源）。文件树 API + 按文件 CDN 合成条目。
+     */
+    const val JSDELIVR_DATA = "https://data.jsdelivr.com/v1/packages/gh"
+    const val JSDELIVR_CDN = "https://cdn.jsdelivr.net/gh"
+    private const val MAX_JSDELIVR_FILES = 4000
+    private const val MAX_JSDELIVR_FILE_BYTES = 16 * 1024 * 1024
+
     /** HTTP 状态异常：让降级逻辑能精确识别 404，而不是靠 message 字符串匹配。 */
     internal class HttpStatusException(val code: Int, val url: String) : IOException("HTTP $code for $url")
 
+    /** 下载目标类型：git tarball 直链 / jsdelivr 文件树合成 / npm packument 流程 */
+    internal enum class TargetKind { GIT_TARBALL, JSDELIVR, NPM }
+
     /**
-     * 下载目标：[url] + 是否为 git tarball 直链（git 直链拿到就是 tar.gz；
-     * 否则按 npm packument 流程：packument JSON → dist.tarball 再下载）。
+     * 下载目标：[url] + [kind]（git tarball 拿到就是 tar.gz；jsdelivr 走文件树 API
+     * + 逐文件下载合成条目，[jsdelivrCdnBase]/[jsdelivrRootLabel] 仅供合成用；
+     * npm 按 packument JSON → dist.tarball 再下载）。
      */
-    internal data class Target(val url: String, val isGitTarball: Boolean)
+    internal data class Target(
+        val url: String,
+        val kind: TargetKind,
+        val jsdelivrCdnBase: String? = null,
+        val jsdelivrRootLabel: String? = null,
+    ) {
+        /** 兼容旧判据：git 侧（tarball 直链 + jsdelivr 合成）任意 IOException 可降级 */
+        val isGitTarball get() = kind != TargetKind.NPM
+    }
 
     /** npm 包候选：镜像优先（国内快），官方源兜底（镜像同步滞后的可证明补位）。 */
     private fun npmTargets(pkgName: String, version: String, declared: String?): List<Target> {
@@ -75,7 +97,7 @@ internal object DshPackageSource {
         val ver = version.ifBlank { "latest" }
         return listOfNotNull(declared?.trimEnd('/'), NPM_MIRROR, NPM_OFFICIAL)
             .distinct()
-            .map { Target("$it/$encoded/$ver", isGitTarball = false) }
+            .map { Target("$it/$encoded/$ver", TargetKind.NPM) }
     }
 
     /**
@@ -88,9 +110,34 @@ internal object DshPackageSource {
     }
 
     /**
+     * git 侧目标链（2026-11-24 用户拍板增强①）：
+     * codeload commit → codeload HEAD（commit 被 force-push 掉时按仓库默认分支重取，
+     * 一次快速 404 的代价；被墙时同样快速失败落兜底）→ **jsdelivr gh 代理合成条目**
+     * （codeload 整站被墙的真兜底，按索引强制的 commit 精确取文件树）→ npm 同名包。
+     */
+    private fun gitTargets(git: DshPluginIndex.Source.Git): List<Target> {
+        val direct = gitTarballUrl(git) ?: return emptyList()
+        val rest = direct.removePrefix("https://codeload.github.com/")
+        val owner = rest.substringBefore('/')
+        val repo = rest.substringAfter('/').substringBefore('/')
+        val commit = git.commit
+        if (commit.isBlank()) return listOf(Target(direct, TargetKind.GIT_TARBALL))
+        return listOf(
+            Target(direct, TargetKind.GIT_TARBALL),
+            Target("https://codeload.github.com/$owner/$repo/tar.gz/HEAD", TargetKind.GIT_TARBALL),
+            Target(
+                "$JSDELIVR_DATA/$owner/$repo@$commit",
+                TargetKind.JSDELIVR,
+                jsdelivrCdnBase = "$JSDELIVR_CDN/$owner/$repo@$commit",
+                jsdelivrRootLabel = "$repo-${commit.take(7)}",
+            ),
+        )
+    }
+
+    /**
      * 按序尝试的下载目标。
      * - npm 来源：声明 registry → 镜像 → 官方源（版本空取 latest）；
-     * - git 来源：GitHub commit 直链优先（精确到 commit），**npm 同名包兜底**——
+     * - git 来源：codeload commit → codeload HEAD → jsdelivr gh 代理 → **npm 同名包兜底**——
      *   实测 145 个 git 来源桌宠插件里部分同名发布在 npm（如 dsh-desktop-pet），
      *   国内 GitHub 直链不可达时仍可走镜像装上；非 GitHub 托管（gitee 等）时
      *   直链缺席，只剩 npm 兜底。
@@ -98,8 +145,7 @@ internal object DshPackageSource {
     fun downloadTargets(pkgName: String, version: String, source: DshPluginIndex.Source?): List<Target> {
         return when (source) {
             is DshPluginIndex.Source.Git ->
-                listOfNotNull(gitTarballUrl(source)?.let { Target(it, isGitTarball = true) }) +
-                    npmTargets(pkgName, version, declared = null)
+                gitTargets(source) + npmTargets(pkgName, version, declared = null)
             else -> npmTargets(
                 pkgName,
                 version,
@@ -134,24 +180,27 @@ internal object DshPackageSource {
             val host = java.net.URL(target.url).host
             try {
                 onEvent?.invoke(DshDownloadEvent(host, DshDownloadPhase.TRYING))
-                val entries = if (target.isGitTarball) {
-                    readTarCapped(openStream(target.url), keep, GIT_TARBALL_BUDGET_MS) {
-                        onEvent?.invoke(DshDownloadEvent(host, DshDownloadPhase.PROGRESS, it))
-                    }
-                } else {
-                    val bytes = readCapped(openStream(target.url), MAX_PACKUMENT_BYTES)
-                    val tarball = JSONObject(String(bytes, Charsets.UTF_8)).getJSONObject("dist").getString("tarball")
-                    val tarHost = java.net.URL(tarball).host
-                    onEvent?.invoke(DshDownloadEvent(tarHost, DshDownloadPhase.TRYING))
-                    readTarCapped(openStream(tarball), keep, NPM_TARBALL_BUDGET_MS) {
-                        onEvent?.invoke(DshDownloadEvent(tarHost, DshDownloadPhase.PROGRESS, it))
+                val entries = when (target.kind) {
+                    TargetKind.GIT_TARBALL ->
+                        readTarCapped(openStream(target.url), keep, GIT_TARBALL_BUDGET_MS) {
+                            onEvent?.invoke(DshDownloadEvent(host, DshDownloadPhase.PROGRESS, it))
+                        }
+                    TargetKind.JSDELIVR -> fetchViaJsdelivr(target, openStream, keep, onEvent)
+                    TargetKind.NPM -> {
+                        val bytes = readCapped(openStream(target.url), MAX_PACKUMENT_BYTES)
+                        val tarball = JSONObject(String(bytes, Charsets.UTF_8)).getJSONObject("dist").getString("tarball")
+                        val tarHost = java.net.URL(tarball).host
+                        onEvent?.invoke(DshDownloadEvent(tarHost, DshDownloadPhase.TRYING))
+                        readTarCapped(openStream(tarball), keep, NPM_TARBALL_BUDGET_MS) {
+                            onEvent?.invoke(DshDownloadEvent(tarHost, DshDownloadPhase.PROGRESS, it))
+                        }
                     }
                 }
                 onEvent?.invoke(DshDownloadEvent(host, DshDownloadPhase.DONE))
                 return entries
             } catch (e: Exception) {
                 val canFallThrough = e is HttpStatusException && e.code == 404 ||
-                    (target.isGitTarball && e is IOException)
+                    (target.kind != TargetKind.NPM && e is IOException)
                 if (canFallThrough) {
                     lastError = e
                     onEvent?.invoke(
@@ -163,6 +212,56 @@ internal object DshPackageSource {
             }
         }
         throw lastError ?: IOException("all download sources failed")
+    }
+
+    /**
+     * jsdelivr gh 代理合成 tar 条目（2026-11-24 用户拍板增强①）：codeload 被墙时的
+     * 真兜底——实测大陆网络 api.github.com 可通而 codeload 整站 404（git clone 反而
+     * 能通），此时 npm 同名包往往不存在（58% 主题包是 git 源）。文件树 API + 按文件
+     * CDN 下载，合成与 git tarball 同构的条目列表：顶层前缀 `<repo>-<sha7>/`，
+     * 上层前缀无关规则照旧。逐文件 readCapped + 文件数/总量天花板沿用同一套纪律。
+     */
+    private fun fetchViaJsdelivr(
+        target: Target,
+        openStream: (String) -> java.io.InputStream,
+        keep: (path: String) -> Boolean,
+        onEvent: ((DshDownloadEvent) -> Unit)?,
+    ): List<TarReader.Entry> {
+        val bytes = readCapped(openStream(target.url), MAX_PACKUMENT_BYTES)
+        val files = ArrayList<String>()
+        walkFiles(JSONObject(String(bytes, Charsets.UTF_8)), "", files)
+        // 树为空 = 响应不是合法文件树（ref 不存在时 jsdelivr 返回 404 已在上游抛，
+        // 200 却没有 files 是异常响应）——如实失败落下一源，不让 0 条目当"成功"
+        if (files.isEmpty()) throw IOException("jsdelivr tree empty: ${target.url}")
+        if (files.size > MAX_JSDELIVR_FILES) throw IOException("too many files in repo: ${files.size}")
+        val cdnBase = target.jsdelivrCdnBase ?: throw IOException("jsdelivr cdn base missing")
+        val rootLabel = target.jsdelivrRootLabel ?: throw IOException("jsdelivr root label missing")
+        val out = ArrayList<TarReader.Entry>()
+        var total = 0L
+        for (rel in files.sorted()) {
+            val fullPath = "$rootLabel/$rel"
+            if (!keep(fullPath)) continue
+            val fb = readCapped(openStream("$cdnBase/$rel"), MAX_JSDELIVR_FILE_BYTES)
+            total += fb.size
+            if (total > MAX_TARBALL_BYTES) throw IOException("tar too large: >$MAX_TARBALL_BYTES bytes")
+            out.add(TarReader.Entry(fullPath, fb))
+            onEvent?.invoke(DshDownloadEvent("cdn.jsdelivr.net", DshDownloadPhase.PROGRESS, total))
+        }
+        return out
+    }
+
+    /** jsdelivr 文件树 JSON 递归展开（type=directory 嵌套 files 数组；隐藏文件跳过）。 */
+    private fun walkFiles(node: JSONObject, prefix: String, out: MutableList<String>) {
+        val arr = node.optJSONArray("files") ?: return
+        for (i in 0 until arr.length()) {
+            val f = arr.getJSONObject(i)
+            val name = f.optString("name")
+            if (name.isBlank()) continue
+            when (f.optString("type")) {
+                "directory" -> walkFiles(f, "$prefix$name/", out)
+                else -> if (!name.startsWith(".")) out.add("$prefix$name")
+            }
+        }
     }
 
     /** 读满最多 [max] 字节；超过即抛（防异常源吃内存）。 */

@@ -33,7 +33,9 @@ internal object DshWallpaperImporter {
 
     // ── 纯逻辑：素材挑选（可单测）──────────────────────────────
 
-    private val IMAGE_EXT = listOf(".png", ".webp", ".jpg", ".jpeg")
+    // .svg（2026-11-24 用户拍板增强②）：songgrid 等包的背景是 5-17KB 的 SVG 矢量图，
+    // 经 WallpaperStore.isSvg 嗅探 + androidsvg 渲染成位图，天然无损缩放
+    private val IMAGE_EXT = listOf(".png", ".webp", ".jpg", ".jpeg", ".svg")
 
     /** README 截图目录（PC 全量解包实证：theme-pack 17 张截图全在这些目录，全是误报样板） */
     private val EXCLUDE_DIR_WORDS = listOf(
@@ -42,6 +44,13 @@ internal object DshWallpaperImporter {
 
     /** 小于 96KB 的是图标/装饰素材，不配当壁纸（判定特征实证下限 ~100KB） */
     const val MIN_IMAGE_BYTES = 96 * 1024
+
+    /**
+     * SVG 的字节下限：SVG 是文本格式，5KB 就能画满整页矢量背景（songgrid 实证
+     * celadon.svg 5KB / ink-night.svg 17KB），96KB 位图地板对它无意义；
+     * 2KB 以下基本是图标（icon.svg 之类）。
+     */
+    const val MIN_SVG_BYTES = 2 * 1024
 
     /** 单次导入张数天花板：36 组的 arknights 包也只收前 12 张，防列表撑爆 */
     const val MAX_PER_IMPORT = 12
@@ -71,7 +80,12 @@ internal object DshWallpaperImporter {
                 !"/$lower".contains("/node_modules/") &&
                 lower.split('/').none { seg -> EXCLUDE_DIR_WORDS.any { seg == it } } &&
                 IMAGE_EXT.any { base.endsWith(it) } &&
-                e.bytes.size in MIN_IMAGE_BYTES..WallpaperStore.MAX_IMAGE_BYTES
+                // SVG 是文本格式（2KB 就能画满整页矢量背景），位图沿用 96KB 地板
+                if (WallpaperStore.isSvg(e.bytes)) {
+                    e.bytes.size >= MIN_SVG_BYTES
+                } else {
+                    e.bytes.size in MIN_IMAGE_BYTES..WallpaperStore.MAX_IMAGE_BYTES
+                }
         }
         if (candidates.isEmpty()) return emptyList()
         fun base(e: TarReader.Entry) = e.path.substringAfterLast('/').lowercase()

@@ -869,6 +869,8 @@ dependencies {
     implementation(libs.androidx.lifecycle.runtime.ktx)
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
     implementation("org.bouncycastle:bcprov-jdk18on:1.78.1")
+    // SVG 矢量图渲染（2026-11-24 增强②）：songgrid 等主题包的背景是 SVG，位图解码不认
+    implementation("com.caverock:androidsvg:1.4")
     // OkHttp：连接池复用 + HTTP/2，替代 HttpURLConnection 每请求重握手
     implementation(libs.okhttp)
 

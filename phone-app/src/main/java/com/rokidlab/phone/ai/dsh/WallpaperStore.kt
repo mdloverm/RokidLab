@@ -3,9 +3,11 @@ package com.rokidlab.phone.ai.dsh
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Canvas
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import com.caverock.androidsvg.SVG
 import org.json.JSONObject
 import java.io.File
 
@@ -126,8 +128,12 @@ object WallpaperStore {
      * 按目标尺寸降采样解码（渲染端专用）：inSampleSize 折半直到**再折一半仍不小于
      * 目标尺寸**为止——保证解码结果 ≥ 屏幕尺寸，交给 ContentScale.Crop 裁切。
      * 5MB jpg 直接全尺寸解码会吃掉几十 MB 堆内存，降采样是硬要求不是优化。
+     * SVG（2026-11-24 用户拍板增强②，songgrid 实证背景是矢量图）：按目标尺寸直接
+     * 渲染成位图，天然无损缩放，无需降采样。
      */
     fun decodeScaled(path: String, targetW: Int, targetH: Int): Bitmap? {
+        val head = File(path).inputStream().use { it.readNBytes(512) }
+        if (isSvg(head)) return renderSvg(path, targetW, targetH)
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeFile(path, bounds)
         if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
@@ -137,6 +143,48 @@ object WallpaperStore {
         }
         val opts = BitmapFactory.Options().apply { inSampleSize = sample }
         return BitmapFactory.decodeFile(path, opts)
+    }
+
+    /**
+     * SVG 文本嗅探（纯函数可测）：png/jpg/webp 的魔数头部不可能出现 `<svg`，
+     * 误报率可忽略；只看前 512 字节（SVG 根元素必然在文件头附近）。
+     */
+    fun isSvg(bytes: ByteArray): Boolean {
+        if (bytes.size < 4) return false
+        val head = String(bytes, 0, minOf(bytes.size, 512), Charsets.UTF_8)
+        return head.contains("<svg")
+    }
+
+    /**
+     * SVG → 目标尺寸位图（cover 语义：矢量按目标宽高比等比放大铺满后居中裁切），
+     * 与位图路径的 ContentScale.Crop 行为对齐。解析/渲染失败如实返回 null。
+     */
+    private fun renderSvg(path: String, targetW: Int, targetH: Int): Bitmap? {
+        return try {
+            // androidsvg 1.4 没有 getFromFile，只有 getFromInputStream/getFromString
+            val svg = File(path).inputStream().use { SVG.getFromInputStream(it) }
+            var w = svg.documentWidth
+            var h = svg.documentHeight
+            if (w <= 0f || h <= 0f) {
+                val vb = svg.documentViewBox
+                if (vb != null) {
+                    // RectF 的访问器是 width()/height()（非 getWidth），Kotlin 不合成属性语法
+                    w = vb.width()
+                    h = vb.height()
+                }
+            }
+            if (w <= 0f || h <= 0f || targetW <= 0 || targetH <= 0) return null
+            val scale = maxOf(targetW / w, targetH / h)
+            val bitmap = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
+            val canvas = Canvas(bitmap)
+            canvas.scale(scale, scale)
+            // 缩放后坐标空间 = target/scale × target/scale，矢量画布 w×h 居中
+            canvas.translate((targetW / scale - w) / 2f, (targetH / scale - h) / 2f)
+            canvas.drawPicture(svg.renderToPicture(w.toInt().coerceAtLeast(1), h.toInt().coerceAtLeast(1)))
+            bitmap
+        } catch (_: Throwable) {
+            null
+        }
     }
 
     /** id 白名单：导入器生成的 `dsh-wall-<hex>` 形态（含组内序号后缀）。 */
@@ -167,6 +215,15 @@ object WallpaperStore {
     private fun decodeCheck(bytes: ByteArray): String? {
         if (bytes.isEmpty()) return "empty image"
         if (bytes.size > MAX_IMAGE_BYTES) return "image too large: ${bytes.size}"
+        // SVG 矢量图（songgrid 的背景就是 5-17KB 的 SVG）：解析校验替代位图边界解码
+        if (isSvg(bytes)) {
+            return try {
+                SVG.getFromString(String(bytes, Charsets.UTF_8))
+                null
+            } catch (t: Throwable) {
+                "invalid svg: ${t.message}"
+            }
+        }
         val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
         if (opts.outWidth <= 0 || opts.outHeight <= 0) return "not a decodable image"
