@@ -348,7 +348,6 @@
     <string name="chat_side_panel_remove_section">Remove this info card</string>
     <string name="side_section_removed">Removed “%1$s”</string>
     <string name="side_section_undo">Undo</string>
-    <string name="chat_side_panel_empty">No enabled tools or skills yet — turn them on in AI settings.</string>
     <string name="side_header_stats">%1$d groups · %2$d chats</string>
     <string name="side_tab_empty">Nothing here yet</string>
     <string name="chat_side_panel_skill_no_desc">(no description)</string>

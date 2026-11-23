@@ -104,6 +104,7 @@ import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.tween
+import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -588,31 +589,13 @@ internal fun ChatSidePanel(
                             .weight(1f)
                             .fillMaxWidth(),
                     )
-                } else if (entries.isEmpty() && sections.isEmpty() && taskCard == null &&
-                    timerTasks.isEmpty() && sessions.isEmpty() && petSkins.isEmpty()
-                ) {
-                    Text(
-                        text = stringResource(R.string.chat_side_panel_empty),
-                        color = BrewMuted,
-                        fontSize = 13.sp,
-                        modifier = Modifier.padding(16.dp),
-                    )
                 } else {
-                    // 页签内容区（2026-11-22 Tab 改版）：五类内容各归各页，不再竖排堆叠——
-                    // 历史一多就把技能/插件顶走的旧问题是这次改版要消灭的主病灶。
+                    // 页签内容区（2026-11-22 Tab 改版 / 2026-11-23 三改）：五类内容各归各页；
+                    // 2026-11-23 用户拍板：**空页签也要显示**（可发现性优先——用户得知道
+                    // 侧栏有什么页），空页显示 side_tab_empty 空态文案。
                     val skills = entries.filter { it.title.isNotBlank() }
-                    val visibleTabs = listOfNotNull(
-                        if (sessions.isNotEmpty()) SidePanelTabs.TAB_HISTORY else null,
-                        if (taskCard != null || timerTasks.isNotEmpty()) SidePanelTabs.TAB_TASKS else null,
-                        if (petSkins.isNotEmpty()) SidePanelTabs.TAB_PET else null,
-                        SidePanelTabs.TAB_SKILLS,
-                        SidePanelTabs.TAB_PLUGINS,
-                    )
-                    // 选中页签因数据变化消失（如任务清除）时吸附回第一个可见页签
-                    LaunchedEffect(visibleTabs) {
-                        if (tab !in visibleTabs) tab = visibleTabs.firstOrNull() ?: tab
-                    }
-                    val activeTab = if (tab in visibleTabs) tab else visibleTabs.first()
+                    val visibleTabs = SidePanelTabs.ALL
+                    val activeTab = SidePanelTabs.snap(tab, visibleTabs) ?: SidePanelTabs.DEFAULT
                     // 页签行（2026-11-22 二改，对齐主流设计）：iOS/M3 分段控件——
                     // 单个圆角轨道容器（BrewPanel）均分五段，选中段实心药丸（品牌色）+
                     // 反白文字，未选中纯文字淡色。无边框无滚动，扫一眼就知道在哪一页。
@@ -862,8 +845,11 @@ internal fun ChatSidePanel(
 }
 
 /**
- * dsh 插件卡片：标题 + 来源徽标 + 信息行；clientPath 非空（client.js 已落盘）时
- * 出现「运行插件面板」入口（进 WebView 宿主真实运行）；可删除 + 主页链接。
+ * dsh 插件卡（2026-11-23 版三化，对齐插件中心全宽卡的语言）：
+ * 分类图标（🧩 + BrewInfo 色底）+ 标题 + 来源签 + 一行简介 + 操作行（运行 / 主页 / 删除）。
+ * 旧版把 manifest/README 原文整段铺 3 行（多为英文），观感像英文说明书——
+ * 现在只取首个非空行做简介，信息密度交给图标与操作行。
+ * clientPath 非空（client.js 已落盘）时出「运行」药丸（进 WebView 宿主真实运行）。
  */
 @Composable
 private fun PluginCard(
@@ -881,15 +867,49 @@ private fun PluginCard(
             .padding(horizontal = 12.dp, vertical = 10.dp),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(
-                text = section.title,
-                color = BrewTextBright,
-                fontSize = 14.sp,
-                fontWeight = FontWeight.SemiBold,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f),
-            )
+            Box(
+                modifier = Modifier
+                    .size(44.dp)
+                    .clip(RoundedCornerShape(11.dp))
+                    .background(BrewInfo.copy(alpha = 0.16f)),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(text = "🧩", fontSize = 21.sp)
+            }
+            Spacer(Modifier.width(10.dp))
+            Column(Modifier.weight(1f)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        text = section.title,
+                        color = BrewTextBright,
+                        fontSize = 13.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false),
+                    )
+                    section.source?.let { src ->
+                        Text(
+                            text = src,
+                            color = BrewMuted,
+                            fontSize = 10.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(start = 6.dp),
+                        )
+                    }
+                }
+                section.lines.firstOrNull { it.isNotBlank() }?.let { brief ->
+                    Text(
+                        text = brief,
+                        color = BrewMuted,
+                        fontSize = 11.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(top = 2.dp),
+                    )
+                }
+            }
             if (section.installedAt > 0) {
                 Icon(
                     imageVector = Icons.Filled.Close,
@@ -903,57 +923,39 @@ private fun PluginCard(
                 )
             }
         }
-        section.source?.let {
-            Text(
-                text = it,
-                color = BrewMuted,
-                fontSize = 11.sp,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.padding(top = 2.dp),
-            )
-        }
-        section.lines.take(3).forEach { line ->
-            Text(
-                text = line,
-                color = BrewMuted,
-                fontSize = 12.sp,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.padding(top = 4.dp),
-            )
-        }
         // 可运行入口（2026-11-21）：client.js 已落盘 → WebView 宿主内真实运行插件面板
-        if (section.clientPath != null) {
-            Row(
-                modifier = Modifier
-                    .padding(top = 8.dp)
-                    .clip(BrewShapeStandard)
-                    .background(BrewInfo.copy(alpha = 0.15f))
-                    .clickable(onClick = onRun)
-                    .padding(horizontal = 10.dp, vertical = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Icon(
-                    imageVector = Icons.Filled.PlayArrow,
-                    contentDescription = null,
-                    tint = BrewInfo,
-                    modifier = Modifier.size(16.dp),
-                )
-                Spacer(Modifier.width(4.dp))
-                Text(
-                    text = stringResource(R.string.dsh_panel_run),
-                    color = BrewInfo,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Medium,
-                )
+        section.clientPath?.let { path ->
+            if (File(path).isFile) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .padding(top = 8.dp)
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(BrewInfo.copy(alpha = 0.12f))
+                        .clickable(onClick = onRun)
+                        .padding(horizontal = 10.dp, vertical = 5.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.PlayArrow,
+                        contentDescription = null,
+                        tint = BrewInfo,
+                        modifier = Modifier.size(14.dp),
+                    )
+                    Spacer(Modifier.width(4.dp))
+                    Text(
+                        text = stringResource(R.string.dsh_panel_run),
+                        color = BrewInfo,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
+                }
             }
         }
         section.homepage?.let { hp ->
             Text(
                 text = stringResource(R.string.dsh_side_open_homepage),
                 color = BrewInfo,
-                fontSize = 12.sp,
+                fontSize = 11.sp,
                 modifier = Modifier
                     .padding(top = 6.dp)
                     .clickable {

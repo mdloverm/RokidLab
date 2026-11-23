@@ -347,7 +347,6 @@
     <string name="chat_side_panel_remove_section">移除此信息卡</string>
     <string name="side_section_removed">已移除「%1$s」</string>
     <string name="side_section_undo">撤销</string>
-    <string name="chat_side_panel_empty">还没有启用的工具或技能，去 AI 设置里开启。</string>
     <string name="side_header_stats">%1$d 分组 · %2$d 对话</string>
     <string name="side_tab_empty">这里还没有内容</string>
     <string name="chat_side_panel_skill_no_desc">（无描述）</string>
