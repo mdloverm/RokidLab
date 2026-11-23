@@ -1679,8 +1679,10 @@ internal fun ChatModule(app: LabApplication) {
                 }
                 val activeTheme = themes.firstOrNull { it.id == BrewThemeManager.activeCustomId }
                 var themeIcon by remember(activeTheme?.id) { mutableStateOf<android.graphics.Bitmap?>(null) }
-                LaunchedEffect(activeTheme?.id, activeTheme?.iconPath) {
-                    themeIcon = activeTheme?.iconPath?.let { p ->
+                // mark 徽章优先于包图标（2026-11-24 多皮肤拆包）：mark 才是主题身份标识，
+                // 中央大图展示它（48px 矢量按 640px contain 栅格化，缩放不糊）；没有 → iconPath
+                LaunchedEffect(activeTheme?.id, activeTheme?.markPath, activeTheme?.iconPath) {
+                    themeIcon = (activeTheme?.markPath ?: activeTheme?.iconPath)?.let { p ->
                         withContext(Dispatchers.IO) { ThemeStore.decodeIcon(p, 640) }
                     }
                 }
@@ -3245,31 +3247,46 @@ private fun ChatWallpaperLayer() {
 }
 
 /**
- * 主题环境层（2026-11-23 主题改造）：激活整套主题时叠加在壁纸之上、内容之下的
- * 程序化动效——①六边形网格慢速漂移（EVA 机体纹样意象）；②双层网格反向漂移
- * 形成时间视差；③主题标记色（chat 槽位）呼吸辉光。全部 Canvas 程序化绘制，
- * 不加载任何位图（内存零开销）；取色失败 / 无激活主题时不画，观感零变化。
+ * 主题环境层（2026-11-23 主题改造；2026-11-24 多皮肤拆包改版）：激活整套主题时叠加在
+ * 壁纸之上、内容之下。两级渲染（线稿解码失败逐级回落，最差也有程序化兜底）：
+ * ① 主题带背景线稿（skin-<key>-backdrop.img）→ 右锚整幅线稿（DSH backdropRight 同位）
+ *    + 左下角共享线稿（backdropLeft）+ 阅读保护 scrim，主/副光斑呼吸辉光保留；
+ * ② 无线稿 / 解码失败 → 原程序化双层六边形网格漂移（时间视差）+ 呼吸辉光。
  */
 @Composable
 private fun ThemeAmbientLayer() {
     val ctx = LocalContext.current
-    var accentHex by remember { mutableStateOf<String?>(null) }
+    var profile by remember { mutableStateOf<ThemeProfile?>(null) }
     LaunchedEffect(BrewThemeManager.activeCustomId) {
         val id = BrewThemeManager.activeCustomId
-        accentHex = if (id == null) {
+        profile = if (id == null) {
             null
         } else {
             withContext(Dispatchers.IO) {
-                runCatching {
-                    ThemeStore.list(ctx).firstOrNull { it.id == id }?.colors?.get("chat")
-                }.getOrNull()
+                runCatching { ThemeStore.list(ctx).firstOrNull { it.id == id } }.getOrNull()
             }
         }
     }
-    val hex = accentHex ?: return
+    val p = profile ?: return
+    val hex = p.colors["chat"] ?: return
     val accent = remember(hex) {
         runCatching { Color(android.graphics.Color.parseColor(hex)) }.getOrNull()
     } ?: return
+    // ── 背景线稿解码（IO 线程；失败回落 null → 程序化网格）──
+    val dm = ctx.resources.displayMetrics
+    var backdropBmp by remember(p.id) { mutableStateOf<android.graphics.Bitmap?>(null) }
+    var backdropLeftBmp by remember(p.id) { mutableStateOf<android.graphics.Bitmap?>(null) }
+    LaunchedEffect(p.id, p.backdropPath, p.backdropLeftPath) {
+        withContext(Dispatchers.IO) {
+            backdropBmp = p.backdropPath?.let {
+                runCatching { ThemeStore.decodeIcon(it, maxOf(dm.widthPixels, dm.heightPixels)) }.getOrNull()
+            }
+            // 角落线稿按 DSH 排版 210px 宽的显示尺寸解码（320x260 → 210dp 意象）
+            backdropLeftBmp = p.backdropLeftPath?.let {
+                runCatching { ThemeStore.decodeIcon(it, (210f * dm.density).toInt().coerceAtLeast(210)) }.getOrNull()
+            }
+        }
+    }
     val infinite = rememberInfiniteTransition(label = "themeAmbient")
     // 呼吸：3.2s 往返的柔和起伏（辉光透明度调制）
     val breathe by infinite.animateFloat(
@@ -3278,46 +3295,79 @@ private fun ThemeAmbientLayer() {
         animationSpec = infiniteRepeatable(tween(3200, easing = FastOutSlowInEasing), RepeatMode.Reverse),
         label = "breathe",
     )
-    // 漂移相位：26s 线性循环（循环边界处网格间距整数倍复位，无跳变）
-    val drift by infinite.animateFloat(
-        initialValue = 0f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(tween(26000, easing = LinearEasing)),
-        label = "drift",
-    )
-    Canvas(Modifier.fillMaxSize()) {
-        // 层1：六边形网格，右下慢漂
-        drawHexGrid(
-            r = 64.dp.toPx(),
-            dx = drift * 64.dp.toPx() * 6f,
-            dy = drift * 64.dp.toPx() * 3.4f,
-            color = accent.copy(alpha = 0.06f),
-            stroke = 1.dp.toPx(),
+    val backdrop = backdropBmp
+    Box(Modifier.fillMaxSize()) {
+        if (backdrop != null) {
+            // 主线稿：右锚满高（DSH CSS `right -24px top 52px / auto 100%-72px` 的近似对位）
+            Image(
+                bitmap = backdrop.asImageBitmap(),
+                contentDescription = null,
+                modifier = Modifier.fillMaxSize(),
+                alignment = Alignment.CenterEnd,
+                contentScale = ContentScale.FillHeight,
+            )
+            // 阅读保护 scrim：线稿是满幅艺术层，压一层底色保气泡文字可读
+            Box(
+                Modifier
+                    .matchParentSize()
+                    .background(BrewBg.copy(alpha = 0.25f)),
+            )
+        }
+        backdropLeftBmp?.let { corner ->
+            // 角落线稿：左下（DSH CSS `left 18px bottom 96px / 210px auto` 同位）
+            Image(
+                bitmap = corner.asImageBitmap(),
+                contentDescription = null,
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .padding(start = 18.dp, bottom = 96.dp)
+                    .width(210.dp),
+                contentScale = ContentScale.Fit,
+            )
+        }
+        // 辉光/网格层：有线稿时只画呼吸光斑，无线稿时六边形网格也一起画（程序化兜底）
+        val drift by infinite.animateFloat(
+            initialValue = 0f,
+            targetValue = 1f,
+            animationSpec = infiniteRepeatable(tween(26000, easing = LinearEasing)),
+            label = "drift",
         )
-        // 层2：稀疏大网格，反向漂移 → 时间视差
-        drawHexGrid(
-            r = 116.dp.toPx(),
-            dx = -drift * 116.dp.toPx() * 4.8f,
-            dy = drift * 116.dp.toPx() * 2.6f,
-            color = accent.copy(alpha = 0.045f),
-            stroke = 1.dp.toPx(),
-        )
-        // 辉光：右上主光斑 + 左下呼应光斑，透明度随呼吸起伏
-        val glow = 0.5f + 0.5f * breathe
-        drawRect(
-            brush = Brush.radialGradient(
-                colors = listOf(accent.copy(alpha = 0.17f * glow), Color.Transparent),
-                center = Offset(size.width * 0.85f, size.height * 0.10f),
-                radius = size.maxDimension * 0.72f,
-            ),
-        )
-        drawRect(
-            brush = Brush.radialGradient(
-                colors = listOf(accent.copy(alpha = 0.11f * glow), Color.Transparent),
-                center = Offset(size.width * 0.08f, size.height * 0.92f),
-                radius = size.maxDimension * 0.55f,
-            ),
-        )
+        Canvas(Modifier.matchParentSize()) {
+            if (backdrop == null) {
+                // 层1：六边形网格，右下慢漂
+                drawHexGrid(
+                    r = 64.dp.toPx(),
+                    dx = drift * 64.dp.toPx() * 6f,
+                    dy = drift * 64.dp.toPx() * 3.4f,
+                    color = accent.copy(alpha = 0.06f),
+                    stroke = 1.dp.toPx(),
+                )
+                // 层2：稀疏大网格，反向漂移 → 时间视差
+                drawHexGrid(
+                    r = 116.dp.toPx(),
+                    dx = -drift * 116.dp.toPx() * 4.8f,
+                    dy = drift * 116.dp.toPx() * 2.6f,
+                    color = accent.copy(alpha = 0.045f),
+                    stroke = 1.dp.toPx(),
+                )
+            }
+            // 辉光：右上主光斑 + 左下呼应光斑，透明度随呼吸起伏
+            val glow = 0.5f + 0.5f * breathe
+            drawRect(
+                brush = Brush.radialGradient(
+                    colors = listOf(accent.copy(alpha = 0.17f * glow), Color.Transparent),
+                    center = Offset(size.width * 0.85f, size.height * 0.10f),
+                    radius = size.maxDimension * 0.72f,
+                ),
+            )
+            drawRect(
+                brush = Brush.radialGradient(
+                    colors = listOf(accent.copy(alpha = 0.11f * glow), Color.Transparent),
+                    center = Offset(size.width * 0.08f, size.height * 0.92f),
+                    radius = size.maxDimension * 0.55f,
+                ),
+            )
+        }
     }
 }
 

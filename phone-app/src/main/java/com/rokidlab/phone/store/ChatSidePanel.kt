@@ -480,7 +480,84 @@ internal fun ChatSidePanel(
                     }
                 }
                 val themeHeader = themeHeaderBmp
-                if (themeHeader != null) {
+                // ── mark 徽章版头（2026-11-24 多皮肤拆包）：皮肤包的 mark 徽章优先于包图标
+                //    ——它才是主题的身份标识（DSH 侧栏 brand 行同位，48px 原始用途 Lab 放大）。
+                //    无 markPath / 解码失败回落下方既有链（3/5 版头图 → 旧版头）。
+                var markBmp by remember(activeTheme?.id) { mutableStateOf<android.graphics.Bitmap?>(null) }
+                LaunchedEffect(activeTheme?.id, activeTheme?.markPath) {
+                    markBmp = activeTheme?.markPath?.let { p ->
+                        withContext(Dispatchers.IO) {
+                            runCatching { ThemeStore.decodeIcon(p, 256) }.getOrNull()
+                        }
+                    }
+                }
+                val markBadge = markBmp
+                if (markBadge != null) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Image(
+                            bitmap = markBadge.asImageBitmap(),
+                            contentDescription = null,
+                            modifier = Modifier.size(52.dp),
+                            contentScale = ContentScale.Fit,
+                        )
+                        Spacer(Modifier.width(12.dp))
+                        Column(Modifier.weight(1f)) {
+                            // 品牌字标：与旧版头同款双色（品牌名，工作区规则豁免语言包）
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text(
+                                    text = "Rokid",
+                                    color = BrewCoral,
+                                    fontSize = 20.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    letterSpacing = 4.sp,
+                                )
+                                Text(
+                                    text = " Lab",
+                                    color = BrewCyan,
+                                    fontSize = 20.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    letterSpacing = 4.sp,
+                                )
+                            }
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.padding(top = 2.dp),
+                            ) {
+                                if (currentSessionTitle.isNotBlank()) {
+                                    Text(
+                                        text = currentSessionTitle,
+                                        color = BrewChat,
+                                        fontSize = 11.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f, fill = false),
+                                    )
+                                    Text(
+                                        text = " · ",
+                                        color = BrewMuted,
+                                        fontSize = 11.sp,
+                                    )
+                                }
+                                Text(
+                                    text = stringResource(
+                                        R.string.side_header_stats, groups.size, sessions.size,
+                                    ),
+                                    color = BrewMuted,
+                                    fontSize = 11.sp,
+                                    maxLines = 1,
+                                    style = androidx.compose.ui.text.TextStyle(
+                                        fontFeatureSettings = "tnum",
+                                    ),
+                                )
+                            }
+                        }
+                    }
+                } else if (themeHeader != null) {
                     val headerWidthDp = LocalConfiguration.current.screenWidthDp * 3 / 5
                     Box(
                         modifier = Modifier
