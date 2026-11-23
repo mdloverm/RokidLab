@@ -111,6 +111,39 @@ private val BOOT_CUES = listOf(
 /** 播放阶段：RUN（起动序列）→ GATE（确认门，冻结等待）→ CONFIRMED（冲 100% + 白闪）→ TITLE（标题卡） */
 private enum class BootStage { RUN, GATE, CONFIRMED, TITLE }
 
+/** 主题开机动画「进程内只播一次」标记（会话语义 = 进程生命周期，2026-11-23） */
+private var themeBootPlayed = false
+
+/**
+ * 开机动画宿主（2026-11-24 从 ChatModule 整体抽出）：ChatScreenKt.ChatModule 已顶到
+ * ART 校验器的方法体上限（VerifyError 教训），触发逻辑一律放独立文件——
+ * 进聊天页且激活整套主题时播一次，进程内只播一次，无激活主题不播。
+ */
+@Composable
+internal fun ThemeBootHost() {
+    val ctx = LocalContext.current
+    var show by remember { mutableStateOf(false) }
+    var profile by remember { mutableStateOf<ThemeProfile?>(null) }
+    LaunchedEffect(Unit) {
+        if (themeBootPlayed) return@LaunchedEffect
+        val themes = withContext(Dispatchers.IO) {
+            runCatching { ThemeStore.list(ctx) }.getOrDefault(emptyList())
+        }
+        val active = themes.firstOrNull { it.id == com.rokidlab.phone.design.theme.BrewThemeManager.activeCustomId }
+            ?: return@LaunchedEffect
+        themeBootPlayed = true
+        profile = active
+        show = true
+    }
+    if (show) {
+        ThemeBootOverlay(
+            themeName = profile?.name.orEmpty(),
+            profile = profile,
+            onDone = { show = false },
+        )
+    }
+}
+
 /**
  * 主题开机动画（2026-11-24 完整复刻 DSH nerv-base/dsh-theme-eva v0.3.0 的 cinema 剧本）：
  * 单帧驱动的 HUD 监视器风格——时钟/电源状态/9 步起动清单/四路读数条/双语 cue 字幕/

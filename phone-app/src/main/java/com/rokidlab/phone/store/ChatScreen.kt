@@ -181,8 +181,6 @@ import kotlin.math.sin
 import kotlin.math.sqrt
 
 private const val TAG = "ChatScreen"
-/** 主题开机动画「进程内只播一次」标记（会话语义 = 进程生命周期，2026-11-23） */
-private var themeBootPlayed = false
 private const val CHAT_PREFS = "chat_prefs"
 /** 待发送图片缩略图的采样解码上限（M12，2026-10-18）：原图 4000×3000 全量解码 ≈48MB，
  *  正是 ChatImageCache 在华为 P20 上 OOM 的同款路径；1024 对气泡缩略图绰绰有余，
@@ -2732,31 +2730,10 @@ internal fun ChatModule(app: LabApplication) {
     LaunchedEffect(Unit) { DshPetOverlayState.sync(ctx) }
     // 聊天背景壁纸：进页恢复激活壁纸（prefs → snapshot state，壁纸层据此重组）
     LaunchedEffect(Unit) { WallpaperStore.loadActive(ctx) }
-    // 主题开机动画（2026-11-23 主题改造）：进聊天页且当前激活整套主题时播一次；
-    // 进程内只播一次（themeBootPlayed 标记），无激活主题不播。覆盖层全屏压在最上。
-    // 2026-11-24 完整复刻 DSH cinema 剧本（确认门/最终台词/同步率冻结值随主题档案走）
-    var showBoot by remember { mutableStateOf(false) }
-    var bootThemeName by remember { mutableStateOf("") }
-    // 激活主题档案：开机动画的文案/配色/徽章全从这里取
-    var bootProfile by remember { mutableStateOf<ThemeProfile?>(null) }
-    LaunchedEffect(Unit) {
-        if (themeBootPlayed) return@LaunchedEffect
-        val themes = withContext(Dispatchers.IO) {
-            runCatching { ThemeStore.list(ctx) }.getOrDefault(emptyList())
-        }
-        val active = themes.firstOrNull { it.id == BrewThemeManager.activeCustomId } ?: return@LaunchedEffect
-        themeBootPlayed = true
-        bootThemeName = active.name
-        bootProfile = active
-        showBoot = true
-    }
-    if (showBoot) {
-        ThemeBootOverlay(
-            themeName = bootThemeName,
-            profile = bootProfile,
-            onDone = { showBoot = false },
-        )
-    }
+    // 主题开机动画（2026-11-24 完整复刻 DSH cinema 剧本）：整块抽到 ThemeBootHost
+    // （ChatScreenKt.ChatModule 已顶到 ART 校验器的方法体上限，VerifyError 教训——
+    //  ChatModule 里一行都别多放，新增逻辑一律开独立 Composable/文件）
+    ThemeBootHost()
     if (DshPetOverlayState.liveEnabled) {
         DshPetOverlay(Modifier.fillMaxSize())
     }
