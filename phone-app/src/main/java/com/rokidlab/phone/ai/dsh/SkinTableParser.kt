@@ -63,6 +63,21 @@ internal object SkinTableParser {
         val bootSubtitle: String?,
         /** 开机 TTS 台词（title.voice，如「エヴァンゲリオン弐号機、起動。」） */
         val bootVoice: String?,
+        // ── 开机 cinema 确认门/最终台词（2026-11-24 完整复刻 DSH cinema 剧本）──
+        /** 确认门主文案（confirm.ja，如「セカンドチルドレン、搭乗確認」） */
+        val confirmJa: String?,
+        /** 确认门副文案（confirm.en，如 SECOND CHILDREN — CONFIRM BOARDING） */
+        val confirmEn: String?,
+        /** 确认门 TTS 台词（confirm.voice） */
+        val confirmVoice: String?,
+        /** 最终台词主行（final.ja，如「シンクロ率 100%、ハーモニクス正常」） */
+        val finalJa: String?,
+        /** 最终台词副行（final.en，如 SYNC RATIO 100% — HARMONICS NORMAL） */
+        val finalEn: String?,
+        /** 最终台词 TTS（final.voice） */
+        val finalVoice: String?,
+        /** 同步率冻结值（syncStop，如 99.2；null = 用 99.2 默认） */
+        val syncStop: Double?,
     ) {
         constructor(
             key: String,
@@ -71,7 +86,11 @@ internal object SkinTableParser {
             unitLabelZh: String?,
             unitLabelEn: String?,
             palette: Map<String, String>,
-        ) : this(key, backdropSvg, markSvg, unitLabelZh, unitLabelEn, palette, null, null, null, null, null, null)
+        ) : this(
+            key, backdropSvg, markSvg, unitLabelZh, unitLabelEn, palette,
+            null, null, null, null, null, null, null,
+            null, null, null, null, null, null,
+        )
     }
 
     data class Result(
@@ -105,6 +124,13 @@ internal object SkinTableParser {
     private val HERO_RE = Regex("hero\\s*:\\s*\\{\\s*ja\\s*:\\s*\"([^\"]+)\"\\s*,\\s*en\\s*:\\s*\"([^\"]+)\"\\s*\\}")
     private val BOOT_TITLE_RE =
         Regex("title\\s*:\\s*\\{[^{}]*?ja\\s*:\\s*\"([^\"]+)\"\\s*,\\s*en\\s*:\\s*\"([^\"]+)\"\\s*,\\s*voice\\s*:\\s*\"([^\"]+)\"")
+    // 开机 cinema 台词（2026-11-24）：confirm 在单位定义窗口内、final 是包级共享
+    // 常量（`const FINAL = { id:"final", ja… }`，minify 后变量名混淆但 id:"final" 字符串保留）
+    private val CONFIRM_RE =
+        Regex("\\{\\s*id\\s*:\\s*\"confirm\"[^{}]*?ja\\s*:\\s*\"([^\"]+)\"\\s*,\\s*en\\s*:\\s*\"([^\"]+)\"\\s*,\\s*voice\\s*:\\s*\"([^\"]+)\"")
+    private val FINAL_RE =
+        Regex("\\{\\s*id\\s*:\\s*\"final\"[^{}]*?ja\\s*:\\s*\"([^\"]+)\"\\s*,\\s*en\\s*:\\s*\"([^\"]+)\"\\s*,\\s*voice\\s*:\\s*\"([^\"]+)\"")
+    private val SYNC_STOP_RE = Regex("syncStop\\s*:\\s*([0-9]+(?:\\.[0-9]+)?)")
     private val KANJI_RE = Regex("kanji\\s*:\\s*\"([^\"]+)\"")
     private val JS_UNICODE_RE = Regex("\\\\u([0-9a-fA-F]{4})")
     private val JS_HEX_ESC_RE = Regex("\\\\x([0-9a-fA-F]{2})")
@@ -157,6 +183,11 @@ internal object SkinTableParser {
         //    的 palette，白收集既浪费又可能撞 MAX 上限把真正的单位挤掉 ──
         val wanted = skins.map { it.key }.toSet()
         val units = parseUnits(source, wanted)
+        // final 台词是包级共享常量（units.js 的 FINAL），全源码只找一次，喂给每套皮肤
+        val finalM = FINAL_RE.find(source)
+        val finalJa = finalM?.groupValues?.get(1)?.let(::unescapeJs)
+        val finalEn = finalM?.groupValues?.get(2)?.let(::unescapeJs)
+        val finalVoice = finalM?.groupValues?.get(3)?.let(::unescapeJs)
         val merged = skins.map { skin ->
             val unit = units[skin.key]
             if (unit == null) skin
@@ -170,6 +201,13 @@ internal object SkinTableParser {
                 bootTitle = unit.bootJa,
                 bootSubtitle = unit.bootEn,
                 bootVoice = unit.bootVoice,
+                confirmJa = unit.confirmJa,
+                confirmEn = unit.confirmEn,
+                confirmVoice = unit.confirmVoice,
+                finalJa = finalJa,
+                finalEn = finalEn,
+                finalVoice = finalVoice,
+                syncStop = unit.syncStop,
             )
         }
         return Result(
@@ -190,6 +228,10 @@ internal object SkinTableParser {
         val bootJa: String?,
         val bootEn: String?,
         val bootVoice: String?,
+        val confirmJa: String?,
+        val confirmEn: String?,
+        val confirmVoice: String?,
+        val syncStop: Double?,
     )
 
     /**
@@ -214,6 +256,8 @@ internal object SkinTableParser {
                 ?: NAME_EN_RE.find(window)?.groupValues[1])?.let(::unescapeJs)
             val hero = HERO_RE.find(window)
             val boot = BOOT_TITLE_RE.find(window)
+            val confirm = CONFIRM_RE.find(window)
+            val syncStop = SYNC_STOP_RE.find(window)?.groupValues?.get(1)?.toDoubleOrNull()
             out[key] = UnitDef(
                 labelZh = zh,
                 labelEn = en,
@@ -224,6 +268,10 @@ internal object SkinTableParser {
                 bootJa = boot?.groupValues?.get(1)?.let(::unescapeJs),
                 bootEn = boot?.groupValues?.get(2)?.let(::unescapeJs),
                 bootVoice = boot?.groupValues?.get(3)?.let(::unescapeJs),
+                confirmJa = confirm?.groupValues?.get(1)?.let(::unescapeJs),
+                confirmEn = confirm?.groupValues?.get(2)?.let(::unescapeJs),
+                confirmVoice = confirm?.groupValues?.get(3)?.let(::unescapeJs),
+                syncStop = syncStop,
             )
         }
         return out

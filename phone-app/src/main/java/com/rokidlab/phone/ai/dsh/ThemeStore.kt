@@ -66,6 +66,21 @@ data class ThemeProfile(
     val bootSubtitle: String? = null,
     /** 开机 TTS 台词（title.voice，系统 TTS 尽力播）；null = 静音 */
     val bootVoice: String? = null,
+    // ── 开机 cinema 剧本（2026-11-24 完整复刻 DSH cinema：确认门 + 最终台词 + 同步率冻结值）──
+    /** 确认门主文案（confirm.ja）；null = 语言包通用文案 */
+    val bootConfirmJa: String? = null,
+    /** 确认门副文案（confirm.en）；null = 不画 */
+    val bootConfirmEn: String? = null,
+    /** 确认门 TTS 台词（confirm.voice）；null = 静音 */
+    val bootConfirmVoice: String? = null,
+    /** 最终台词主行（final.ja）；null = 语言包通用文案 */
+    val bootFinalJa: String? = null,
+    /** 最终台词副行（final.en）；null = 不画 */
+    val bootFinalEn: String? = null,
+    /** 最终台词 TTS（final.voice）；null = 静音 */
+    val bootFinalVoice: String? = null,
+    /** 同步率冻结值（syncStop，如 99.2）；null = 99.2 默认 */
+    val bootSyncStop: Double? = null,
 )
 
 object ThemeStore {
@@ -94,6 +109,14 @@ object ThemeStore {
     private const val KEY_BOOT_TITLE = "bootTitle"
     private const val KEY_BOOT_SUBTITLE = "bootSubtitle"
     private const val KEY_BOOT_VOICE = "bootVoice"
+    // ── 开机 cinema 剧本（2026-11-24）──
+    private const val KEY_BOOT_CONFIRM_JA = "bootConfirmJa"
+    private const val KEY_BOOT_CONFIRM_EN = "bootConfirmEn"
+    private const val KEY_BOOT_CONFIRM_VOICE = "bootConfirmVoice"
+    private const val KEY_BOOT_FINAL_JA = "bootFinalJa"
+    private const val KEY_BOOT_FINAL_EN = "bootFinalEn"
+    private const val KEY_BOOT_FINAL_VOICE = "bootFinalVoice"
+    private const val KEY_BOOT_SYNC_STOP = "bootSyncStop"
 
     fun rootDir(ctx: Context): File = File(ctx.filesDir, DIR)
 
@@ -190,6 +213,13 @@ object ThemeStore {
             bootTitle = o.optString(KEY_BOOT_TITLE).ifBlank { null },
             bootSubtitle = o.optString(KEY_BOOT_SUBTITLE).ifBlank { null },
             bootVoice = o.optString(KEY_BOOT_VOICE).ifBlank { null },
+            bootConfirmJa = o.optString(KEY_BOOT_CONFIRM_JA).ifBlank { null },
+            bootConfirmEn = o.optString(KEY_BOOT_CONFIRM_EN).ifBlank { null },
+            bootConfirmVoice = o.optString(KEY_BOOT_CONFIRM_VOICE).ifBlank { null },
+            bootFinalJa = o.optString(KEY_BOOT_FINAL_JA).ifBlank { null },
+            bootFinalEn = o.optString(KEY_BOOT_FINAL_EN).ifBlank { null },
+            bootFinalVoice = o.optString(KEY_BOOT_FINAL_VOICE).ifBlank { null },
+            bootSyncStop = if (o.has(KEY_BOOT_SYNC_STOP)) o.optDouble(KEY_BOOT_SYNC_STOP).takeIf { !it.isNaN() } else null,
         )
     } catch (_: Throwable) {
         null
@@ -223,6 +253,13 @@ object ThemeStore {
         m.bootTitle?.let { put(KEY_BOOT_TITLE, it) }
         m.bootSubtitle?.let { put(KEY_BOOT_SUBTITLE, it) }
         m.bootVoice?.let { put(KEY_BOOT_VOICE, it) }
+        m.bootConfirmJa?.let { put(KEY_BOOT_CONFIRM_JA, it) }
+        m.bootConfirmEn?.let { put(KEY_BOOT_CONFIRM_EN, it) }
+        m.bootConfirmVoice?.let { put(KEY_BOOT_CONFIRM_VOICE, it) }
+        m.bootFinalJa?.let { put(KEY_BOOT_FINAL_JA, it) }
+        m.bootFinalEn?.let { put(KEY_BOOT_FINAL_EN, it) }
+        m.bootFinalVoice?.let { put(KEY_BOOT_FINAL_VOICE, it) }
+        m.bootSyncStop?.let { put(KEY_BOOT_SYNC_STOP, it) }
     }
 
     private fun readMeta(ctx: Context, themeId: String): ThemeProfile? {

@@ -169,6 +169,14 @@ internal object DshThemeImporter {
         val bootTitle: String? = null,
         val bootSubtitle: String? = null,
         val bootVoice: String? = null,
+        // ── 开机 cinema 剧本（2026-11-24 完整复刻 DSH cinema）──
+        val bootConfirmJa: String? = null,
+        val bootConfirmEn: String? = null,
+        val bootConfirmVoice: String? = null,
+        val bootFinalJa: String? = null,
+        val bootFinalEn: String? = null,
+        val bootFinalVoice: String? = null,
+        val bootSyncStop: Double? = null,
     )
 
     /**
@@ -231,6 +239,13 @@ internal object DshThemeImporter {
                 bootTitle = skin.bootTitle,
                 bootSubtitle = skin.bootSubtitle,
                 bootVoice = skin.bootVoice,
+                bootConfirmJa = skin.confirmJa,
+                bootConfirmEn = skin.confirmEn,
+                bootConfirmVoice = skin.confirmVoice,
+                bootFinalJa = skin.finalJa,
+                bootFinalEn = skin.finalEn,
+                bootFinalVoice = skin.finalVoice,
+                bootSyncStop = skin.syncStop,
             )
         }
     }
@@ -404,6 +419,13 @@ internal object DshThemeImporter {
                     bootTitle = spec.bootTitle,
                     bootSubtitle = spec.bootSubtitle,
                     bootVoice = spec.bootVoice,
+                    bootConfirmJa = spec.bootConfirmJa,
+                    bootConfirmEn = spec.bootConfirmEn,
+                    bootConfirmVoice = spec.bootConfirmVoice,
+                    bootFinalJa = spec.bootFinalJa,
+                    bootFinalEn = spec.bootFinalEn,
+                    bootFinalVoice = spec.bootFinalVoice,
+                    bootSyncStop = spec.bootSyncStop,
                 )
                 when (val r = ThemeStore.saveImported(ctx, profile)) {
                     is ThemeStore.ImportResult.Ok -> saved.add(profile)
