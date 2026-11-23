@@ -58,6 +58,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.zIndex
 import com.rokidlab.phone.R
 import com.rokidlab.phone.ai.SkillRegistry
 import com.rokidlab.phone.ai.dsh.DshCategorySupport
@@ -287,10 +288,10 @@ internal fun PluginCenterPage(
                 .background(BrewBg)
                 .padding(20.dp),
         ) {
-            Box(Modifier.fillMaxWidth()) {
+            // 版头 Box（zIndex(1f)：搜索悬浮栏 offset 越出 Box 边界伸进内容区，
+            // 不提升绘制层级会被后声明的内容 Box 整个盖住——表现为「透明」）
+            Box(Modifier.fillMaxWidth().zIndex(1f)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    // 版头字标（2026-11-23 五改对齐侧栏/商店）：Bold + 4sp 字距 + 22sp——
-                    // 原 Black 20sp 字重与侧栏不一致且偏小（用户反馈）
                     Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
                         Text(
                             text = "Rokid",

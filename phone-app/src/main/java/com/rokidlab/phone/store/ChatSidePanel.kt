@@ -371,16 +371,20 @@ internal fun ChatSidePanel(
         launch { scrim.animateTo(1f, tween(240, easing = FastOutSlowInEasing)) }
     }
     // 收回动画（2026-11-23）：既然是弹出的就应收回——方向与滑出严格相反
-    // （滑出=从左边缘向右展开，收回=向左退回同一条边缘）。2026-11-23 五改：
-    // 收回比滑出慢一档且用减速曲线（450ms LinearOutSlowIn），整个过程清晰可见，
-    // 不再因为 FastOutSlowIn 前快后慢而显得一闪而过。
+    // （滑出=从左边缘向右展开，收回=向左退回同一条边缘）。
+    // 🐛 2026-11-23 六改修真 bug：此前 onDismiss() 直接跟在两个 launch 后同步执行——
+    // launch 只创建子协程不等待完成，onDismiss 瞬间卸载 Dialog、动画协程被连带取消，
+    // 收回动画从未真正播出（真机三连帧实证：点击遮罩 150ms 后面板已整块消失）。
+    // 必须 join 两个动画 Job 走完再卸载。
     var closing by remember { mutableStateOf(false) }
     fun closePanel() {
         if (closing) return
         closing = true
         scope.launch {
-            launch { slide.animateTo(-1f, tween(600, easing = LinearOutSlowInEasing)) }
-            launch { scrim.animateTo(0f, tween(600, easing = LinearOutSlowInEasing)) }
+            val slideJob = launch { slide.animateTo(-1f, tween(600, easing = LinearOutSlowInEasing)) }
+            val scrimJob = launch { scrim.animateTo(0f, tween(600, easing = LinearOutSlowInEasing)) }
+            slideJob.join()
+            scrimJob.join()
             onDismiss()
         }
     }
