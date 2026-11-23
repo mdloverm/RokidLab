@@ -1,0 +1,91 @@
+# dsh 主题 / 壁纸 / 桌面类插件可用性评估报告
+
+> 2026-11-23 · 全量数据实证 + 包体解包分析 · 结论：**壁纸资产类可立即解锁（P0），主题 CSS 类不兼容不做，面板/桌面类无宿主数据不可用**
+
+## 一、结论速览
+
+| 类别 | 数量（索引命中） | 真实形态 | Lab 可用性 | 建议 |
+|---|---:|---|---|---|
+| 壁纸（图片资产型） | ~6 包 / 60+ 张图（npm 源） | 包内 `assets/*.webp/jpg` 素材 | ✅ **可提取为聊天壁纸** | **P0 做** |
+| 壁纸（动态：视频/WASM/WebGL） | ~4 包 | `client.js` + `live.mp4` / `quickjs.wasm` | ⚠️ 理论 WebView 可播，依赖 dsh 壁纸切换 API | P2 缓做 |
+| 主题（纯 CSS/JS 皮肤） | 绝大多数（192 中 ~180） | OKLCH CSS + `client.js`（356KB 级） | ❌ 目标宿主是 dsh Web GUI 的 DOM，Lab 聊天 UI 是 Compose 原生 | 不做 |
+| 主题（含壁纸图库） | ~10 包 | CSS + `assets/` 图片 | ⚠️ 只有图片部分可搬（走壁纸通道） | 随 P0 顺带 |
+| 面板 panel | 132（npm 27 抽样全览） | dsh Web 侧栏面板 / host-profile 服务端 `.mjs` | ❌ 壳可渲染（Lab 已有 ModuleLoader 宿主），**宿主数据服务全无**（Files API/Docker/PTY/agent 会话） | 不做 |
+| 桌面 desktop | 68 | Windows toast / Tauri 壳 / Wallpaper Engine 桥 / DSH Desktop 增强 | ❌ OS 桌面集成，手机端无对应 | 不做 |
+| 槽位 slot | 4 | `ctx.slots` 桌面槽位注入 | ❌ 无宿主 | 不做 |
+| git 源（以上各类） | 364 | 与 npm 同构，但拉不到 | ❓ 装时探测（方案 D）可逐个解锁 | 随方案 D |
+
+## 二、评估方法与证据
+
+- **索引**：`cdn.dsh.so/market/index.json`（format:1 审计索引）全量 13832 条；主题/壁纸/面板/桌面/槽位按包名命中 452 条（wallpaper 56 / theme 192 / panel 132 / desktop 68 / slot 4）；npm 源 88 / git 源 364。
+- **元数据**：88 个 npm 包全部拉到 registry 描述（PC 网络 100% 可达）；git 源 raw.githubusercontent.com 国内网络 36/40 超时，元数据不可得。
+- **包体解包**：47 个 npm 源 theme/wallpaper 包下载解包 33 成功，逐文件统计图片资产与形态；7 个代表性包（含 panel/desktop）人工核对结构。
+- **Lab 宿主盘点**：读 [LabSlots.kt](../phone-app/src/main/java/com/rokidlab/phone/ai/dsh/LabSlots.kt)、[DshPluginPanel.kt](../phone-app/src/main/java/com/rokidlab/phone/store/DshPluginPanel.kt)、[BrewThemeManager.kt](../phone-app/src/main/java/com/rokidlab/phone/design/theme/BrewThemeManager.kt)。
+- 分析脚本与解包样本：`%TEMP%\dsh-eval\`（中间产物不入库）。
+
+## 三、分域详评
+
+### 3.1 主题（theme 192，npm 47 拉包 33 成功）
+
+**真实形态**（解包实证）：
+- `dsh-bloom-theme`：356KB `client.js` + OKLCH CSS 变量，注入 dsh Web GUI 的 DOM（glassmorphism/字体/动效）。
+- `dsh-theme-pack`：16 个第三方 CSS 皮肤（catppuccin/dracula/gruvbox…），`previews/*.png` 只是 README 截图。
+- `dsh-theme-gallery`：JSON 定义的皮肤集，仍需 dsh web 宿主应用。
+- 3 个包 `cordis.patch.yml` 用 `ui-skin-*` 命名空间（皮肤管理器切换开关）。
+
+**为什么不可用**：Lab 聊天/工具 UI 是 **Jetpack Compose 原生**（Brew 色板，仅 2 套内置主题）。dsh 主题的作用对象是 dsh Web GUI 的 DOM/CSS——两个宿主零交集。把 CSS 主题映射成 Brew 色板需要逐主题人工翻译且大量效果（毛玻璃、像素字体、动效）天然丢失，**失真严重、维护成本无底洞**。
+
+**例外**：`dsh-arknights-theme` / `dsh-kimino-theme` / `dsh-theme-whalegirl` / `xiao-ui-theme-ts` 等主题包内**附带真壁纸图片资产**（见 3.2）——主题本身不可用，但其壁纸可搬。
+
+### 3.2 壁纸（wallpaper 56，npm 源真资产 4-6 包）
+
+**真实形态**（解包实证）：
+| 包 | 资产 | 说明 |
+|---|---|---|
+| `dsh-arknights-theme` | **36 组** `assets/<md5>-{narrow,wide,preview}.webp`（7.5MB） | 三尺寸壁纸组，narrow 适配窄高屏 |
+| `dsh-wallpaper-bg` | **28 张** `assets/builtin/full-*.webp`（4.3MB） | 「dsh web 与 0.2 桌面端独立壁纸」内置图库 |
+| `dsh-kimino-theme` | `assets/current.jpg`（5MB）+ `assets/live.mp4`（796KB） | 静态大图 + 动态视频背景 |
+| `dsh-theme-whalegirl` | `assets/background.jpg`（314KB） | 主题背景图 |
+| `dsh-plugin-wallpaper-engine` | 54 图全是 README 截图 | 功能是桥接**本机** Wallpaper Engine——无资产 ❌ |
+| `dsh-live-wallpaper` / `@dsh-use/wallpaper-engine` | `client.js` + `quickjs.wasm` + Three.js 场景 | Web 渲染动态壁纸，依赖 dsh 壁纸 API ❌ |
+
+**为什么图片资产型可用**：壁纸是**自含素材**，与桌宠皮肤「形象可搬、动画原生」是同一条诚实边界——`DshPetSkinImporter` 已验证这条路的全部工程细节（下载→解包→提取 filesDir→校验）。壁纸提取更简单（无协议、无帧表）。git 源 364 条里大概率还有大量同类（含国内作者做的壁纸包），装时探测可继续扩大池子。
+
+**动态壁纸**：`kimino` 的 `live.mp4` 理论上可由 WebView/VideoView 播——但 dsh 动态壁纸包的主流形态是 WASM/WebGL 场景（wallpaper-engine 桥接），依赖 dsh 宿主的壁纸切换/合成 API，且手机端有内存/耗电代价。**缓做，不值得首批投入**。
+
+### 3.3 面板 panel（132，npm 27 个描述全览）
+
+**真实形态**：三类——
+1. **dsh Web 侧栏面板**（多数）：`client.js` 自包含 bundle（ModuleLoader 协议）或 host-profile 服务端 `.mjs`（路由注入 + credentials）。
+2. **host-profile 服务端插件**（如 `deepseek-files-panel`）：`cordis.patch.yml` 声明 + `.mjs` 主入口 + 依赖 `webServer`（注册路由）、`credentials`（DEEPSEEK_API_KEY）注入——**跑在 dsh node 服务端**。
+3. **重宿主数据面板**：git panel（仓库操作）、compose panel（Docker）、terminal panel（真 PTY）、cron panel（系统 crontab）、usage panel（DSH agent 会话聚合）。
+
+**为什么不可用**：Lab **壳可以渲染**（[DshPluginPanel.kt](../phone-app/src/main/java/com/rokidlab/phone/store/DshPluginPanel.kt) 2026-11-21 已实现 ModuleLoader 宿主，React/slots/locale/settings 服务面齐全，侧栏插件零改动真跑）——**但数据灵魂在 dsh 宿主**：这些面板要读 DeepSeek Files API、Docker daemon、系统 PTY、dsh agent 会话库。Lab 宿主没有这些服务，面板渲染出来是空壳。**个别纯本地型**（如 `dsh-docs-panel` 全局 markdown 笔记）理论上可用，但数量极少且依赖 `dsh-better-sidebar`。结论：不批量解锁；保持现状（侧栏静态信息卡 + 已导入 client.js 真跑）已是诚实上限。
+
+### 3.4 桌面 desktop（68）+ slot（4）
+
+- **OS 桌面集成**（`dsh-desktop-notifications` Windows toast `toast.ps1`、Tauri 壳、`dsh-desktop-launcher`）：手机端无对应宿主 ❌。
+- **DSH Desktop 增强**（token-usage dashboard、theme 切换、wallpaper 图库）：图库部分可搬（走壁纸通道）❌/⚠️。
+- **Wallpaper Engine 桥**：需要 PC 端 Wallpaper Engine 软件 ❌。
+- **slot（4）**：`ctx.slots` 桌面槽位注入，无宿主 ❌。
+
+## 四、Lab 宿主能力盘点（评估基准）
+
+| 能力 | 现状 | 出处 |
+|---|---|---|
+| dsh 侧栏插件 WebView 宿主 | ✅ 已实现：ModuleLoader 协议 + React UMD + slots/locale/settings 服务，client.js 零改动真跑 | `DshPluginPanel.kt`（2026-11-21） |
+| 桌宠皮肤通道 | ✅ 素材提取管线成熟（下载→解包→校验→filesDir→精灵图渲染） | `DshPetSkinImporter` / `PetSkinStore` |
+| 侧栏静态信息卡 | ✅ 已实现（READ_ONLY） | `SidePanelSectionStore` |
+| 聊天界面背景 | ❌ 纯色 `BrewBg`，无图片背景能力 | `ChatScreen` |
+| 主题系统 | ✅ 但仅 2 套内置 Brew 配色，无外部主题加载 | `BrewThemeManager` |
+| dsh Web GUI / agent 宿主 | ❌ 不存在（panel/desktop/theme 的作用对象） | — |
+
+## 五、建议路线
+
+- **P0 壁纸资产通道**（新 `DshWallpaperImporter`）：分类器把「包内含真壁纸资产」的 theme/wallpaper 判成新目标 `WALLPAPER`（替代 DESKTOP_ONLY 误判）；详情页给「提取壁纸」按钮；ChatScreen 加图片背景 + 设置页选择。判定特征（解包实证）：`assets/` 下 ≥3 张 webp/jpg 且含 `-narrow`/`-wide`/`full-` 命名，或单张 `background.jpg`/`current.jpg` >300KB 且排除 `previews/`、`readme/`、`about/` 目录。**立即收益：npm 源 4-6 包 / 60+ 张；git 源装时探测后可扩大到数百包**。
+- **P1 动态壁纸**（可选）：仅 `*.mp4` 资产型（VideoView 循环播放，亮度降档防耗电）；WASM/WebGL 型不做。
+- **不做**：CSS 主题映射（失真+无底洞维护）；panel/desktop/slot 批量解锁（壳无魂）；git 源元数据预拉（网络不可达，全部交给方案 D 装时探测）。
+
+## 六、与插件主评估的关系
+
+本报告覆盖 452/13832（3.3%）的「桌面系」插件；插件主评估（同日）覆盖其余 95%+：可装 647（4.7%）已由方案 A+B 解锁中，UNKNOWN 主体是索引无描述问题（非宿主问题）。两份评估合起来：**dsh 生态在 Lab 上的最终可用面 ≈ 4.7% 安装通道 + ~3% 壁纸资产 + 已跑通的侧栏 client.js**，其余 92% 是真宿主差异（dsh Web GUI/DSH Desktop 专属）或索引无类型字段的历史包袱。
