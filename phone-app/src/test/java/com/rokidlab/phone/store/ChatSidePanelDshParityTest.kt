@@ -184,8 +184,9 @@ class ChatSidePanelDshParityTest {
 
     @Test
     fun `页签顺序固定为五项且默认首页是历史`() {
+        // 2026-11-24 美化改版：pet → theme（美化，内含壁纸/桌宠分项）；plugins 保留放功能类
         assertEquals(
-            listOf("history", "tasks", "pet", "skills", "plugins"),
+            listOf("history", "tasks", "theme", "skills", "plugins"),
             SidePanelTabs.ALL,
         )
         assertEquals("history", SidePanelTabs.DEFAULT)
@@ -195,7 +196,7 @@ class ChatSidePanelDshParityTest {
     fun `页签文案资源映射到各区块标题`() {
         assertEquals(R.string.chat_side_panel_section_history, SidePanelTabs.labelRes("history"))
         assertEquals(R.string.chat_side_panel_section_tasks, SidePanelTabs.labelRes("tasks"))
-        assertEquals(R.string.chat_side_panel_section_pet, SidePanelTabs.labelRes("pet"))
+        assertEquals(R.string.chat_side_panel_section_theme, SidePanelTabs.labelRes("theme"))
         assertEquals(R.string.chat_side_panel_section_skills, SidePanelTabs.labelRes("skills"))
         assertEquals(R.string.chat_side_panel_section_plugins, SidePanelTabs.labelRes("plugins"))
     }
