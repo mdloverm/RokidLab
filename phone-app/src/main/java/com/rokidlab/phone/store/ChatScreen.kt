@@ -343,6 +343,19 @@ internal fun ChatModule(app: LabApplication) {
     val prefs = remember { ctx.getSharedPreferences(CHAT_PREFS, Context.MODE_PRIVATE) }
     val savedKey = remember { prefs.getString(KEY_DEEPSEEK, "").orEmpty() }
 
+    // ── 主题聊天排版（2026-11-24 多皮肤拆包）：激活主题 layoutStyle=="nerv" →
+    //    气泡/标题/引用/分隔线走 EVA 风格（ChatBubble/ChatMarkdownBody 的 nerv 分支）。
+    //    主题没有 layoutStyle（含默认主题）= false，观感零变化 ──
+    var nervLayout by remember { mutableStateOf(false) }
+    LaunchedEffect(BrewThemeManager.activeCustomId) {
+        nervLayout = withContext(Dispatchers.IO) {
+            runCatching {
+                val id = BrewThemeManager.activeCustomId ?: return@runCatching false
+                ThemeStore.list(ctx).firstOrNull { it.id == id }?.layoutStyle == "nerv"
+            }.getOrDefault(false)
+        }
+    }
+
     // 聊天消息状态由全局 ChatStateHolder 持有，切到其他页面再切回不会清空
     val messages = ChatStateHolder.messages
     // 会话列表与当前会话标题同源（ChatStateHolder.sessions + currentSessionId 都是可观察状态）：
@@ -1879,6 +1892,9 @@ internal fun ChatModule(app: LabApplication) {
                         BubbleAppear(fresh = msg.id == appearId) {
                             ChatBubble(
                                 msg,
+                                // nerv 排版（2026-11-24 多皮肤拆包）：主题 layoutStyle=="nerv" 时
+                                // 用户气泡直角+左色条、标题竖条、引用条、渐变分隔线
+                                nerv = nervLayout,
                                 onActions = { actionTarget = msg },
                                 // AI 回复气泡右下角喇叭 = 点播本条内容（云萌手机播 / 默认眼镜 TTS）
                                 onSpeak = if (!msg.isUser && !msg.isStatus) {

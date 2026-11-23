@@ -63,6 +63,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
@@ -136,6 +139,13 @@ internal fun ChatBubble(
      */
     onRetry: (() -> Unit)? = null,
     /**
+     * nerv 排版（2026-11-24 多皮肤拆包）：激活主题 layoutStyle=="nerv" 时为 true。
+     * 用户气泡 = 直角 + 左侧 2px 强调色条 + 深色底板（DSH eva 的 briefing 样式：
+     * `border-radius:0 12px 0 12px; border-left:2px solid accent` + plate 底）。
+     * false = 默认排版，观感零变化。
+     */
+    nerv: Boolean = false,
+    /**
      * 纯闲聊（无过程步骤）且正文尚未开始流式时显示三点打字指示。
      * 有过程步骤时不为 true —— TraceBlock 的「正在思考」行是更具体的反馈。
      */
@@ -170,8 +180,14 @@ internal fun ChatBubble(
 
     // 圆角接**全局刻度**（UI-DESIGN.md §1.4）：大角 = BrewShapeLarge(16dp)、
     // 指向说话人的那个小角 = BrewShapeSmall(4dp)。原先硬编码数字，刻度一改就掉队。
+    // nerv 排版：用户气泡直角化（DSH eva CSS `0 12px 0 12px`：左上/右下收直角）
+    val nervUser = nerv && isUser
     val bubbleShape = if (isUser) {
-        RoundedCornerShape(BrewRadiusLarge, BrewRadiusLarge, BrewRadiusSmall, BrewRadiusLarge)
+        if (nerv) {
+            RoundedCornerShape(0.dp, BrewRadiusLarge, 0.dp, BrewRadiusLarge)
+        } else {
+            RoundedCornerShape(BrewRadiusLarge, BrewRadiusLarge, BrewRadiusSmall, BrewRadiusLarge)
+        }
     } else {
         RoundedCornerShape(BrewRadiusLarge, BrewRadiusLarge, BrewRadiusLarge, BrewRadiusSmall)
     }
@@ -200,9 +216,24 @@ internal fun ChatBubble(
             if (showBubble) {
                 // 用户气泡整体可点 = 编辑重发。只挂**单击**（长按仍归 SelectionContainer 的选字）；
                 // clickable 放在 background 之后、padding 之前：水波纹被裁在圆角内，且整个内边距都可点。
+                // nerv 排版：用户气泡底板换深色 plate（原 BrewChat 底会把左色条吃掉），
+                // drawBehind 在背景之上画左侧 2px 强调色条（clip 在直角 shape 内）
                 val bubbleModifier = Modifier
                     .clip(bubbleShape)
-                    .background(if (isUser) BrewChat else BrewPanelAlt)
+                    .background(if (nervUser) BrewPanel else if (isUser) BrewChat else BrewPanelAlt)
+                    .let { m ->
+                        if (nervUser) {
+                            m.drawBehind {
+                                drawRect(
+                                    color = BrewChat,
+                                    topLeft = Offset.Zero,
+                                    size = Size(2.dp.toPx(), size.height),
+                                )
+                            }
+                        } else {
+                            m
+                        }
+                    }
                     .let { m -> if (isUser && onClickUser != null) m.clickable { onClickUser?.invoke() } else m }
                     .padding(horizontal = 12.dp, vertical = 8.dp)
                 Column(modifier = bubbleModifier) {
@@ -246,7 +277,8 @@ internal fun ChatBubble(
                         // 星号/连字符**原样显示**；「先流正文、再挂附件」时纯文本还会让整条回复掉格式。
                         ChatMarkdownBody(
                             text = msg.content,
-                            textColor = if (isUser) BrewBg else BrewTextBright,
+                            textColor = if (isUser && !nerv) BrewBg else BrewTextBright,
+                            nerv = nerv,
                             modifier = if (hasAttachment) Modifier.padding(top = 6.dp) else Modifier,
                         )
                     }
@@ -295,7 +327,7 @@ internal fun ChatBubble(
                     ) {
                         Text(
                             text = msg.time,
-                            color = if (isUser) BrewBg.copy(alpha = 0.7f) else BrewMuted,
+                            color = if (isUser && !nerv) BrewBg.copy(alpha = 0.7f) else BrewMuted,
                             fontSize = 10.sp,
                         )
                         if (onActions != null) {
@@ -305,7 +337,7 @@ internal fun ChatBubble(
                             Icon(
                                 imageVector = Icons.Filled.MoreHoriz,
                                 contentDescription = stringResource(R.string.chat_msg_actions),
-                                tint = if (isUser) BrewBg.copy(alpha = 0.85f) else BrewMuted,
+                                tint = if (isUser && !nerv) BrewBg.copy(alpha = 0.85f) else BrewMuted,
                                 modifier = Modifier
                                     .size(18.dp)
                                     .clickable {

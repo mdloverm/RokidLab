@@ -4,8 +4,10 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
@@ -21,7 +23,9 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
@@ -598,6 +602,12 @@ internal fun ChatMarkdownBody(
     text: String,
     textColor: Color,
     modifier: Modifier = Modifier,
+    /**
+     * nerv 排版（2026-11-24 多皮肤拆包，DSH eva 主题的「NERV briefing typography」）：
+     * 标题左竖条 3px（强调色）、引用左竖条换强调色、分隔线渐变 hairline。
+     * false = 默认排版，观感零变化。
+     */
+    nerv: Boolean = false,
 ) {
     val blocks = remember(text) { parseChatMarkdown(text) }
     SelectionContainer {
@@ -619,17 +629,40 @@ internal fun ChatMarkdownBody(
                 }
                 Spacer(Modifier.height(topGap))
                 when (block) {
-                    is MdBlock.Heading -> Text(
-                        text = inlineAnnotated(block.raw, BrewTextBright),
-                        color = BrewTextBright,
-                        fontSize = when (block.level) {
-                            1 -> 17.sp
-                            2 -> 16.sp
-                            else -> 15.sp
-                        },
-                        lineHeight = 22.sp,
-                        fontWeight = FontWeight.SemiBold,
-                    )
+                    is MdBlock.Heading -> {
+                        val headingText: @Composable () -> Unit = {
+                            Text(
+                                text = inlineAnnotated(block.raw, BrewTextBright),
+                                color = BrewTextBright,
+                                fontSize = when (block.level) {
+                                    1 -> 17.sp
+                                    2 -> 16.sp
+                                    else -> 15.sp
+                                },
+                                lineHeight = 22.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                        }
+                        if (nerv && block.level <= 2) {
+                            // nerv：标题左侧 3px 强调色竖条（DSH briefing 标题的指挥条意象）
+                            Row(
+                                modifier = Modifier.fillMaxWidth().height(IntrinsicSize.Min),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .width(3.dp)
+                                        .fillMaxHeight()
+                                        .clip(RoundedCornerShape(1.dp))
+                                        .background(BrewChat),
+                                )
+                                Spacer(Modifier.width(8.dp))
+                                headingText()
+                            }
+                        } else {
+                            headingText()
+                        }
+                    }
 
                     // ★ 可点击版（2026-10-06 审计修）：链接 URL 不再丢失，裸 URL 也能点。
                     //没有 URL 时 [ClickableMarkdown] 内部退化为普通 Text，零额外开销。
@@ -658,13 +691,14 @@ internal fun ChatMarkdownBody(
 
                     // 引用块：左侧一条竖线 + 淡色斜体，引用语义一眼可辨
                     //（修复前无此分支：`>` 符号原样显示，且多行引用被 flushParagraph 折成一行）
+                    // nerv：竖条换成强调色实条（DSH briefing 引用条）
                     is MdBlock.Quote -> Row(modifier = Modifier.fillMaxWidth()) {
                         Box(
                             modifier = Modifier
                                 .width(2.dp)
                                 .heightIn(min = 16.dp)
                                 .clip(RoundedCornerShape(1.dp))
-                                .background(BrewMuted.copy(alpha = 0.5f)),
+                                .background(if (nerv) BrewChat else BrewMuted.copy(alpha = 0.5f)),
                         )
                         Spacer(Modifier.width(8.dp))
                         Text(
@@ -680,12 +714,21 @@ internal fun ChatMarkdownBody(
                     }
 
                     // 水平分隔线：一条细线（修复前是静默丢弃，长回答会"糊成一片"）
+                    // nerv：强调色 → 边框色 → 透明的渐变 hairline（DSH briefing 分隔线）
                     is MdBlock.Divider -> Box(
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(vertical = 2.dp)
                             .height(1.dp)
-                            .background(BrewBorder),
+                            .background(
+                                if (nerv) {
+                                    Brush.horizontalGradient(
+                                        listOf(BrewChat.copy(alpha = 0.55f), BrewBorder, Color.Transparent),
+                                    )
+                                } else {
+                                    SolidColor(BrewBorder)
+                                },
+                            ),
                     )
 
                     // Markdown 图片：复用与"图片消息"完全相同的卡片（下载/预览/保存一套逻辑），
