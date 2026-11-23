@@ -507,27 +507,58 @@ internal fun ChatSidePanel(
                         )
                         Spacer(Modifier.width(12.dp))
                         Column(Modifier.weight(1f)) {
-                            // 品牌字标：与旧版头同款双色（品牌名，工作区规则豁免语言包）
+                            // 品牌字标：主题定义了 brandTitle（kanji）→ 用主题文案；
+                            // 否则沿用双色品牌字标（品牌名，工作区规则豁免语言包）
                             Row(verticalAlignment = Alignment.CenterVertically) {
-                                Text(
-                                    text = "Rokid",
-                                    color = BrewCoral,
-                                    fontSize = 20.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    letterSpacing = 4.sp,
-                                )
-                                Text(
-                                    text = " Lab",
-                                    color = BrewCyan,
-                                    fontSize = 20.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    letterSpacing = 4.sp,
-                                )
+                                val brand = activeTheme?.brandTitle
+                                if (brand != null) {
+                                    Text(
+                                        text = brand,
+                                        color = BrewTextBright,
+                                        fontSize = 20.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        letterSpacing = 2.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f, fill = false),
+                                    )
+                                } else {
+                                    Text(
+                                        text = "Rokid",
+                                        color = BrewCoral,
+                                        fontSize = 20.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        letterSpacing = 4.sp,
+                                    )
+                                    Text(
+                                        text = " Lab",
+                                        color = BrewCyan,
+                                        fontSize = 20.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        letterSpacing = 4.sp,
+                                    )
+                                }
                             }
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
                                 modifier = Modifier.padding(top = 2.dp),
                             ) {
+                                // 主题品牌小标签（label.en，如 UNIT-02）置前，强调色宽字距
+                                activeTheme?.brandTag?.let { tag ->
+                                    Text(
+                                        text = tag,
+                                        color = BrewChat,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        letterSpacing = 2.sp,
+                                        maxLines = 1,
+                                    )
+                                    Text(
+                                        text = " · ",
+                                        color = BrewMuted,
+                                        fontSize = 11.sp,
+                                    )
+                                }
                                 if (currentSessionTitle.isNotBlank()) {
                                     Text(
                                         text = currentSessionTitle,

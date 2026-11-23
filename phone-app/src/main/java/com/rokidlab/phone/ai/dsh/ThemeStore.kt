@@ -51,6 +51,21 @@ data class ThemeProfile(
     val backdropLeftPath: String? = null,
     /** mark 徽章绝对路径（skin-<key>-mark.img，48x48 意象）；null = 回落 iconPath */
     val markPath: String? = null,
+    // ── 主题定义文案（2026-11-24 补全，DSH 单位定义 hero/kanji/title 泛化）──
+    /** 空会话主标题（hero.ja）；null = 空会话只画 mark 徽章 */
+    val heroTitle: String? = null,
+    /** 空会话副标题（hero.en，宽字距小字）；null = 不画 */
+    val heroSubtitle: String? = null,
+    /** 侧栏品牌字（kanji）；null = 侧栏沿用 RokidLab 品牌字标 */
+    val brandTitle: String? = null,
+    /** 侧栏品牌小标签（label.en）；null = 不画 */
+    val brandTag: String? = null,
+    /** 开机标题卡主行（title.ja）；null = 开机卡回落语言包通用文案 */
+    val bootTitle: String? = null,
+    /** 开机标题卡副行（title.en）；null = 不画 */
+    val bootSubtitle: String? = null,
+    /** 开机 TTS 台词（title.voice，系统 TTS 尽力播）；null = 静音 */
+    val bootVoice: String? = null,
 )
 
 object ThemeStore {
@@ -71,6 +86,14 @@ object ThemeStore {
     private const val KEY_BACKDROP_PATH = "backdropPath"
     private const val KEY_BACKDROP_LEFT_PATH = "backdropLeftPath"
     private const val KEY_MARK_PATH = "markPath"
+    // ── 主题定义文案（2026-11-24 补全）──
+    private const val KEY_HERO_TITLE = "heroTitle"
+    private const val KEY_HERO_SUBTITLE = "heroSubtitle"
+    private const val KEY_BRAND_TITLE = "brandTitle"
+    private const val KEY_BRAND_TAG = "brandTag"
+    private const val KEY_BOOT_TITLE = "bootTitle"
+    private const val KEY_BOOT_SUBTITLE = "bootSubtitle"
+    private const val KEY_BOOT_VOICE = "bootVoice"
 
     fun rootDir(ctx: Context): File = File(ctx.filesDir, DIR)
 
@@ -160,6 +183,13 @@ object ThemeStore {
             backdropPath = o.optString(KEY_BACKDROP_PATH).ifBlank { null },
             backdropLeftPath = o.optString(KEY_BACKDROP_LEFT_PATH).ifBlank { null },
             markPath = o.optString(KEY_MARK_PATH).ifBlank { null },
+            heroTitle = o.optString(KEY_HERO_TITLE).ifBlank { null },
+            heroSubtitle = o.optString(KEY_HERO_SUBTITLE).ifBlank { null },
+            brandTitle = o.optString(KEY_BRAND_TITLE).ifBlank { null },
+            brandTag = o.optString(KEY_BRAND_TAG).ifBlank { null },
+            bootTitle = o.optString(KEY_BOOT_TITLE).ifBlank { null },
+            bootSubtitle = o.optString(KEY_BOOT_SUBTITLE).ifBlank { null },
+            bootVoice = o.optString(KEY_BOOT_VOICE).ifBlank { null },
         )
     } catch (_: Throwable) {
         null
@@ -186,6 +216,13 @@ object ThemeStore {
         m.backdropPath?.let { put(KEY_BACKDROP_PATH, it) }
         m.backdropLeftPath?.let { put(KEY_BACKDROP_LEFT_PATH, it) }
         m.markPath?.let { put(KEY_MARK_PATH, it) }
+        m.heroTitle?.let { put(KEY_HERO_TITLE, it) }
+        m.heroSubtitle?.let { put(KEY_HERO_SUBTITLE, it) }
+        m.brandTitle?.let { put(KEY_BRAND_TITLE, it) }
+        m.brandTag?.let { put(KEY_BRAND_TAG, it) }
+        m.bootTitle?.let { put(KEY_BOOT_TITLE, it) }
+        m.bootSubtitle?.let { put(KEY_BOOT_SUBTITLE, it) }
+        m.bootVoice?.let { put(KEY_BOOT_VOICE, it) }
     }
 
     private fun readMeta(ctx: Context, themeId: String): ThemeProfile? {

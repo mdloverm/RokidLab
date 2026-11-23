@@ -162,6 +162,13 @@ internal object DshThemeImporter {
         val backdropSvg: String?,
         val backdropLeftSvg: String?,
         val markSvg: String?,
+        val heroTitle: String? = null,
+        val heroSubtitle: String? = null,
+        val brandTitle: String? = null,
+        val brandTag: String? = null,
+        val bootTitle: String? = null,
+        val bootSubtitle: String? = null,
+        val bootVoice: String? = null,
     )
 
     /**
@@ -217,6 +224,13 @@ internal object DshThemeImporter {
                 backdropSvg = themed(skin.backdropSvg),
                 backdropLeftSvg = themed(parsed.backdropLeftSvg),
                 markSvg = themed(skin.markSvg),
+                heroTitle = skin.heroTitle,
+                heroSubtitle = skin.heroSubtitle,
+                brandTitle = skin.brandTitle,
+                brandTag = skin.unitLabelEn,
+                bootTitle = skin.bootTitle,
+                bootSubtitle = skin.bootSubtitle,
+                bootVoice = skin.bootVoice,
             )
         }
     }
@@ -383,6 +397,13 @@ internal object DshThemeImporter {
                     backdropPath = backdropPath,
                     backdropLeftPath = backdropLeftPath,
                     markPath = markPath,
+                    heroTitle = spec.heroTitle,
+                    heroSubtitle = spec.heroSubtitle,
+                    brandTitle = spec.brandTitle,
+                    brandTag = spec.brandTag,
+                    bootTitle = spec.bootTitle,
+                    bootSubtitle = spec.bootSubtitle,
+                    bootVoice = spec.bootVoice,
                 )
                 when (val r = ThemeStore.saveImported(ctx, profile)) {
                     is ThemeStore.ImportResult.Ok -> saved.add(profile)

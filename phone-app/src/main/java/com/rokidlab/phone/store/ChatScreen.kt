@@ -1701,12 +1701,15 @@ internal fun ChatModule(app: LabApplication) {
                 }
                 val icon = themeIcon
                 if (icon != null) {
-                    val iconWidthDp = LocalConfiguration.current.screenWidthDp * 2 / 3
-                    Image(
-                        bitmap = icon.asImageBitmap(),
-                        contentDescription = null,
+                    // ── 主题 hero 块（2026-11-24 补全，DSH .eva-hero 泛化）：
+                    //    主题定义了 heroTitle → mark 徽章与主标题底对齐一行（徽章在左）、
+                    //    副标题宽字距强调色小字在下方；点击整块循环切换皮肤。
+                    //    没定义 → mark 徽章独占 2/3 宽（原行为）。
+                    //    其他主题没有 hero 字段自然走徽章独占分支，行为完整 ──
+                    val heroWidthDp = LocalConfiguration.current.screenWidthDp * 2 / 3
+                    Column(
                         modifier = Modifier
-                            .width(iconWidthDp.dp)
+                            .width(heroWidthDp.dp)
                             .combinedClickable(
                                 onClick = {
                                     hapticTick()
@@ -1724,8 +1727,45 @@ internal fun ChatModule(app: LabApplication) {
                                     ).show()
                                 },
                             ),
-                        contentScale = ContentScale.Fit,
-                    )
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                    ) {
+                        val heroTitle = activeTheme?.heroTitle
+                        if (heroTitle == null) {
+                            Image(
+                                bitmap = icon.asImageBitmap(),
+                                contentDescription = null,
+                                modifier = Modifier.fillMaxWidth(),
+                                contentScale = ContentScale.Fit,
+                            )
+                        } else {
+                            Row(verticalAlignment = Alignment.Bottom) {
+                                Image(
+                                    bitmap = icon.asImageBitmap(),
+                                    contentDescription = null,
+                                    modifier = Modifier.size(44.dp),
+                                    contentScale = ContentScale.Fit,
+                                )
+                                Spacer(Modifier.width(10.dp))
+                                Text(
+                                    text = heroTitle,
+                                    color = BrewTextBright,
+                                    fontSize = 30.sp,
+                                    fontWeight = FontWeight.Black,
+                                    lineHeight = 34.sp,
+                                )
+                            }
+                            activeTheme?.heroSubtitle?.let { sub ->
+                                Spacer(Modifier.height(8.dp))
+                                Text(
+                                    text = sub,
+                                    color = BrewChat,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    letterSpacing = 3.sp,
+                                )
+                            }
+                        }
+                    }
                 } else {
                     // 2026-11-23：欢迎页图标回落 = 桌宠头像（当前激活皮肤的 idle 帧）；
                     // 没装皮肤时回落闪电（主题图标解出前的短暂帧也走这里）
@@ -2692,6 +2732,8 @@ internal fun ChatModule(app: LabApplication) {
     // 进程内只播一次（themeBootPlayed 标记），无激活主题不播。覆盖层全屏压在最上。
     var showBoot by remember { mutableStateOf(false) }
     var bootThemeName by remember { mutableStateOf("") }
+    // 主题自带开机剧本（2026-11-24 补全）：title.ja/en + voice；主题没定义 → null = 通用文案
+    var bootProfile by remember { mutableStateOf<ThemeProfile?>(null) }
     LaunchedEffect(Unit) {
         if (themeBootPlayed) return@LaunchedEffect
         val themes = withContext(Dispatchers.IO) {
@@ -2700,10 +2742,17 @@ internal fun ChatModule(app: LabApplication) {
         val active = themes.firstOrNull { it.id == BrewThemeManager.activeCustomId } ?: return@LaunchedEffect
         themeBootPlayed = true
         bootThemeName = active.name
+        bootProfile = active
         showBoot = true
     }
     if (showBoot) {
-        ThemeBootOverlay(themeName = bootThemeName, onDone = { showBoot = false })
+        ThemeBootOverlay(
+            themeName = bootThemeName,
+            bootTitle = bootProfile?.bootTitle,
+            bootSubtitle = bootProfile?.bootSubtitle,
+            bootVoice = bootProfile?.bootVoice,
+            onDone = { showBoot = false },
+        )
     }
     if (DshPetOverlayState.liveEnabled) {
         DshPetOverlay(Modifier.fillMaxSize())
@@ -3420,19 +3469,58 @@ private fun DrawScope.drawHexagon(cx: Float, cy: Float, r: Float, color: Color, 
 }
 
 /**
- * 主题开机动画（2026-11-23 主题改造）：进聊天页且激活整套主题时播一次的全屏覆盖层。
- * 硬切序列（EVA 起动意象，段间无过渡）：警告条 → 插入栓 → LCL 注水 → A10 连接 →
- * 同步率爬升 → 「<主题名> 起動」标题卡 → 淡出，全程约 5s。
+ * 主题开机动画（2026-11-23 主题改造；2026-11-24 补全）：进聊天页且激活整套主题时
+ * 播一次的全屏覆盖层。硬切序列（EVA 起动意象，段间无过渡）：警告条 → 插入栓 → LCL
+ * 注水 → A10 连接 → 同步率爬升 → 标题卡 → 淡出，全程约 5s。
+ * 标题卡两级：主题自带 boot 剧本（title.ja/en）→ 用主题文案；没定义 → 语言包通用
+ * 「<主题名> 起動」（所有主题都完整）。台词（title.voice）走系统 TTS 尽力播——
+ * 引擎初始化失败 / 无日语音色就静音，不阻塞动画。
  * 长按任意位置 1.2s 跳过（底部细进度条反馈）。无主题不播（调用方保证）。
  * 全屏覆盖层走原始 Dialog（与 ScreenshotViewerDialog 同一条豁免，RULES 弹窗规范）。
  */
 @Composable
-private fun ThemeBootOverlay(themeName: String, onDone: () -> Unit) {
+private fun ThemeBootOverlay(
+    themeName: String,
+    bootTitle: String?,
+    bootSubtitle: String?,
+    bootVoice: String?,
+    onDone: () -> Unit,
+) {
     Dialog(
         onDismissRequest = { /* 硬切序列不响应点外关闭；跳过只走长按 */ },
         properties = DialogProperties(usePlatformDefaultWidth = false),
     ) {
         val accent = BrewChat
+        val ttsCtx = LocalContext.current
+        // 系统 TTS 尽力播台词（2026-11-24 用户拍板「能播放就播放不了就不播放」）：
+        // 初始化回调成功才 speak，失败/超时静音；覆盖层销毁时停掉并释放引擎
+        DisposableEffect(bootVoice) {
+            var tts: android.speech.tts.TextToSpeech? = null
+            if (!bootVoice.isNullOrBlank()) {
+                runCatching {
+                    tts = android.speech.tts.TextToSpeech(ttsCtx) { status ->
+                        if (status == android.speech.tts.TextToSpeech.SUCCESS) {
+                            runCatching {
+                                tts?.language = java.util.Locale.JAPAN
+                                tts?.speak(
+                                    bootVoice,
+                                    android.speech.tts.TextToSpeech.QUEUE_FLUSH,
+                                    null,
+                                    "themeBootVoice",
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            onDispose {
+                runCatching {
+                    tts?.stop()
+                    tts?.shutdown()
+                }
+                tts = null
+            }
+        }
         var phase by remember { mutableStateOf(0) }
         var syncRate by remember { mutableStateOf(0) }
         val fade = remember { Animatable(1f) }
@@ -3540,9 +3628,9 @@ private fun ThemeBootOverlay(themeName: String, onDone: () -> Unit) {
                         )
                     }
                     else -> {
-                        // 标题卡：主题名 + 起動
+                        // 标题卡：主题自带 boot 剧本（title.ja）→ 语言包通用「<主题名> 起動」
                         Text(
-                            text = stringResource(R.string.boot_activate, themeName),
+                            text = bootTitle ?: stringResource(R.string.boot_activate, themeName),
                             color = accent,
                             fontSize = 24.sp,
                             fontWeight = FontWeight.Black,
@@ -3550,6 +3638,18 @@ private fun ThemeBootOverlay(themeName: String, onDone: () -> Unit) {
                             textAlign = TextAlign.Center,
                             modifier = Modifier.padding(horizontal = 24.dp),
                         )
+                        bootSubtitle?.let { sub ->
+                            Spacer(Modifier.height(10.dp))
+                            Text(
+                                text = sub,
+                                color = accent.copy(alpha = 0.75f),
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Medium,
+                                letterSpacing = 3.sp,
+                                textAlign = TextAlign.Center,
+                                modifier = Modifier.padding(horizontal = 24.dp),
+                            )
+                        }
                         Spacer(Modifier.height(14.dp))
                         // 装饰分隔线（与 BrewDialog 同意象）
                         Box(

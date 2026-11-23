@@ -37,18 +37,42 @@ internal object SkinTableParser {
     /** 单文件解析天花板 */
     const val MAX_FILE_BYTES = 1024 * 1024
 
-    /** 一套皮肤：key（"01"）+ 背景/角落/mark 的 SVG 源码 + 对应单位（色板/命名，可能缺失） */
+    /**
+     * 一套皮肤：key（"01"）+ 背景/角落/mark 的 SVG 源码 + 对应单位（文案/色板，可能缺失）。
+     * 文案字段（hero/brand/boot，2026-11-24 补全）：全部已反转义，null = 单位没定义。
+     */
     data class Skin(
         val key: String,
         val backdropSvg: String?,
         val markSvg: String?,
-        /** 单位中文名（label.zh，已反转义；无对应单位定义 → null） */
+        /** 单位中文名（label.zh；无对应单位定义 → null） */
         val unitLabelZh: String?,
-        /** 单位英文名（nameEn；无 → null） */
+        /** 单位英文名（label.en；无 → null） */
         val unitLabelEn: String?,
         /** 单位色板（语义名 → #hex；无 → 空表，导入器回落 CSS 提取色） */
         val palette: Map<String, String>,
-    )
+        /** 空会话主标题（hero.ja，如「弐号機、発進」） */
+        val heroTitle: String?,
+        /** 空会话副标题（hero.en，如「EVANGELION UNIT-02 · LAUNCH」） */
+        val heroSubtitle: String?,
+        /** 侧栏品牌字（kanji，如「弐号機」） */
+        val brandTitle: String?,
+        /** 开机标题卡主行（title.ja，如「弐号機 起動」） */
+        val bootTitle: String?,
+        /** 开机标题卡副行（title.en，如「EVANGELION UNIT-02 · ACTIVATED」） */
+        val bootSubtitle: String?,
+        /** 开机 TTS 台词（title.voice，如「エヴァンゲリオン弐号機、起動。」） */
+        val bootVoice: String?,
+    ) {
+        constructor(
+            key: String,
+            backdropSvg: String?,
+            markSvg: String?,
+            unitLabelZh: String?,
+            unitLabelEn: String?,
+            palette: Map<String, String>,
+        ) : this(key, backdropSvg, markSvg, unitLabelZh, unitLabelEn, palette, null, null, null, null, null, null)
+    }
 
     data class Result(
         val skins: List<Skin>,
@@ -76,10 +100,18 @@ internal object SkinTableParser {
     private val UNIT_PALETTE_RE = Regex("palette\\s*:\\s*\\{([^{}]+)\\}")
     private val HEX_PAIR_RE = Regex("([A-Za-z][\\w]*)\\s*:\\s*\"(#[0-9a-fA-F]{3,8})\"")
     private val LABEL_ZH_RE = Regex("label\\s*:\\s*\\{\\s*zh\\s*:\\s*\"([^\"]+)\"")
+    private val LABEL_EN_RE = Regex("label\\s*:\\s*\\{\\s*zh\\s*:\\s*\"[^\"]+\"\\s*,\\s*en\\s*:\\s*\"([^\"]+)\"")
     private val NAME_EN_RE = Regex("nameEn\\s*:\\s*\"([^\"]+)\"")
+    private val HERO_RE = Regex("hero\\s*:\\s*\\{\\s*ja\\s*:\\s*\"([^\"]+)\"\\s*,\\s*en\\s*:\\s*\"([^\"]+)\"\\s*\\}")
+    private val BOOT_TITLE_RE =
+        Regex("title\\s*:\\s*\\{[^{}]*?ja\\s*:\\s*\"([^\"]+)\"\\s*,\\s*en\\s*:\\s*\"([^\"]+)\"\\s*,\\s*voice\\s*:\\s*\"([^\"]+)\"")
+    private val KANJI_RE = Regex("kanji\\s*:\\s*\"([^\"]+)\"")
     private val JS_UNICODE_RE = Regex("\\\\u([0-9a-fA-F]{4})")
+    private val JS_HEX_ESC_RE = Regex("\\\\x([0-9a-fA-F]{2})")
 
-    private const val UNIT_WINDOW_CHARS = 2000
+    // 窗口 4800 字符：实测 eva 包里 palette 之后的 surfaces/gate/title/hero/voiceName
+    // 一路排到 id 后 ~4400 字符（title 4172-4193、hero 4374-4395），2000 会漏
+    private const val UNIT_WINDOW_CHARS = 4800
     private const val MAX_UNITS = 8
 
     /**
@@ -120,7 +152,7 @@ internal object SkinTableParser {
             defaultHexes["green"] = m.groupValues[3]
             defaultHexes["markText"] = m.groupValues[4]
         }
-        // ── 5) 单位定义（id → 命名 + 色板）：按皮肤 key 对号入座。
+        // ── 5) 单位定义（id → 命名/文案/色板）：按皮肤 key 对号入座。
         //    只收集皮肤 key 命中的单位——包里散落大量场景 id，窗口扫描会误触别处
         //    的 palette，白收集既浪费又可能撞 MAX 上限把真正的单位挤掉 ──
         val wanted = skins.map { it.key }.toSet()
@@ -132,6 +164,12 @@ internal object SkinTableParser {
                 unitLabelZh = unit.labelZh,
                 unitLabelEn = unit.labelEn,
                 palette = unit.palette,
+                heroTitle = unit.heroJa,
+                heroSubtitle = unit.heroEn,
+                brandTitle = unit.kanji,
+                bootTitle = unit.bootJa,
+                bootSubtitle = unit.bootEn,
+                bootVoice = unit.bootVoice,
             )
         }
         return Result(
@@ -142,12 +180,22 @@ internal object SkinTableParser {
         )
     }
 
-    private data class UnitDef(val labelZh: String?, val labelEn: String?, val palette: Map<String, String>)
+    private data class UnitDef(
+        val labelZh: String?,
+        val labelEn: String?,
+        val palette: Map<String, String>,
+        val heroJa: String?,
+        val heroEn: String?,
+        val kanji: String?,
+        val bootJa: String?,
+        val bootEn: String?,
+        val bootVoice: String?,
+    )
 
     /**
      * 单位定义扫描：`id:"<key>"` 起的窗口内找 `palette:{…}`（含 accent+marking 才认）。
      * [wanted] = 皮肤 key 集合（只收这些 id；窗口 2000 字符覆盖 id→palette 之间的
-     * label/kanji/nameEn 等字段）。同一 key 取首次命中（单位定义在包内只出现一次）。
+     * label/kanji/hero/title 等字段）。同一 key 取首次命中（单位定义在包内只出现一次）。
      */
     private fun parseUnits(source: String, wanted: Set<String>): Map<String, UnitDef> {
         val out = LinkedHashMap<String, UnitDef>()
@@ -162,15 +210,29 @@ internal object SkinTableParser {
                 .associate { it.groupValues[1] to it.groupValues[2] }
             if (!hexes.containsKey("accent") || !hexes.containsKey("marking")) continue
             val zh = LABEL_ZH_RE.find(window)?.groupValues[1]?.let(::unescapeJs)
-            val en = NAME_EN_RE.find(window)?.groupValues[1]?.let(::unescapeJs)
-            out[key] = UnitDef(zh, en, hexes)
+            val en = (LABEL_EN_RE.find(window)?.groupValues[1]
+                ?: NAME_EN_RE.find(window)?.groupValues[1])?.let(::unescapeJs)
+            val hero = HERO_RE.find(window)
+            val boot = BOOT_TITLE_RE.find(window)
+            out[key] = UnitDef(
+                labelZh = zh,
+                labelEn = en,
+                palette = hexes,
+                heroJa = hero?.groupValues?.get(1)?.let(::unescapeJs),
+                heroEn = hero?.groupValues?.get(2)?.let(::unescapeJs),
+                kanji = KANJI_RE.find(window)?.groupValues?.get(1)?.let(::unescapeJs),
+                bootJa = boot?.groupValues?.get(1)?.let(::unescapeJs),
+                bootEn = boot?.groupValues?.get(2)?.let(::unescapeJs),
+                bootVoice = boot?.groupValues?.get(3)?.let(::unescapeJs),
+            )
         }
         return out
     }
 
-    /** JS 源码里的 `\uXXXX` 转中文（label.zh 是 unicode 转义形态）。 */
+    /** JS 源码里的 `\uXXXX` / `\xXX` 转字符（label/hero/title 都是转义形态）。 */
     private fun unescapeJs(s: String): String =
         JS_UNICODE_RE.replace(s) { m -> m.groupValues[1].toInt(16).toChar().toString() }
+            .let { r -> JS_HEX_ESC_RE.replace(r) { m -> m.groupValues[1].toInt(16).toChar().toString() } }
 
     /**
      * Q1 同款配色替换（纯函数可单测）：把 SVG 里的默认 hex 换成该皮肤的单位配色。
