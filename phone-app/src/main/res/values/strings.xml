@@ -605,6 +605,13 @@
     <string name="chat_empty_hint">和乐奇开始聊天吧，回复将通过眼镜语音播报</string>
     <string name="chat_welcome_title">你好，我是乐奇</string>
     <string name="chat_theme_switched">已切换主题：%1$s</string>
+    <string name="boot_warning">警告</string>
+    <string name="boot_entry_plug">插入栓 · 已插入</string>
+    <string name="boot_lcl">LCL 注水</string>
+    <string name="boot_a10">A10 连接 · 正常</string>
+    <string name="boot_sync_rate">同步率</string>
+    <string name="boot_activate">「%1$s」起動</string>
+    <string name="boot_skip_hint">长按跳过</string>
     <string name="chat_suggest_schedule">今天有什么安排？</string>
     <string name="chat_suggest_weather">看看现在的天气</string>
     <string name="chat_suggest_music">放一首歌</string>

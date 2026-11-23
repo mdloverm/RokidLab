@@ -11,6 +11,7 @@ import android.os.Build
 import android.provider.Settings
 import android.util.Log
 import android.widget.Toast
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.ExperimentalFoundationApi
@@ -41,13 +42,21 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.systemGestureExclusion
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -94,10 +103,18 @@ import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
@@ -159,8 +176,13 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlin.math.cos
+import kotlin.math.sin
+import kotlin.math.sqrt
 
 private const val TAG = "ChatScreen"
+/** 主题开机动画「进程内只播一次」标记（会话语义 = 进程生命周期，2026-11-23） */
+private var themeBootPlayed = false
 private const val CHAT_PREFS = "chat_prefs"
 /** 待发送图片缩略图的采样解码上限（M12，2026-10-18）：原图 4000×3000 全量解码 ≈48MB，
  *  正是 ChatImageCache 在华为 P20 上 OOM 的同款路径；1024 对气泡缩略图绰绰有余，
@@ -1487,6 +1509,9 @@ internal fun ChatModule(app: LabApplication) {
     // 聊天背景层（2026-11-23 壁纸通道）：无壁纸 = 原纯色 BrewBg；有壁纸 = 降采样图片 +
     // 阅读保护 scrim（压暗一层，气泡文字仍可读）。壁纸经 WallpaperStore 管理。
     ChatWallpaperLayer()
+    // 主题环境层（2026-11-23 主题改造）：激活主题时叠加六边形网格漂移 + 标记色呼吸辉光
+    // （双层反向漂移 = 时间视差）。无主题时不画任何东西，观感零变化。
+    ThemeAmbientLayer()
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -2645,6 +2670,23 @@ internal fun ChatModule(app: LabApplication) {
     LaunchedEffect(Unit) { DshPetOverlayState.sync(ctx) }
     // 聊天背景壁纸：进页恢复激活壁纸（prefs → snapshot state，壁纸层据此重组）
     LaunchedEffect(Unit) { WallpaperStore.loadActive(ctx) }
+    // 主题开机动画（2026-11-23 主题改造）：进聊天页且当前激活整套主题时播一次；
+    // 进程内只播一次（themeBootPlayed 标记），无激活主题不播。覆盖层全屏压在最上。
+    var showBoot by remember { mutableStateOf(false) }
+    var bootThemeName by remember { mutableStateOf("") }
+    LaunchedEffect(Unit) {
+        if (themeBootPlayed) return@LaunchedEffect
+        val themes = withContext(Dispatchers.IO) {
+            runCatching { ThemeStore.list(ctx) }.getOrDefault(emptyList())
+        }
+        val active = themes.firstOrNull { it.id == BrewThemeManager.activeCustomId } ?: return@LaunchedEffect
+        themeBootPlayed = true
+        bootThemeName = active.name
+        showBoot = true
+    }
+    if (showBoot) {
+        ThemeBootOverlay(themeName = bootThemeName, onDone = { showBoot = false })
+    }
     if (DshPetOverlayState.liveEnabled) {
         DshPetOverlay(Modifier.fillMaxSize())
     }
@@ -3199,5 +3241,314 @@ private fun ChatWallpaperLayer() {
         )
         // 阅读保护 scrim：压暗一层，聊天气泡文字仍可读
         Box(Modifier.fillMaxSize().background(BrewBg.copy(alpha = 0.55f)))
+    }
+}
+
+/**
+ * 主题环境层（2026-11-23 主题改造）：激活整套主题时叠加在壁纸之上、内容之下的
+ * 程序化动效——①六边形网格慢速漂移（EVA 机体纹样意象）；②双层网格反向漂移
+ * 形成时间视差；③主题标记色（chat 槽位）呼吸辉光。全部 Canvas 程序化绘制，
+ * 不加载任何位图（内存零开销）；取色失败 / 无激活主题时不画，观感零变化。
+ */
+@Composable
+private fun ThemeAmbientLayer() {
+    val ctx = LocalContext.current
+    var accentHex by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(BrewThemeManager.activeCustomId) {
+        val id = BrewThemeManager.activeCustomId
+        accentHex = if (id == null) {
+            null
+        } else {
+            withContext(Dispatchers.IO) {
+                runCatching {
+                    ThemeStore.list(ctx).firstOrNull { it.id == id }?.colors?.get("chat")
+                }.getOrNull()
+            }
+        }
+    }
+    val hex = accentHex ?: return
+    val accent = remember(hex) {
+        runCatching { Color(android.graphics.Color.parseColor(hex)) }.getOrNull()
+    } ?: return
+    val infinite = rememberInfiniteTransition(label = "themeAmbient")
+    // 呼吸：3.2s 往返的柔和起伏（辉光透明度调制）
+    val breathe by infinite.animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(tween(3200, easing = FastOutSlowInEasing), RepeatMode.Reverse),
+        label = "breathe",
+    )
+    // 漂移相位：26s 线性循环（循环边界处网格间距整数倍复位，无跳变）
+    val drift by infinite.animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(tween(26000, easing = LinearEasing)),
+        label = "drift",
+    )
+    Canvas(Modifier.fillMaxSize()) {
+        // 层1：六边形网格，右下慢漂
+        drawHexGrid(
+            r = 64.dp.toPx(),
+            dx = drift * 64.dp.toPx() * 6f,
+            dy = drift * 64.dp.toPx() * 3.4f,
+            color = accent.copy(alpha = 0.06f),
+            stroke = 1.dp.toPx(),
+        )
+        // 层2：稀疏大网格，反向漂移 → 时间视差
+        drawHexGrid(
+            r = 116.dp.toPx(),
+            dx = -drift * 116.dp.toPx() * 4.8f,
+            dy = drift * 116.dp.toPx() * 2.6f,
+            color = accent.copy(alpha = 0.045f),
+            stroke = 1.dp.toPx(),
+        )
+        // 辉光：右上主光斑 + 左下呼应光斑，透明度随呼吸起伏
+        val glow = 0.5f + 0.5f * breathe
+        drawRect(
+            brush = Brush.radialGradient(
+                colors = listOf(accent.copy(alpha = 0.17f * glow), Color.Transparent),
+                center = Offset(size.width * 0.85f, size.height * 0.10f),
+                radius = size.maxDimension * 0.72f,
+            ),
+        )
+        drawRect(
+            brush = Brush.radialGradient(
+                colors = listOf(accent.copy(alpha = 0.11f * glow), Color.Transparent),
+                center = Offset(size.width * 0.08f, size.height * 0.92f),
+                radius = size.maxDimension * 0.55f,
+            ),
+        )
+    }
+}
+
+/** 平铺六边形网格（flat-top，列错半格）：绘制区外扩两格，漂移相位取模防越画越大。 */
+private fun DrawScope.drawHexGrid(r: Float, dx: Float, dy: Float, color: Color, stroke: Float) {
+    val w = 1.5f * r
+    val h = sqrt(3f) * r
+    val offX = -((dx % w) + w) % w
+    val offY = -((dy % h) + h) % h
+    var col = 0
+    var x = offX - w * 2f
+    while (x < size.width + w * 2f) {
+        var y = offY - h * 2f + if (col % 2 == 1) h / 2f else 0f
+        while (y < size.height + h * 2f) {
+            drawHexagon(x, y, r * 0.92f, color, stroke)
+            y += h
+        }
+        x += w
+        col++
+    }
+}
+
+/** 单个六边形描边（flat-top 六顶点闭合路径）。 */
+private fun DrawScope.drawHexagon(cx: Float, cy: Float, r: Float, color: Color, strokeW: Float) {
+    val path = Path()
+    for (i in 0 until 6) {
+        val ang = Math.PI / 3.0 * i
+        val px = cx + (r * cos(ang)).toFloat()
+        val py = cy + (r * sin(ang)).toFloat()
+        if (i == 0) path.moveTo(px, py) else path.lineTo(px, py)
+    }
+    path.close()
+    drawPath(path, color, style = Stroke(strokeW))
+}
+
+/**
+ * 主题开机动画（2026-11-23 主题改造）：进聊天页且激活整套主题时播一次的全屏覆盖层。
+ * 硬切序列（EVA 起动意象，段间无过渡）：警告条 → 插入栓 → LCL 注水 → A10 连接 →
+ * 同步率爬升 → 「<主题名> 起動」标题卡 → 淡出，全程约 5s。
+ * 长按任意位置 1.2s 跳过（底部细进度条反馈）。无主题不播（调用方保证）。
+ * 全屏覆盖层走原始 Dialog（与 ScreenshotViewerDialog 同一条豁免，RULES 弹窗规范）。
+ */
+@Composable
+private fun ThemeBootOverlay(themeName: String, onDone: () -> Unit) {
+    Dialog(
+        onDismissRequest = { /* 硬切序列不响应点外关闭；跳过只走长按 */ },
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        val accent = BrewChat
+        var phase by remember { mutableStateOf(0) }
+        var syncRate by remember { mutableStateOf(0) }
+        val fade = remember { Animatable(1f) }
+        // 长按跳过：按住时长 / 1.2s 的进度（0 = 未按）
+        var skipProgress by remember { mutableStateOf(0f) }
+        LaunchedEffect(Unit) {
+            // 段间硬切：到点直接切下一帧（EVA 风格）
+            delay(600); phase = 1
+            delay(700); phase = 2
+            delay(700); phase = 3
+            delay(700); phase = 4
+            // 同步率爬升：约 1.2s 从 0 到 100
+            val t0 = withFrameNanos { System.nanoTime() }
+            while (syncRate < 100) {
+                withFrameNanos { }
+                val elapsed = (System.nanoTime() - t0) / 1_000_000
+                syncRate = (elapsed * 100 / 1200).toInt().coerceAtMost(100)
+            }
+            phase = 5
+            delay(900)
+            fade.animateTo(0f, tween(400))
+            onDone()
+        }
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color.Black)
+                .pointerInput(Unit) {
+                    awaitEachGesture {
+                        awaitFirstDown(requireUnconsumed = false)
+                        val t0 = System.nanoTime()
+                        var skip = false
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            val elapsed = (System.nanoTime() - t0) / 1_000_000f
+                            skipProgress = (elapsed / 1200f).coerceAtMost(1f)
+                            if (elapsed >= 1200f) {
+                                skip = true
+                                break
+                            }
+                            if (event.changes.all { !it.pressed }) break
+                        }
+                        skipProgress = 0f
+                        if (skip) onDone()
+                    }
+                },
+            contentAlignment = Alignment.Center,
+        ) {
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.Center,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .graphicsLayer { alpha = fade.value },
+            ) {
+                when (phase) {
+                    0 -> {
+                        // 警告条：上下两道斜纹 + 「警告」字样
+                        BootHazardStripe(accent)
+                        Spacer(Modifier.height(18.dp))
+                        Text(
+                            text = stringResource(R.string.boot_warning),
+                            color = accent,
+                            fontSize = 22.sp,
+                            fontWeight = FontWeight.Black,
+                            letterSpacing = 8.sp,
+                        )
+                        Spacer(Modifier.height(18.dp))
+                        BootHazardStripe(accent)
+                    }
+                    in 1..3 -> {
+                        // 终端读出：逐段追加（硬切，出现即定格）
+                        val l1 = stringResource(R.string.boot_entry_plug)
+                        val l2 = stringResource(R.string.boot_lcl)
+                        val l3 = stringResource(R.string.boot_a10)
+                        val lines = buildList {
+                            if (phase >= 1) add(l1)
+                            if (phase >= 2) add(l2)
+                            if (phase >= 3) add(l3)
+                        }
+                        lines.forEach { line ->
+                            Text(
+                                text = line,
+                                color = accent,
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.Medium,
+                                modifier = Modifier.padding(vertical = 6.dp),
+                            )
+                        }
+                    }
+                    4 -> {
+                        Text(
+                            text = stringResource(R.string.boot_sync_rate),
+                            color = accent,
+                            fontSize = 16.sp,
+                            fontWeight = FontWeight.Medium,
+                            letterSpacing = 4.sp,
+                        )
+                        Spacer(Modifier.height(10.dp))
+                        Text(
+                            text = "$syncRate%",
+                            color = accent,
+                            fontSize = 44.sp,
+                            fontWeight = FontWeight.Black,
+                        )
+                    }
+                    else -> {
+                        // 标题卡：主题名 + 起動
+                        Text(
+                            text = stringResource(R.string.boot_activate, themeName),
+                            color = accent,
+                            fontSize = 24.sp,
+                            fontWeight = FontWeight.Black,
+                            letterSpacing = 2.sp,
+                            textAlign = TextAlign.Center,
+                            modifier = Modifier.padding(horizontal = 24.dp),
+                        )
+                        Spacer(Modifier.height(14.dp))
+                        // 装饰分隔线（与 BrewDialog 同意象）
+                        Box(
+                            Modifier
+                                .width(120.dp)
+                                .height(2.dp)
+                                .background(accent),
+                        )
+                    }
+                }
+            }
+            // 长按跳过进度条：按住时在底部出现细条
+            if (skipProgress > 0f) {
+                Box(
+                    Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(bottom = 28.dp)
+                        .fillMaxWidth(0.6f)
+                        .height(3.dp)
+                        .background(BrewMuted.copy(alpha = 0.3f)),
+                ) {
+                    Box(
+                        Modifier
+                            .fillMaxWidth(skipProgress)
+                            .fillMaxHeight()
+                            .background(accent),
+                    )
+                }
+            }
+            // 跳过提示（恒显小字，弱化不抢戏）
+            Text(
+                text = stringResource(R.string.boot_skip_hint),
+                color = BrewMuted,
+                fontSize = 11.sp,
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(bottom = 14.dp),
+            )
+        }
+    }
+}
+
+/** 开机动画警告斜纹条：黑底上等距 accent 斜块，充满宽度。 */
+@Composable
+private fun BootHazardStripe(accent: Color) {
+    Canvas(
+        Modifier
+            .fillMaxWidth(0.7f)
+            .height(8.dp),
+    ) {
+        val band = 14.dp.toPx()
+        val h = size.height
+        var x = -h
+        while (x < size.width + h) {
+            drawPath(
+                path = Path().apply {
+                    moveTo(x, h)
+                    lineTo(x + h, 0f)
+                    lineTo(x + h + band, 0f)
+                    lineTo(x + band, h)
+                    close()
+                },
+                color = accent,
+            )
+            x += (h + band) * 2f
+        }
     }
 }
