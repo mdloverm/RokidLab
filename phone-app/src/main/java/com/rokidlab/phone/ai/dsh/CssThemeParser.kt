@@ -50,10 +50,14 @@ internal object CssThemeParser {
     fun extractVars(css: String): Map<String, String> {
         val cleaned = css.replace(Regex("/\\*.*?\\*/", RegexOption.DOT_MATCHES_ALL), " ")
         val out = LinkedHashMap<String, String>()
-        val re = Regex("--([A-Za-z0-9_-]+)\\s*:\\s*([^;{}\\n]+)")
+        // `"?` 桥（dsh-theme-songgrid 实证）：不少包把颜色 token 写在 JS 对象里——
+        // `"--dsw-alias-bg-base": "#F7F5EF"`，名与冒号之间隔着闭合引号，不桥接则
+        // 整包颜色全漏（只剩模板 CSS 里的零星变量，matched<2 被判无配色拒装）。
+        val re = Regex("--([A-Za-z0-9_-]+)\\s*\"?\\s*:\\s*([^;{}\\n]+)")
         for (m in re.findAll(cleaned)) {
             val name = m.groupValues[1].lowercase()
-            val value = m.groupValues[2].trim().trim('\'', '"')
+            // JS 对象条目以逗号结尾（CSS 声明的 ; 不在捕获内）：先剥尾逗号再剥引号
+            val value = m.groupValues[2].trim().trimEnd(',').trim().trim('\'', '"').trim()
             if (value.isNotEmpty()) out[name] = value
         }
         return out

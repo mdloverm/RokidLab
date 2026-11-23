@@ -38,6 +38,30 @@ class CssThemeParserTest {
     // ── 颜色解析 ──
 
     @Test
+    fun `JS 对象风格的带引号 token 也能提取`() {
+        // dsh-theme-songgrid@0.1.9 实证（用户反馈「不能安装」的根因）：颜色 token 写在
+        // JS 对象里——名与冒号之间隔着闭合引号、条目以逗号结尾；正则不桥接引号 +
+        // 不剥尾逗号则整包颜色全漏（只剩 1 个 accent，matched<2 被判无配色拒装）
+        val js = """
+            const light = Object.freeze({
+              tokens: Object.freeze({
+                "--dsw-alias-bg-base": "#F7F5EF",
+                "--dsw-alias-label-primary": "#26221C",
+                "--dsw-alias-brand-primary": "#3A7284",
+                "--dsw-alias-border-l1": "rgba(38, 34, 28, 0.06)",
+              }),
+            });
+            const css = ":root { --sg-accent-editorial: #9A6B50; }";
+        """.trimIndent()
+        val vars = CssThemeParser.extractVars(js)
+        assertEquals("#F7F5EF", vars["dsw-alias-bg-base"])
+        assertEquals("#26221C", vars["dsw-alias-label-primary"])
+        assertEquals("#3A7284", vars["dsw-alias-brand-primary"])
+        assertEquals("rgba(38, 34, 28, 0.06)", vars["dsw-alias-border-l1"])
+        assertEquals("#9A6B50", vars["sg-accent-editorial"])
+    }
+
+    @Test
     fun `hex 三位 六位 八位`() {
         assertEquals(0xFFFF0000, CssThemeParser.parseColor("#f00", emptyMap()))
         assertEquals(0xFF00FF00, CssThemeParser.parseColor("#00ff00", emptyMap()))
