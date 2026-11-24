@@ -49,6 +49,11 @@ internal object DshThemeImporter {
     // .svg（2026-11-24 全量审计缺口修复）：songgrid 等包的背景是 SVG 矢量图，
     // 之前上游过滤把它丢掉导致主题通道拿不到背景（壁纸通道有、主题通道没有的怪象）
     private val IMAGE_EXTS = listOf(".png", ".webp", ".jpg", ".jpeg", ".svg")
+    // .woff2（2026-11-24 原版开机动画通道）：主题自带字体（EVA Mincho/Condensed）随包提取
+    private val FONT_EXTS = listOf(".woff2", ".woff")
+
+    /** 单个流式拉取条目的字节天花板（cinema bundle 实测 629KB、voice 392KB，字体 ~50KB） */
+    const val MAX_ENTRY_BYTES = 2 * 1024 * 1024
 
     /** 流式拉取的条目过滤器：CSS/文本/图片全收（挑选/caps 在 pick 阶段做，可单测） */
     private fun isThemeEntry(path: String): Boolean {
@@ -59,7 +64,8 @@ internal object DshThemeImporter {
         ) return false
         return CSS_EXTS.any { base.endsWith(it) } ||
             TEXT_EXTS.any { base.endsWith(it) } ||
-            IMAGE_EXTS.any { base.endsWith(it) }
+            IMAGE_EXTS.any { base.endsWith(it) } ||
+            FONT_EXTS.any { base.endsWith(it) }
     }
 
     /** 从 tar 条目里挑出 CSS 候选：大小天花板 + 确定性按路径排序 capped（可单测）。 */
@@ -365,6 +371,35 @@ internal object DshThemeImporter {
             val specs = skinSpecs(id, themeName, mapped.slots, parsedSkins, now,
                 skinNameFallback = { key -> ctx.getString(R.string.dsh_theme_skin_name, key) })
 
+            // ── 3.6) 原版开机动画通道（2026-11-24 用户拍板「必须跑主题自带的动画」）：
+            // 包内 lib/client.cinema.js（three.js 3D 场景 + HUD 监视器，esbuild 自包含 bundle）
+            // + lib/client.voice.js（内嵌 base64 mp3 的原版配音）+ assets/fonts/*.woff2 原样落盘；
+            // unit 数据 + 包 locale 界面文案由 [UnitParser] 静态提取成 unit.json（不执行 JS）。
+            // 四样全齐才启用：WebView 加载缺一个即整链回落原生开机动画。
+            val cinemaEntry = entries.firstOrNull {
+                it.path.substringAfterLast('/').endsWith("client.cinema.js") && it.bytes.size in 1..MAX_ENTRY_BYTES
+            }
+            val voiceEntry = entries.firstOrNull {
+                it.path.substringAfterLast('/').endsWith("client.voice.js") && it.bytes.size in 1..MAX_ENTRY_BYTES
+            }
+            val fontEntries = entries.filter { e ->
+                val base = e.path.substringAfterLast('/').lowercase()
+                base.endsWith(".woff2") || base.endsWith(".woff")
+            }.take(6)
+            // cinema 文案（gate/skip/confirm 按钮文字）内嵌在 client.js 的平铺语言表里
+            val clientJsText = entries.firstOrNull {
+                it.path.substringAfterLast('/').endsWith("client.js") && it.bytes.size in 1..MAX_ENTRY_BYTES
+            }?.bytes?.toString(Charsets.UTF_8)
+            val unitJson = cinemaEntry?.let {
+                runCatching {
+                    UnitParser.buildUnitJson(it.bytes.toString(Charsets.UTF_8), clientJsText)
+                }.getOrNull() ?: run {
+                    Log.w(TAG, "cinema bundle present but unit parse failed → native boot fallback")
+                    null
+                }
+            }
+            val cinemaOk = cinemaEntry != null && unitJson != null
+
             // ── 4) 逐档案落盘（皮肤 SVG + 图标 → 档案目录；meta 记录路径）→ 激活第一套 ──
             val saved = ArrayList<ThemeProfile>()
             for (spec in specs) {
@@ -398,6 +433,33 @@ internal object DshThemeImporter {
                 } catch (t: Throwable) {
                     Log.w(TAG, "skin asset save failed: ${t.message}")
                 }
+                // ── 原版开机动画资产（cinema.js/voice.js/fonts/unit.json，每个皮肤档案一份）──
+                var cinemaPath: String? = null
+                var voicePath: String? = null
+                var fontsDir: String? = null
+                var unitJsonPath: String? = null
+                if (cinemaOk) {
+                    try {
+                        val c = File(dir, "cinema.js")
+                        c.writeBytes(cinemaEntry!!.bytes)
+                        cinemaPath = c.absolutePath
+                        voiceEntry?.let {
+                            val v = File(dir, "voice.js")
+                            v.writeBytes(it.bytes)
+                            voicePath = v.absolutePath
+                        }
+                        val fonts = File(dir, "fonts")
+                        fonts.mkdirs()
+                        fontEntries.forEach { e -> File(fonts, e.path.substringAfterLast('/')).writeBytes(e.bytes) }
+                        if (fontEntries.isNotEmpty()) fontsDir = fonts.absolutePath
+                        val uj = File(dir, "unit.json")
+                        uj.writeText(unitJson!!)
+                        unitJsonPath = uj.absolutePath
+                    } catch (t: Throwable) {
+                        Log.w(TAG, "cinema asset save failed: ${t.message}")
+                        cinemaPath = null; voicePath = null; fontsDir = null; unitJsonPath = null
+                    }
+                }
                 val profile = ThemeProfile(
                     id = spec.id,
                     name = spec.name,
@@ -426,6 +488,10 @@ internal object DshThemeImporter {
                     bootFinalEn = spec.bootFinalEn,
                     bootFinalVoice = spec.bootFinalVoice,
                     bootSyncStop = spec.bootSyncStop,
+                    cinemaPath = cinemaPath,
+                    voicePath = voicePath,
+                    fontsDir = fontsDir,
+                    unitJsonPath = unitJsonPath,
                 )
                 when (val r = ThemeStore.saveImported(ctx, profile)) {
                     is ThemeStore.ImportResult.Ok -> saved.add(profile)

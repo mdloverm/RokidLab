@@ -81,6 +81,17 @@ data class ThemeProfile(
     val bootFinalVoice: String? = null,
     /** 同步率冻结值（syncStop，如 99.2）；null = 99.2 默认 */
     val bootSyncStop: Double? = null,
+    // ── 原版开机动画通道（2026-11-24 用户拍板「必须跑主题自带的动画」）──
+    // 主题包自带的 lib/client.cinema.js（three.js 3D 场景 + HUD 监视器 bundle）等资产
+    // 原样落盘，开机时 WebView 原样加载运行主题自己的动画代码；null = 包里没有 → 原生动画。
+    /** 主题自带 cinema bundle（cinema.js，原样字节）；null = 无原版动画 */
+    val cinemaPath: String? = null,
+    /** 主题自带配音 chunk（voice.js，内嵌 base64 mp3）；null = 原版播报走 TTS 回落 */
+    val voicePath: String? = null,
+    /** 主题字体目录（fonts/，EVA Mincho/Condensed woff2）；null = 无主题字体 */
+    val fontsDir: String? = null,
+    /** unit.json（unit 数据 + 包 locale 界面文案，UnitParser 静态提取）；null = 同上 */
+    val unitJsonPath: String? = null,
 )
 
 object ThemeStore {
@@ -117,6 +128,11 @@ object ThemeStore {
     private const val KEY_BOOT_FINAL_EN = "bootFinalEn"
     private const val KEY_BOOT_FINAL_VOICE = "bootFinalVoice"
     private const val KEY_BOOT_SYNC_STOP = "bootSyncStop"
+    // ── 原版开机动画通道（2026-11-24）──
+    private const val KEY_CINEMA_PATH = "cinemaPath"
+    private const val KEY_VOICE_PATH = "voicePath"
+    private const val KEY_FONTS_DIR = "fontsDir"
+    private const val KEY_UNIT_JSON_PATH = "unitJsonPath"
 
     fun rootDir(ctx: Context): File = File(ctx.filesDir, DIR)
 
@@ -220,6 +236,10 @@ object ThemeStore {
             bootFinalEn = o.optString(KEY_BOOT_FINAL_EN).ifBlank { null },
             bootFinalVoice = o.optString(KEY_BOOT_FINAL_VOICE).ifBlank { null },
             bootSyncStop = if (o.has(KEY_BOOT_SYNC_STOP)) o.optDouble(KEY_BOOT_SYNC_STOP).takeIf { !it.isNaN() } else null,
+            cinemaPath = o.optString(KEY_CINEMA_PATH).ifBlank { null },
+            voicePath = o.optString(KEY_VOICE_PATH).ifBlank { null },
+            fontsDir = o.optString(KEY_FONTS_DIR).ifBlank { null },
+            unitJsonPath = o.optString(KEY_UNIT_JSON_PATH).ifBlank { null },
         )
     } catch (_: Throwable) {
         null
@@ -260,6 +280,10 @@ object ThemeStore {
         m.bootFinalEn?.let { put(KEY_BOOT_FINAL_EN, it) }
         m.bootFinalVoice?.let { put(KEY_BOOT_FINAL_VOICE, it) }
         m.bootSyncStop?.let { put(KEY_BOOT_SYNC_STOP, it) }
+        m.cinemaPath?.let { put(KEY_CINEMA_PATH, it) }
+        m.voicePath?.let { put(KEY_VOICE_PATH, it) }
+        m.fontsDir?.let { put(KEY_FONTS_DIR, it) }
+        m.unitJsonPath?.let { put(KEY_UNIT_JSON_PATH, it) }
     }
 
     private fun readMeta(ctx: Context, themeId: String): ThemeProfile? {

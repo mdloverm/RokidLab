@@ -64,6 +64,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.io.File
 import java.util.Locale
 import kotlin.math.exp
 import kotlin.math.pow
@@ -136,11 +137,29 @@ internal fun ThemeBootHost() {
         show = true
     }
     if (show) {
-        ThemeBootOverlay(
-            themeName = profile?.name.orEmpty(),
-            profile = profile,
-            onDone = { show = false },
-        )
+        val p = profile
+        // ── 原版动画通道（2026-11-24）：主题包自带 cinema bundle + unit.json 全在 → WebView
+        // 原样加载主题自己的动画代码；任一缺失（包没带/解析失败）→ 原生复刻动画兜底。
+        val cinemaOk = p != null && p.cinemaPath != null && p.unitJsonPath != null &&
+            File(p.cinemaPath!!).isFile && File(p.unitJsonPath!!).isFile
+        if (cinemaOk) {
+            var useNative by remember(p!!.id) { mutableStateOf(false) }
+            if (useNative) {
+                ThemeBootOverlay(themeName = p.name, profile = p, onDone = { show = false })
+            } else {
+                DshCinemaBootHost(
+                    profile = p,
+                    onDone = { show = false },
+                    onFallback = { useNative = true },
+                )
+            }
+        } else {
+            ThemeBootOverlay(
+                themeName = profile?.name.orEmpty(),
+                profile = profile,
+                onDone = { show = false },
+            )
+        }
     }
 }
 

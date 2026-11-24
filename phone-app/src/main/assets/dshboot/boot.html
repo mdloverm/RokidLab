@@ -1,0 +1,133 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<title>EVA cinema</title>
+<style>
+  html,body{margin:0;padding:0;width:100%;height:100%;background:#000;overflow:hidden;
+    -webkit-tap-highlight-color:transparent;touch-action:none;overscroll-behavior:none}
+  #host{position:absolute;inset:0}
+</style>
+</head>
+<body>
+<div id="host"></div>
+<script>
+// DSH cinema WebView 壳（2026-11-24，用户拍板「必须跑主题自带的开机动画」）：
+// 原样加载主题包自带的 client.cinema.js（three.js 3D 场景 + HUD 监视器 bundle）
+// 与 client.voice.js（内嵌 base64 mp3 的原版配音），壳只提供宿主环境垫片。
+// （壳代码内联在本页：外部 script 在部分 WebView 上不发起请求，原因见日志排查）
+(function () {
+  "use strict";
+
+  var qs = new URLSearchParams(location.search);
+  var themeId = qs.get("theme") || "";
+  if (!themeId) { failBoot("missing theme id"); return; }
+  // WebView 假域映射：/theme/<id>/ → files/dsh_themes/<id>/
+  var base = "/theme/" + encodeURIComponent(themeId) + "/";
+
+  function failBoot(reason) {
+    try { window.DshBoot && window.DshBoot.log("FAIL " + reason); } catch (e) { /* bridge 未就绪 */ }
+    try { window.DshBoot && window.DshBoot.fail(String(reason || "unknown")); } catch (e) { /* bridge 未就绪 */ }
+  }
+  function step(msg) { try { window.DshBoot && window.DshBoot.log(msg); } catch (e) { /* ignore */ } }
+  function bridge() { return window.DshBoot; }
+
+  // ── 宿主 ModuleLoader 垫片：主题 bundle 以 __ModuleLoader__.load({chunk,factory}) 注册 ──
+  var mods = {};
+  function req(name) {
+    var key = String(name).replace(/^\.\//, "").replace(/^.*\//, "");
+    return mods[key];
+  }
+  req.async = function (name) { return Promise.resolve(req(name)); };
+  window.__ModuleLoader__ = {
+    load: function (def) {
+      try {
+        var out = def.factory(req);
+        mods[def.chunk] = out;
+        step("chunk loaded: " + def.chunk);
+      } catch (e) { failBoot("chunk " + def.chunk + ": " + e); }
+    },
+  };
+
+  // ── speechSynthesis 桥：Android WebView 无内置语音合成 → 转发系统 TTS（ja-JP）──
+  function Utterance(text) {
+    this.text = String(text); this.lang = "ja-JP";
+    this.rate = 1.02; this.pitch = 0.82; this.volume = 1;
+  }
+  window.SpeechSynthesisUtterance = Utterance;
+  var fakeVoice = { voiceURI: "android-ja", name: "Android TTS ja-JP", lang: "ja-JP", default: true, localService: true };
+  window.speechSynthesis = {
+    getVoices: function () { return [fakeVoice]; },
+    speak: function (u) { try { bridge().speak(u.text, u.rate || 1, u.pitch || 1); } catch (e) { /* ignore */ } },
+    cancel: function () { try { bridge().stopSpeak(); } catch (e) { /* ignore */ } },
+    speaking: false, pending: false, paused: false,
+    pause: function () {}, resume: function () {},
+    addEventListener: function () {}, removeEventListener: function () {},
+    onvoiceschanged: null,
+  };
+
+  // ── 字体：原版 fontFaceCss 同款 @font-face，URL 指向主题目录（bundle 内不携带字体）──
+  var style = document.createElement("style");
+  style.textContent =
+    "@font-face{font-family:'EVA Mincho';src:url('" + base + "fonts/eva-mincho.woff2') format('woff2');font-weight:900;font-style:normal;font-display:swap}" +
+    "@font-face{font-family:'EVA Condensed';src:url('" + base + "fonts/eva-condensed-medium.woff2') format('woff2');font-weight:500;font-style:normal;font-display:swap}" +
+    "@font-face{font-family:'EVA Condensed';src:url('" + base + "fonts/eva-condensed-semibold.woff2') format('woff2');font-weight:600 800;font-style:normal;font-display:swap}";
+  document.head.appendChild(style);
+
+  // ── 先加载配音 chunk，再加载 cinema chunk（bundle 注册进 mods 后统一启动）──
+  step("shell start, theme=" + themeId);
+  var voiceScript = document.createElement("script");
+  var cinemaScript = document.createElement("script");
+  voiceScript.onerror = function () { failBoot("voice.js load failed"); };
+  cinemaScript.onerror = function () { failBoot("cinema.js load failed"); };
+  cinemaScript.onload = function () { step("cinema.js fetched"); try { start(); } catch (e) { failBoot("mount: " + e); } };
+  voiceScript.onload = function () { step("voice.js fetched"); document.head.appendChild(cinemaScript); };
+  voiceScript.src = base + "voice.js";
+  cinemaScript.src = base + "cinema.js";
+  document.head.appendChild(voiceScript);
+
+  function start() {
+    step("start: fetching unit.json");
+    fetch(base + "unit.json")
+      .then(function (r) { if (!r.ok) throw new Error("unit.json " + r.status); return r.json(); })
+      .then(function (data) {
+        var unit = pickUnit(data.units || [], qs.get("unit"));
+        if (!unit) throw new Error("no unit");
+        step("unit " + unit.id + " ok, strings keys=" + Object.keys(data.strings || {}).join(","));
+        var cinema = mods["client.cinema.js"] || {};
+        if (typeof cinema.mount !== "function") throw new Error("mount export missing");
+        var strings = pickStrings(data.strings, navigator.language);
+        var host = document.getElementById("host");
+        step("calling mount...");
+        cinema.mount(host, {
+          unit: unit,
+          voice: true,
+          voiceClips: function () {
+            var v = mods["client.voice.js"];
+            return v && v.clips ? Promise.resolve(v.clips) : Promise.reject(new Error("no voice chunk"));
+          },
+          strings: strings,
+          onDone: function () { try { bridge().done(); } catch (e) { /* ignore */ } },
+        });
+        step("mount returned → ready");
+        try { bridge().ready(); } catch (e) { /* ignore */ }
+      })
+      .catch(function (e) { failBoot("boot: " + (e && e.stack ? e.stack : e)); });
+  }
+
+  // 皮肤 key（"01"/"02"）→ 包内 unit；无匹配回落第一个。
+  function pickUnit(units, key) {
+    if (!units.length) return null;
+    for (var i = 0; i < units.length; i++) if (units[i] && units[i].id === key) return units[i];
+    return units[0];
+  }
+  // 界面文案：包内 client.js 平铺语言表的 cinema 四键（zh/en），按系统语言选，en 兜底。
+  function pickStrings(table, lang) {
+    if (!table) return {};
+    return (lang && /^zh/i.test(lang) && table.zh) || table.en || table.zh || {};
+  }
+})();
+</script>
+</body>
+</html>
