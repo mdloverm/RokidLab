@@ -1720,6 +1720,11 @@ private fun executeToolInTurn(
      * （`AgentSessionStore.orphanToolCalls()`），而改造前它和"调了并成功"
      * 在记录上完全一样（只有一条 `name(args)` 字符串）。
      *
+     * ★ 1c 不变式（对齐 DSH ToolCallRecovery）：**事件流里每个 toolCall 必有配对 toolResult**。
+     *   常规失败（网络/重试耗尽/策略拦截）都由 [executeToolInTurn] 返回文本，唯一漏配对的
+     *   窗口是它自身意外抛出 —— 此时补一条合成 result 再原样上抛：控制流不变（上层照旧按
+     *   异常收尾），但事件流不再留孤儿 call（孤儿只该报告进程被杀这类真正无法进程内修复的洞）。
+     *
      * 参数与结果都原样落盘（超长由 store 截断并标记）——"它到底传了什么、返回了什么"
      * 是排查工具体系问题时的第一现场。
      *
@@ -1731,7 +1736,16 @@ private fun executeToolInTurn(
         ctx: TurnExecContext,
     ): String {
         agentTurn?.toolCall(tc.id, tc.name, tc.arguments)
-        val out = executeToolInTurn(tc, ctx)
+        val out = try {
+            executeToolInTurn(tc, ctx)
+        } catch (e: Exception) {
+            // 合成 result 文本与 runToolInTurn 其余回填同风格（模型可见、非 UI 文案）
+            agentTurn?.toolResult(
+                tc.id, tc.name,
+                "工具 ${tc.name} 执行异常终止：${e.message ?: e.javaClass.simpleName}",
+            )
+            throw e
+        }
         agentTurn?.toolResult(tc.id, tc.name, out)
         return out
     }
@@ -1769,10 +1783,13 @@ private fun executeToolInTurn(
     /**
      * @property interrupted true = 入口已发现被抢占并做完中断仪式，调用方直接退出本轮；
      * @property reply 收尾正文（可为空串：交给定稿链 finalizeCodeGenReply / 最终兜底决定）。
+     * @property truncated ★ 1c sticky：收尾阶段任一轮 finish=length（最终结论可能就是被切的
+     *   半截）—— 调用方须并入轮级粘滞位 [truncatedThisTurn]，保证截断轮不落 COMPLETED。
      */
     private class SummaryPhaseOutcome(
         val interrupted: Boolean,
         val reply: String,
+        val truncated: Boolean = false,
     )
 
     /**
@@ -1860,6 +1877,8 @@ private fun executeToolInTurn(
         var summaryText: String? = null
         // 收尾占位是否真的发出去过（决定要不要补一条 summaryDone 结清它）
         var summaryStepShown = false
+        // ★ 1c sticky：收尾阶段是否出现过 finish=length（见 [SummaryPhaseOutcome.truncated]）
+        var summaryTruncated = false
         // 收尾阶段摘掉出图工具（look_at_view / capture_screen）：总结轮没有
         // takePendingImage 的带图注入链，模型调了只会得到「图片会随本条消息一起交给你」
         // 的空头承诺 —— 图片永不投递，模型极易幻觉描述画面。收尾唯一必要动作是
@@ -1926,6 +1945,8 @@ private fun executeToolInTurn(
             }
             // 成本记账：收尾轮也是真实请求（且常是大 prompt），一并累进本轮
             agentTurn?.recordModelCall(finalTurn?.usage)
+            // ★ 1c sticky：收尾轮被截断同样计入轮级粘滞位 —— 最终结论可能就是被切的半截
+            if (finalTurn?.finishReason == "length") summaryTruncated = true
             // 先留下正文（模型可能一边调工具一边给结论），再判断是否继续
             finalTurn?.content?.takeIf { it.isNotBlank() }?.let { summaryText = it }
             // ★ 收尾阶段也要进「过程」（2026-10-10）。此前这段跑工具完全静默：
@@ -1995,7 +2016,15 @@ private fun executeToolInTurn(
                 //   事件流记 COMPLETED 而回复被外层丢弃（三边都对不上）。
                 val sumSuperseded = isSuperseded()
                 val out = if (sumSuperseded) {
-                    "（任务已被用户中止，本步骤未执行）"
+                    // ★ 1c（对齐 DSH appendSkippedToolCall / ABORTED_BEFORE_DISPATCH）：被抢占
+                    //   跳过的调用必须补"call + 合成 result"成对事件 —— 下方回填 messages 的
+                    //   空头结果是**临时态**（turn 结束即弃），事件流才是权威时间线；缺了它，
+                    //   "已向模型宣布"与"实际做了什么"对不上账（连 orphanToolCalls 都看不见，
+                    //   因为 call 事件根本没落）。
+                    val abortedNote = "（任务已被用户中止，本步骤未执行）"
+                    agentTurn?.toolCall(tc.id, tc.name, tc.arguments)
+                    agentTurn?.toolResult(tc.id, tc.name, abortedNote)
+                    abortedNote
                 } else {
                     runToolInTurn(tc, agentTurn, execCtx)
                 }
@@ -2096,7 +2125,7 @@ private fun executeToolInTurn(
         reply = summaryText.orEmpty()
 
         writeBackState()
-        return SummaryPhaseOutcome(interrupted = false, reply = reply)
+        return SummaryPhaseOutcome(interrupted = false, reply = reply, truncated = summaryTruncated)
     }
     
     internal fun sendAiTextViaLink(
@@ -3016,6 +3045,13 @@ private fun executeToolInTurn(
                 // 上一轮是否被 max_tokens 截断（finish_reason=length）：截断会造成空轮或半截工具参数。
                 // 空轮引导语必须点明"被截断了、请拆小再发"，否则模型以为自己没出手，会原样重试同样大的内容。
                 var truncatedLastRound = false
+                // ★ 1c sticky（对齐 DSH "max-tokens is sticky: once any step hits the ceiling,
+                //   later steps that complete normally must not downgrade the turn outcome"）：
+                //   本轮**任何一次**模型调用被截断就置位、永不复位 —— 后续轮恢复正常、最终给出
+                //   看似完整的回复，也**不得把轮终态降级成 COMPLETED**。截断是"这轮的产出被动过
+                //   刀"的轮级事实，粘滞位保证它不被漂亮的收尾掩盖（与 truncatedLastRound 的
+                //   瞬态语义互补：那个只服务紧邻空轮的引导语）。
+                var truncatedThisTurn = false
                 // 最近一次注入的空轮引导语正文（2026-10-18 复审修）：tail 若已是引导语
                 // （连续空轮），先剥旧的再并新的，防止引导语在 user 消息里层层堆积。
                 var injectedNudge: String? = null
@@ -3370,6 +3406,8 @@ private fun executeToolInTurn(
                         ),
                     )
                     truncatedLastRound = turn.finishReason == "length"
+                    // ★ 1c sticky：截断是轮级事实，粘滞位只置不复位（见声明处注释）
+                    if (truncatedLastRound) truncatedThisTurn = true
                     // ★ 菜单模式标记收束（探测轮 + 后续轮通用）：模型要么直接作答（无标记 →
                     // 落到下方最终回复路径）；要么点名 [TOOLS] → 按名装配完整 Schema；
                     // 要么 [NEED_TOOLS]/空响应（仅探测轮）/"[" 开头的变形标记 → 全量兜底。
@@ -4103,6 +4141,12 @@ private fun executeToolInTurn(
                             val skipped = turn.toolCalls[idx]
                             results[idx] = "任务已中止，未执行：'${skipped.name}'"
                             Log.i(TAG, "skip side-effect tool ${skipped.name} (superseded at serial lane)")
+                            // ★ 1c（对齐 DSH appendSkippedToolCall / ABORTED_BEFORE_DISPATCH）：
+                            //   被抢占跳过的副作用工具必须补"call + 合成 result"成对事件 ——
+                            //   此前只回填 messages（临时态），事件流里"宣布了什么、做了什么"
+                            //   完全对不上（它连 orphanToolCalls 都报不出来，call 事件没落）。
+                            agentTurn?.toolCall(skipped.id, skipped.name, skipped.arguments)
+                            agentTurn?.toolResult(skipped.id, skipped.name, results[idx] ?: "")
                         } else {
                             runToolWorker(idx)
                         }
@@ -4566,6 +4610,8 @@ private fun executeToolInTurn(
                     )
                     if (summary.interrupted) return@launchAiGeneration
                     reply = summary.reply
+                    // ★ 1c sticky：收尾阶段的截断并入轮级粘滞位（最终结论可能就是被切的半截）
+                    if (summary.truncated) truncatedThisTurn = true
                     messages = summaryState.messages
                     activeTools = summaryState.activeTools
                     assembledToolNames = summaryState.assembledToolNames
@@ -4695,11 +4741,15 @@ private fun executeToolInTurn(
                 // ★ 1a（2026-12-01）：终态判定收敛到 TurnEndReason.resolveTurnEnd 唯一判定点。
                 //   修正 token 触顶轮误记 COMPLETED 的旧缺陷（"莫名打断"假象的来源之一）：
                 //   tokenExhausted 时旧 when 落到 else → COMPLETED，与"任务完成"无法区分。
+                // ★ 1c（2026-12-01）：maxTokensTruncated 粘滞位入判定 —— 本轮任何一次模型调用
+                //   被上游 max_tokens 截断，终态记 MAX_TOKENS，绝不降级成 COMPLETED（DSH
+                //   "max-tokens is sticky" 原样语义）。
                 agentTurn?.finish(
                     com.rokidlab.phone.ai.session.TurnEndReason.resolveTurnEnd(
                         tokenExhausted = tokenExhausted,
                         roundBudgetExhausted = budgetExhausted,
                         markerLeak = markerLeakSeen,
+                        maxTokensTruncated = truncatedThisTurn,
                     ),
                     reply,
                     reasoning = turnReasoning.toString().ifBlank { null },

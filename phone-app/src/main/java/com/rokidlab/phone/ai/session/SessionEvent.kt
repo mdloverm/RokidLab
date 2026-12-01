@@ -127,20 +127,21 @@ internal enum class SessionEventKind(val wire: String) {
 /**
  * 一轮为什么结束（对齐 DSH 的 `TurnEndReasonMap`）。
  *
- * ★ 五类终态（2026-12-01 阶段一 1a 定稿，任务打断可解释）：
+ * ★ 终态分类（2026-12-01 阶段一 1a 定稿五类，1c 增补 max-tokens，任务打断可解释）：
  *   任务结束原因是一等公民分类 —— "复杂任务莫名打断"去玄学化，靠的就是每个 TurnEnd
- *   都能归入下面五类之一，UI / 会话记录图 / 排查取证读同一个 reason：
+ *   都能归入下表之一，UI / 会话记录图 / 排查取证读同一个 reason：
  *
  *   | 分类                 | 枚举值              | 语义                                   |
  *   |----------------------|---------------------|----------------------------------------|
  *   | plan-done            | [COMPLETED]         | 计划完成正常收尾                       |
+ *   | max-tokens           | [MAX_TOKENS]        | 上游输出截断（sticky，1c 增补）        |
  *   | budget-token         | [BUDGET_TOKEN]      | token 总闸触发（本轮烧钱失控）         |
  *   | budget-round-abnormal| [BUDGET_EXHAUSTED]  | 轮次超计划额度异常收尾                 |
  *   | aborted              | [INTERRUPTED]       | 用户中断 / 抢占 / 暂停                 |
  *   | error                | [FAILED]            | 上游错误、上下文溢出恢复失败、标记泄漏 |
  *
  * ⚠️ wire 一经发布不可改名（v5.9 已落盘 completed/interrupted/failed/budget_exhausted）；
- *   BUDGET_TOKEN 是本次新增，五类语义是对既有四个值 + 一个新值的归类定名，不是改名。
+ *   BUDGET_TOKEN / MAX_TOKENS 是后续增补，语义是对既有值的归类定名 + 新增，不是改名。
  */
 internal enum class TurnEndReason(val wire: String) {
     /** plan-done：计划完成正常收尾（含快路直办与闲聊快路的正常结论） */
@@ -164,6 +165,23 @@ internal enum class TurnEndReason(val wire: String) {
      *   与"任务完成"无法区分 —— 正是 1a 要消灭的"莫名打断"假象。
      */
     BUDGET_TOKEN("budget_token"),
+
+    /**
+     * max-tokens：本轮至少一次模型调用被上游 max_tokens 截断（`finish_reason=length`）。
+     *
+     * ★ 为什么从 BUDGET_TOKEN 分出来（1c，2026-12-01）：两者是**不同主体**的预算 ——
+     *   BUDGET_TOKEN 是**框架自己的** token 总闸（[com.rokidlab.phone.ai.compaction.TokenBudget.shouldStop]，
+     *   本轮烧钱失控，框架主动止损）；MAX_TOKENS 是**上游的**输出上限把模型正在说的半截话
+     *   切掉了（框架没有止损，只是产出被切）。记成"烧钱失控"与记成"正常完成"一样是说谎。
+     *
+     * ★ sticky 语义（对齐 DSH agent-loop：`max-tokens is sticky: once any step hits the
+     *   ceiling, later steps that complete normally must not downgrade the turn outcome`）：
+     *   只要本轮**任何一次**模型调用被截断，轮终态就记 MAX_TOKENS —— 后续轮恢复正常、
+     *   最终给出了看似完整的回复，也**不得降级成 COMPLETED**。截断是"这轮的产出被动过刀"
+     *   的事实，粘滞位保证它不被漂亮的收尾掩盖（正是"复杂任务莫名打断"去玄学化的另一半：
+     *   不仅要解释"为什么停"，也要如实记"哪里被切了"）。
+     */
+    MAX_TOKENS("max_tokens"),
     ;
 
     companion object {
@@ -173,11 +191,14 @@ internal enum class TurnEndReason(val wire: String) {
          * 主循环终态收尾的**唯一判定点**（1a：EndReason 是"这轮怎么结束的"权威信号的数据来源，
          * 判定逻辑抽纯函数锁测试，防口径漂移 —— 同 TokenBudget 的 internal *ForTest 纪律）。
          *
-         * 优先级：**预算触顶 > 标记泄漏 > 正常完成**。
+         * 优先级：**预算触顶 > 标记泄漏 > 截断 > 正常完成**。
          *  - token 与轮次互斥可达（token 检查在轮次结算之前 break），但都 true 时 token 优先
          *    —— 单轮失控是更早、更结构性的原因；
          *  - 标记泄漏记 FAILED 而不是 COMPLETED：记"已完成"等于对用户和后续排查都说谎
          *    （gps-live 案 5 轮全是 completed 的教训）；
+         *  - 截断（1c sticky）排在标记泄漏之后：DSH 里 max-tokens 唯一要压过的是 completed
+         *    （"later completed steps must not downgrade the turn outcome"），它不该反过来
+         *    掩盖更早的结构性异常；但只要没有更早的原因，截断轮**绝不落 COMPLETED**；
          *  - 抢占 / 暂停 / 异常不经过这里 —— 它们在各自的 catch/检查点直接落
          *    [INTERRUPTED] / [FAILED]（半截正文同轮落盘），只有正常走完工具循环 + 收尾阶段
          *    的轮才走本判定。
@@ -186,10 +207,12 @@ internal enum class TurnEndReason(val wire: String) {
             tokenExhausted: Boolean,
             roundBudgetExhausted: Boolean,
             markerLeak: Boolean,
+            maxTokensTruncated: Boolean = false,
         ): TurnEndReason = when {
             tokenExhausted -> BUDGET_TOKEN
             roundBudgetExhausted -> BUDGET_EXHAUSTED
             markerLeak -> FAILED
+            maxTokensTruncated -> MAX_TOKENS
             else -> COMPLETED
         }
     }

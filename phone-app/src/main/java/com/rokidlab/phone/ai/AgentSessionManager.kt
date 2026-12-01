@@ -474,9 +474,11 @@ private val boundSessionId: String get() = binding.id
                     // P1-8：半截回复的权威信号 = 本轮结束原因（被抢占 / 预算用尽 = 正文不完整）。
                     // FAILED 由 ChatMsg.failed 的失败提示条承载，这里只标"有正文但没说完"。
                     // ★ 1a：BUDGET_TOKEN（token 总闸）并入 —— 两种预算触顶都"没说完，可续做"。
+                    // ★ 1c：MAX_TOKENS（上游输出截断，sticky）并入 —— 截断轮"有正文但被动过刀"。
                     partial = it.reason == com.rokidlab.phone.ai.session.TurnEndReason.INTERRUPTED ||
                         it.reason == com.rokidlab.phone.ai.session.TurnEndReason.BUDGET_EXHAUSTED ||
-                        it.reason == com.rokidlab.phone.ai.session.TurnEndReason.BUDGET_TOKEN,
+                        it.reason == com.rokidlab.phone.ai.session.TurnEndReason.BUDGET_TOKEN ||
+                        it.reason == com.rokidlab.phone.ai.session.TurnEndReason.MAX_TOKENS,
                 )
             },
             sessionTotals = totals?.let {

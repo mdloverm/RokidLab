@@ -581,6 +581,55 @@ class AgentSessionStoreTest {
         assertTrue(store.history().any { it.role == "assistant" && it.content.contains("已生成") })
     }
 
+    /**
+     * ★ 1c：上游输出截断（MAX_TOKENS，sticky）同走"有结论"路径 ——
+     * 截断轮的收尾回复与工具轨迹都是有效证据（"哪里被切了"正是 1c 要留的观测）：
+     * 回复正常落盘（不占位、不作废），绝不能像被打断那样被 cutToolNoise 剪掉工具轨迹。
+     */
+    @Test
+    fun `输出截断的轮按有结论收尾`() {
+        val store = newStore()
+        val turn = beginTurn(store)
+        turn.userMessage("生成一个页面")
+        turn.toolCall("call_1", "save_code_file", "{}")
+        turn.toolResult("call_1", "save_code_file", "已落盘")
+        turn.finish(TurnEndReason.MAX_TOKENS, "页面已经生成大半，输出中途被截断…")
+
+        assertEquals(TurnEndReason.MAX_TOKENS, store.lastTurnStat()!!.reason)
+        // 回复进模型可见历史
+        assertTrue(store.history().any { it.role == "assistant" && it.content.contains("截断") })
+        // 工具轨迹保留（未走"作废工具轨迹"分支）—— orphanToolCalls 必须为空（call/result 成对）
+        assertTrue(store.orphanToolCalls().isEmpty())
+        // 不应有"被中断"占位（那是 INTERRUPTED/FAILED 路径的行为）
+        assertTrue(
+            "截断轮不得补中断占位",
+            store.history().none { it.content == AgentSessionStore.INTERRUPTED_PLACEHOLDER },
+        )
+    }
+
+    /**
+     * ★ 1c 不变式：被抢占跳过的调用补"call + 合成 result"成对事件后，
+     * 事件流不再有孤儿（对齐 DSH appendSkippedToolCall / ABORTED_BEFORE_DISPATCH 的
+     * 协议一致性保证）—— store 层只需要证明 call/result 正确配对即可消孤儿。
+     */
+    @Test
+    fun `补合成结果后无孤儿调用`() {
+        val store = newStore()
+        val turn = beginTurn(store)
+        turn.userMessage("删掉旧文件")
+        // 正常执行的一个调用
+        turn.toolCall("call_1", "list_files", "{}")
+        turn.toolResult("call_1", "list_files", "a.txt")
+        // 被抢占跳过的调用：成对补记（串行泳道/收尾轮的中断仪式）
+        turn.toolCall("call_2", "delete_file", "{\"file\":\"a.txt\"}")
+        turn.toolResult("call_2", "delete_file", "任务已中止，未执行：'delete_file'")
+
+        assertTrue("成对补记后事件流不得留孤儿", store.orphanToolCalls().isEmpty())
+        assertTrue(store.history().none { it.role == "assistant" })
+        turn.finish(TurnEndReason.INTERRUPTED, partialReply = "")
+        assertEquals(TurnEndReason.INTERRUPTED, store.lastTurnStat()!!.reason)
+    }
+
     @Test
     fun `会话累计用量回报贡献了数字的轮数`() {
         val store = newStore()

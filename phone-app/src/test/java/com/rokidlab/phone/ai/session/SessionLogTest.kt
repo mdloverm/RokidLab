@@ -361,6 +361,8 @@ class SessionLogTest {
         assertEquals(TurnEndReason.BUDGET_EXHAUSTED, TurnEndReason.fromWire("budget_exhausted"))
         // 新增值 + 未知 wire 的退路（未来版本的新类型 → null 跳过而不是崩）
         assertEquals(TurnEndReason.BUDGET_TOKEN, TurnEndReason.fromWire("budget_token"))
+        // 1c 新增：max_tokens（上游输出截断，sticky）
+        assertEquals(TurnEndReason.MAX_TOKENS, TurnEndReason.fromWire("max_tokens"))
         assertEquals(null, TurnEndReason.fromWire("budget_round_abnormal"))
     }
 
@@ -382,6 +384,26 @@ class SessionLogTest {
         assertEquals(8_000, end.promptTokens)
         assertEquals(2_000, end.completionTokens)
         assertEquals(5, end.modelCalls)
+    }
+
+    /** MAX_TOKENS 走完整编解码往返（防"加枚举值忘改编解码"，同 BUDGET_TOKEN 纪律）。 */
+    @Test
+    fun `max_tokens 落盘往返一致`() {
+        val log = newLog()
+        log.append(
+            TurnEnd(
+                turn = 1,
+                reason = TurnEndReason.MAX_TOKENS,
+                promptTokens = 4_000,
+                completionTokens = 1_000,
+                modelCalls = 3,
+            ),
+        )
+        val end = log.read().single().event as TurnEnd
+        assertEquals(TurnEndReason.MAX_TOKENS, end.reason)
+        assertEquals(4_000, end.promptTokens)
+        assertEquals(1_000, end.completionTokens)
+        assertEquals(3, end.modelCalls)
     }
 
     /**
@@ -408,6 +430,54 @@ class SessionLogTest {
         assertEquals(
             TurnEndReason.COMPLETED,
             TurnEndReason.resolveTurnEnd(tokenExhausted = false, roundBudgetExhausted = false, markerLeak = false),
+        )
+    }
+
+    /**
+     * ★ 1c sticky max-tokens（对齐 DSH "max-tokens is sticky"）：
+     * 本轮任何一次调用被上游 max_tokens 截断 ⇒ 终态记 MAX_TOKENS，绝不降级成 COMPLETED；
+     * 但它不反过来掩盖更早的结构性原因（预算触顶 / 标记泄漏仍然优先如实记）。
+     */
+    @Test
+    fun `截断粘滞 绝不降级成完成`() {
+        // 纯截断轮：MAX_TOKENS（而不是 COMPLETED）—— sticky 的核心断言
+        assertEquals(
+            TurnEndReason.MAX_TOKENS,
+            TurnEndReason.resolveTurnEnd(
+                tokenExhausted = false,
+                roundBudgetExhausted = false,
+                markerLeak = false,
+                maxTokensTruncated = true,
+            ),
+        )
+        // 截断不掩盖预算触顶
+        assertEquals(
+            TurnEndReason.BUDGET_TOKEN,
+            TurnEndReason.resolveTurnEnd(
+                tokenExhausted = true,
+                roundBudgetExhausted = false,
+                markerLeak = false,
+                maxTokensTruncated = true,
+            ),
+        )
+        assertEquals(
+            TurnEndReason.BUDGET_EXHAUSTED,
+            TurnEndReason.resolveTurnEnd(
+                tokenExhausted = false,
+                roundBudgetExhausted = true,
+                markerLeak = false,
+                maxTokensTruncated = true,
+            ),
+        )
+        // 截断不掩盖标记泄漏（结构性异常优先）
+        assertEquals(
+            TurnEndReason.FAILED,
+            TurnEndReason.resolveTurnEnd(
+                tokenExhausted = false,
+                roundBudgetExhausted = false,
+                markerLeak = true,
+                maxTokensTruncated = true,
+            ),
         )
     }
 }
