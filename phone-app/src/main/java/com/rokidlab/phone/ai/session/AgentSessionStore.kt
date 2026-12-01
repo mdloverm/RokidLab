@@ -433,7 +433,8 @@ internal companion object {
      * 结束一轮。
      *
      * 两条完全不同的收尾路径，**这个分支不能省**：
-     *  - 有结论（[TurnEndReason.COMPLETED] / [TurnEndReason.BUDGET_EXHAUSTED]）：落
+     *  - 有结论（[TurnEndReason.COMPLETED] / [TurnEndReason.BUDGET_EXHAUSTED] /
+     *    [TurnEndReason.BUDGET_TOKEN]，1a 起 token 触顶同样带结论收尾）：落
      *    [AssistantMessage] + [TurnEnd]，然后做压力裁剪（= 改造前 `recordTurn` 里的 trim）。
      *  - 没结论（被打断 / 失败）：落半截正文（若有）+ [TurnEnd]，并用一条 [VisibilityCut]
      *    只作废**工具轨迹**，**保留用户原话**（见下方"为什么不再整轮作废"）。
@@ -487,7 +488,9 @@ internal companion object {
             partialReply = partialReply?.takeIf { it.isNotEmpty() },
         )
         return when (reason) {
-            TurnEndReason.COMPLETED, TurnEndReason.BUDGET_EXHAUSTED -> {
+            // ★ 1a：BUDGET_TOKEN 与 BUDGET_EXHAUSTED 同走"有结论"路径 —— token 触顶轮的
+            //   收尾总结（含框架追加的预算说明）是有效结论，不能当半截作废。
+            TurnEndReason.COMPLETED, TurnEndReason.BUDGET_EXHAUSTED, TurnEndReason.BUDGET_TOKEN -> {
                 if (!reply.isNullOrEmpty()) {
                     append(AssistantMessage(turn, text = reply, reasoning = cappedReasoning(reasoning)))
                 }

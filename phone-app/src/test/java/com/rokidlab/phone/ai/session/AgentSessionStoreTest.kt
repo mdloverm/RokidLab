@@ -561,6 +561,26 @@ class AgentSessionStoreTest {
         assertEquals(TurnEndReason.INTERRUPTED, stat.reason)
     }
 
+    /**
+     * 1a：token 总闸触顶（BUDGET_TOKEN）与轮次触顶同走"有结论"路径 ——
+     * 收尾总结（含框架追加的预算说明）是有效结论，不能像被打断那样整轮作废工具轨迹。
+     */
+    @Test
+    fun `token 触顶的轮按有结论收尾`() {
+        val store = newStore()
+        val turn = beginTurn(store)
+        turn.userMessage("生成一个页面")
+        turn.recordModelCall(TokenUsage(400, 400))
+        turn.toolCall("call_1", "save_code_file", "{}")
+        turn.toolResult("call_1", "save_code_file", "已落盘")
+        turn.finish(TurnEndReason.BUDGET_TOKEN, "已生成 1 个文件（token 预算用尽，先做到这里…）")
+
+        val stat = store.lastTurnStat()!!
+        assertEquals(TurnEndReason.BUDGET_TOKEN, stat.reason)
+        // 有结论 = 回复进模型可见历史（工具轨迹不剪）
+        assertTrue(store.history().any { it.role == "assistant" && it.content.contains("已生成") })
+    }
+
     @Test
     fun `会话累计用量回报贡献了数字的轮数`() {
         val store = newStore()

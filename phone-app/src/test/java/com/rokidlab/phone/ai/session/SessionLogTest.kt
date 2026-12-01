@@ -346,4 +346,68 @@ class SessionLogTest {
             assertNotNull(log.decode(line))
         }
     }
+
+    // ═══════════════════ TurnEndReason 分类（阶段一 1a）═══════════════════
+
+    /**
+     * wire 一经发布不可改名：v5.9 已落盘的四个 reason 必须永远可解析，
+     * 新增 BUDGET_TOKEN 只能往后加。改名 = 读不懂旧文件 = 用户历史丢失。
+     */
+    @Test
+    fun `已发布的 reason wire 兼容旧数据`() {
+        assertEquals(TurnEndReason.COMPLETED, TurnEndReason.fromWire("completed"))
+        assertEquals(TurnEndReason.INTERRUPTED, TurnEndReason.fromWire("interrupted"))
+        assertEquals(TurnEndReason.FAILED, TurnEndReason.fromWire("failed"))
+        assertEquals(TurnEndReason.BUDGET_EXHAUSTED, TurnEndReason.fromWire("budget_exhausted"))
+        // 新增值 + 未知 wire 的退路（未来版本的新类型 → null 跳过而不是崩）
+        assertEquals(TurnEndReason.BUDGET_TOKEN, TurnEndReason.fromWire("budget_token"))
+        assertEquals(null, TurnEndReason.fromWire("budget_round_abnormal"))
+    }
+
+    /** BUDGET_TOKEN 走完整编解码往返（防"加枚举值忘改编解码"）。 */
+    @Test
+    fun `budget_token 落盘往返一致`() {
+        val log = newLog()
+        log.append(
+            TurnEnd(
+                turn = 1,
+                reason = TurnEndReason.BUDGET_TOKEN,
+                promptTokens = 8_000,
+                completionTokens = 2_000,
+                modelCalls = 5,
+            ),
+        )
+        val end = log.read().single().event as TurnEnd
+        assertEquals(TurnEndReason.BUDGET_TOKEN, end.reason)
+        assertEquals(8_000, end.promptTokens)
+        assertEquals(2_000, end.completionTokens)
+        assertEquals(5, end.modelCalls)
+    }
+
+    /**
+     * 终态判定优先级（1a 唯一判定点 [TurnEndReason.resolveTurnEnd]）：
+     * 预算触顶 > 标记泄漏 > 正常完成；token 触顶不再误记 COMPLETED（"莫名打断"假象的来源）。
+     */
+    @Test
+    fun `终态判定优先级 预算大于泄漏大于完成`() {
+        // token 总闸最高优先
+        assertEquals(
+            TurnEndReason.BUDGET_TOKEN,
+            TurnEndReason.resolveTurnEnd(tokenExhausted = true, roundBudgetExhausted = true, markerLeak = true),
+        )
+        // 轮次触顶次之
+        assertEquals(
+            TurnEndReason.BUDGET_EXHAUSTED,
+            TurnEndReason.resolveTurnEnd(tokenExhausted = false, roundBudgetExhausted = true, markerLeak = true),
+        )
+        // 标记泄漏记 FAILED，绝不记 COMPLETED（gps-live 教训）
+        assertEquals(
+            TurnEndReason.FAILED,
+            TurnEndReason.resolveTurnEnd(tokenExhausted = false, roundBudgetExhausted = false, markerLeak = true),
+        )
+        assertEquals(
+            TurnEndReason.COMPLETED,
+            TurnEndReason.resolveTurnEnd(tokenExhausted = false, roundBudgetExhausted = false, markerLeak = false),
+        )
+    }
 }

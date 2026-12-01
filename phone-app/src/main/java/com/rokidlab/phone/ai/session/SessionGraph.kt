@@ -487,6 +487,7 @@ internal object SessionGraph {
             TurnEndReason.INTERRUPTED -> R.string.sgraph_reason_interrupted
             TurnEndReason.FAILED -> R.string.sgraph_reason_failed
             TurnEndReason.BUDGET_EXHAUSTED -> R.string.sgraph_reason_budget
+            TurnEndReason.BUDGET_TOKEN -> R.string.sgraph_reason_budget_token
         }
     )
 

@@ -124,23 +124,74 @@ internal enum class SessionEventKind(val wire: String) {
     }
 }
 
-/** 一轮为什么结束（对齐 DSH 的 `TurnEndReasonMap`） */
+/**
+ * 一轮为什么结束（对齐 DSH 的 `TurnEndReasonMap`）。
+ *
+ * ★ 五类终态（2026-12-01 阶段一 1a 定稿，任务打断可解释）：
+ *   任务结束原因是一等公民分类 —— "复杂任务莫名打断"去玄学化，靠的就是每个 TurnEnd
+ *   都能归入下面五类之一，UI / 会话记录图 / 排查取证读同一个 reason：
+ *
+ *   | 分类                 | 枚举值              | 语义                                   |
+ *   |----------------------|---------------------|----------------------------------------|
+ *   | plan-done            | [COMPLETED]         | 计划完成正常收尾                       |
+ *   | budget-token         | [BUDGET_TOKEN]      | token 总闸触发（本轮烧钱失控）         |
+ *   | budget-round-abnormal| [BUDGET_EXHAUSTED]  | 轮次超计划额度异常收尾                 |
+ *   | aborted              | [INTERRUPTED]       | 用户中断 / 抢占 / 暂停                 |
+ *   | error                | [FAILED]            | 上游错误、上下文溢出恢复失败、标记泄漏 |
+ *
+ * ⚠️ wire 一经发布不可改名（v5.9 已落盘 completed/interrupted/failed/budget_exhausted）；
+ *   BUDGET_TOKEN 是本次新增，五类语义是对既有四个值 + 一个新值的归类定名，不是改名。
+ */
 internal enum class TurnEndReason(val wire: String) {
-    /** 正常给出回复 */
+    /** plan-done：计划完成正常收尾（含快路直办与闲聊快路的正常结论） */
     COMPLETED("completed"),
 
-    /** 被新消息 / 用户打断抢占（[com.rokidlab.phone.domain.AiConversationService] 的 isSuperseded 路径） */
+    /** aborted：被新消息 / 用户打断抢占（[com.rokidlab.phone.domain.AiConversationService] 的 isSuperseded 路径） */
     INTERRUPTED("interrupted"),
 
-    /** 模型或网络失败 */
+    /** error：模型或网络失败、上下文溢出恢复失败、内部标记泄漏兜底 */
     FAILED("failed"),
 
-    /** 工具轮次预算用尽（用户说「继续」可接着做） */
+    /** budget-round-abnormal：工具轮次预算用尽（用户说「继续」可接着做） */
     BUDGET_EXHAUSTED("budget_exhausted"),
+
+    /**
+     * budget-token：token 总闸触发（[com.rokidlab.phone.ai.compaction.TokenBudget.shouldStop]）。
+     *
+     * ★ 为什么从 BUDGET_EXHAUSTED 分出来（1a）：两种预算触顶的用户解释完全不同 ——
+     *   轮次触顶是"步数做完了"，token 触顶是"这一轮花超了"（续做会放大超支，
+     *   框架刻意不自动续做）。改造前 token 触顶轮在终态判定里落到 COMPLETED，
+     *   与"任务完成"无法区分 —— 正是 1a 要消灭的"莫名打断"假象。
+     */
+    BUDGET_TOKEN("budget_token"),
     ;
 
     companion object {
         fun fromWire(wire: String): TurnEndReason? = entries.firstOrNull { it.wire == wire }
+
+        /**
+         * 主循环终态收尾的**唯一判定点**（1a：EndReason 是"这轮怎么结束的"权威信号的数据来源，
+         * 判定逻辑抽纯函数锁测试，防口径漂移 —— 同 TokenBudget 的 internal *ForTest 纪律）。
+         *
+         * 优先级：**预算触顶 > 标记泄漏 > 正常完成**。
+         *  - token 与轮次互斥可达（token 检查在轮次结算之前 break），但都 true 时 token 优先
+         *    —— 单轮失控是更早、更结构性的原因；
+         *  - 标记泄漏记 FAILED 而不是 COMPLETED：记"已完成"等于对用户和后续排查都说谎
+         *    （gps-live 案 5 轮全是 completed 的教训）；
+         *  - 抢占 / 暂停 / 异常不经过这里 —— 它们在各自的 catch/检查点直接落
+         *    [INTERRUPTED] / [FAILED]（半截正文同轮落盘），只有正常走完工具循环 + 收尾阶段
+         *    的轮才走本判定。
+         */
+        fun resolveTurnEnd(
+            tokenExhausted: Boolean,
+            roundBudgetExhausted: Boolean,
+            markerLeak: Boolean,
+        ): TurnEndReason = when {
+            tokenExhausted -> BUDGET_TOKEN
+            roundBudgetExhausted -> BUDGET_EXHAUSTED
+            markerLeak -> FAILED
+            else -> COMPLETED
+        }
     }
 }
 

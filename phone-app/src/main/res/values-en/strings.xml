@@ -469,6 +469,7 @@
     <string name="sgraph_reason_interrupted">interrupted</string>
     <string name="sgraph_reason_failed">failed</string>
     <string name="sgraph_reason_budget">turn budget exhausted</string>
+    <string name="sgraph_reason_budget_token">token budget exhausted</string>
     <string name="sgraph_cut_expire">Long inactivity, treated as a new session</string>
     <string name="sgraph_cut_drop_turn">Regenerate / edit &amp; resend</string>
     <string name="sgraph_cut_manual">Manual clear</string>

@@ -4678,12 +4678,15 @@ private fun executeToolInTurn(
                 // ⚠️ P0-1：本轮出现过标记泄漏 ⇒ **不得记 COMPLETED** ——
                 // 记"已完成"等于对用户和后续排查都说谎（gps-live 案 5 轮全是 completed，
                 // 单看事件流完全看不出"它其实什么也没产出"）。
+                // ★ 1a（2026-12-01）：终态判定收敛到 TurnEndReason.resolveTurnEnd 唯一判定点。
+                //   修正 token 触顶轮误记 COMPLETED 的旧缺陷（"莫名打断"假象的来源之一）：
+                //   tokenExhausted 时旧 when 落到 else → COMPLETED，与"任务完成"无法区分。
                 agentTurn?.finish(
-                    when {
-                        budgetExhausted -> com.rokidlab.phone.ai.session.TurnEndReason.BUDGET_EXHAUSTED
-                        markerLeakSeen -> com.rokidlab.phone.ai.session.TurnEndReason.FAILED
-                        else -> com.rokidlab.phone.ai.session.TurnEndReason.COMPLETED
-                    },
+                    com.rokidlab.phone.ai.session.TurnEndReason.resolveTurnEnd(
+                        tokenExhausted = tokenExhausted,
+                        roundBudgetExhausted = budgetExhausted,
+                        markerLeak = markerLeakSeen,
+                    ),
                     reply,
                     reasoning = turnReasoning.toString().ifBlank { null },
                 )
