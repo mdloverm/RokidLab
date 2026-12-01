@@ -103,7 +103,10 @@ internal object ThinkingPolicy {
 
     /**
      * @param mode 用户选择的档位（已 normalize）
-     * @param legacyEnabled 旧 `ai_thinking` 布尔；只在 auto 档参与（deep/off 由档位本身决定）
+     * @param legacyEnabled 旧 `ai_thinking` 布尔；**只用于 [normalize] 的迁移**
+     *   （缺 mode 键时 true→deep），不再作为 auto 恒开的来源（2026-12-02 修：
+     *   改造前旧用户 auto+legacy=true 会无条件开思考，跳过闲聊/路由判定，
+     *   与面板"自动＝按任务判断"的语义不符 —— auto 语义唯一依据轮型启发式）
      * @param autoThinkEligible 当前轮是否允许自动开思考（无图、无答题指令、非闲聊、非高置信路由）
      * @param prefersThinking 当前模型是否属于思考系家族（见 [ModelPresets.prefersThinking]）
      * @param ceiling effort 天花板钳制（2a）：用户可设上限，null = 默认 high（不钳）
@@ -121,7 +124,7 @@ internal object ThinkingPolicy {
         val enabled = when (normalized) {
             MODE_DEEP -> true
             MODE_OFF -> false
-            else -> legacyEnabled || (autoThinkEligible && prefersThinking)
+            else -> autoThinkEligible && prefersThinking
         }
         val effort = if (!enabled) {
             null
@@ -134,11 +137,7 @@ internal object ThinkingPolicy {
         val reason = when (normalized) {
             MODE_DEEP -> "用户选择深度思考"
             MODE_OFF -> "用户选择关闭思考"
-            else -> when {
-                legacyEnabled -> "旧布尔开关开启"
-                enabled -> "auto：思考系模型任务轮"
-                else -> "auto：闲聊/路由/图片轮或普通模型"
-            }
+            else -> if (enabled) "auto：思考系模型任务轮" else "auto：闲聊/路由/图片轮或普通模型"
         }
         return Decision(normalized, enabled, effort, reason)
     }

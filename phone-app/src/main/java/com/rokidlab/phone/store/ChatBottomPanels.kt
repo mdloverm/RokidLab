@@ -832,6 +832,13 @@ internal fun ThinkPickPanel(
                     ThinkingPolicy.EFFORT_MEDIUM,
                     ThinkingPolicy.EFFORT_HIGH,
                 )
+                // 档位名资源映射（chips 与"实际生效"提示共用）
+                fun effortLabelRes(e: String) = when (e) {
+                    ThinkingPolicy.EFFORT_MINIMAL -> R.string.chat_effort_minimal
+                    ThinkingPolicy.EFFORT_LOW -> R.string.chat_effort_low
+                    ThinkingPolicy.EFFORT_MEDIUM -> R.string.chat_effort_medium
+                    else -> R.string.chat_effort_high
+                }
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -843,14 +850,7 @@ internal fun ThinkPickPanel(
                         val border = if (selected) BrewChat else BrewMuted
                         val bg = if (selected) BrewChat.copy(alpha = 0.18f) else Color.Transparent
                         Text(
-                            text = stringResource(
-                                when (effort) {
-                                    ThinkingPolicy.EFFORT_MINIMAL -> R.string.chat_effort_minimal
-                                    ThinkingPolicy.EFFORT_LOW -> R.string.chat_effort_low
-                                    ThinkingPolicy.EFFORT_MEDIUM -> R.string.chat_effort_medium
-                                    else -> R.string.chat_effort_high
-                                },
-                            ),
+                            text = stringResource(effortLabelRes(effort)),
                             color = if (selected) BrewChat else BrewTextBright,
                             fontSize = 13.sp,
                             fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
@@ -862,6 +862,25 @@ internal fun ThinkPickPanel(
                                 .padding(horizontal = 14.dp, vertical = 8.dp),
                         )
                     }
+                }
+                // 2026-12-02：被天花板钳制时明示实际生效档位 —— 「深度思考」的直觉是更强，
+                // 但 low 上限下实际发 low，不给用户看见就成了黑盒（auto 按 turn 首默认档 medium 简化）
+                val desiredEffort = when (current) {
+                    ThinkingPolicy.MODE_DEEP -> ThinkingPolicy.EFFORT_HIGH
+                    ThinkingPolicy.MODE_AUTO -> ThinkingPolicy.EFFORT_MEDIUM
+                    else -> null
+                }
+                val appliedEffort = desiredEffort?.let { ThinkingPolicy.clampEffort(it, currentCeiling) }
+                if (appliedEffort != null && appliedEffort != desiredEffort) {
+                    Text(
+                        text = stringResource(
+                            R.string.chat_think_effective,
+                            stringResource(effortLabelRes(appliedEffort)),
+                        ),
+                        color = BrewMuted,
+                        fontSize = 12.sp,
+                        modifier = Modifier.padding(start = 20.dp, top = 6.dp),
+                    )
                 }
             }
             // ★ 2e：单任务预算上限小节 —— 手动兜底（TokenBudget.taskLevelCap 的 manual 入口）。

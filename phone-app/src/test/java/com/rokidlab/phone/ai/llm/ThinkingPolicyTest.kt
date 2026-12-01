@@ -56,14 +56,16 @@ class ThinkingPolicyTest {
     }
 
     @Test
-    fun `自动档沿用旧布尔与轮型启发式`() {
+    fun `自动档只依据轮型启发式（旧布尔仅参与迁移不恒开）`() {
+        // 2026-12-02 修：旧布尔 true 不再让 auto 无条件开思考（否则与"自动＝按任务判断"不符）；
+        // 它只剩 normalize() 的迁移职责（缺 mode 键时 true→deep）
         val legacy = ThinkingPolicy.decide(
             mode = ThinkingPolicy.MODE_AUTO, legacyEnabled = true,
             autoThinkEligible = false, prefersThinking = false,
             model = "deepseek-chat", baseUrl = direct,
         )
-        assertTrue(legacy.thinkingEnabled)
-        assertEquals("medium", legacy.effort)
+        assertFalse(legacy.thinkingEnabled)
+        assertNull(legacy.effort)
 
         val task = ThinkingPolicy.decide(
             mode = ThinkingPolicy.MODE_AUTO, legacyEnabled = false,

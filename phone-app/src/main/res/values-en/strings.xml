@@ -641,6 +641,7 @@
     <!-- 2a: effort ceiling clamp (ThinkPickPanel bottom section) -->
     <string name="chat_think_ceiling_title">Thinking effort ceiling</string>
     <string name="chat_think_ceiling_desc">Auto/Deep thinking never sends an effort above this cap (default \"High\" = no limit)</string>
+    <string name="chat_think_effective">Actually applied: %1$s (capped by effort ceiling)</string>
     <string name="chat_effort_minimal">Min</string>
     <string name="chat_effort_low">Low</string>
     <string name="chat_effort_medium">Mid</string>
