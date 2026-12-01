@@ -630,7 +630,10 @@ internal enum class ReflectTrigger(val wire: String) {
     /** 模型回了内部标记（`[NEED_TOOLS]`/`[TOOLS]`）而升级额度已用完 —— 未产出。 */
     MARKER_LEAK("marker_leak"),
 
-    /** 同一份调用在滑动窗口内反复出现 —— 原地打转。 */
+    /**
+     * 同一份调用**连续**反复出现 —— 原地打转（1b，2026-12-01 对齐 DSH repeat-tool-reminder：
+     * 连续链口径，只在连续第 3/5/8 次命中阈值时记一条，与注入提醒同节奏）。
+     */
     REPEATED_CALL("repeated_call"),
 
     /** 用户要求动手改，本轮却零动作类调用 —— 诉求与动作不一致。 */

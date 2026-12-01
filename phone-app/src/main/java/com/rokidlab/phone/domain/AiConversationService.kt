@@ -2327,6 +2327,11 @@ private fun executeToolInTurn(
                     agentTurn = agentSession.beginTurn(msgSource)
                     agentTurn?.userMessage(text)
                 }
+                // 1b（DSH 对齐）：新用户消息 = 上下文变了，跨轮的重复不是循环 ——
+                // 连续链在轮起点重置（DSH 在 agent/pre-step 见到 user 消息时删链，同语义）
+                com.rokidlab.phone.ai.ToolRepetitionTracker.reset(
+                    com.rokidlab.phone.store.ChatStateHolder.currentSessionId,
+                )
                 // 决策门钩子（只在用户真实发起的轮次生效）：刷新空闲检测活跃时刻 +
                 // 「别烦我」句式命中记 24h 冷却。自主任务/拍照答题 recordHistory=false，
                 // Agent 自发的 prompt 不算「用户活跃」，否则空闲问候永远不触发
@@ -4257,28 +4262,33 @@ private fun executeToolInTurn(
                         } else {
                             ""
                         }
-                        // ★ 原地打转检测（2026-10-09，P0-6）：同指纹在滑动窗口内第 2 次出现就提醒；
-                        //   提醒分三档（2 温和 / 4 强 / 6 停手，见 ToolRepetitionTracker.reminder）——
-                        //   第 2 次和第 9 次收到同一句话等于没有分级，病态循环必须被点破。
+                        // ★ 原地打转检测（2026-10-09，P0-6；1b 2026-12-01 对齐 DSH repeat-tool-reminder）：
+                        //   同一指纹**连续**第 3/5/8 次出现时注入提醒（温和/详细/停手，只在恰好
+                        //   命中阈值时提 —— 第 4/6/7 次沉默，给"听到就改"的机会）；只提示、不拦截。
+                        //   计数口径从旧的"40 调用滑窗累计"切到 DSH 连续链：连续重复是打转的强信号，
+                        //   交错轮换多为正当改读（误报比漏报更伤）；不同调用重置链，轮起点 reset。
                         // 现有自省只认"工具抛异常"，而真机的失效模式是**工具全部成功却毫无进展**
                         // （gps-live：37 次调用 0 写、同一文件读 5 遍、同一个不存在的文件读 2 遍），
                         // 全程无异常 ⇒ 所有守卫看不见。这里用"调用指纹重复"作为"没进展"的可靠代理。
                         // ⚠️ 只提示、不拦截：拦截会在"重读一个可能已变的文件"这类正当场景下造成能力缺失。
+                        val repeatFingerprint = com.rokidlab.phone.ai.ToolRepetitionTracker.fingerprint(
+                            tc.name,
+                            tc.arguments,
+                        )
                         val repeatCount = com.rokidlab.phone.ai.ToolRepetitionTracker.noteAndCount(
                             // ⚠️ 会话隔离的 key 用**聊天会话 id**（`ChatStateHolder.currentSessionId`），
                             // 不是 `session`（那是眼镜连接会话 CxrLHiRokidSession，与聊天会话无关）。
                             // 跨会话隔离是硬要求：否则"新对话"会被别的对话的重复计数误伤。
                             com.rokidlab.phone.store.ChatStateHolder.currentSessionId,
-                            com.rokidlab.phone.ai.ToolRepetitionTracker.fingerprint(tc.name, tc.arguments),
+                            repeatFingerprint,
                         )
-                        val repeatNote = if (repeatCount >=
-                            com.rokidlab.phone.ai.ToolRepetitionTracker.WARN_FROM_OCCURRENCE
-                        ) {
+                        val repeatNote = if (com.rokidlab.phone.ai.ToolRepetitionTracker.isReminderAt(repeatCount)) {
                             Log.w(TAG, "repeated call #$repeatCount: ${tc.name} (args unchanged)")
-                            // P0-7：反思落盘（第二种"假成功"：原地打转）
+                            // P0-7：反思落盘（第二种"假成功"：原地打转）—— 只在阈值命中时记一条，
+                            // 与提醒同节奏；此前"≥2 每次都记"会把事件流刷成复读机。
                             agentTurn?.reflect(
                                 com.rokidlab.phone.ai.session.ReflectTrigger.REPEATED_CALL,
-                                detail = "同一调用第 $repeatCount 次出现：${tc.name}（参数一致）",
+                                detail = "同一调用连续第 $repeatCount 次出现：${tc.name}（参数一致）",
                                 action = "提醒模型换动作（写/改/换参数）或说明卡在哪一步",
                             )
                             // ★ 同时进「过程」（2026-10-10）：用户有权知道它在自己打转。
@@ -4287,10 +4297,14 @@ private fun executeToolInTurn(
                             onTrace?.invoke(
                                 AgentStep.reflect(
                                     "repeat_call",
-                                    "同一调用第 $repeatCount 次出现（${tc.name}，参数一致）",
+                                    "同一调用连续第 $repeatCount 次出现（${tc.name}，参数一致）",
                                 )
                             )
-                            "\n\n" + com.rokidlab.phone.ai.ToolRepetitionTracker.reminder(tc.name, repeatCount)
+                            "\n\n" + com.rokidlab.phone.ai.ToolRepetitionTracker.reminder(
+                                tc.name,
+                                repeatCount,
+                                argsFingerprint = repeatFingerprint,
+                            )
                         } else {
                             ""
                         }

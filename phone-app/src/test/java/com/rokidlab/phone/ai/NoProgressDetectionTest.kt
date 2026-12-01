@@ -56,8 +56,8 @@ class NoProgressDetectionTest {
     }
 
     /**
-     * 重复计数：第 1 次是 1（不该提醒），第 2 次是 2（该提醒）。
-     * 这条钉住 [ToolRepetitionTracker.WARN_FROM_OCCURRENCE] 的语义。
+     * 重复计数：第 1 次是 1（不该提醒），连续链累加到阈值（该提醒）。
+     * 这条钉住 [ToolRepetitionTracker.GENTLE_AT] 的语义（1b：DSH 连续链，阈值 3）。
      */
     @Test
     fun `E1 同指纹第几次可数且按会话隔离`() {
@@ -71,7 +71,7 @@ class NoProgressDetectionTest {
         assertEquals(3, ToolRepetitionTracker.noteAndCount(s1, fp))
         // 另一个会话从 1 开始 —— 跨会话隔离是硬要求（判据同"新对话不该记着别的会话"）
         assertEquals("别的会话必须从 1 起算", 1, ToolRepetitionTracker.noteAndCount(s2, fp))
-        assertTrue(ToolRepetitionTracker.WARN_FROM_OCCURRENCE == 2)
+        assertTrue(ToolRepetitionTracker.GENTLE_AT == 3)
     }
 
     /** 提醒文案必须**点名工具名与次数**（否则模型不知道在说哪个动作）。 */
