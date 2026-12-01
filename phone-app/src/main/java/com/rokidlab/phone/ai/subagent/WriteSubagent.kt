@@ -6,6 +6,8 @@ import com.rokidlab.phone.ai.AgentStep
 import com.rokidlab.phone.ai.ChatTurn
 import com.rokidlab.phone.ai.ToolRisk
 import com.rokidlab.phone.ai.ToolCallInfo
+import com.rokidlab.phone.ai.ToolOutputArchive
+import com.rokidlab.phone.ai.ToolOutputCheckpoint
 import com.rokidlab.phone.ai.ToolRegistry
 import com.rokidlab.phone.ai.approval.ApprovalGate
 import com.rokidlab.phone.ai.approval.ToolDecision
@@ -93,8 +95,21 @@ internal object WriteSubagent {
     /** 回填给主 Agent 的结论上限 */
     private const val MAX_ANSWER_CHARS = 3000
 
-    /** 单条工具输出回填上限（同只读子代理的截断意图） */
+    /** 结论超限存档时的头部预览长度：交代段的开头（做成/没做成） */
+    private const val ANSWER_HEAD_CHARS = 2400
+
+    /** 结论超限存档时的尾部预览长度：文件路径/定时器名按系统提示词列在交代段结尾 */
+    private const val ANSWER_TAIL_CHARS = 300
+
+    /**
+     * 单条工具输出回填上限（同只读子代理的截断意图）。
+     * 3c 升级：触发后不再丢弃式截断，改为「头+尾双预览 + 全文落盘 tool_outputs」
+     * （头预览长度与上限同值 —— 与改造前相比纯增量：多看尾 240 字符 + 可回读全文）。
+     */
     private const val TOOL_OUTPUT_MAX = 6000
+
+    /** 存档序号（进程级单调；并发泳道共用，文件名确定性靠工具名区分） */
+    private val archiveSeq = java.util.concurrent.atomic.AtomicLong()
 
     /**
      * 本子代理**不允许**出现的工具域：shell（任意命令执行）、screen（代点屏幕）、
@@ -206,12 +221,12 @@ internal object WriteSubagent {
         for (round in 0 until maxRounds) {
             if (System.currentTimeMillis() > deadline) {
                 Log.w(TAG, "subtask wall-clock deadline hit at round=$round")
-                return withNote(best, "（子任务到达时间上限，只做到这里；已完成的部分保持原样）")
+                return withNote(context, best, "（子任务到达时间上限，只做到这里；已完成的部分保持原样）")
             }
             val turn = service.chatTurn(messages, tools = tools, attempts = 1)
             turn.content?.takeIf { it.isNotBlank() }?.let { best = it }
             if (turn.toolCalls.isEmpty()) {
-                return withNote(best, null)
+                return withNote(context, best, null)
             }
             messages.put(assistantEcho(turn))
             for (tc in turn.toolCalls) {
@@ -247,7 +262,7 @@ internal object WriteSubagent {
             }
         }
         Log.i(TAG, "subtask finished after $maxRounds rounds")
-        return withNote(best, "（子任务用完了 $maxRounds 轮工具预算，以下是当前状态）")
+        return withNote(context, best, "（子任务用完了 $maxRounds 轮工具预算，以下是当前状态）")
     }
 
     /**
@@ -276,7 +291,37 @@ internal object WriteSubagent {
         }
         val out = runCatching { ToolRegistry.execute(context, tc.name, tc.arguments) }
             .getOrElse { e -> "工具执行失败：${e.message}" }
-        return if (out.length > TOOL_OUTPUT_MAX) out.take(TOOL_OUTPUT_MAX) + "…（已截断）" else out
+        // 3c：丢弃式截断 → 头+尾双预览 + 全文落盘（与只读子代理同款，3b 在主循环消灭的
+        //   同一缺陷形状；头预览与上限同值 = 与改造前相比纯增量）。
+        return checkpointOut(
+            context, out, tc.name,
+            maxChars = TOOL_OUTPUT_MAX,
+            headChars = TOOL_OUTPUT_MAX,
+            tailChars = ToolOutputCheckpoint.DEFAULT_TAIL_CHARS,
+        )
+    }
+
+    /**
+     * 超限文本 →「头+尾双预览 + 全文落盘 tool_outputs」（3c 升级，改造前两侧均为丢弃式盲切）。
+     * 未超限原样返回；存档失败只降级为"没存上"（预览消息仍带回读指引，不影响本轮）。
+     * 主/子代理共用同一存档目录 ⇒ read_text_file(scope="tool_outputs") 回读通道对两者是同一条。
+     */
+    private fun checkpointOut(
+        context: Context,
+        text: String,
+        sourceName: String,
+        maxChars: Int,
+        headChars: Int,
+        tailChars: Int,
+    ): String {
+        val checkpoint = ToolOutputCheckpoint.prepare(
+            text, sourceName, archiveSeq.incrementAndGet(),
+            maxChars = maxChars, headChars = headChars, tailChars = tailChars,
+        ) ?: return text
+        runCatching {
+            ToolOutputArchive.archive(ToolOutputArchive.dirFor(context.filesDir), checkpoint)
+        }.onFailure { Log.w(TAG, "subagent output archive failed: ${it.message}") }
+        return checkpoint.message
     }
 
     private fun systemPrompt(maxRounds: Int): String = buildString {
@@ -312,15 +357,27 @@ internal object WriteSubagent {
             })
         }
 
-    /** 结论 + 一句如实说明（超时/预算用尽时） */
-    private fun withNote(answer: String?, note: String?): String {
+    /**
+     * 结论 + 一句如实说明（超时/预算用尽时）。
+     * 3c：结论超限不再盲切（旧 clip 只留头 3000，而文件路径/定时器名按系统提示词
+     *   列在交代段结尾，被切掉的恰是主代理最需要的部分且原文永久丢失）——改为
+     *   头+尾双预览，全文落盘 tool_outputs 供主代理回读。
+     */
+    private fun withNote(context: Context, answer: String?, note: String?): String {
         val body = answer?.trim().orEmpty()
-        if (note == null) {
-            return if (body.isEmpty()) "（子任务没有给出交代，工具都已执行完毕）" else clip(body)
+        val summarized = if (body.length > MAX_ANSWER_CHARS) {
+            checkpointOut(
+                context, body, TOOL_NAME,
+                maxChars = MAX_ANSWER_CHARS,
+                headChars = ANSWER_HEAD_CHARS,
+                tailChars = ANSWER_TAIL_CHARS,
+            )
+        } else {
+            body
         }
-        return if (body.isEmpty()) "（子任务没有给出交代）$note" else clip(body) + "\n\n$note"
+        if (note == null) {
+            return if (summarized.isEmpty()) "（子任务没有给出交代，工具都已执行完毕）" else summarized
+        }
+        return if (summarized.isEmpty()) "（子任务没有给出交代）$note" else "$summarized\n\n$note"
     }
-
-    private fun clip(s: String): String =
-        if (s.length > MAX_ANSWER_CHARS) s.take(MAX_ANSWER_CHARS) + "…（已截断）" else s
 }

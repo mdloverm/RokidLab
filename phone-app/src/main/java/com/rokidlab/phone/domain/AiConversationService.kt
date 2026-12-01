@@ -529,25 +529,14 @@ class AiConversationService(private val session: com.rokidlab.phone.glasses.CxrL
      * 工具输出全文落盘（3b）：存 App 私有 `filesDir/tool_outputs/`，写前清理超量旧档。
      * 存档是「按需回读」的临时层不是永久记录：超量删最旧。任何失败只降级为
      * "没存上"（预览消息已带截断说明，不影响本轮）。
+     * 3c：写盘/清理逻辑抽到 [com.rokidlab.phone.ai.ToolOutputArchive]，与子代理两侧出口共用。
      */
     private fun archiveToolOutput(c: com.rokidlab.phone.ai.ToolOutputCheckpoint.Checkpointed) {
         runCatching {
-            val dir = java.io.File(session.appContext.filesDir, "tool_outputs")
-            dir.mkdirs()
-            val olds = dir.listFiles()?.sortedBy { it.lastModified() }.orEmpty()
-            val over = olds.size - com.rokidlab.phone.ai.ToolOutputCheckpoint.MAX_ARCHIVE_FILES
-            if (over >= 0) {
-                olds.take(over + 1).forEach { it.delete() }
-            }
-            val f = java.io.File(dir, c.fileName)
-            // 字节上限（防失控输出无限写盘）：超限硬截（存档是第二份，头尾预览已进消息）
-            val bytes = c.fullText.toByteArray(Charsets.UTF_8)
-            val capped = if (bytes.size > com.rokidlab.phone.ai.ToolOutputCheckpoint.MAX_ARCHIVE_BYTES) {
-                bytes.take(com.rokidlab.phone.ai.ToolOutputCheckpoint.MAX_ARCHIVE_BYTES.toInt()).toByteArray()
-            } else {
-                bytes
-            }
-            f.writeBytes(capped)
+            com.rokidlab.phone.ai.ToolOutputArchive.archive(
+                com.rokidlab.phone.ai.ToolOutputArchive.dirFor(session.appContext.filesDir),
+                c,
+            )
         }.onFailure { Log.w(TAG, "archive tool output failed: ${it.message}") }
     }
 

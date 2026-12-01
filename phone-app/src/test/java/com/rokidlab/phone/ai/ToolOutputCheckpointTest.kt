@@ -68,4 +68,38 @@ class ToolOutputCheckpointTest {
         assertEquals(raw, c.fullText)
         assertTrue(c.message.contains("全文共 100 字符"))
     }
+
+    // ===== 3c 子代理两侧出口的参数组合契约（子代理经 checkpointOut 调用，形状在此锁定）=====
+
+    @Test
+    fun `子代理内层输出组合是纯增量`() {
+        // 内层工具输出：maxChars=headChars=6000（与改造前盲切同预算）+尾 240
+        // ⇒ 与改造前相比模型不少看任何字符，只多看尾部 + 存档可回读
+        val raw = "H".repeat(6000) + "M".repeat(500) + "TAIL-TAIL"
+        val c = ToolOutputCheckpoint.prepare(
+            raw, "search_web", seq = 1,
+            maxChars = 6000, headChars = 6000, tailChars = ToolOutputCheckpoint.DEFAULT_TAIL_CHARS,
+        )!!
+        assertTrue(c.message.startsWith("HHHH"))
+        assertTrue("改造前尾部报错区直接丢失，升级后必须保留", c.message.contains("TAIL-TAIL"))
+        assertTrue(c.message.contains("tool_outputs/out-search_web-1.txt"))
+        assertEquals(raw, c.fullText)
+    }
+
+    @Test
+    fun `子代理结论组合保两头且交叉文本更短`() {
+        // 结论回传：maxChars=3000（上限不变），头 2400（结论区）+ 尾 300（依据/来源区）
+        // ⇒ 旧盲切把结尾的依据/来源切掉且原文丢失；新组合两头都保、全文可回读
+        val answer = "结".repeat(2800) + "据".repeat(400) // 3200 > 3000
+        val c = ToolOutputCheckpoint.prepare(
+            answer, "research_subtask", seq = 1,
+            maxChars = 3000, headChars = 2400, tailChars = 300,
+        )!!
+        assertTrue(c.message.startsWith("结"))
+        assertTrue("依据/来源按系统提示词列在结尾，必须保住", c.message.contains("据据据"))
+        assertTrue(c.message.contains("tool_outputs/out-research_subtask-1.txt"))
+        // 交叉文本比旧盲切（3000+省略号）还短 —— 省上下文的目标不回退
+        assertTrue(c.message.length < 3000)
+        assertEquals(answer, c.fullText)
+    }
 }
