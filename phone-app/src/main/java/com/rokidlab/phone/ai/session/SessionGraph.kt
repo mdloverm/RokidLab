@@ -342,6 +342,28 @@ internal object SessionGraph {
                 title = text.get(R.string.sgraph_reflect, reflectLabel(text, e.trigger))
                 detail = "${e.detail}\n→ ${e.action}"
             }
+
+            // PTC 嵌套派发（4b-3）：复用 TOOL_CALL/TOOL_RESULT 两档 —— 图上的
+            // 工具配对逻辑按 callId 连边，start/dispatch 以 subCallId 配对后
+            // 自动获得与直调相同的连线语义（无需新增 EdgeKind）。
+            is PtcDispatchStart -> {
+                kind = Kind.TOOL_CALL
+                toolName = e.name
+                title = text.get(R.string.sgraph_ptc_dispatch_start, e.name)
+                detail = e.args
+            }
+
+            is PtcDispatch -> {
+                kind = Kind.TOOL_RESULT
+                toolName = e.name
+                truncated = e.truncated
+                title = text.get(
+                    R.string.sgraph_ptc_dispatch,
+                    e.name,
+                    if (e.truncated) text.get(R.string.sgraph_truncated_suffix) else "",
+                )
+                detail = e.content
+            }
         }
         return Node(
             seq = r.seq,
@@ -353,6 +375,8 @@ internal object SessionGraph {
             callId = when (e) {
                 is ToolCall -> e.callId
                 is ToolResult -> e.callId
+                is PtcDispatchStart -> e.subCallId
+                is PtcDispatch -> e.subCallId
                 else -> null
             },
             excludedFromContext = shadowed || cut,

@@ -40,7 +40,8 @@ object PtcRunCode {
     const val PTC_ONLY_INSTRUCTION =
         "run_code 是你唯一能直接调用的工具——直接调用其他任何工具都会失败。" +
             "所有工具请在 run_code 程序内以 `await tools.<名字>(参数)` 调用（声明见下方工具清单），" +
-            "程序的 console 输出与 return 返回值会作为 run_code 的结果回给你。"
+            "程序的 console 输出会作为 run_code 的结果回给你（return 的值不会回——" +
+            "想给模型的结论必须 console.log 出来）。"
 
     /** run_code 的工具 Schema（模型直调面；装配侧 PTC 轮只下发这一条） */
     fun schema(): JSONObject = JSONObject().apply {
@@ -52,6 +53,8 @@ object PtcRunCode {
                 "编写并执行一段 JavaScript 程序（ES2020，async 函数体格式，可顶层 await/return）。" +
                     "程序内以 `await tools.<名字>(参数)` 调用系统声明的全部工具，适合一次程序里" +
                     "批量/组合/循环调用多个工具的场景（比逐个直调工具更快更省）。" +
+                    "程序的 console 输出会作为本工具的结果回给你；return 的值只在程序内有效、不会回给你" +
+                    "——想给模型的结论必须 console.log 出来。" +
                     "必填参数：code（程序体）、description（一句话用途）；可选 timeoutMs（程序整体墙钟超时毫秒数）。",
             )
             put("parameters", JSONObject().apply {
@@ -62,7 +65,7 @@ object PtcRunCode {
                         put(
                             "description",
                             "程序体：一个 async 函数的函数体（可顶层 await 与 return，" +
-                                "return 的值会成为程序结果）。",
+                                "需要回给模型的结论请 console.log，return 的值不会回给你）。",
                         )
                     })
                     put("description", JSONObject().apply {
@@ -137,26 +140,43 @@ object PtcRunCode {
     fun subCallId(outerCallId: String, seq: Int): String = "${outerCallId}:ptc:$seq"
 
     /**
-     * [PtcEngine.RunOutcome] → 回填给模型的文本。
+     * 程序内子派发的**每分钟额度**（4b-3，DSH `maxSubCallsPerMinute` 同名同值：
+     * `z.natural().min(1).default(1024)`）。1024/min 是宽松兜底而非常态限制 ——
+     * 正常程序不会在一个超时预算里发上千次子调用，触顶即失控（循环写错了）。
+     */
+    const val MAX_SUB_CALLS_PER_MINUTE = 1024
+
+    /**
+     * 程序内允许的子派发总数（DSH 同款公式：`floor(timeoutMs / 60_000 × 额度)`）。
      *
-     *  - 成功：console 输出（[PtcEngine.RunOutcome.logs]）+ 程序返回值（`[return]` 前缀）；
-     *    两者皆无时给出明确占位并引导模型产出（否则模型不知道程序"跑没跑"）；
-     *  - 失败/超时：`code run failed: <诊断>` + 已捕获输出（模型可据此在下一轮修正程序）。
+     * 额度随**程序超时预算**伸缩：60s 缺省程序 = 1024 次，120s = 2048 次，
+     * 1s = 17 次 —— 短预算的程序配小额度，防「1 秒预算发 1024 次派发」这种
+     * 预算与行为不匹配的失控形态。
+     */
+    fun maxSubCalls(timeoutMs: Long): Long =
+        Math.floor(timeoutMs / 60_000.0 * MAX_SUB_CALLS_PER_MINUTE).toLong()
+
+    /**
+     * [PtcEngine.RunOutcome] → 回填给模型的文本（**discardCompletion 语义**，4b-3 对齐
+     * DSH：runtime spec 的 `discardCompletion: true` + `renderRunOutput`）。
      *
-     * ⚠️ 与 DSH 的 `discardCompletion` 语义（只回填 logs、返回值不进历史）刻意未对齐——
-     * 本阶段回填「logs + 返回值」，对齐工作在 4b-3。
+     *  - 成功：**只回 console 输出**（logs）—— 程序 return 值刻意不进模型历史。
+     *    理由（DSH 的设计意图）：return 值没有墙钟/体积约束，guest 可以 return 任意大的
+     *    结构，全量回灌等于绕过工具输出的存档纪律；程序里真正值得给模型的信息应由
+     *    guest 主动 `console.log` 出来（DSH 侧对应 `inspect(...)` 语义）。这是 4b-2
+     *    「回填 logs + [return]」的收口：当时刻意未对齐，留给本阶段；
+     *  - 失败/超时：`code run failed: <诊断>` + 已捕获输出（模型可据此在下一轮修正程序）；
+     *  - 成功且无任何输出：明确占位并引导模型产出（否则模型不知道程序"跑没跑"；
+     *    DSH 同款占位 `(run_code completed with no output)`）。
      */
     fun toolResult(outcome: PtcEngine.RunOutcome): String {
         val logsText = outcome.logs.joinToString("\n")
         return if (outcome.ok) {
-            val parts = buildList {
-                if (logsText.isNotEmpty()) add(logsText)
-                if (outcome.resultJson != null) add("[return] ${outcome.resultJson}")
-            }
-            if (parts.isEmpty()) {
-                "（run_code 已完成：无 console 输出、无返回值。如需产出请 return 结果或 console.log）"
+            if (logsText.isEmpty()) {
+                "（run_code 已完成：无 console 输出。如需产出请用 console.log 输出结果，" +
+                    "程序 return 的值不会回给你）"
             } else {
-                parts.joinToString("\n")
+                logsText
             }
         } else {
             buildString {

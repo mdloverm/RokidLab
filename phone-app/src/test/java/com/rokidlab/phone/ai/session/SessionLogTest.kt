@@ -321,6 +321,24 @@ class SessionLogTest {
                 detail = "同一调用第 2 次出现：read_code_file（参数一致）",
                 action = "提醒模型换动作或说明卡在哪一步",
             ),
+            // PTC 嵌套派发（4b-3）：subCallId 为空会让 decode 整条作废（配对键是硬要求），
+            // 样本必须给满；truncated 的默认值不落字段，样本给 true 才能锁住 encode 侧。
+            PtcDispatchStart(
+                turn = 5,
+                parentCallId = "call_outer",
+                subCallId = "call_outer:ptc:1",
+                name = "get_weather",
+                args = "{\"city\":\"北京\"}",
+            ),
+            PtcDispatch(
+                turn = 5,
+                parentCallId = "call_outer",
+                subCallId = "call_outer:ptc:1",
+                name = "get_weather",
+                args = "{\"city\":\"北京\"}",
+                content = "晴",
+                truncated = true,
+            ),
         )
 
         val log = newLog()

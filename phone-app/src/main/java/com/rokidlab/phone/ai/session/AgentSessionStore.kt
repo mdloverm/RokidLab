@@ -430,6 +430,65 @@ internal companion object {
     ).seq
 
     /**
+     * 记一次 **PTC 程序的嵌套派发开始**（4b-3，对齐 DSH `tool/ptc-dispatch-start`）。
+     *
+     * 必须在派发真正执行**之前**调用（与 [appendSideEffectIntent] 同款写前纪律）：
+     * 崩溃恢复时 "派发了但没回来"（结果事件缺失）才可观察 —— 与
+     * [orphanToolCalls] 同一形态，只是配对键是 `subCallId`。
+     *
+     * ⚠️ 刻意**不**落普通 [appendToolCall]：嵌套事件不进模型历史（DSH 只有外层
+     * curated 结果进历史），落普通事件会被投影当作直调轨迹污染上下文。
+     * 参数走 [SessionLog.clip] 默认上限（同 [appendToolCall]）。
+     */
+    fun appendPtcDispatchStart(
+        turn: Int,
+        parentCallId: String,
+        subCallId: String,
+        name: String,
+        args: String,
+    ) {
+        append(
+            PtcDispatchStart(
+                turn = turn,
+                parentCallId = parentCallId,
+                subCallId = subCallId,
+                name = name,
+                args = SessionLog.clip(args).first,
+            ),
+        )
+    }
+
+    /**
+     * 记一次 **PTC 嵌套派发的结果**（与 [appendPtcDispatchStart] 按 `subCallId` 配对）。
+     *
+     * 内容走 [SessionLog.TOOL_RESULT_MAX_CHARS] 上限（同 [appendToolResult]）：
+     * 副本自限是常态路径（调用方 spill 存档后传的本来就是预览），
+     * 这里只是第二道防线 —— 事件流只追加，超长文本会永久留在文件里。
+     */
+    fun appendPtcDispatch(
+        turn: Int,
+        parentCallId: String,
+        subCallId: String,
+        name: String,
+        args: String,
+        content: String,
+        truncated: Boolean = false,
+    ) {
+        val (clipped, clipTruncated) = SessionLog.clip(content, SessionLog.TOOL_RESULT_MAX_CHARS)
+        append(
+            PtcDispatch(
+                turn = turn,
+                parentCallId = parentCallId,
+                subCallId = subCallId,
+                name = name,
+                args = SessionLog.clip(args).first,
+                content = clipped,
+                truncated = truncated || clipTruncated,
+            ),
+        )
+    }
+
+    /**
      * 结束一轮。
      *
      * 两条完全不同的收尾路径，**这个分支不能省**：

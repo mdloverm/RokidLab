@@ -163,6 +163,11 @@ internal class SessionProjection(private val records: List<SessionRecord>) {
                 // 自我纠偏同理：干预话术**已经作为 user 消息**在 messages 里了，
                 // 这里再投影一次会让模型在同一次请求里读到两遍同一句话。
                 is Reflect,
+                // PTC 嵌套派发（4b-3）：DSH 只让外层 run_code 的 curated 结果进模型
+                // 历史 —— 嵌套事件若投影进历史，下一轮请求会同时看到嵌套结果与
+                // 外层 run_code 结果（上下文重复 + callId 配对污染）。
+                is PtcDispatchStart,
+                is PtcDispatch,
                 -> Unit
             }
         }

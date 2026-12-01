@@ -456,6 +456,8 @@
     <string name="sgraph_authorized">已授权 %1$s（%2$s）</string>
     <string name="sgraph_stage_evidence">分阶段判定：</string>
     <string name="sgraph_reflect">自我纠偏（%1$s）</string>
+    <string name="sgraph_ptc_dispatch_start">程序派发 %1$s</string>
+    <string name="sgraph_ptc_dispatch">%1$s 程序返回%2$s</string>
     <string name="sgraph_reflect_marker_leak">未产出（只剩内部标记）</string>
     <string name="sgraph_reflect_repeated_call">原地打转（同一调用反复）</string>
     <string name="sgraph_reflect_intent_mismatch">要改却没动手</string>
@@ -492,6 +494,8 @@
     <string name="trace_partial_suffix">（半截）</string>
     <string name="trace_tool_result">返回 %1$s%2$s</string>
     <string name="trace_truncated_suffix">（原文已截断）</string>
+    <string name="trace_ptc_dispatch_start">程序派发 %1$s</string>
+    <string name="trace_ptc_dispatch">程序派发返回 %1$s%2$s</string>
     <string name="trace_inject">注入 %1$s（%2$d 字%3$s）</string>
     <string name="trace_inject_truncated">，已截断</string>
     <string name="trace_attempt">第 %1$d 轮有一次失败尝试（%2$s）</string>

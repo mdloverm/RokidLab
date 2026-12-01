@@ -116,6 +116,23 @@ internal enum class SessionEventKind(val wire: String) {
      * 2. **只追加**：反思不修改已落盘的历史（与 [VisibilityCut] 的"作废"是两件事）。
      */
     REFLECT("reflect"),
+
+    /**
+     * PTC 程序的一次**嵌套派发开始**（4b-3，2026-12-01，对齐 DSH `tool/ptc-dispatch-start`）。
+     *
+     * run_code guest 程序内 `await tools.<名字>(args)` 到达的工具调用不落普通
+     * [TOOL_CALL]（嵌套结果刻意不进模型历史——DSH 只有外层 curated 结果进历史，
+     * 落普通事件会被 SessionProjection 当作直调轨迹投影进上下文），改落本事件 +
+     * [PTC_DISPATCH] 成对记录（[PtcDispatchStart.subCallId] 与 [PtcDispatch.subCallId]
+     * 配对，DSH 同款 `${外层callId}:ptc:${序号}` 格式）。
+     *
+     * 4b-2 期间嵌套派发在事件流里**完全无记录** —— "程序里那 10 次工具调用
+     * 到底调了什么、各返回了什么"无从回答，这正是本事件存在的理由。
+     */
+    PTC_DISPATCH_START("ptc_dispatch_start"),
+
+    /** PTC 嵌套派发的**结果**（与 [PTC_DISPATCH_START] 配对；见其注释） */
+    PTC_DISPATCH("ptc_dispatch"),
     ;
 
     companion object {
@@ -669,4 +686,49 @@ internal enum class ReflectTrigger(val wire: String) {
     companion object {
         fun fromWire(w: String): ReflectTrigger? = entries.firstOrNull { it.wire == w }
     }
+}
+
+/**
+ * PTC 程序的**嵌套派发开始**（4b-3，对齐 DSH `tool/ptc-dispatch-start` 的事件载荷；
+ * 语义见 [SessionEventKind.PTC_DISPATCH_START]）。
+ *
+ * ⚠️ **刻意不进模型历史**（`modelVisible` 默认 false）：DSH 只让外层 run_code 的
+ * curated 结果进模型上下文 —— 嵌套事件若投影进历史，下一轮请求会同时看到嵌套结果
+ * 与外层 run_code 结果（上下文重复 + callId 配对污染）。它们是审计/回溯事实。
+ */
+internal data class PtcDispatchStart(
+    override val turn: Int,
+    override val step: Int? = null,
+    /** 外层 run_code 直调的 callId（DSH `parentCallId`；单层嵌套下即 rootCallId） */
+    val parentCallId: String,
+    /** 子派发 callId（DSH `${parentCallId}:ptc:${序号}`） */
+    val subCallId: String,
+    val name: String,
+    /** guest 传入的参数 JSON 文本（原样留痕，与 [ToolCall.args] 同纪律） */
+    val args: String,
+) : SessionEvent {
+    override val kind: SessionEventKind get() = SessionEventKind.PTC_DISPATCH_START
+}
+
+/**
+ * PTC 嵌套派发的**结果**（与 [PtcDispatchStart] 按 [subCallId] 配对；
+ * 对齐 DSH `tool/ptc-dispatch`）。
+ *
+ * ⚠️ 4b-3 起内容侧有 **spill 纪律**（DSH log-only spill）：嵌套结果超长时，
+ * **guest 程序仍拿全文**（程序值不动），只有本事件的日志副本换成
+ * 「头尾预览 + tool_outputs 存档引用」（[truncated] = true）——
+ * 事件流只追加，超长文本会永久留在文件里，与 [appendToolResult] 的入史上限同理，
+ * 副本必须自限。
+ */
+internal data class PtcDispatch(
+    override val turn: Int,
+    override val step: Int? = null,
+    val parentCallId: String,
+    val subCallId: String,
+    val name: String,
+    val args: String,
+    val content: String,
+    val truncated: Boolean = false,
+) : SessionEvent {
+    override val kind: SessionEventKind get() = SessionEventKind.PTC_DISPATCH
 }

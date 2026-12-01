@@ -135,6 +135,13 @@ is VisibilityCut -> "#${r.seq} 作废 ${e.seqs.size} 条（${e.reason}）" +
             // 也解释了模型为什么突然换了做法（没有它，日志看起来只是"多发了一次"）。
             is Reflect -> "#${r.seq} ${who}**自我纠偏**[${e.trigger}] ${clip(e.detail, TEXT_CLIP)}\n" +
                 "${who}   → 要求：${clip(e.action, TEXT_CLIP)}"
+            // PTC 嵌套派发（4b-3）：程序内的工具调用对"读日志的人"同样是关键事实 ——
+            // 模型上下文里只有 run_code 一条，排查"程序里干了什么"只能靠这里。
+            is PtcDispatchStart ->
+                "#${r.seq} ${who}程序子派发 ${e.name}（${clip(e.args, TEXT_CLIP)}）[sub=${e.subCallId}]"
+            is PtcDispatch ->
+                "#${r.seq} ${who}程序子派发返回 ${e.name} → ${clip(e.content, TEXT_CLIP)}" +
+                    (if (e.truncated) "（原文已截断，tool_outputs 有存档）" else "")
         }
     }
 

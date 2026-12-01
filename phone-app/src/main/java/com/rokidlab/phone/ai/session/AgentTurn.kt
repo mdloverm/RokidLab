@@ -51,6 +51,25 @@ internal class AgentTurn internal constructor(
     fun toolResult(callId: String, name: String, content: String) =
         store.appendToolResult(turn, callId, name, content)
 
+    /**
+     * 记一次 **PTC 程序的嵌套派发开始**（4b-3，DSH `tool/ptc-dispatch-start` 同源）。
+     *
+     * 走 [toolCall] 同款句柄纪律（本轮句柄而非全局单例）：切会话不串流。
+     * 刻意不落 [toolCall] —— 嵌套事件不进模型历史，见 [PtcDispatchStart]。
+     */
+    fun ptcDispatchStart(parentCallId: String, subCallId: String, name: String, args: String) =
+        store.appendPtcDispatchStart(turn, parentCallId, subCallId, name, args)
+
+    /** 记一次 **PTC 嵌套派发的结果**（与 [ptcDispatchStart] 按 `subCallId` 配对） */
+    fun ptcDispatch(
+        parentCallId: String,
+        subCallId: String,
+        name: String,
+        args: String,
+        content: String,
+        truncated: Boolean = false,
+    ) = store.appendPtcDispatch(turn, parentCallId, subCallId, name, args, content, truncated)
+
     /** 一次失败 / 被抢占的尝试（不进模型历史，但让"这轮为什么慢/为什么报错"可归因） */
     fun attempt(outcome: AttemptOutcome, detail: String? = null) =
         store.appendAttempt(turn, outcome, detail)

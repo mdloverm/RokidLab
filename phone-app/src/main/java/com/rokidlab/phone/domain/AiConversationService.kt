@@ -88,6 +88,13 @@ class AiConversationService(private val session: com.rokidlab.phone.glasses.CxrL
      */
     private val pickedToolHistory: LinkedHashSet<String> = LinkedHashSet()
 
+    /**
+     * PTC 嵌套派发 spill 存档的序号（4b-3）：存档文件名的单调来源
+     * （[ToolOutputCheckpoint.fileNameFor]）。跨程序单调 ⇒ 不同程序的存档不互相覆盖；
+     * AtomicLong 是因为嵌套派发虽被桥内 Mutex 串行，序号生成在派发前（无锁即可）。
+     */
+    private val ptcArchiveSeq = java.util.concurrent.atomic.AtomicLong()
+
     /** [pickedToolHistory] 所属的对话会话 id；变化即清空（见字段文档不变式 3） */
     private var pickedHistorySessionId: String? = null
 
@@ -1826,7 +1833,8 @@ private fun executeToolInTurn(
     }
 
     /**
-     * **run_code 程序执行**（阶段四 4b-2，2026-12-01）：解析直调参数 → 沙箱执行 → 结果回填。
+     * **run_code 程序执行**（阶段四 4b-2，2026-12-01；4b-3 补齐 DSH 三件对齐：子派发
+     * 事件流留痕 / 嵌套结果 spill 存档 / 程序内限流）。
      *
      * ## 嵌套派发的同源与边界
      *
@@ -1836,9 +1844,20 @@ private fun executeToolInTurn(
      *
      * 但**刻意不经** [runToolInTurn]：DSH 语义「只有外层 curated 结果进模型历史」——
      * 嵌套 toolCall/toolResult 若落进会话历史，下轮请求会同时看到嵌套结果与外层
-     * run_code 结果（上下文重复 + 配对污染）。过程可见性靠审批链既有的
-     * AWAITING_CONFIRM 上报（闸门在嵌套派发里照常发）；成对的 ptc-dispatch
-     * 子派发事件留 4b-3。
+     * run_code 结果（上下文重复 + 配对污染）。取而代之（4b-3）：
+     *
+     *  1. **子派发事件**：派发前落 [com.rokidlab.phone.ai.session.SessionEventKind.PTC_DISPATCH_START]、
+     *     结果落 `PTC_DISPATCH`（DSH `tool/ptc-dispatch-start` / `tool/ptc-dispatch` 同构，
+     *     按 subCallId 配对，均不进模型历史）——4b-2 期间嵌套派发在事件流里无记录的缺口收口；
+     *  2. **spill（仅日志副本）**：嵌套结果超限时走 [ToolOutputCheckpoint.prepare] +
+     *     [archiveToolOutput]（DSH spill-policy log-only spill 的同构）——**guest 程序仍拿
+     *     全文**（程序值不动，DSH 语义），只有事件副本换成头尾预览 + tool_outputs 存档引用
+     *     （模型可经 read_text_file scope="tool_outputs" 回读）。外层 run_code 结果不经这里
+     *     ——它已走主循环既有的存档逻辑（工具循环统一出口）；
+     *  3. **限流**：额度随程序超时预算伸缩（[PtcRunCode.maxSubCalls]，DSH
+     *     maxSubCallsPerMinute=1024/min 同源），超限由桥抛错中止整个程序。
+     *
+     * 过程可见性另靠审批链既有的 AWAITING_CONFIRM 上报（闸门在嵌套派发里照常发）。
      *
      * ## 线程与重试
      *
@@ -1859,11 +1878,39 @@ private fun executeToolInTurn(
             }
             is com.rokidlab.phone.ai.ptc.PtcRunCode.Parsed.Ok -> parsed.guest
         }
-        val bridge = com.rokidlab.phone.ai.ptc.PtcToolBridge(outerCallId = tc.id) { callId, name, argsJson ->
-            executeToolInTurn(
+        val bridge = com.rokidlab.phone.ai.ptc.PtcToolBridge(
+            outerCallId = tc.id,
+            maxSubCalls = com.rokidlab.phone.ai.ptc.PtcRunCode.maxSubCalls(guest.timeoutMs),
+        ) { callId, name, argsJson ->
+            // 子派发事件·开始（写前纪律：与 appendSideEffectIntent 同理，先落意图再执行）
+            ctx.agentTurn?.ptcDispatchStart(tc.id, callId, name, argsJson)
+            val out = executeToolInTurn(
                 com.rokidlab.phone.ai.ToolCallInfo(id = callId, name = name, arguments = argsJson),
                 ctx,
             )
+            // spill（仅日志副本）：超限时事件记预览+存档引用，guest 仍拿全文。
+            // 刻意不做 skipTruncate 白名单（外层直调豁免 load_skill/read_code_file 是因为
+            // 模型要基于全文继续工作；嵌套结果模型根本不读，存档纪律对它没有豁免理由）。
+            val checkpoint = com.rokidlab.phone.ai.ToolOutputCheckpoint.prepare(
+                out, name, ptcArchiveSeq.incrementAndGet(),
+            )
+            if (checkpoint != null) {
+                archiveToolOutput(checkpoint)
+                Log.w(
+                    TAG,
+                    "ptc dispatch $callId output checkpointed: ${checkpoint.rawLength} chars " +
+                        "-> tool_outputs/${checkpoint.fileName}",
+                )
+            }
+            ctx.agentTurn?.ptcDispatch(
+                parentCallId = tc.id,
+                subCallId = callId,
+                name = name,
+                args = argsJson,
+                content = checkpoint?.message ?: out,
+                truncated = checkpoint != null,
+            )
+            out
         }
         val outcome = kotlinx.coroutines.runBlocking {
             com.rokidlab.phone.ai.ptc.PtcEngine.run(guest, bridge.bindings(ctx.ptcToolNames))

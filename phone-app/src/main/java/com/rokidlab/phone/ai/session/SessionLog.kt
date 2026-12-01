@@ -182,6 +182,12 @@ internal class SessionLog(
         private const val KEY_REFLECT_TRIGGER = "trigger"
         private const val KEY_REFLECT_DETAIL = "evidence"
         private const val KEY_REFLECT_ACTION = "action"
+
+        /** PTC 嵌套派发的外层 callId（4b-3；DSH `parentCallId`） */
+        private const val KEY_PARENT_CALL_ID = "parentCallId"
+
+        /** PTC 嵌套派发的子 callId（DSH `${parent}:ptc:${n}`） */
+        private const val KEY_SUB_CALL_ID = "subCallId"
     }
 
     /** 已分配的最大 seq 缓存（-1 = 尚未从文件加载）。写操作与读操作都在 [lock] 内访问 */
@@ -401,6 +407,23 @@ internal class SessionLog(
                 o.put(KEY_REFLECT_DETAIL, e.detail)
                 o.put(KEY_REFLECT_ACTION, e.action)
             }
+
+            is PtcDispatchStart -> {
+                o.put(KEY_PARENT_CALL_ID, e.parentCallId)
+                o.put(KEY_SUB_CALL_ID, e.subCallId)
+                o.put(KEY_NAME, e.name)
+                o.put(KEY_ARGS, e.args)
+            }
+
+            is PtcDispatch -> {
+                o.put(KEY_PARENT_CALL_ID, e.parentCallId)
+                o.put(KEY_SUB_CALL_ID, e.subCallId)
+                o.put(KEY_NAME, e.name)
+                o.put(KEY_ARGS, e.args)
+                o.put(KEY_CONTENT, e.content)
+                // 同 truncated：默认值不落字段，文件里出现 `truncated` 一律是 true
+                if (e.truncated) o.put(KEY_TRUNCATED, true)
+            }
         }
         return o.toString()
     }
@@ -549,6 +572,28 @@ internal class SessionLog(
                     action = action,
                 )
             }
+
+            // ⚠️ 与 TOOL_CALL 同口径：subCallId 缺失（空串）⇒ 整条作废 ——
+            //   配对键读不出的派发记录无法与结果配对，留着只会污染回放。
+            SessionEventKind.PTC_DISPATCH_START -> PtcDispatchStart(
+                turn = turn ?: return null,
+                step = step,
+                parentCallId = o.optString(KEY_PARENT_CALL_ID),
+                subCallId = o.optString(KEY_SUB_CALL_ID).ifBlank { return null },
+                name = o.optString(KEY_NAME),
+                args = o.optString(KEY_ARGS),
+            )
+
+            SessionEventKind.PTC_DISPATCH -> PtcDispatch(
+                turn = turn ?: return null,
+                step = step,
+                parentCallId = o.optString(KEY_PARENT_CALL_ID),
+                subCallId = o.optString(KEY_SUB_CALL_ID).ifBlank { return null },
+                name = o.optString(KEY_NAME),
+                args = o.optString(KEY_ARGS),
+                content = o.optString(KEY_CONTENT),
+                truncated = o.optBoolean(KEY_TRUNCATED, false),
+            )
         }
         return SessionRecord(seq, o.optLong(KEY_TS, 0L), event)
     }

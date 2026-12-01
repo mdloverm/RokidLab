@@ -231,6 +231,24 @@ internal object SessionTrace {
                 text.get(R.string.sgraph_reflect, SessionGraph.reflectLabel(text, e.trigger)),
                 "${e.detail}\n→ ${e.action}",
             )
+
+            // PTC 嵌套派发（4b-3）：归 TOOL（它是真实的工具执行事实，只是不进模型历史）。
+            // start 行带参数、dispatch 行带结果 —— 与直调的 ToolCall/ToolResult 同形不同源。
+            is PtcDispatchStart -> Item(
+                r.seq, e.turn, r.ts, Category.TOOL,
+                text.get(R.string.trace_ptc_dispatch_start, e.name),
+                e.args.takeIf { it.isNotBlank() && it != "{}" },
+            )
+
+            is PtcDispatch -> Item(
+                r.seq, e.turn, r.ts, Category.TOOL,
+                text.get(
+                    R.string.trace_ptc_dispatch,
+                    e.name,
+                    if (e.truncated) text.get(R.string.trace_truncated_suffix) else "",
+                ),
+                e.content,
+            )
         }
     }
 

@@ -456,6 +456,8 @@
     <string name="sgraph_authorized">Authorized %1$s (%2$s)</string>
     <string name="sgraph_stage_evidence">Stage evidence: </string>
     <string name="sgraph_reflect">Self-correction (%1$s)</string>
+    <string name="sgraph_ptc_dispatch_start">Program dispatch %1$s</string>
+    <string name="sgraph_ptc_dispatch">%1$s program returned%2$s</string>
     <string name="sgraph_reflect_marker_leak">No output (internal markers only)</string>
     <string name="sgraph_reflect_repeated_call">Going in circles (same call repeated)</string>
     <string name="sgraph_reflect_intent_mismatch">Said it would act but did not</string>
@@ -492,6 +494,8 @@
     <string name="trace_partial_suffix"> (partial)</string>
     <string name="trace_tool_result">Returned %1$s%2$s</string>
     <string name="trace_truncated_suffix"> (source truncated)</string>
+    <string name="trace_ptc_dispatch_start">Program dispatch %1$s</string>
+    <string name="trace_ptc_dispatch">Program dispatch returned %1$s%2$s</string>
     <string name="trace_inject">Injected %1$s (%2$d chars%3$s)</string>
     <string name="trace_inject_truncated">, truncated</string>
     <string name="trace_attempt">Turn %1$d had a failed attempt (%2$s)</string>

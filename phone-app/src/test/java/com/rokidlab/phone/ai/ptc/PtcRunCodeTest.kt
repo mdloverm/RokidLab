@@ -70,19 +70,21 @@ class PtcRunCodeTest {
     // ===== toolResult =====
 
     @Test
-    fun `成功回填——logs 与返回值都在`() {
+    fun `成功回填——discardCompletion 只回 logs，return 值不进历史`() {
         val text = PtcRunCode.toolResult(
             PtcEngine.RunOutcome(resultJson = "\"完成\"", error = null, timeout = false, logs = listOf("\"第一步\"", "\"第二步\"")),
         )
-        assertEquals("\"第一步\"\n\"第二步\"\n[return] \"完成\"", text)
+        // 4b-3 对齐 DSH discardCompletion：程序 return 值刻意不给模型（体积无约束，
+        // 绕过存档纪律；DSH 同款），logs 是唯一通道
+        assertEquals("\"第一步\"\n\"第二步\"", text)
     }
 
     @Test
     fun `成功回填——全空给占位引导`() {
         val text = PtcRunCode.toolResult(
-            PtcEngine.RunOutcome(resultJson = null, error = null, timeout = false, logs = emptyList()),
+            PtcEngine.RunOutcome(resultJson = "\"有返回值\"", error = null, timeout = false, logs = emptyList()),
         )
-        assertTrue("占位必须引导模型产出", text.contains("return") || text.contains("console.log"))
+        assertTrue("占位必须引导模型产出且点明 return 不回", text.contains("console.log") && text.contains("不会回"))
     }
 
     @Test
@@ -118,5 +120,17 @@ class PtcRunCodeTest {
     fun `子派发 callId——DSH 同款格式`() {
         assertEquals("call_1:ptc:3", PtcRunCode.subCallId("call_1", 3))
         assertEquals("call_abc:ptc:1", PtcRunCode.subCallId("call_abc", 1))
+    }
+
+    // ===== 程序内限流（4b-3，DSH maxSubCallsPerMinute 同源）=====
+
+    @Test
+    fun `maxSubCalls 随程序超时预算伸缩`() {
+        assertEquals(1024L, PtcRunCode.maxSubCalls(60_000L))
+        assertEquals(2048L, PtcRunCode.maxSubCalls(120_000L))
+        // DSH 公式 floor(timeoutMs/60000 × 1024)：1s 预算 = 17 次（短预算配小额度）
+        assertEquals(17L, PtcRunCode.maxSubCalls(1_000L))
+        // 非整分钟向下取整
+        assertEquals(512L, PtcRunCode.maxSubCalls(30_000L))
     }
 }
