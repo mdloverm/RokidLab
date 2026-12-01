@@ -81,4 +81,43 @@ class ComplexityHintTest {
         assertEquals(18, ComplexityHint.actionRoundCap(12, ComplexityHint.Hint.COMPLEX))
         assertEquals(15, ComplexityHint.readonlyRoundCap(10, ComplexityHint.Hint.COMPLEX))
     }
+
+    // ═══════════════ 2c：计划驱动预算（2026-12-01）═══════════════
+
+    /** 计划驱动额度 = 剩余步骤 × 3，封顶 24；无计划/空 plan = 0 */
+    @Test
+    fun `计划驱动额度按步骤线性封顶24`() {
+        assertEquals(0, ComplexityHint.planDrivenCap(0))
+        assertEquals(0, ComplexityHint.planDrivenCap(-1))
+        assertEquals(3, ComplexityHint.planDrivenCap(1))
+        assertEquals(9, ComplexityHint.planDrivenCap(3))
+        assertEquals(24, ComplexityHint.planDrivenCap(8))
+        // 8 步以上不再线性放大（封顶后靠自动续做分段推进）
+        assertEquals(24, ComplexityHint.planDrivenCap(12))
+        assertEquals(24, ComplexityHint.planDrivenCap(30))
+    }
+
+    /** 合成 cap = max(复杂度 cap, 计划驱动 cap)：计划小于复杂度放宽时回落复杂度值 */
+    @Test
+    fun `合成cap取两者较大值`() {
+        // 无计划：回落 2b 复杂度 cap（默认参兼容）
+        assertEquals(12, ComplexityHint.actionRoundCap(12, ComplexityHint.Hint.NORMAL, 0))
+        assertEquals(18, ComplexityHint.actionRoundCap(12, ComplexityHint.Hint.COMPLEX, 0))
+        // 小计划（2 步 = 6 轮）< 复杂度 cap：仍取复杂度值
+        assertEquals(12, ComplexityHint.actionRoundCap(12, ComplexityHint.Hint.NORMAL, 2))
+        // 大计划（5 步 = 15 轮）> NORMAL cap：计划驱动生效
+        assertEquals(15, ComplexityHint.actionRoundCap(12, ComplexityHint.Hint.NORMAL, 5))
+        assertEquals(15, ComplexityHint.readonlyRoundCap(10, ComplexityHint.Hint.NORMAL, 5))
+        // 大计划但复杂度放宽更大：取复杂度值（COMPLEX 18 > 5 步 15）
+        assertEquals(18, ComplexityHint.actionRoundCap(12, ComplexityHint.Hint.COMPLEX, 5))
+        // 封顶对合成同样有效：12 步计划 → 24
+        assertEquals(24, ComplexityHint.actionRoundCap(12, ComplexityHint.Hint.NORMAL, 12))
+    }
+
+    /** 默认参（2b 调用形态不受 2c 签名扩展影响） */
+    @Test
+    fun `默认参兼容2b调用形态`() {
+        assertEquals(18, ComplexityHint.actionRoundCap(12, ComplexityHint.Hint.COMPLEX))
+        assertEquals(15, ComplexityHint.readonlyRoundCap(10, ComplexityHint.Hint.COMPLEX))
+    }
 }

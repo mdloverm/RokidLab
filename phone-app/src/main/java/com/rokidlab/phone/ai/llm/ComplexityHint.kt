@@ -39,10 +39,30 @@ object ComplexityHint {
      *
      * 取 1.5 而不是 2：动作 12→18、只读 10→15，单项放宽已经覆盖「多文件 + 验证
      * 修正闭环」的实测需求（见 MAX_ACTION_ROUNDS 6→12 的历史教训）；再大就会把
-     * [MAX_TOTAL_ROUNDS] 硬顶（异常检测器语义，2c 定稿）常态化触顶 —— 硬顶的
-     * 意义是拦住失控，不是被正常任务顶穿。
+     * 轮次异常检测器常态化顶穿 —— 硬顶的意义是拦住失控，不是被正常任务顶穿。
      */
     const val BUDGET_MULTIPLIER_COMPLEX = 1.5
+
+    /**
+     * 计划驱动的**每步骤轮数**（2c，2026-12-01）：剩余步骤 × 3 = 该计划的轮次额度。
+     * 取 3（roadmap「每步骤 2~3 轮」上限）：一步经常 = 读文档 + 落盘 + 验证修正，
+     * 2 轮不够；有轮次异常检测器兜底、2d token 总闸兜钱，3 轮是安全的上限。
+     */
+    const val ROUNDS_PER_PLAN_STEP = 3
+
+    /**
+     * 计划驱动额度的**有界上限**（2c）：8 步以上的计划不再按步骤线性放大
+     * （8×3=24 封顶）——计划写得太长不等于预算可以无限；封顶后靠自动续做
+     * （MAX_AUTO_CONTINUES）分段推进。
+     */
+    const val PLAN_ROUND_CAP = 24
+
+    /**
+     * 计划驱动的分账额度（2c）：活跃计划剩余步骤 × 3，封顶 24；无计划返回 0
+     * （= 无计划驱动，额度回落到复杂度 cap）。
+     */
+    fun planDrivenCap(planSteps: Int): Int =
+        if (planSteps <= 0) 0 else minOf(planSteps * ROUNDS_PER_PLAN_STEP, PLAN_ROUND_CAP)
 
     /** 动作动词表：出现即计一次（去重按词，同一动词反复出现只计一次 —— 防复读刷分） */
     private val ACTION_VERBS = listOf(
@@ -86,13 +106,18 @@ object ComplexityHint {
     }
 
     /**
-     * 只读轮分账上限（同源放宽）：COMPLEX ×1.5 有界取整，其余原样。
+     * 只读轮分账上限（同源放宽）：max(复杂度 cap, 计划驱动 cap)。
      * 调用方必须传**基准常量本身**（MAX_READONLY_ROUNDS），不许自己另算。
+     *
+     * @param planSteps 2c：活跃计划剩余步骤数（AgentTaskStore.remainingSteps）——
+     *   与 [evaluate] 的 planSteps 同源，一次读取两处消费
      */
-    fun readonlyRoundCap(base: Int, hint: Hint): Int = capped(base, hint)
+    fun readonlyRoundCap(base: Int, hint: Hint, planSteps: Int = 0): Int =
+        maxOf(capped(base, hint), planDrivenCap(planSteps))
 
     /** 动作轮分账上限（同源放宽，语义同 [readonlyRoundCap]） */
-    fun actionRoundCap(base: Int, hint: Hint): Int = capped(base, hint)
+    fun actionRoundCap(base: Int, hint: Hint, planSteps: Int = 0): Int =
+        maxOf(capped(base, hint), planDrivenCap(planSteps))
 
     private fun capped(base: Int, hint: Hint): Int = when (hint) {
         Hint.COMPLEX -> (base * BUDGET_MULTIPLIER_COMPLEX).toInt()

@@ -205,8 +205,17 @@ class AiConversationService(private val session: com.rokidlab.phone.glasses.CxrL
         const val MAX_READONLY_ROUNDS = 10
 
         /**
-         * 工具循环的轮次硬顶（兜底）。正常应由两个分账预算之一先触发；
-         * 此值取两者之和（10+12），仅用于防御计数器异常导致的死循环。
+         * 工具循环的轮次**异常检测器**基准（2c 改语义，2026-12-01）。
+         *
+         * ★ 语义演变：改造前它是循环硬顶（`for (round in 0 until MAX_TOTAL_ROUNDS)`），
+         *   正常任务靠"分账额度触顶 break"退出，跑满它 = 计数器 bug，终态却可能记成
+         *   COMPLETED（说谎）。2c 起：
+         *   - **正常终止全部由分账/计划额度驱动**（复杂度 cap / 计划驱动 cap，见
+         *     ComplexityHint），额度随任务形态伸缩；
+         *   - 循环上限 = [loopCeiling] = max(本值, 分账 cap) —— 无计划任务时它就是 22
+         *     防御顶（语义不变）；有计划任务时额度可能放大到 24，上限跟着放大；
+         *   - **跑满即异常**：loopRanOut 置位 → WARN 日志 + budgetExhausted=true
+         *     （终态 BUDGET_EXHAUSTED 如实可续做，绝不记 COMPLETED）。
          */
         const val MAX_TOTAL_ROUNDS = 22
 
@@ -2304,16 +2313,29 @@ private fun executeToolInTurn(
                 // ★ 2a：effort 天花板（用户显式约束压过档位语义；decide 与每轮 phaseEffort 同源钳制）
                 val effortCeiling = session.aiConfig.getEffortCeiling()
                 // ★ 2b：任务复杂度评估（唯一纯函数 ComplexityHint，effort 升档与预算放宽
-                //   同源消费）—— 本轮用户输入定稿后评估一次、整轮冻结（planSteps 2c 接入）。
-                val complexity = com.rokidlab.phone.ai.llm.ComplexityHint.evaluate(text)
+                //   同源消费）—— 本轮用户输入定稿后评估一次、整轮冻结。
+                // ★ 2c：planSteps 接入 —— 活跃计划剩余步骤 ≥3 直接判 COMPLEX（计划本身就是
+                //   复杂任务的权威信号，比文本启发式可靠）；一次读盘两处消费（evaluate + cap）。
+                val initialPlanSteps =
+                    com.rokidlab.phone.ai.AgentTaskStore.remainingSteps(session.appContext)
+                val complexity =
+                    com.rokidlab.phone.ai.llm.ComplexityHint.evaluate(text, initialPlanSteps)
+                // ★ 2c 计划驱动预算：分账 cap = max(复杂度 cap, 剩余步骤×3 封顶 24)。
+                //   整轮循环冻结（步骤推进中额度不抖动；自动续做分支重置时刷新），
+                //   提示词 budgetNote 与结算处读同一份 —— "说的"与"做的"不分叉。
+                var actionRoundCap = com.rokidlab.phone.ai.llm.ComplexityHint.actionRoundCap(
+                    MAX_ACTION_ROUNDS, complexity, initialPlanSteps,
+                )
+                var readonlyRoundCap = com.rokidlab.phone.ai.llm.ComplexityHint.readonlyRoundCap(
+                    MAX_READONLY_ROUNDS, complexity, initialPlanSteps,
+                )
+                // ★ 2c：MAX_TOTAL_ROUNDS 降级为**异常检测器** —— 正常终止由分账/计划额度驱动，
+                //   循环上限只取两者的 max 防失控；无计划时它就是原来的 22 防御顶（语义不变）。
+                val loopCeiling = maxOf(MAX_TOTAL_ROUNDS, actionRoundCap, readonlyRoundCap)
                 Log.i(
                     TAG,
-                    "complexity hint = $complexity (len=${text.length}, " +
-                        "actions=${com.rokidlab.phone.ai.llm.ComplexityHint.actionRoundCap(
-                            MAX_ACTION_ROUNDS, complexity,
-                        )}/${com.rokidlab.phone.ai.llm.ComplexityHint.readonlyRoundCap(
-                            MAX_READONLY_ROUNDS, complexity,
-                        )})",
+                    "complexity hint = $complexity (len=${text.length}, planSteps=$initialPlanSteps, " +
+                        "caps: action=$actionRoundCap readonly=$readonlyRoundCap, loopCeiling=$loopCeiling)",
                 )
                 val thinkingDecision = com.rokidlab.phone.ai.llm.ThinkingPolicy.decide(
                     mode = thinkMode,
@@ -2536,17 +2558,13 @@ private fun executeToolInTurn(
                 // 让模型有能力规划"把额度花在哪" —— 旧行为是触顶后静默截断，
                 // 模型和用户都不知道为什么任务只做了一半。
                 val budgetNote = if (localLight) null else {
-                    // ★ 2b 同源放宽：提示词里的轮次额度必须与结算处读同一份 cap
-                    //   （ComplexityHint 唯一放宽源）—— 否则"模型按 12 轮规划、实际 18 轮"
-                    //   各说各话（同 TokenBudget 的 totalCap 教训）。
+                    // ★ 2b/2c 同源放宽：提示词里的轮次额度必须与结算处读同一份 cap
+                    //   （ComplexityHint 唯一放宽源：复杂度 cap + 计划驱动 cap）—— 否则
+                    //   "模型按 12 轮规划、实际 18 轮"各说各话（同 TokenBudget 的 totalCap 教训）。
                     com.rokidlab.phone.ai.ContextAssembly.budgetNote(
-                        maxTotalRounds = MAX_TOTAL_ROUNDS,
-                        maxReadonlyRounds = com.rokidlab.phone.ai.llm.ComplexityHint.readonlyRoundCap(
-                            MAX_READONLY_ROUNDS, complexity,
-                        ),
-                        maxActionRounds = com.rokidlab.phone.ai.llm.ComplexityHint.actionRoundCap(
-                            MAX_ACTION_ROUNDS, complexity,
-                        ),
+                        maxTotalRounds = loopCeiling,
+                        maxReadonlyRounds = readonlyRoundCap,
+                        maxActionRounds = actionRoundCap,
                         maxAutoContinues = MAX_AUTO_CONTINUES,
                         // token 上限读**执行收尾判定的同一个预算实例**（窗口未知时两档都是
                         // 0 = 不限，文案整句省略；给一个猜的数反而会让模型按错误假设分配步骤）
@@ -3187,7 +3205,9 @@ private fun executeToolInTurn(
                 // 重试预算 + durable-progress 才 retry。
                 var overflowAttempts = 0
                 // 工具循环：支持多步任务（先查时间再设定时等），同时防止模型反复请求工具导致死循环
-                for (round in 0 until MAX_TOTAL_ROUNDS) {
+                // ★ 2c：上限 = loopCeiling（异常检测器）。跑满即预算推导异常（见循环出口）。
+                var loopRanOut = false
+                for (round in 0 until loopCeiling) {
                     // 每轮清空增量缓冲：本轮推给 UI 的正文就是"这一轮说到哪"，
                     // 跨轮累积会把多段不相干的话拼成一段假正文（工具轮 content 通常为空）
                     streamedBuf.setLength(0)
@@ -4551,14 +4571,8 @@ private fun executeToolInTurn(
                         )
                         break
                     }
-                    // ★ 2b 同源放宽：分账上限经 ComplexityHint（COMPLEX ×1.5 有界）——
-                    //   与提示词 budgetNote 读同一份 cap，"说的"与"做的"不可能分叉
-                    val actionRoundCap = com.rokidlab.phone.ai.llm.ComplexityHint.actionRoundCap(
-                        MAX_ACTION_ROUNDS, complexity,
-                    )
-                    val readonlyRoundCap = com.rokidlab.phone.ai.llm.ComplexityHint.readonlyRoundCap(
-                        MAX_READONLY_ROUNDS, complexity,
-                    )
+                    // ★ 2b/2c 同源：结算处读轮循环外冻结的同一份 cap（复杂度 + 计划驱动），
+                    //   与提示词 budgetNote 一致 —— "说的"与"做的"不可能分叉
                     if (actionRounds >= actionRoundCap || readOnlyRounds >= readonlyRoundCap) {
                         Log.i(
                             TAG,
@@ -4578,6 +4592,24 @@ private fun executeToolInTurn(
                             autoContinues++
                             readOnlyRounds = 0
                             actionRounds = 0
+                            // ★ 2c：续做段刷新计划驱动 cap —— 步骤在推进中，剩余步骤数变了，
+                            //   新一段的额度按**当前**计划重推（复杂度 cap 保持冻结不变）
+                            run {
+                                val steps = com.rokidlab.phone.ai.AgentTaskStore.remainingSteps(
+                                    session.appContext,
+                                )
+                                actionRoundCap = com.rokidlab.phone.ai.llm.ComplexityHint.actionRoundCap(
+                                    MAX_ACTION_ROUNDS, complexity, steps,
+                                )
+                                readonlyRoundCap = com.rokidlab.phone.ai.llm.ComplexityHint.readonlyRoundCap(
+                                    MAX_READONLY_ROUNDS, complexity, steps,
+                                )
+                                Log.i(
+                                    TAG,
+                                    "auto-continue: plan-driven caps refreshed " +
+                                        "(planSteps=$steps, action=$actionRoundCap, readonly=$readonlyRoundCap)",
+                                )
+                            }
                             // ★ 进「过程」（2026-10-10）：自动续做是**框架追加了预算**，
                             //   用户看到的现象是"它怎么还在跑"—— 不说就会以为死循环。
                             onTrace?.invoke(
@@ -4606,7 +4638,7 @@ private fun executeToolInTurn(
                             Log.i(
                                 TAG,
                                 "auto-continue #$autoContinues at round=$round: split budget reset, " +
-                                    "remaining total rounds=${MAX_TOTAL_ROUNDS - round - 1}",
+                                    "remaining total rounds=${loopCeiling - round - 1}",
                             )
                             continue
                         }
@@ -4622,6 +4654,18 @@ private fun executeToolInTurn(
                         }
                         break
                     }
+                    // ★ 2c 异常检测器置位：整轮正常跑完且分账未触顶、循环已到最后一轮 ——
+                    //   for 跑满只可能是计数器失灵/额度推导异常（正常出口都会 break）
+                    if (round == loopCeiling - 1) loopRanOut = true
+                }
+                if (loopRanOut) {
+                    Log.w(
+                        TAG,
+                        "loop ceiling ($loopCeiling) reached without account-budget trigger " +
+                            "(action=$actionRounds/$actionRoundCap, readonly=$readOnlyRounds/$readonlyRoundCap) " +
+                            "-- budget derivation anomaly, treating as exhausted",
+                    )
+                    budgetExhausted = true
                 }
                 // 工具轮预算用尽或某轮空返回，仍无最终回复：必须先带 tools 再请求一次强制生成总结。
                 // AIUI/代码生成回合模型可能仍需调 save_code_file 等工具落盘；摘掉工具会导致它只能

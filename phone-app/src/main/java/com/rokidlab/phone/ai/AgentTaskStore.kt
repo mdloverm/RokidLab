@@ -324,6 +324,21 @@ object AgentTaskStore {
     }
 
     /**
+     * 活跃计划的**剩余步骤数**（阶段二 2c，2026-12-01）：计划驱动预算的输入。
+     *
+     * 口径与 [readCard]/[settleAfterTurn] 一致：TTL 内、非 done 的任务快照里
+     * `pending`/`in_progress` 步骤数。无槽位 / 过期 / 已完成 / 空 plan → 0
+     * （= 无计划驱动，预算回落到复杂度 cap）。一次小 JSON 读盘，轮首/续做点
+     * 调用可接受（单次 <1ms）。
+     */
+    fun remainingSteps(context: Context): Int {
+        val snap = load(context) ?: return 0
+        if (snap.status == STATUS_DONE) return 0
+        if (System.currentTimeMillis() - snap.updatedAt > TTL_MS) return 0
+        return snap.steps.count { it.status != "done" }
+    }
+
+    /**
      * 注入用提示词：TTL 内未完成的任务才返回。
      * 关键信息给全（原话 / 计划与进度 / 已产出文件 / 中断原因），模型据此决定是否续做。
      *
