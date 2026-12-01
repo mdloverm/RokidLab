@@ -639,6 +639,16 @@
     <string name="chat_effort_low">低</string>
     <string name="chat_effort_medium">中</string>
     <string name="chat_effort_high">高</string>
+    <!-- 2e：预算进度展示 + 手动总预算入口 -->
+    <string name="chat_trace_live_tokens_capped">%1$s / %2$s tokens</string>
+    <string name="chat_task_budget_title">单任务预算上限</string>
+    <string name="chat_task_budget_desc">一个任务（含说「继续」接着做）累计消耗的上限，超出后自动收尾；默认按模型窗口自动推导</string>
+    <string name="chat_task_budget_default">自动</string>
+    <string name="chat_task_budget_100k">10万</string>
+    <string name="chat_task_budget_300k">30万</string>
+    <string name="chat_task_budget_1m">100万</string>
+    <string name="side_task_tokens">累计 ≈%1$s tokens</string>
+    <string name="side_task_tokens_capped">累计 ≈%1$s / %2$s tokens</string>
     <string name="chat_think_mode_hint">自动＝按任务判断；深度思考＝用更高思考档位；关闭＝强制不思考</string>
     <string name="chat_think_desc_auto">跟随模型默认：推理模型照常思考，普通模型直接回答</string>
     <string name="chat_think_desc_deep">用更高思考档位处理复杂问题（更慢、更耗 token；输出预算不变）</string>

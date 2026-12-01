@@ -71,6 +71,8 @@ object AgentTaskStore {
         /** 步骤 (title, mark)：mark 是单字符状态符（✓ 完成 / → 进行中 / · 待做） */
         val steps: List<Pair<String, String>>,
         val artifactCount: Int,
+        /** ★ 2e：任务级 token 累计（跨多次「继续」，增量口径；侧栏卡片显示预算进度） */
+        val tokenSpent: Long = 0L,
     )
 
     /**
@@ -85,6 +87,7 @@ object AgentTaskStore {
             status = snap.status,
             steps = snap.steps.map { it.title to mark(it.status) },
             artifactCount = snap.artifacts.size,
+            tokenSpent = snap.tokenSpent,
         )
     }
 

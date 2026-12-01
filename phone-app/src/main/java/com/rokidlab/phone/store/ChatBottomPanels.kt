@@ -765,6 +765,13 @@ internal fun ThinkPickPanel(
     onSelect: (String) -> Unit,
     /** ★ 2a：选天花板（不关面板） */
     onSelectCeiling: ((String) -> Unit)? = null,
+    /**
+     * ★ 2e：当前**手动**单任务 token 预算（0 = 自动派生；null = 未接线时隐藏小节）。
+     * 这是 TokenBudget.taskLevelCap 的 manual 入口（兜底钳制）。
+     */
+    currentBudgetCap: Long? = null,
+    /** ★ 2e：选手动预算档（0 = 回落自动派生；不关面板） */
+    onSelectBudget: ((Long) -> Unit)? = null,
     onDismiss: () -> Unit,
 ) {
     ModalBottomSheet(
@@ -852,6 +859,53 @@ internal fun ThinkPickPanel(
                                 .background(bg)
                                 .border(1.dp, border, RoundedCornerShape(10.dp))
                                 .clickable { onSelectCeiling(effort) }
+                                .padding(horizontal = 14.dp, vertical = 8.dp),
+                        )
+                    }
+                }
+            }
+            // ★ 2e：单任务预算上限小节 —— 手动兜底（TokenBudget.taskLevelCap 的 manual 入口）。
+            //   与 effort 天花板同为"上限钳制"类微调，选择不关面板。
+            if (currentBudgetCap != null && onSelectBudget != null) {
+                Text(
+                    text = stringResource(R.string.chat_task_budget_title),
+                    color = BrewTextBright,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.padding(start = 20.dp, top = 10.dp, bottom = 4.dp),
+                )
+                Text(
+                    text = stringResource(R.string.chat_task_budget_desc),
+                    color = BrewMuted,
+                    fontSize = 12.sp,
+                    modifier = Modifier.padding(start = 20.dp, bottom = 8.dp),
+                )
+                val budgetChoices = listOf(
+                    0L to R.string.chat_task_budget_default,
+                    100_000L to R.string.chat_task_budget_100k,
+                    300_000L to R.string.chat_task_budget_300k,
+                    1_000_000L to R.string.chat_task_budget_1m,
+                )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 20.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    budgetChoices.forEach { (cap, labelRes) ->
+                        val selected = currentBudgetCap == cap
+                        val border = if (selected) BrewChat else BrewMuted
+                        val bg = if (selected) BrewChat.copy(alpha = 0.18f) else Color.Transparent
+                        Text(
+                            text = stringResource(labelRes),
+                            color = if (selected) BrewChat else BrewTextBright,
+                            fontSize = 13.sp,
+                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(bg)
+                                .border(1.dp, border, RoundedCornerShape(10.dp))
+                                .clickable { onSelectBudget(cap) }
                                 .padding(horizontal = 14.dp, vertical = 8.dp),
                         )
                     }

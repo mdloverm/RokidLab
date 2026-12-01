@@ -142,6 +142,24 @@ internal object ChatStateHolder {
     }
 
     /**
+     * 本轮 token 总闸的展示值（阶段二 2e，2026-12-01）：过程卡的实时计数升级为
+     * 「≈N / cap tokens」—— 只有**数字**没有**刻度**的进度条不是进度条（用户看到
+     * 1.2k 涨到 3.8k 依然不知道"快满了还是才刚开始"）。
+     *
+     * 值 = [TokenBudget.totalCap]（0 = 窗口未知不限，显示回退为纯数字）；
+     * 主循环在 tokenBudget 创建时设置一次，与轮同生命周期。
+     */
+    private val _liveTokenCap = MutableStateFlow<Int?>(null)
+
+    /** 本轮 token 总闸（null/0 = 不限，过程卡回退纯数字显示） */
+    val liveTokenCap: StateFlow<Int?> get() = _liveTokenCap
+
+    /** 主循环创建预算实例时设置；传 null 清除 */
+    fun setLiveTokenCap(value: Int?) {
+        _liveTokenCap.value = value
+    }
+
+    /**
      * 本轮「过程」的**实时快照**（2026-11-22 实时执行视图）：[LiveExecCard] 折叠成
      * 输入栏上方的执行卡头条。upsertTrace 即发布、收尾即清空（空 = 非生成中）。
      *

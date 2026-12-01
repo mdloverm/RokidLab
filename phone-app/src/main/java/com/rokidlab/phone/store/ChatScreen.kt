@@ -173,6 +173,7 @@ import com.rokidlab.phone.design.theme.BrewThemeManager
 import com.rokidlab.phone.ai.llm.ThinkingPolicy
 import com.rokidlab.phone.glasses.CxrLHiRokidSession
 import com.rokidlab.phone.glasses.CxrLHiRokidSession.Companion.KEY_AI_EFFORT_CEILING
+import com.rokidlab.phone.glasses.CxrLHiRokidSession.Companion.KEY_AI_TASK_TOKEN_CAP
 import com.rokidlab.phone.glasses.CxrLHiRokidSession.Companion.KEY_AI_THINKING
 import com.rokidlab.phone.glasses.CxrLHiRokidSession.Companion.KEY_AI_THINK_MODE
 import com.rokidlab.phone.glasses.PhotoQuizFlow
@@ -407,6 +408,11 @@ internal fun ChatModule(app: LabApplication) {
     // ★ 2a「effort 天花板」（minimal/low/medium/high，默认 high = 不钳）：
     //   用户显式约束压过档位语义 —— 阶段自适应与后续升档机制都不得越过（clampEffort 统一出口）。
     var effortCeiling by remember { mutableStateOf(readEffortCeiling(prefs)) }
+    // ★ 2e「单任务预算上限」（手动兜底，0 = 按模型窗口自动派生总闸）：
+    //   TokenBudget.taskLevelCap 的 manual 入口；预设档在 ThinkPickPanel 选择。
+    var taskTokenCap by remember {
+        mutableStateOf(prefs.getLong(KEY_AI_TASK_TOKEN_CAP, 0L))
+    }
     // 「拍照问 AI」流程进行中
     var photoAsking by remember { mutableStateOf(false) }
     // 知识库管理弹窗
@@ -931,6 +937,15 @@ internal fun ChatModule(app: LabApplication) {
             .putString(KEY_AI_EFFORT_CEILING, effortCeiling)
             .apply()
         Log.i(TAG, "AI effort ceiling = $effortCeiling")
+    }
+
+    /** ★ 2e 切单任务预算上限（0 = 回落自动派生）；与主循环读同键 chat_prefs */
+    fun setTaskTokenCap(cap: Long) {
+        taskTokenCap = cap
+        prefs.edit()
+            .putLong(KEY_AI_TASK_TOKEN_CAP, cap)
+            .apply()
+        Log.i(TAG, "AI task token cap = $cap")
     }
 
     // ── 供应商 / 思考深度弹出面板 + 输入栏供应商图标 ──────────────
@@ -2196,6 +2211,8 @@ internal fun ChatModule(app: LabApplication) {
                     showThinkPanel = false
                 },
                 onSelectCeiling = { effort -> setEffortCeiling(effort) },
+                currentBudgetCap = taskTokenCap,
+                onSelectBudget = { cap -> setTaskTokenCap(cap) },
                 onDismiss = { showThinkPanel = false },
             )
         }

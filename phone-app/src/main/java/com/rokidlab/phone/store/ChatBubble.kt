@@ -542,11 +542,21 @@ private fun TraceBlock(
             // ★ 实时 token 计量（2026-10-12 对标 Codex）：生成中显示本轮已计费累计
             //   （`≈1.2k tokens`）。与最终 [TraceCostLine] 的关系：这是**进行中**的
             //   下界估计（标 ≈），收尾后由成本行给出权威数字。仅 running 时显示。
+            // ★ 2e（2026-12-01）：有总闸值时升级为「≈N / cap」—— 没有刻度的数字
+            //   不是进度条；cap=0（窗口未知不限）回退纯数字。
             if (running) {
                 ChatStateHolder.liveTokens.collectAsState().value?.takeIf { it > 0 }?.let { live ->
+                    val cap = ChatStateHolder.liveTokenCap.collectAsState().value
                     Spacer(Modifier.width(6.dp))
                     Text(
-                        text = stringResource(R.string.chat_trace_live_tokens, "≈" + fmtTokens(live)),
+                        text = if (cap != null && cap > 0) {
+                            stringResource(
+                                R.string.chat_trace_live_tokens_capped,
+                                "≈" + fmtTokens(live), fmtTokens(cap),
+                            )
+                        } else {
+                            stringResource(R.string.chat_trace_live_tokens, "≈" + fmtTokens(live))
+                        },
                         color = BrewDim,
                         fontSize = 11.sp,
                     )

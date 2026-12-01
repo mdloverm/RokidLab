@@ -636,6 +636,16 @@
     <string name="chat_effort_low">Low</string>
     <string name="chat_effort_medium">Mid</string>
     <string name="chat_effort_high">High</string>
+    <!-- 2e: budget progress display + manual per-task cap entry -->
+    <string name="chat_trace_live_tokens_capped">%1$s / %2$s tokens</string>
+    <string name="chat_task_budget_title">Per-task budget cap</string>
+    <string name="chat_task_budget_desc">Cumulative token cap for one task (including \"continue\" follow-ups); auto-wraps when exceeded. Default derives from the model context window</string>
+    <string name="chat_task_budget_default">Auto</string>
+    <string name="chat_task_budget_100k">100k</string>
+    <string name="chat_task_budget_300k">300k</string>
+    <string name="chat_task_budget_1m">1M</string>
+    <string name="side_task_tokens">≈%1$s tokens spent</string>
+    <string name="side_task_tokens_capped">≈%1$s / %2$s tokens spent</string>
     <string name="chat_think_mode_hint">Auto decides per task; Deep uses a higher reasoning effort; Off forces reasoning off</string>
     <string name="chat_think_desc_auto">Follow the model default: reasoning models think, others answer directly</string>
     <string name="chat_think_desc_deep">Use a higher reasoning effort for complex tasks (slower, more tokens; output budget unchanged)</string>

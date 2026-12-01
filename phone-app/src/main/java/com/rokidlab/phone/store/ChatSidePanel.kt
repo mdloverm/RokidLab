@@ -919,8 +919,19 @@ internal fun ChatSidePanel(
                                     // 任务卡是全局持久记录（跨会话跟踪），右上角 × 手动清除
                                     taskCard?.let { card ->
                                         item(key = "agent-card") {
+                                            // ★ 2e：手动任务级 token 总预算（每次重组读 prefs，
+                                            //   设置面板改完回来刷新即生效）
+                                            val manualTokenCap = remember(card.tokenSpent) {
+                                                ctx.getSharedPreferences("chat_prefs", Context.MODE_PRIVATE)
+                                                    .getLong(
+                                                        com.rokidlab.phone.glasses.CxrLHiRokidSession
+                                                            .Companion.KEY_AI_TASK_TOKEN_CAP,
+                                                        0L,
+                                                    )
+                                            }
                                             AgentTaskCard(
                                                 card,
+                                                manualTokenCap = manualTokenCap,
                                                 onClear = {
                                                     AgentTaskStore.clear(ctx)
                                                     taskCard = null
@@ -1595,9 +1606,24 @@ private fun parseHexColor(hex: String?): Color? {
     return Color(0xFF000000L or (v and 0xFFFFFFL))
 }
 
+/** token 数紧凑格式化（2e 侧栏）：≥1 万显示 k 一位小数（去尾 0），否则原数 */
+private fun fmtCompactTokens(v: Long): String = when {
+    v >= 10_000 -> {
+        val k = v / 1000.0
+        val s = "%.1f".format(k).removeSuffix(".0")
+        "${s}k"
+    }
+    else -> v.toString()
+}
+
 /** Agent 长任务卡片（dsh 卡片风）：goal + 状态徽标 + 计划步骤 + 产物计数；右上角 × 手动清除。 */
 @Composable
-private fun AgentTaskCard(card: AgentTaskStore.TaskCard, onClear: () -> Unit) {
+private fun AgentTaskCard(
+    card: AgentTaskStore.TaskCard,
+    /** ★ 2e：手动任务级 token 总预算（prefs 读取，0 = 未设置 → 只显示累计不显示刻度） */
+    manualTokenCap: Long,
+    onClear: () -> Unit,
+) {
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -1651,6 +1677,24 @@ private fun AgentTaskCard(card: AgentTaskStore.TaskCard, onClear: () -> Unit) {
         if (card.artifactCount > 0) {
             Text(
                 text = stringResource(R.string.side_task_artifacts, card.artifactCount),
+                color = BrewMuted,
+                fontSize = 11.sp,
+                modifier = Modifier.padding(top = 4.dp),
+            )
+        }
+        // ★ 2e（2026-12-01）：任务级 token 消耗——跨多次「继续」的累计（增量口径）。
+        //   用户手动设了总预算（manualTokenCap > 0）时显示「X / cap」，否则只显示
+        //   累计（派生总闸要读模型窗口，侧栏不掌握该配置，不在这里猜数字）。
+        if (card.tokenSpent > 0) {
+            Text(
+                text = if (manualTokenCap > 0) {
+                    stringResource(
+                        R.string.side_task_tokens_capped,
+                        fmtCompactTokens(card.tokenSpent), fmtCompactTokens(manualTokenCap),
+                    )
+                } else {
+                    stringResource(R.string.side_task_tokens, fmtCompactTokens(card.tokenSpent))
+                },
                 color = BrewMuted,
                 fontSize = 11.sp,
                 modifier = Modifier.padding(top = 4.dp),

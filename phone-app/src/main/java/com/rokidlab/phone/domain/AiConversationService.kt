@@ -2554,6 +2554,10 @@ private fun executeToolInTurn(
                 //   会各算一遍（大窗口下 MAX_TOTAL 钳制让两处数字对不上）。
                 val tokenBudget = com.rokidlab.phone.ai.compaction.TokenBudget
                     .forWindow(route.capabilities.contextWindow)
+                // ★ 2e：预算进度展示的总闸值（过程卡「≈N / cap tokens」）
+                com.rokidlab.phone.store.ChatStateHolder.setLiveTokenCap(
+                    tokenBudget.totalCap.takeIf { it > 0 },
+                )
                 // 预算自感知（Agent 缺口「自我认知」）：把本轮轮次预算如实写进提示词，
                 // 让模型有能力规划"把额度花在哪" —— 旧行为是触顶后静默截断，
                 // 模型和用户都不知道为什么任务只做了一半。
