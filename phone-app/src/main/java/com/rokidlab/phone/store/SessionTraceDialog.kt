@@ -69,7 +69,11 @@ import kotlinx.coroutines.withContext
  *    全部铺开等于让人自己去找重点。
  */
 @Composable
-internal fun SessionTraceDialog(onDismiss: () -> Unit) {
+internal fun SessionTraceDialog(
+    onDismiss: () -> Unit,
+    /** 4c-3 远程驱动执行通道（POST /run）：text 进 UI 泳道；返回 false = 忙时拒绝。null = 不接驱动（/run 回 501） */
+    onRemoteRun: ((String) -> Boolean)? = null,
+) {
     var trace by remember { mutableStateOf<List<SessionTrace.Item>>(emptyList()) }
     var summary by remember { mutableStateOf<SessionTrace.Summary?>(null) }
     var loading by remember { mutableStateOf(true) }
@@ -185,7 +189,7 @@ internal fun SessionTraceDialog(onDismiss: () -> Unit) {
                         webOn = false
                         Toast.makeText(ctx, ctx.getString(R.string.chat_events_web_stopped), Toast.LENGTH_SHORT).show()
                     } else {
-                        val started = SessionViewerServer.start(ctx)
+                        val started = SessionViewerServer.start(ctx, onRemoteRun)
                         if (started != null) {
                             webOn = true
                             SessionViewerServer.copyUrl(ctx)

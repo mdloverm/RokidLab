@@ -284,6 +284,61 @@ class SessionViewerCoreTest {
         assertTrue(r.status.startsWith("501"))
     }
 
+    // ═══════════════════════ 远程驱动路由（4c-3） ═══════════════════════
+
+    /** 便捷 POST：body 原样传给 route */
+    private fun post(path: String, body: String?, vararg query: Pair<String, String>): SessionViewerCore.Outcome =
+        core.route("POST", path.substringBefore('?'), HashMap(query.toMap()) + mapOf("token" to token), body)
+
+    @Test
+    fun `run parses text from json body`() {
+        val o = post("/run", "{\"text\":\"查一下天气\"}")
+        // 原样携带（trim 由 server 侧回调前做）；会话选择交给 UI 泳道，核心不认 sessionId
+        assertEquals(SessionViewerCore.Outcome.Run("查一下天气"), o)
+    }
+
+    @Test
+    fun `run without token is forbidden`() {
+        val o = core.route("POST", "/run", emptyMap(), "{\"text\":\"hi\"}")
+        o as SessionViewerCore.Outcome.Handled
+        assertTrue(o.response.status.startsWith("403"))
+    }
+
+    @Test
+    fun `run via GET is not found`() {
+        // /run 只在 POST 面存在；GET 面没有这个路由（404 而非 501 —— "没这路由"比"方法不对"更准确）
+        val o = core.route("GET", "/run", mapOf("token" to token))
+        o as SessionViewerCore.Outcome.Handled
+        assertTrue(o.response.status.startsWith("404"))
+    }
+
+    @Test
+    fun `run rejects missing blank or malformed body`() {
+        val missing = post("/run", null)
+        missing as SessionViewerCore.Outcome.Handled
+        assertTrue(missing.response.status.startsWith("400"))
+
+        val blank = post("/run", "{\"text\":\"   \"}")
+        blank as SessionViewerCore.Outcome.Handled
+        assertTrue(blank.response.status.startsWith("400"))
+
+        val noField = post("/run", "{\"cmd\":\"hi\"}")
+        noField as SessionViewerCore.Outcome.Handled
+        assertTrue(noField.response.status.startsWith("400"))
+
+        val malformed = post("/run", "{not json")
+        malformed as SessionViewerCore.Outcome.Handled
+        assertTrue(malformed.response.status.startsWith("400"))
+    }
+
+    @Test
+    fun `run via handle without body channel degrades to 400`() {
+        // handle 没有 body 通道（兼容入口），POST /run 到它这里拿不到 text → 400；
+        // 真正的 Run 分派只有走 route（带 body）的 socket 层能触发
+        val r = core.handle("POST", "/run", mapOf("token" to token))
+        assertTrue(r.status.startsWith("400"))
+    }
+
     // ═══════════════════════ HTML 页 ═══════════════════════
 
     @Test

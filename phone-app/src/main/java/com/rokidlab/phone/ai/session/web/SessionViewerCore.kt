@@ -19,9 +19,10 @@ import java.security.MessageDigest
  *   - **投影视图**（模型可见历史 + 每轮用量 —— 复用 [SessionProjection]，
  *     与 UI 轨迹页/记录图同源，不另造一套折叠逻辑）。
  *
- * ★ **只读**是硬边界：本核心没有任何写入路由，事件流的写路径（append/压缩/裁剪）
- *   不因查看器在线而多出一个入口 —— "看"绝不变成"改"。这与 SessionRecordsDialog
- *   的取舍同源：浏览视图不承载结构操作。
+ * ★ **写面只有一条**（4c-3 用户拍板）：`POST /run` 远程驱动一轮（text 经 UI 泳道，
+ *   像用户手打一样出现在聊天里并正常落事件流）。除此之外仍是只读：事件流的写路径
+ *   （append/压缩/裁剪）不因查看器在线而多出第二个入口 —— "看"绝不变成"改结构"。
+ *   通道安全沿 4c-1 口径（127.0.0.1 + token，本机调试使用）。
  *
  * ★ **纯 JVM**（org.json 在单测里有真实现）：路由、认证、分页、投影全部在本类，
  *   Android 侧只剩 socket 接线（[SessionViewerServer]）与数据源装配。单测直接驱动本类。
@@ -52,10 +53,13 @@ internal class SessionViewerCore(
      * 一次路由的结果（4c-2）：普通路由包成 [Handled] 由 socket 层一次写完；
      * [Follow] 是 **SSE 长连接**——响应头/心跳/断连都由 socket 层接管，
      * 核心层只回答"跟随哪个会话、从哪个 seq 开始"。
+     * [Run] 是 4c-3 的**唯一写路由**：远程驱动一轮，socket 层拿到后转交
+     * UI 泳道（像用户手打一样出现在聊天里），核心层只负责把参数校干净。
      */
     sealed class Outcome {
         data class Handled(val response: Response) : Outcome()
         data class Follow(val sessionId: String, val afterSeq: Long) : Outcome()
+        data class Run(val text: String) : Outcome()
     }
 
     /** 事件流文件元信息（Android 侧从 `AgentSessionManager.sessionFiles` 装配） */
@@ -93,8 +97,9 @@ internal class SessionViewerCore(
     }
 
     /**
-     * 兼容入口（4c-1 语义不变，单测沿用）：把 [Outcome.Follow] 收口成 501 ——
-     * follow 需要流式接管连接，本方法"一次请求一次响应"的形状给不了，
+     * 兼容入口（4c-1 语义不变，单测沿用）：把 [Outcome.Follow] 与 [Outcome.Run]
+     * 收口成 501 —— 流式连接与远程驱动都需要 socket 层的接线
+     * （SSE 帧写出 / run 处理器回调），本方法"一次请求一次响应"的形状给不了，
      * socket 层必须走 [route]。
      */
     fun handle(method: String, path: String, query: Map<String, String>): Response =
@@ -102,39 +107,50 @@ internal class SessionViewerCore(
             is Outcome.Handled -> o.response
             is Outcome.Follow ->
                 Response(R_NOT_IMPLEMENTED, CT_JSON, errJson("follow requires SSE socket handling").toString())
+            is Outcome.Run ->
+                Response(R_NOT_IMPLEMENTED, CT_JSON, errJson("run requires a registered run handler").toString())
         }
 
     /**
-     * 完整路由（4c-2）：普通路由的判定全部收在这里；异常收口成 4xx/5xx 的约定不变，
-     * 绝不向 socket 层抛。`path` 已去掉 query（socket 层拆好），`query` 的值已 URL 解码。
+     * 完整路由（4c-2/4c-3）：普通路由的判定全部收在这里；异常收口成 4xx/5xx 的约定不变，
+     * 绝不向 socket 层抛。`path` 已去掉 query（socket 层拆好），`query` 的值已 URL 解码；
+     * `body` 是 POST 请求的原始请求体（UTF-8 解码，GET 为 null）。
      */
-    fun route(method: String, path: String, query: Map<String, String>): Outcome {
+    fun route(method: String, path: String, query: Map<String, String>, body: String? = null): Outcome {
         if (!tokenMatches(query["token"])) {
             return Outcome.Handled(Response(R_FORBIDDEN, CT_JSON, errJson("bad token").toString()))
         }
-        // 只处理 GET；事件流是只读资源，POST/PUT/DELETE 一律没有意义
-        if (!method.equals("GET", ignoreCase = true)) {
-            return Outcome.Handled(Response(R_NOT_IMPLEMENTED, CT_JSON, errJson("only GET is supported").toString()))
-        }
         return when {
-            path == "/ui" -> Outcome.Handled(Response(R_OK, CT_HTML, SessionViewerPage.html()))
-            path == "/sessions" -> Outcome.Handled(Response(R_OK, CT_JSON, sessionsJson().toString()))
+            method.equals("GET", ignoreCase = true) -> getRoute(path, query)
 
-            // SSE 跟随（flat 路由，不在 /session/ 下）：会话 id 与游标经 query 传
-            path == "/follow" -> followOutcome(query)
+            // 4c-3：唯一的写路由 —— 远程驱动一轮（UI 泳道，像用户手打一样）
+            method.equals("POST", ignoreCase = true) && path == "/run" -> runOutcome(body)
 
-            path.startsWith("/session/") && path.endsWith("/events") -> {
-                val id = sessionIdOf(path) ?: return Outcome.Handled(badSession(path))
-                Outcome.Handled(eventsJson(id, query))
-            }
-
-            path.startsWith("/session/") && path.endsWith("/view") -> {
-                val id = sessionIdOf(path) ?: return Outcome.Handled(badSession(path))
-                Outcome.Handled(viewJson(id))
-            }
-
-            else -> Outcome.Handled(Response(R_NOT_FOUND, CT_JSON, errJson("no such route: $path").toString()))
+            else -> Outcome.Handled(
+                Response(R_NOT_IMPLEMENTED, CT_JSON, errJson("only GET or POST /run is supported").toString()),
+            )
         }
+    }
+
+    /** GET 路由面（事件流是只读资源；4c-2 起 /follow 由 socket 层流式接管） */
+    private fun getRoute(path: String, query: Map<String, String>): Outcome = when {
+        path == "/ui" -> Outcome.Handled(Response(R_OK, CT_HTML, SessionViewerPage.html()))
+        path == "/sessions" -> Outcome.Handled(Response(R_OK, CT_JSON, sessionsJson().toString()))
+
+        // SSE 跟随（flat 路由，不在 /session/ 下）：会话 id 与游标经 query 传
+        path == "/follow" -> followOutcome(query)
+
+        path.startsWith("/session/") && path.endsWith("/events") -> {
+            val id = sessionIdOf(path) ?: return Outcome.Handled(badSession(path))
+            Outcome.Handled(eventsJson(id, query))
+        }
+
+        path.startsWith("/session/") && path.endsWith("/view") -> {
+            val id = sessionIdOf(path) ?: return Outcome.Handled(badSession(path))
+            Outcome.Handled(viewJson(id))
+        }
+
+        else -> Outcome.Handled(Response(R_NOT_FOUND, CT_JSON, errJson("no such route: $path").toString()))
     }
 
     /** `/follow` 的参数校验：session 白名单（同路径 id 口径）+ afterSeq 游标（缺省/非法都按 0） */
@@ -144,6 +160,24 @@ internal class SessionViewerCore(
             return Outcome.Handled(Response(R_BAD_REQUEST, CT_JSON, errJson("invalid session id").toString()))
         }
         return Outcome.Follow(id, queryLong(query, "afterSeq", 0L))
+    }
+
+    /**
+     * `POST /run` 的参数校验：body 是 `{"text": "..."}` JSON，text 非空。
+     * 会话选择交给 UI 泳道（当前绑定会话），核心层不认 sessionId 参数 ——
+     * 远程驱动的语义就是"在手机正开着的会话里跑"，与手打的唯一差别只有输入来源。
+     */
+    private fun runOutcome(body: String?): Outcome {
+        if (body.isNullOrBlank()) {
+            return Outcome.Handled(Response(R_BAD_REQUEST, CT_JSON, errJson("run requires a JSON body").toString()))
+        }
+        val text = runCatching { JSONObject(body).optString("text") }.getOrNull()
+        if (text.isNullOrBlank()) {
+            return Outcome.Handled(
+                Response(R_BAD_REQUEST, CT_JSON, errJson("run requires non-blank \"text\" field").toString()),
+            )
+        }
+        return Outcome.Run(text)
     }
 
     // ═══════════════════════ 路由实现 ═══════════════════════

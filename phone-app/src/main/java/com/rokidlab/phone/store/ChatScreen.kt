@@ -2945,7 +2945,27 @@ internal fun ChatModule(app: LabApplication) {
     }
 
     if (showTrace) {
-        SessionTraceDialog(onDismiss = { showTrace = false })
+        SessionTraceDialog(
+            onDismiss = { showTrace = false },
+            // 4c-3 远程驱动（POST /run）：text 走与手打完全同一条发送路径（气泡 + dispatchAi
+            // + 事件流）。忙时拒绝（返回 false → 服务端回 409，远程方自己决定重试）；
+            // UI 侧的排队条语义是交互专属，不给远程通道套用。
+            onRemoteRun = { text ->
+                val t = text.trim()
+                if (t.isEmpty() || sending || ChatStateHolder.isGenerating()) {
+                    false
+                } else {
+                    // 轮号与 send() 同口径：加气泡之前取号（beginTurn 在服务层异步执行）
+                    val turnBefore = AgentSessionManager.currentTurn()
+                    // 气泡与派发切主线程：viewer 连接线程直接写 UI 状态会绕过 Compose 快照语义
+                    scope.launch(Dispatchers.Main.immediate) {
+                        appendMsg(true, t, turn = turnBefore + 1)
+                        dispatchAi(t, turnBefore)
+                    }
+                    true
+                }
+            },
+        )
     }
 
     // 任务计划浮层：内容**实时**取最新那条计划（生成中步骤状态会就地更新，不需要重开）；

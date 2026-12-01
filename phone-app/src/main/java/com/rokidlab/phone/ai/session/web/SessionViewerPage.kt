@@ -49,6 +49,12 @@ internal object SessionViewerPage {
   .msg .role { font-size:11px; color:var(--dim); margin-bottom:3px; }
   #more { display:block; margin:14px auto; background:var(--panel); color:var(--accent); border:1px solid var(--border); border-radius:6px; padding:6px 22px; cursor:pointer; }
   #empty { color:var(--dim); padding:40px; text-align:center; }
+  #runrow { display:flex; gap:8px; margin:0 0 12px; }
+  #runinput { flex:1; background:var(--panel); color:var(--text); border:1px solid var(--border); border-radius:8px; padding:8px 12px; font:14px/1.4 inherit; outline:none; }
+  #runinput:focus { border-color:var(--accent); }
+  #runbtn { background:var(--panel); color:var(--green); border:1px solid var(--border); border-radius:8px; padding:0 18px; cursor:pointer; font-size:13px; }
+  #runbtn:hover { border-color:var(--green); }
+  #runbtn:disabled { opacity:0.5; cursor:default; }
 </style>
 </head>
 <body>
@@ -123,7 +129,13 @@ function renderFrame(v) {
   b1.className = "on"; b1.id = "tab-events"; b2.id = "tab-history";
   tabs.appendChild(b1); tabs.appendChild(b2); tabs.appendChild(b3);
   var body = document.createElement("div"); body.id = "content";
-  main.appendChild(sum); main.appendChild(tabs); main.appendChild(body);
+  // 4c-3 远程驱动输入行：text 进 UI 泳道（与手机手打同一通道），回复/工具过程经 SSE 跟随实时回看
+  var runrow = document.createElement("div"); runrow.id = "runrow";
+  var ri = document.createElement("input"); ri.id = "runinput"; ri.placeholder = "远程驱动：输入指令发给手机 AI 执行（Enter 发送）";
+  ri.onkeydown = function (e) { if (e.key === "Enter") sendRun(); };
+  var rb = document.createElement("button"); rb.id = "runbtn"; rb.textContent = "执行 ▶"; rb.onclick = sendRun;
+  runrow.appendChild(ri); runrow.appendChild(rb);
+  main.appendChild(sum); main.appendChild(tabs); main.appendChild(runrow); main.appendChild(body);
   function markTab() {
     document.getElementById("tab-events").className = tab === "events" ? "on" : "";
     document.getElementById("tab-history").className = tab === "history" ? "on" : "";
@@ -199,6 +211,31 @@ function toggleFollow() {
     document.getElementById("main").scrollTop = document.getElementById("main").scrollHeight;
   };
   es.onerror = function () { stopFollow(); };
+}
+
+// ═══ 远程驱动（4c-3）：POST /run 进 UI 泳道；成功即自动开启跟随看执行过程 ═══
+function sendRun() {
+  var ri = document.getElementById("runinput");
+  var rb = document.getElementById("runbtn");
+  var text = (ri.value || "").trim();
+  if (!text || rb.disabled) return;
+  rb.disabled = true; rb.textContent = "发送中…";
+  fetch("/run?token=" + encodeURIComponent(TOKEN), {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ text: text })
+  }).then(function (res) { return res.json(); }).then(function (j) {
+    rb.disabled = false; rb.textContent = "执行 ▶";
+    if (j.accepted) {
+      ri.value = "";
+      if (!es) toggleFollow();   // 自动开跟随：执行过程立刻可见
+    } else {
+      alert("拒绝执行：" + (j.error || "busy") + "（手机端正在生成中）");
+    }
+  }).catch(function () {
+    rb.disabled = false; rb.textContent = "执行 ▶";
+    alert("发送失败（连接中断？）");
+  });
 }
 
 loadSessions();
