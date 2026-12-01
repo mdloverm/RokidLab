@@ -543,6 +543,11 @@
     <string name="chat_events_cat_compaction">压缩</string>
     <string name="chat_events_cat_cut">作废</string>
     <string name="chat_events_cat_lifecycle">过程</string>
+    <string name="chat_events_web_start">Web 查看</string>
+    <string name="chat_events_web_stop">停止 Web</string>
+    <string name="chat_events_web_started">Web 查看器已启动，访问地址已复制到剪贴板（PC 先执行 adb forward，完整地址也在 logcat）。再次点击可停止。</string>
+    <string name="chat_events_web_stopped">Web 查看器已停止。</string>
+    <string name="chat_events_web_failed">启动失败，详情见日志。</string>
     <string name="chat_trace_cost_tokens">Token 用量 %1$s</string>
     <string name="chat_trace_cost_cache_hit">缓存命中 %1$s</string>
     <string name="chat_trace_cost_calls">%1$d 次模型调用</string>

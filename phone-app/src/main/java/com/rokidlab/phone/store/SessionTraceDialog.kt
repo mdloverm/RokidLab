@@ -1,5 +1,6 @@
 package com.rokidlab.phone.store
 
+import android.widget.Toast
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -38,6 +39,7 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.rokidlab.phone.R
 import com.rokidlab.phone.ai.AgentSessionManager
+import com.rokidlab.phone.ai.session.web.SessionViewerServer
 import com.rokidlab.phone.ai.session.SessionTrace
 import com.rokidlab.phone.design.BrewAmber
 import com.rokidlab.phone.design.BrewBg
@@ -173,6 +175,33 @@ internal fun SessionTraceDialog(onDismiss: () -> Unit) {
 
             Spacer(Modifier.height(14.dp))
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                // 4c-1：会话事件流的 Web/CLI 只读查看器开关。启动即复制完整访问地址
+                // （localhost + token）到剪贴板；服务保持运行（PC 端复制完地址可以关掉本弹窗），
+                // 再点一次显式停止。见 SessionViewerServer 的安全边界说明。
+                var webOn by remember { mutableStateOf(SessionViewerServer.isRunning) }
+                TextButton(onClick = {
+                    if (webOn) {
+                        SessionViewerServer.stop()
+                        webOn = false
+                        Toast.makeText(ctx, ctx.getString(R.string.chat_events_web_stopped), Toast.LENGTH_SHORT).show()
+                    } else {
+                        val started = SessionViewerServer.start(ctx)
+                        if (started != null) {
+                            webOn = true
+                            SessionViewerServer.copyUrl(ctx)
+                            Toast.makeText(ctx, ctx.getString(R.string.chat_events_web_started), Toast.LENGTH_LONG).show()
+                        } else {
+                            Toast.makeText(ctx, ctx.getString(R.string.chat_events_web_failed), Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                }) {
+                    Text(
+                        text = stringResource(if (webOn) R.string.chat_events_web_stop else R.string.chat_events_web_start),
+                        color = BrewMuted,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
+                }
                 TextButton(onClick = onDismiss) {
                     Text(
                         text = stringResource(R.string.chat_events_close),

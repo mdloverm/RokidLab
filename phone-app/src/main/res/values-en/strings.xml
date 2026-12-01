@@ -542,6 +542,11 @@
     <string name="chat_events_cat_compaction">Compacted</string>
     <string name="chat_events_cat_cut">Invalidated</string>
     <string name="chat_events_cat_lifecycle">Lifecycle</string>
+    <string name="chat_events_web_start">Web viewer</string>
+    <string name="chat_events_web_stop">Stop web</string>
+    <string name="chat_events_web_started">Web viewer started. The URL has been copied to the clipboard (run adb forward on the PC first; the full URL is also in logcat). Tap again to stop.</string>
+    <string name="chat_events_web_stopped">Web viewer stopped.</string>
+    <string name="chat_events_web_failed">Failed to start — see logcat for details.</string>
     <string name="chat_trace_cost_tokens">Tokens: %1$s</string>
     <string name="chat_trace_cost_cache_hit">Cache hit: %1$s</string>
     <string name="chat_trace_cost_calls">%1$d model calls</string>

@@ -1,0 +1,225 @@
+package com.rokidlab.phone.ai.session.web
+
+import com.rokidlab.phone.ai.session.SessionLog
+import com.rokidlab.phone.ai.session.SessionProjection
+import com.rokidlab.phone.ai.session.SessionRecord
+import org.json.JSONArray
+import org.json.JSONObject
+import java.security.MessageDigest
+
+/**
+ * 会话事件流 **Web/CLI 只读查看器**的路由核心（阶段四 4c-1，2026-12-01）。
+ *
+ * ★ 定位：手机起一个**只监听 127.0.0.1** 的极简 HTTP server（[SessionViewerServer]），
+ *   PC 经 `adb forward tcp:<port> tcp:<port>` 后用浏览器/curl 消费。这是 DSH
+ *   （deepseek-harness）`session-controller` 的「session/events 分页 + 访问控制」
+ *   思路的 Kotlin 等价物，裁剪到本项目真正需要的三个面：
+ *   - **会话清单**（哪些会话有事件流、多大、多新）；
+ *   - **事件流分页读取**（`afterSeq` 游标 + `limit`，对齐 DSH 的 `hasMore/cursor`）；
+ *   - **投影视图**（模型可见历史 + 每轮用量 —— 复用 [SessionProjection]，
+ *     与 UI 轨迹页/记录图同源，不另造一套折叠逻辑）。
+ *
+ * ★ **只读**是硬边界：本核心没有任何写入路由，事件流的写路径（append/压缩/裁剪）
+ *   不因查看器在线而多出一个入口 —— "看"绝不变成"改"。这与 SessionRecordsDialog
+ *   的取舍同源：浏览视图不承载结构操作。
+ *
+ * ★ **纯 JVM**（org.json 在单测里有真实现）：路由、认证、分页、投影全部在本类，
+ *   Android 侧只剩 socket 接线（[SessionViewerServer]）与数据源装配。单测直接驱动本类。
+ *
+ * ## 认证（4c-1 定案的 localhost + token）
+ *
+ * token 由 server 启动时随机生成，**query 参数携带**（`?token=...`），完整 URL 打进
+ * logcat。绑定 127.0.0.1 + adb forward 已经天然隔离了局域网；token 防的是同机上的
+ * 其它 app/进程 —— 比较用 [MessageDigest.isEqual]（常数时间），不因为"只在 localhost"
+ * 就用 `==` 写习惯。
+ *
+ * ⚠️ 会话 id 白名单校验在本层做（`[A-Za-z0-9_-]{1,128}`）：id 会拼进文件路径
+ * （`SessionLog.fileFor`），不能让 HTTP 请求里的任何字符进到路径里。
+ */
+internal class SessionViewerCore(
+    private val token: String,
+    private val source: SessionViewerSource,
+) {
+
+    /** 一次 HTTP 处理的结果（socket 层只管把它写出去） */
+    data class Response(
+        val status: String,
+        val contentType: String,
+        val body: String,
+    )
+
+    /** 事件流文件元信息（Android 侧从 `AgentSessionManager.sessionFiles` 装配） */
+    data class SessionInfo(
+        val id: String,
+        val title: String,
+        val sizeBytes: Long,
+        val mtimeMs: Long,
+    )
+
+    /** 数据源（读面；**没有**写面 —— 只读边界在类型上就封死了） */
+    interface SessionViewerSource {
+        /** 全部会话清单（按最近修改倒序；失败返回空） */
+        fun listSessions(): List<SessionInfo>
+
+        /** 某会话的全部事件记录（按 seq 升序；失败返回空） */
+        fun records(sessionId: String): List<SessionRecord>
+    }
+
+    companion object {
+        /** 会话 id 白名单：与落盘文件名的字符集一致，路径拼接的安全性在这里钉死 */
+        private val SESSION_ID = Regex("[A-Za-z0-9_-]{1,128}")
+
+        /** 单页事件条数上限（DSH 的 turnWindow 思路：一页别把几千条全倒给浏览器） */
+        private const val MAX_PAGE = 500L
+        private const val DEFAULT_PAGE = 200L
+
+        private const val R_FORBIDDEN = "403 Forbidden"
+        private const val R_NOT_FOUND = "404 Not Found"
+        private const val R_BAD_REQUEST = "400 Bad Request"
+        private const val R_NOT_IMPLEMENTED = "501 Not Implemented"
+        private const val R_OK = "200 OK"
+        private const val CT_JSON = "application/json; charset=utf-8"
+        private const val CT_HTML = "text/html; charset=utf-8"
+    }
+
+    /**
+     * 处理一个请求。`path` 已去掉 query（socket 层拆好），`query` 的值已 URL 解码。
+     * 任何路由异常都收口成 4xx/5xx 响应，绝不向 socket 层抛。
+     */
+    fun handle(method: String, path: String, query: Map<String, String>): Response {
+        if (!tokenMatches(query["token"])) return Response(R_FORBIDDEN, CT_JSON, errJson("bad token").toString())
+        // 只处理 GET；事件流是只读资源，POST/PUT/DELETE 一律没有意义
+        if (!method.equals("GET", ignoreCase = true)) {
+            return Response(R_NOT_IMPLEMENTED, CT_JSON, errJson("only GET is supported").toString())
+        }
+        return when {
+            path == "/ui" -> Response(R_OK, CT_HTML, SessionViewerPage.html())
+            path == "/sessions" -> Response(R_OK, CT_JSON, sessionsJson().toString())
+
+            path.startsWith("/session/") && path.endsWith("/events") ->
+                eventsJson(sessionIdOf(path) ?: return badSession(path), query)
+
+            path.startsWith("/session/") && path.endsWith("/view") ->
+                viewJson(sessionIdOf(path) ?: return badSession(path))
+
+            else -> Response(R_NOT_FOUND, CT_JSON, errJson("no such route: $path").toString())
+        }
+    }
+
+    // ═══════════════════════ 路由实现 ═══════════════════════
+
+    /** token 常数时间比较（null / 空串 / 长度不同都自然落 false 分支） */
+    private fun tokenMatches(candidate: String?): Boolean {
+        if (candidate.isNullOrEmpty()) return false
+        return MessageDigest.isEqual(
+            candidate.toByteArray(Charsets.UTF_8),
+            token.toByteArray(Charsets.UTF_8),
+        )
+    }
+
+    /** `/session/<id>/events` / `/view` 的 id 提取；不合法返回 null（调方回 400） */
+    private fun sessionIdOf(path: String): String? {
+        // 形如 /session/<id>/events：去掉前缀与后缀后剩 <id>
+        val id = path.removePrefix("/session/").substringBeforeLast('/')
+        return if (SESSION_ID.matches(id)) id else null
+    }
+
+    private fun badSession(path: String) =
+        Response(R_BAD_REQUEST, CT_JSON, errJson("invalid session id in path: $path").toString())
+
+    private fun errJson(message: String): JSONObject = JSONObject().put("error", message)
+
+    /** 会话清单：id + 标题 + 体积 + 修改时间（清单不读内容，几千条事件的会话也瞬间返回） */
+    private fun sessionsJson(): JSONObject {
+        val arr = JSONArray()
+        source.listSessions().forEach { s ->
+            arr.put(
+                JSONObject()
+                    .put("id", s.id)
+                    .put("title", s.title)
+                    .put("sizeBytes", s.sizeBytes)
+                    .put("mtimeMs", s.mtimeMs),
+            )
+        }
+        return JSONObject()
+            .put("sessions", arr)
+            .put("serverTime", System.currentTimeMillis())
+    }
+
+    /**
+     * 事件流分页（对齐 DSH 的 `hasMore/cursor`）：
+     * `afterSeq` 游标 + `limit` 单页条数；`hasMore=true` 时客户端拿 `lastSeq` 当下一个游标。
+     * 记录 JSON 直接用 [SessionLog.encode] —— 与落盘同源， wire 格式不会分叉。
+     */
+    private fun eventsJson(sessionId: String, query: Map<String, String>): Response {
+        val afterSeq = queryLong(query, "afterSeq", 0L)
+        val limit = queryLong(query, "limit", DEFAULT_PAGE).coerceIn(1L, MAX_PAGE).toInt()
+        val all = source.records(sessionId)
+        if (all.isEmpty() && !sessionExists(sessionId)) {
+            return Response(R_NOT_FOUND, CT_JSON, errJson("no such session: $sessionId").toString())
+        }
+        val page = all.filter { it.seq > afterSeq }.take(limit)
+        val records = JSONArray()
+        page.forEach { r -> records.put(JSONObject(SessionLog.encode(r))) }
+        val body = JSONObject()
+            .put("sessionId", sessionId)
+            .put("records", records)
+            .put("hasMore", page.isNotEmpty() && all.last().seq > page.last().seq)
+            .put("lastSeq", page.lastOrNull()?.seq ?: afterSeq)
+            .put("total", all.size)
+        return Response(R_OK, CT_JSON, body.toString())
+    }
+
+    /**
+     * 投影视图：模型可见历史 + 每轮用量 + 记录规模。
+     *
+     * 复用 [SessionProjection]（与 UI 记录图、轨迹页同源）；trace 条目（需 `SessionText`
+     * 注入上下文文案）不在这里给 —— 原始事件 `/events` 已经逐条可读，投影视图只补
+     * "模型到底看到了什么"这个独特面。
+     */
+    private fun viewJson(sessionId: String): Response {
+        val records = source.records(sessionId)
+        if (records.isEmpty()) {
+            return Response(R_NOT_FOUND, CT_JSON, errJson("no such session: $sessionId").toString())
+        }
+        val projection = SessionProjection(records)
+        val history = JSONArray()
+        projection.history().forEach { m ->
+            history.put(
+                JSONObject()
+                    .put("role", m.role)
+                    .put("text", m.content),
+            )
+        }
+        val turns = JSONArray()
+        projection.turnStats().forEach { t ->
+            val o = JSONObject()
+                .put("turn", t.turn)
+                .put("replyChars", t.replyChars)
+                .put("elapsedMs", t.elapsedMs ?: JSONObject.NULL)
+                .put("reason", t.reason?.wire ?: JSONObject.NULL)
+            t.promptTokens?.let { o.put("promptTokens", it) }
+            t.completionTokens?.let { o.put("completionTokens", it) }
+            t.modelCalls?.let { o.put("modelCalls", it) }
+            t.promptCacheHitTokens?.let { o.put("cacheHitTokens", it) }
+            turns.put(o)
+        }
+        val body = JSONObject()
+            .put("sessionId", sessionId)
+            .put("totalRecords", records.size)
+            .put("chars", projection.chars())
+            .put("hasDigest", projection.hasDigest())
+            .put("history", history)
+            .put("turns", turns)
+        return Response(R_OK, CT_JSON, body.toString())
+    }
+
+    // ═══════════════════════ 小工具 ═══════════════════════
+
+    private fun queryLong(query: Map<String, String>, key: String, fallback: Long): Long =
+        query[key]?.toLongOrNull() ?: fallback
+
+    /** "空 records 但文件存在"的判定借道清单（读内容前先看一眼目录，避免误 404 空会话） */
+    private fun sessionExists(sessionId: String): Boolean =
+        source.listSessions().any { it.id == sessionId }
+}

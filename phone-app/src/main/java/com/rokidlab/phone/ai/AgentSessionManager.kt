@@ -306,6 +306,28 @@ private val boundSessionId: String get() = binding.id
             ?.toList()
             .orEmpty()
 
+    /** 事件流文件元信息（4c-1 Web 查看器的会话清单数据源） */
+    internal class SessionFileInfo(
+        val id: String,
+        val sizeBytes: Long,
+        val mtimeMs: Long,
+    )
+
+    /**
+     * 全部会话事件流的**清单**（按最近修改倒序；读取失败返回空，不让查看器崩）。
+     *
+     * 与 [recordsOf] 同理：id 不必是当前绑定的会话 —— 查看器的语义就是"浏览任意会话"，
+     * **不碰绑定状态**。标题不在本层给（它属于 UI 聊天层的状态），由 Web 接线层按 id 自查。
+     */
+    internal fun sessionFiles(context: Context): List<SessionFileInfo> = runCatching {
+        sessionLogFiles(context)
+            .map { SessionFileInfo(it.nameWithoutExtension, it.length(), it.lastModified()) }
+            .sortedByDescending { it.mtimeMs }
+    }.getOrElse {
+        Log.w(TAG, "list session files failed", it)
+        emptyList()
+    }
+
     /**
      * 会话文件数量底线（[MAX_SESSION_FILES]）：超出时按最后修改时间删最旧的。
      *

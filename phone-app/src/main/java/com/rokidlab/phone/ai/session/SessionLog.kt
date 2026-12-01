@@ -188,6 +188,134 @@ internal class SessionLog(
 
         /** PTC 嵌套派发的子 callId（DSH `${parent}:ptc:${n}`） */
         private const val KEY_SUB_CALL_ID = "subCallId"
+
+        /**
+         * 编码为一行 JSONL（不含换行符）。
+         *
+         * ⚠️ 放在 companion（2026-12-01，4c-1）：本函数不读任何实例状态（只用 record 与常量），
+         * 而 Web 查看器要**在手里没有日志实例**的地方把记录重新编码成 JSON（会话按 id 从
+         * `recordsOf` 读出后逐条序列化）。实例方法做不到"不造一个假文件就调它"。
+         * companion 版是唯一的编码产地，落盘与 Web 出的是**同一份 wire 格式**。
+         */
+        internal fun encode(record: SessionRecord): String {
+            val e = record.event
+            val o = JSONObject().apply {
+                put(KEY_VERSION, FORMAT_VERSION)
+                put(KEY_SEQ, record.seq)
+                put(KEY_TS, record.ts)
+                put(KEY_TYPE, e.kind.wire)
+                e.turn?.let { put(KEY_TURN, it) }
+                e.step?.let { put(KEY_STEP, it) }
+            }
+            // 用作语句的 when 覆盖全部子类型；新增事件类型时这里会给出编译期提醒
+            when (e) {
+                is TurnStart -> o.put(KEY_SOURCE, e.source.wire)
+
+                is TurnEnd -> {
+                    o.put(KEY_REASON, e.reason.wire)
+                    e.detail?.let { o.put(KEY_DETAIL, it) }
+                    // null 不落字段。文件里出现的用量一律是服务端真给过的数字，
+                    // 读的时候"没有这个字段"= 不知道，与"0 token"是两件事
+                    e.promptTokens?.let { o.put(KEY_PROMPT_TOKENS, it) }
+                    e.completionTokens?.let { o.put(KEY_COMPLETION_TOKENS, it) }
+                    e.modelCalls?.let { o.put(KEY_MODEL_CALLS, it) }
+                    e.promptCacheHitTokens?.let { o.put(KEY_CACHE_HIT, it) }
+                    // 空串按"没产出"处理，不落字段 —— 否则文件里会出现"有 partialReply 但是空的"
+                    e.partialReply?.takeIf { it.isNotEmpty() }?.let { o.put(KEY_PARTIAL_REPLY, it) }
+                }
+
+                is UserMessage -> {
+                    o.put(KEY_TEXT, e.text)
+                    o.put(KEY_SOURCE, e.source.wire)
+                }
+
+                is AssistantAttempt -> {
+                    o.put(KEY_OUTCOME, e.outcome.wire)
+                    e.detail?.let { o.put(KEY_DETAIL, it) }
+                }
+
+                is AssistantMessage -> {
+                    o.put(KEY_TEXT, e.text)
+                    // 同 truncated：默认值不落字段，文件里出现 partial 一律为 true
+                    if (e.partial) o.put(KEY_PARTIAL, true)
+                    // 空串按"没有思考"处理，不落字段（读侧 optString 空 ⇒ null）
+                    e.reasoning?.takeIf { it.isNotBlank() }?.let { o.put(KEY_REASONING, it) }
+                }
+
+                is ToolCall -> {
+                    o.put(KEY_CALL_ID, e.callId)
+                    o.put(KEY_NAME, e.name)
+                    o.put(KEY_ARGS, e.args)
+                }
+
+                is ToolResult -> {
+                    o.put(KEY_CALL_ID, e.callId)
+                    o.put(KEY_NAME, e.name)
+                    o.put(KEY_CONTENT, e.content)
+                    // 默认值不落字段：文件里出现的 `truncated` 一律是 true，
+                    // "有没有这个字段"比"字段是不是 false"读起来更没有歧义
+                    if (e.truncated) o.put(KEY_TRUNCATED, true)
+                }
+
+                is ContextInject -> {
+                    o.put(KEY_ORIGIN, e.origin)
+                    o.put(KEY_CONTENT, e.content)
+                    if (e.truncated) o.put(KEY_TRUNCATED, true)
+                }
+
+                is CompactionStart -> o.put(KEY_TRIGGER, e.trigger)
+
+                is CompactionSummary -> {
+                    o.put(KEY_SEQS, JSONArray(e.shadowedSeqs))
+                    o.put(KEY_TEXT, e.text)
+                    if (e.turnsCompressed != 0) o.put(KEY_TURNS, e.turnsCompressed)
+                }
+
+                is CompactionEnd -> e.error?.let { o.put(KEY_ERROR, it) }
+
+                is VisibilityCut -> {
+                    o.put(KEY_SEQS, JSONArray(e.seqs))
+                    // 同 truncated：默认值不落字段，文件里出现 `clearDigest` 一律是 true，
+                    // "有没有这个字段"比"字段是不是 false"读起来更没有歧义
+                    if (e.clearDigest) o.put(KEY_CLEAR_DIGEST, true)
+                    o.put(KEY_REASON, e.reason)
+                }
+
+                is SideEffectIntent -> {
+                    o.put(KEY_NAME, e.name)
+                    e.callId?.let { o.put(KEY_CALL_ID, it) }
+                    o.put(KEY_SOURCE_AUTH, e.source.wire)
+                    // summary/stageEvidence 为空不落字段：文件里出现它们一律非空
+                    e.summary?.takeIf { it.isNotBlank() }?.let { o.put(KEY_SUMMARY, it) }
+                    if (e.stageEvidence.isNotEmpty()) o.put(KEY_STAGES, JSONArray(e.stageEvidence))
+                }
+
+                is Reflect -> {
+                    // 三个字段都是**必填**（trigger/detail/action 缺一个，这条反思就读不懂了）
+                    o.put(KEY_REFLECT_TRIGGER, e.trigger)
+                    o.put(KEY_REFLECT_DETAIL, e.detail)
+                    o.put(KEY_REFLECT_ACTION, e.action)
+                }
+
+                is PtcDispatchStart -> {
+                    o.put(KEY_PARENT_CALL_ID, e.parentCallId)
+                    o.put(KEY_SUB_CALL_ID, e.subCallId)
+                    o.put(KEY_NAME, e.name)
+                    o.put(KEY_ARGS, e.args)
+                }
+
+                is PtcDispatch -> {
+                    o.put(KEY_PARENT_CALL_ID, e.parentCallId)
+                    o.put(KEY_SUB_CALL_ID, e.subCallId)
+                    o.put(KEY_NAME, e.name)
+                    o.put(KEY_ARGS, e.args)
+                    o.put(KEY_CONTENT, e.content)
+                    // 同 truncated：默认值不落字段，文件里出现 `truncated` 一律是 true
+                    if (e.truncated) o.put(KEY_TRUNCATED, true)
+                }
+            }
+            return o.toString()
+        }
     }
 
     /** 已分配的最大 seq 缓存（-1 = 尚未从文件加载）。写操作与读操作都在 [lock] 内访问 */
@@ -306,127 +434,9 @@ internal class SessionLog(
     }
 
     // ═══════════════════════ 编解码（纯函数，可单测）═══════════════════════
-
-    /** 编码为一行 JSONL（不含换行符） */
-    internal fun encode(record: SessionRecord): String {
-        val e = record.event
-        val o = JSONObject().apply {
-            put(KEY_VERSION, FORMAT_VERSION)
-            put(KEY_SEQ, record.seq)
-            put(KEY_TS, record.ts)
-            put(KEY_TYPE, e.kind.wire)
-            e.turn?.let { put(KEY_TURN, it) }
-            e.step?.let { put(KEY_STEP, it) }
-        }
-        // 用作语句的 when 覆盖全部子类型；新增事件类型时这里会给出编译期提醒
-        when (e) {
-            is TurnStart -> o.put(KEY_SOURCE, e.source.wire)
-
-            is TurnEnd -> {
-                o.put(KEY_REASON, e.reason.wire)
-                e.detail?.let { o.put(KEY_DETAIL, it) }
-                // null 不落字段。文件里出现的用量一律是服务端真给过的数字，
-                // 读的时候"没有这个字段"= 不知道，与"0 token"是两件事
-                e.promptTokens?.let { o.put(KEY_PROMPT_TOKENS, it) }
-                e.completionTokens?.let { o.put(KEY_COMPLETION_TOKENS, it) }
-                e.modelCalls?.let { o.put(KEY_MODEL_CALLS, it) }
-                e.promptCacheHitTokens?.let { o.put(KEY_CACHE_HIT, it) }
-                // 空串按"没产出"处理，不落字段 —— 否则文件里会出现"有 partialReply 但是空的"
-                e.partialReply?.takeIf { it.isNotEmpty() }?.let { o.put(KEY_PARTIAL_REPLY, it) }
-            }
-
-            is UserMessage -> {
-                o.put(KEY_TEXT, e.text)
-                o.put(KEY_SOURCE, e.source.wire)
-            }
-
-            is AssistantAttempt -> {
-                o.put(KEY_OUTCOME, e.outcome.wire)
-                e.detail?.let { o.put(KEY_DETAIL, it) }
-            }
-
-            is AssistantMessage -> {
-                o.put(KEY_TEXT, e.text)
-                // 同 truncated：默认值不落字段，文件里出现 partial 一律为 true
-                if (e.partial) o.put(KEY_PARTIAL, true)
-                // 空串按"没有思考"处理，不落字段（读侧 optString 空 ⇒ null）
-                e.reasoning?.takeIf { it.isNotBlank() }?.let { o.put(KEY_REASONING, it) }
-            }
-
-            is ToolCall -> {
-                o.put(KEY_CALL_ID, e.callId)
-                o.put(KEY_NAME, e.name)
-                o.put(KEY_ARGS, e.args)
-            }
-
-            is ToolResult -> {
-                o.put(KEY_CALL_ID, e.callId)
-                o.put(KEY_NAME, e.name)
-                o.put(KEY_CONTENT, e.content)
-                // 默认值不落字段：文件里出现的 `truncated` 一律是 true，
-                // "有没有这个字段"比"字段是不是 false"读起来更没有歧义
-                if (e.truncated) o.put(KEY_TRUNCATED, true)
-            }
-
-            is ContextInject -> {
-                o.put(KEY_ORIGIN, e.origin)
-                o.put(KEY_CONTENT, e.content)
-                if (e.truncated) o.put(KEY_TRUNCATED, true)
-            }
-
-            is CompactionStart -> o.put(KEY_TRIGGER, e.trigger)
-
-            is CompactionSummary -> {
-                o.put(KEY_SEQS, JSONArray(e.shadowedSeqs))
-                o.put(KEY_TEXT, e.text)
-                if (e.turnsCompressed != 0) o.put(KEY_TURNS, e.turnsCompressed)
-            }
-
-            is CompactionEnd -> e.error?.let { o.put(KEY_ERROR, it) }
-
-            is VisibilityCut -> {
-                o.put(KEY_SEQS, JSONArray(e.seqs))
-                // 同 truncated：默认值不落字段，文件里出现 `clearDigest` 一律是 true，
-                // "有没有这个字段"比"字段是不是 false"读起来更没有歧义
-                if (e.clearDigest) o.put(KEY_CLEAR_DIGEST, true)
-                o.put(KEY_REASON, e.reason)
-            }
-
-            is SideEffectIntent -> {
-                o.put(KEY_NAME, e.name)
-                e.callId?.let { o.put(KEY_CALL_ID, it) }
-                o.put(KEY_SOURCE_AUTH, e.source.wire)
-                // summary/stageEvidence 为空不落字段：文件里出现它们一律非空
-                e.summary?.takeIf { it.isNotBlank() }?.let { o.put(KEY_SUMMARY, it) }
-                if (e.stageEvidence.isNotEmpty()) o.put(KEY_STAGES, JSONArray(e.stageEvidence))
-            }
-
-            is Reflect -> {
-                // 三个字段都是**必填**（trigger/detail/action 缺一个，这条反思就读不懂了）
-                o.put(KEY_REFLECT_TRIGGER, e.trigger)
-                o.put(KEY_REFLECT_DETAIL, e.detail)
-                o.put(KEY_REFLECT_ACTION, e.action)
-            }
-
-            is PtcDispatchStart -> {
-                o.put(KEY_PARENT_CALL_ID, e.parentCallId)
-                o.put(KEY_SUB_CALL_ID, e.subCallId)
-                o.put(KEY_NAME, e.name)
-                o.put(KEY_ARGS, e.args)
-            }
-
-            is PtcDispatch -> {
-                o.put(KEY_PARENT_CALL_ID, e.parentCallId)
-                o.put(KEY_SUB_CALL_ID, e.subCallId)
-                o.put(KEY_NAME, e.name)
-                o.put(KEY_ARGS, e.args)
-                o.put(KEY_CONTENT, e.content)
-                // 同 truncated：默认值不落字段，文件里出现 `truncated` 一律是 true
-                if (e.truncated) o.put(KEY_TRUNCATED, true)
-            }
-        }
-        return o.toString()
-    }
+    // ⚠️ encode 在 companion（2026-12-01，4c-1）：它不读实例状态，而 Web 查看器要
+    //    **在手里没有日志实例**的地方把 `recordsOf` 读出的记录重新编码成 JSON。
+    //    companion 版是唯一的编码产地，落盘与 Web 出的是同一份 wire 格式。
 
     /**
      * 解析一行。**任何形式的看不懂都返回 null**（跳过该行），绝不抛：
