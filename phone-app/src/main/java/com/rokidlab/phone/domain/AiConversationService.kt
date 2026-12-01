@@ -4200,28 +4200,69 @@ private fun executeToolInTurn(
                         }
                     }
 
-                    // 先发射并行泳道，再在本线程按原顺序串行跑副作用工具，最后等并行批汇合
-                    parallelIdx.forEach { idx ->
-                        // ★ 2026-10-06 审计修：并发工具改用**每条泳道一根专属单线程**。
-                        //
-                        // 原实现走 `aiScope.launch`（Dispatchers.IO 池，**线程跨任务复用**），
-                        // 而工具产出经 ThreadLocal 回传给主循环
-                        // （`VisionToolProvider.takePendingImage` / 子代理的用户原话）——
-                        // 这在池线程上是**不成立**的：
-                        //   ① 取不到：调度器把写与读派到不同线程 ⇒ `get()` 返回 null，
-                        //      症状是"工具说好了给图，模型却什么都没看到"；
-                        //   ② 更严重的是**残留泄漏**：中途抛异常时 ThreadLocal 留在池线程上，
-                        //      被下一个恰好复用该线程的无关任务取走 ⇒
-                        //      **上一个用户的眼镜画面/原话被注入本次对话**。
-                        //
-                        // 专属单线程让"写入与读取同线程"重新成立（这本来就是 ThreadLocal 的前提），
-                        // 且 `finally` 里显式清残留，线程归还前不留任何产出。
-                        // 代际取消不波及这些子任务 —— 工具必须跑完当前这一次调用。
-                        launchDedicatedLane("ai-turn-worker-${idx}") {
-                            // 残留清理在 runToolWorker 自己的 finally 里（2026-10-07 上提），
-                            // 三条泳道共用同一处兜底 —— 这里不再重复，避免"两处清理、漏一处"的错觉。
-                            runToolWorker(idx)
-                        }
+                    // 先发射并行泳道（3a 有界滚动池），再在本线程按原顺序串行跑副作用工具，
+                    // 最后等并行批汇合
+                    //
+                    // ★ 3a（2026-12-01，对齐 DSH agent-loop/tool-calls.ts rolling pool）：
+                    // 并行工具改为**有界滚动池 + model-order 有序提交**。改造前
+                    // `parallelIdx.forEach` 把本轮全部无副作用工具一次性全部发射——
+                    // 模型一轮点名 15 个读工具就同时爆 15 根专属线程，并发面完全由
+                    // 模型的一句话决定。改造后由提交者协程按模型给出的顺序逐个拿空位、
+                    // 拿到才发射（cap 见 [com.rokidlab.phone.ai.llm.BoundedToolPool.DEFAULT_CAP]）；
+                    // 空位释放后队列里 model-order 的下一个工具才起跑。
+                    // 不变量：results[idx] 按索引回填（完成顺序任意、messages 顺序不变）、
+                    // latch/150s 兜底、代际取消不波及已起跑的工具 —— 全部维持原语义。
+                    val toolPool = com.rokidlab.phone.ai.llm.BoundedToolPool(
+                        com.rokidlab.phone.ai.llm.BoundedToolPool.DEFAULT_CAP,
+                    )
+                    // 提交者：独立协程（不阻塞生成线程跑串行泳道）；aiScope 直属子任务，
+                    // 生成协程被取消时它不被连带取消，靠 shouldSkip 的代际检查停发剩余工具。
+                    aiScope.launch(CoroutineName("ai-tool-pool-submit")) {
+                        toolPool.submitOrdered(
+                            count = parallelIdx.size,
+                            // ★ 对齐串行泳道纪律（下方 serialIdx.forEach）：代际已被抢占时
+                            //   未起跑的工具不再发射（已起跑的照常跑完 —— 滚动池只挡新发射）。
+                            shouldSkip = { isSuperseded() },
+                            onSkipped = { pos ->
+                                val idx = parallelIdx[pos]
+                                val skipped = turn.toolCalls[idx]
+                                results[idx] = "任务已中止，未执行：'${skipped.name}'"
+                                Log.i(TAG, "skip parallel tool ${skipped.name} (superseded at pool submit)")
+                                // ★ 1c 不变式：补"call + 合成 result"成对事件（与串行泳道同款）
+                                agentTurn?.toolCall(skipped.id, skipped.name, skipped.arguments)
+                                agentTurn?.toolResult(skipped.id, skipped.name, results[idx] ?: "")
+                                // 没发射就必须自己 countDown（runToolWorker 的 finally 兜不到）
+                                latch.countDown()
+                            },
+                            launch = { pos ->
+                                val idx = parallelIdx[pos]
+                                // ★ 2026-10-06 审计修：并发工具改用**每条泳道一根专属单线程**。
+                                //
+                                // 原实现走 `aiScope.launch`（Dispatchers.IO 池，**线程跨任务复用**），
+                                // 而工具产出经 ThreadLocal 回传给主循环
+                                // （`VisionToolProvider.takePendingImage` / 子代理的用户原话）——
+                                // 这在池线程上是**不成立**的：
+                                //   ① 取不到：调度器把写与读派到不同线程 ⇒ `get()` 返回 null，
+                                //      症状是"工具说好了给图，模型却什么都没看到"；
+                                //   ② 更严重的是**残留泄漏**：中途抛异常时 ThreadLocal 留在池线程上，
+                                //      被下一个恰好复用该线程的无关任务取走 ⇒
+                                //      **上一个用户的眼镜画面/原话被注入本次对话**。
+                                //
+                                // 专属单线程让"写入与读取同线程"重新成立（这本来就是 ThreadLocal 的前提），
+                                // 且 `finally` 里显式清残留，线程归还前不留任何产出。
+                                // 代际取消不波及这些子任务 —— 工具必须跑完当前这一次调用。
+                                launchDedicatedLane("ai-turn-worker-${idx}") {
+                                    try {
+                                        // 残留清理在 runToolWorker 自己的 finally 里（2026-10-07 上提），
+                                        // 三条泳道共用同一处兜底 —— 这里不再重复，避免"两处清理、漏一处"的错觉。
+                                        runToolWorker(idx)
+                                    } finally {
+                                        // 滚动池：跑完归还空位，队列里 model-order 的下一个才起跑
+                                        toolPool.releaseSlot()
+                                    }
+                                }
+                            },
+                        )
                     }
                     serialIdx.forEach { idx ->
                         // ★ H1 修复（2026-10-13 审计）：副作用工具执行**前**补一个代际检查点。
