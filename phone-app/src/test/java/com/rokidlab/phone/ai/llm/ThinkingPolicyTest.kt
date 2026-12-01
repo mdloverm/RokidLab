@@ -117,4 +117,112 @@ class ThinkingPolicyTest {
         assertFalse(ThinkingPolicy.shouldReplayReasoning("deepseek-chat", direct))
         assertFalse(ThinkingPolicy.shouldReplayReasoning("qwen3:7b", "http://127.0.0.1:11434"))
     }
+
+    // ═══════════════ 2a：阶段自适应 + 天花板钳制（2026-12-01）═══════════════
+
+    /** ceiling 归一化：四档白名单原样；null/非法 → high（不钳） */
+    @Test
+    fun `normalizeCeiling 非法值回落 high`() {
+        assertEquals("low", ThinkingPolicy.normalizeCeiling("low"))
+        assertEquals("high", ThinkingPolicy.normalizeCeiling(null))
+        assertEquals("high", ThinkingPolicy.normalizeCeiling("ultra"))
+        assertEquals("high", ThinkingPolicy.normalizeCeiling(""))
+    }
+
+    /** 钳制只压高出天花板的档位；低于/等于天花板原样放行；null desired 原样返回 */
+    @Test
+    fun `clampEffort 只压超上限的档位`() {
+        assertEquals("medium", ThinkingPolicy.clampEffort("medium", "medium"))
+        assertEquals("low", ThinkingPolicy.clampEffort("medium", "low"))
+        assertEquals("minimal", ThinkingPolicy.clampEffort("high", "minimal"))
+        // ceiling=high（默认）= 不钳
+        assertEquals("high", ThinkingPolicy.clampEffort("high", "high"))
+        assertEquals("high", ThinkingPolicy.clampEffort("high", null))
+        // null desired（off 档/不发档位）原样返回
+        assertNull(ThinkingPolicy.clampEffort(null, "low"))
+        // 未知档位（端点私有取值）不参与钳制，原样放行
+        assertEquals("turbo", ThinkingPolicy.clampEffort("turbo", "low"))
+    }
+
+    /** ★ 三档语义升级的核心契约：off 短路 / auto 阶段自适应 / deep 硬地板 */
+    @Test
+    fun `phaseEffort 三档语义`() {
+        val allPhases = listOf(
+            ThinkingPolicy.Phase.PROBE,
+            ThinkingPolicy.Phase.EXECUTE,
+            ThinkingPolicy.Phase.SUMMARY,
+            ThinkingPolicy.Phase.CONTINUE,
+        )
+        // off 短路：恒 null —— 任何阶段都不发档位，后续升档机制结构上碰不到 off
+        allPhases.forEach { phase ->
+            assertNull(
+                "off 档在 $phase 必须短路",
+                ThinkingPolicy.phaseEffort(ThinkingPolicy.MODE_OFF, phase),
+            )
+        }
+        // auto 阶段自适应：探测/执行/续做 medium；收尾总结降 low
+        assertEquals(
+            "medium",
+            ThinkingPolicy.phaseEffort(ThinkingPolicy.MODE_AUTO, ThinkingPolicy.Phase.PROBE),
+        )
+        assertEquals(
+            "medium",
+            ThinkingPolicy.phaseEffort(ThinkingPolicy.MODE_AUTO, ThinkingPolicy.Phase.EXECUTE),
+        )
+        assertEquals(
+            "medium",
+            ThinkingPolicy.phaseEffort(ThinkingPolicy.MODE_AUTO, ThinkingPolicy.Phase.CONTINUE),
+        )
+        assertEquals(
+            "low",
+            ThinkingPolicy.phaseEffort(ThinkingPolicy.MODE_AUTO, ThinkingPolicy.Phase.SUMMARY),
+        )
+        // deep 硬地板：任何阶段恒 high，绝不降档
+        allPhases.forEach { phase ->
+            assertEquals(
+                "deep 档在 $phase 必须恒 high（硬地板）",
+                "high",
+                ThinkingPolicy.phaseEffort(ThinkingPolicy.MODE_DEEP, phase),
+            )
+        }
+    }
+
+    /** 阶段自适应输出也经天花板钳制：收尾 low 在 minimal 天花板下降为 minimal */
+    @Test
+    fun `phaseEffort 受天花板钳制`() {
+        assertEquals(
+            "minimal",
+            ThinkingPolicy.phaseEffort(
+                ThinkingPolicy.MODE_AUTO, ThinkingPolicy.Phase.SUMMARY, "minimal",
+            ),
+        )
+        assertEquals(
+            "medium",
+            ThinkingPolicy.phaseEffort(
+                ThinkingPolicy.MODE_AUTO, ThinkingPolicy.Phase.EXECUTE, "medium",
+            ),
+        )
+        // deep 的 high 也被用户钳制压住（用户显式约束 > 档位语义）
+        assertEquals(
+            "low",
+            ThinkingPolicy.phaseEffort(ThinkingPolicy.MODE_DEEP, ThinkingPolicy.Phase.EXECUTE, "low"),
+        )
+        // ceiling=high 不改变任何输出
+        assertEquals(
+            "high",
+            ThinkingPolicy.phaseEffort(ThinkingPolicy.MODE_DEEP, ThinkingPolicy.Phase.SUMMARY, "high"),
+        )
+    }
+
+    /** decide 出口同样受钳：deep 档请求 high、天花板 low 时落 low */
+    @Test
+    fun `decide 受天花板钳制`() {
+        val d = ThinkingPolicy.decide(
+            mode = ThinkingPolicy.MODE_DEEP, legacyEnabled = false,
+            autoThinkEligible = false, prefersThinking = true,
+            model = "deepseek-flash", baseUrl = direct, ceiling = "low",
+        )
+        assertTrue(d.thinkingEnabled)
+        assertEquals("low", d.effort)
+    }
 }

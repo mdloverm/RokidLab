@@ -3,6 +3,7 @@ package com.rokidlab.phone.store
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -54,6 +55,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.rokidlab.phone.R
 import com.rokidlab.phone.ai.llm.LlmRegistry
+import com.rokidlab.phone.ai.llm.ThinkingPolicy
 import com.rokidlab.phone.ai.workbuddy.WorkBuddyAuth
 import com.rokidlab.phone.ai.trae.TraeAuth
 import com.rokidlab.phone.ai.llm.ProviderCatalog
@@ -747,6 +749,10 @@ private fun AttachChip(
  * 思考深度**上拉层**：三档 —— 自动（默认，跟随既有安全行为）/ 深度思考 / 关闭。
  * 持久化口径见 ChatScreen.setThinkMode：同键写 mode 串 + 兼容旧布尔（ai_thinking）。
  *
+ * ★ 2a（2026-12-01）：底部追加「effort 天花板」四选一（minimal/low/medium/high）——
+ *   用户显式约束压过档位语义，阶段自适应与后续升档机制都不得越过（ThinkingPolicy.clampEffort
+ *   统一出口）。选天花板**不关面板**（与三档选择行为区分：它是微调项，常与三档连选）。
+ *
  * 2026-09-25 由"插在输入栏上方的卡片"升级为 ModalBottomSheet，行式样与附件菜单（AttachOption）
  * 同款：彩色图标底框 + 标题 + 一句说明，当前档位整行高亮 + 行尾 ✓。
  */
@@ -754,7 +760,11 @@ private fun AttachChip(
 @Composable
 internal fun ThinkPickPanel(
     current: String,
+    /** 当前 effort 天花板（2a）；null = 未接线时隐藏小节（防御，正常调用恒传） */
+    currentCeiling: String? = null,
     onSelect: (String) -> Unit,
+    /** ★ 2a：选天花板（不关面板） */
+    onSelectCeiling: ((String) -> Unit)? = null,
     onDismiss: () -> Unit,
 ) {
     ModalBottomSheet(
@@ -794,6 +804,59 @@ internal fun ThinkPickPanel(
                 selected = current == "off",
                 onClick = { onSelect("off") },
             )
+            // ★ 2a：effort 天花板小节 —— 四档 chip 行，选中态高亮；选择不关面板
+            if (currentCeiling != null && onSelectCeiling != null) {
+                Text(
+                    text = stringResource(R.string.chat_think_ceiling_title),
+                    color = BrewTextBright,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.padding(start = 20.dp, top = 10.dp, bottom = 4.dp),
+                )
+                Text(
+                    text = stringResource(R.string.chat_think_ceiling_desc),
+                    color = BrewMuted,
+                    fontSize = 12.sp,
+                    modifier = Modifier.padding(start = 20.dp, bottom = 8.dp),
+                )
+                val efforts = listOf(
+                    ThinkingPolicy.EFFORT_MINIMAL,
+                    ThinkingPolicy.EFFORT_LOW,
+                    ThinkingPolicy.EFFORT_MEDIUM,
+                    ThinkingPolicy.EFFORT_HIGH,
+                )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 20.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    efforts.forEach { effort ->
+                        val selected = currentCeiling == effort
+                        val border = if (selected) BrewChat else BrewMuted
+                        val bg = if (selected) BrewChat.copy(alpha = 0.18f) else Color.Transparent
+                        Text(
+                            text = stringResource(
+                                when (effort) {
+                                    ThinkingPolicy.EFFORT_MINIMAL -> R.string.chat_effort_minimal
+                                    ThinkingPolicy.EFFORT_LOW -> R.string.chat_effort_low
+                                    ThinkingPolicy.EFFORT_MEDIUM -> R.string.chat_effort_medium
+                                    else -> R.string.chat_effort_high
+                                },
+                            ),
+                            color = if (selected) BrewChat else BrewTextBright,
+                            fontSize = 13.sp,
+                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(bg)
+                                .border(1.dp, border, RoundedCornerShape(10.dp))
+                                .clickable { onSelectCeiling(effort) }
+                                .padding(horizontal = 14.dp, vertical = 8.dp),
+                        )
+                    }
+                }
+            }
         }
     }
 }

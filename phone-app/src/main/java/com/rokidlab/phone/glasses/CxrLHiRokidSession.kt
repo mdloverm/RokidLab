@@ -203,6 +203,9 @@ class CxrLHiRokidSession(
         internal const val KEY_AI_THINKING = "ai_thinking"
         /** 思考深度档位（auto/deep/off）：与旧布尔同写，档位字符串是三档语义的唯一来源 */
         internal const val KEY_AI_THINK_MODE = "ai_think_mode"
+        /** effort 天花板钳制（2a，minimal/low/medium/high）：auto 阶段自适应与后续升档
+         *  机制（complexityHint）都不得越过它；默认 high = 不钳 */
+        internal const val KEY_AI_EFFORT_CEILING = "ai_effort_ceiling"
         internal const val KEY_KEY_QUIZ_ENABLED = "key_quiz_enabled"
         /** 「连续对话（多轮免唤醒）」开关：眼镜端每轮 Lab 回复的 TTS 播完后自动重开官方 AI 会话 */
         internal const val KEY_KEY_CONTINUE_DIALOG = "chat_continue_dialog"

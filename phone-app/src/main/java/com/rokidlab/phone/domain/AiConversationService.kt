@@ -1769,6 +1769,8 @@ private fun executeToolInTurn(
         val artifactBaseDirOf: (String) -> String?,
         val saveCodeArtifact: (String, Boolean) -> List<AgentStep.Artifact>,
         val codeFileTargetOf: (com.rokidlab.phone.ai.ToolCallInfo) -> Pair<String, String>?,
+        /** ★ 2a：收尾阶段 effort 覆盖（SUMMARY 阶段映射，见 [ThinkingPolicy.phaseEffort]） */
+        val effortOverride: String?,
     )
 
     /** 收尾阶段会改写的跨边界可变量；调用方在返回后原样抄回闭包局部（行为等价于闭包 var）。 */
@@ -1936,7 +1938,13 @@ private fun executeToolInTurn(
             finalTurn = try {
                 // 总结轮常携带大工具参数/大段代码，deepseek 单次生成可能远超默认 30s：
                 // 用 120s 单次（不重试，避免翻倍等待）保证能等到模型产出 save_code_file 调用。
-                service.chatTurn(messages, tools = activeTools, readTimeout = CODE_GEN_READ_TIMEOUT_MS, attempts = 1)
+                // ★ 2a：收尾阶段 effort 覆盖 —— auto 档降 low（收尾只给结论，深思考纯烧钱烧
+                //   时间）；deep 恒 high（硬地板）；off 档 override 为 null（短路，同构造形态）。
+                service.chatTurn(
+                    messages, tools = activeTools,
+                    readTimeout = CODE_GEN_READ_TIMEOUT_MS, attempts = 1,
+                    effortOverride = deps.effortOverride,
+                )
             } catch (e: Exception) {
                 // 不能静默吞：收尾轮失败时如果只留 contentLen=0，日志里看不出是
                 // 「模型没给结论」还是「请求本身被拒」，而那正是本次事故的排查瓶颈
@@ -2293,6 +2301,8 @@ private fun executeToolInTurn(
                 val autoThinkEligible = imageBase64 == null && instruction == null &&
                     !com.rokidlab.phone.ai.ChatFastPath.isPureChat(text) &&
                     com.rokidlab.phone.ai.ToolIntentRouter.route(text) == null
+                // ★ 2a：effort 天花板（用户显式约束压过档位语义；decide 与每轮 phaseEffort 同源钳制）
+                val effortCeiling = session.aiConfig.getEffortCeiling()
                 val thinkingDecision = com.rokidlab.phone.ai.llm.ThinkingPolicy.decide(
                     mode = thinkMode,
                     legacyEnabled = session.isThinkingEnabled(),
@@ -2300,6 +2310,7 @@ private fun executeToolInTurn(
                     prefersThinking = com.rokidlab.phone.ai.llm.ModelPresets.prefersThinking(cfg.model),
                     model = cfg.model,
                     baseUrl = cfg.baseUrl,
+                    ceiling = effortCeiling,
                 )
                 Log.i(
                     TAG,
@@ -3161,6 +3172,19 @@ private fun executeToolInTurn(
                     // 每轮清空增量缓冲：本轮推给 UI 的正文就是"这一轮说到哪"，
                     // 跨轮累积会把多段不相干的话拼成一段假正文（工具轮 content 通常为空）
                     streamedBuf.setLength(0)
+                    // ★ 2a 阶段自适应（ThinkingPolicy.phaseEffort）：轮首按当前阶段取本轮
+                    //   effort 覆盖。探测/快路/路由子集轮归 PROBE（点名质量优先），其余执行轮
+                    //   EXECUTE；off 档返回 null（短路：沿用构造参数形态，思考必关）。
+                    //   判据只读轮首已定态的变量（menuProbeActive 在请求前置位、
+                    //   fastPathActive/routedToolNames 是上一轮收束后的装配状态）。
+                    val roundPhase = when {
+                        menuProbeActive || fastPathActive || routedToolNames != null ->
+                            com.rokidlab.phone.ai.llm.ThinkingPolicy.Phase.PROBE
+                        else -> com.rokidlab.phone.ai.llm.ThinkingPolicy.Phase.EXECUTE
+                    }
+                    val roundEffortOverride = com.rokidlab.phone.ai.llm.ThinkingPolicy.phaseEffort(
+                        thinkMode, roundPhase, effortCeiling,
+                    )
                     // 用户打断（有更新代际的请求进入）或链路已被替换：放弃后续生成，尽快让出 aiSendLock
                     if (isSuperseded()) {
                         Log.i(TAG, "AI generation superseded at round=$round (gen=$generation, latest=$aiGenSeq), abort")
@@ -3263,10 +3287,11 @@ private fun executeToolInTurn(
                             onDelta.invoke(clean)
                         }
                     }
-                    fun callModel(): com.rokidlab.phone.ai.ChatTurn = try {
+                    fun callModel(effortOverride: String?): com.rokidlab.phone.ai.ChatTurn = try {
                         service.chatTurnStream(
                             messages,
                             tools = activeTools,
+                            // ★ 2a：本轮阶段 effort 覆盖（null = 不覆盖，off 档/无钳制变化时同构造值）
                             // 闲聊快路/菜单探测轮不流式：模型可能按约定回复 [NEED_TOOLS]/[TOOLS] 标记，
                             // 流出去会闪现在聊天气泡里（探测回复都很短，损失可忽略）
                             onDelta = if (fastPathActive || menuProbeActive || streamHoldback == null) {
@@ -3388,9 +3413,9 @@ private fun executeToolInTurn(
                             "overflow recovery: compact=$compacted, " +
                                 "messages rebuilt (${messages.length()} entries)",
                         )
-                        callModel()
+                        callModel(roundEffortOverride)
                     }
-                    val turn = callModel()
+                    val turn = callModel(roundEffortOverride)
                     // 成本记账：每次成功的模型调用都把真实用量累进本轮（多轮工具循环 = 多次请求，
                     // 输入 token 每轮都要重发，那才是成本大头）。服务端没给 usage 时记 null，
                     // 只累加调用次数 —— 绝不用字符数编一个 token 数冒充真实值。
@@ -4604,6 +4629,12 @@ private fun executeToolInTurn(
                             artifactBaseDirOf = ::artifactBaseDirOf,
                             saveCodeArtifact = ::saveCodeArtifact,
                             codeFileTargetOf = ::codeFileTargetOf,
+                            // ★ 2a：收尾阶段按 SUMMARY 映射取 effort 覆盖（off=null / deep=high / auto=low）
+                            effortOverride = com.rokidlab.phone.ai.llm.ThinkingPolicy.phaseEffort(
+                                thinkMode,
+                                com.rokidlab.phone.ai.llm.ThinkingPolicy.Phase.SUMMARY,
+                                effortCeiling,
+                            ),
                         ),
                         summaryState,
                         genFilesByProject,

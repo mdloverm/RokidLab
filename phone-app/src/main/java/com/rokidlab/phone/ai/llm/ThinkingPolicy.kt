@@ -28,6 +28,63 @@ internal object ThinkingPolicy {
     const val MODE_DEEP = "deep"
     const val MODE_OFF = "off"
 
+    /**
+     * 主循环阶段（2a 阶段自适应，2026-12-01）。
+     *
+     * ★ 为什么是纯请求层概念：阶段只影响 `reasoning_effort` 的取值（auto 档收尾降档省
+     *   时省钱），不落盘、不进事件流 —— 它是"这次请求在干哪种活"的瞬时语义，
+     *   与 TurnEndReason 那种"轮怎么结束的"持久事实不是一个层级。
+     */
+    enum class Phase {
+        /** 探测/菜单轮（读菜单点名工具）与路由子集轮：点名质量优先 */
+        PROBE,
+
+        /** 工具执行轮（主循环主体）：默认档 */
+        EXECUTE,
+
+        /** 收尾总结轮（summary phase）：只给结论，不需要深思考 → 降 low 省时省钱 */
+        SUMMARY,
+
+        /** 续做轮（自动续做/计划续做）：与执行轮同档 */
+        CONTINUE,
+    }
+
+    /**
+     * effort 档位**天花板钳制**（2a，2026-12-01）。
+     *
+     * ★ 用户显式约束 > 档位语义：`minimal < low < medium < high` 序，任何路径
+     * （decide / phaseEffort / 未来的 complexityHint 升档）下发的 effort 都经
+     * [clampEffort] 出口 —— 升档永远不可能越过用户设的上限，账单意外在结构上被关死。
+     */
+    const val EFFORT_MINIMAL = "minimal"
+    const val EFFORT_LOW = "low"
+    const val EFFORT_MEDIUM = "medium"
+    const val EFFORT_HIGH = "high"
+
+    /** 档位序（低 → 高）；未知值不参与排序 */
+    private val EFFORT_ORDER = listOf(EFFORT_MINIMAL, EFFORT_LOW, EFFORT_MEDIUM, EFFORT_HIGH)
+
+    /** 非法 ceiling 输入的退路：high = 不钳（默认档位语义原样生效） */
+    const val EFFORT_CEILING_DEFAULT = EFFORT_HIGH
+
+    /** 归一化 ceiling：不在四档白名单里 → 默认 high（读旧数据/被写坏时的确定性退路） */
+    fun normalizeCeiling(raw: String?): String =
+        if (raw in EFFORT_ORDER) raw!! else EFFORT_CEILING_DEFAULT
+
+    /**
+     * 把 [desired] 钳到 [ceiling] 之下。
+     * @param ceiling null = 不钳（high 等价）；desired 为 null 原样返回（不发档位）
+     */
+    fun clampEffort(desired: String?, ceiling: String?): String? {
+        if (desired == null) return null
+        val cap = normalizeCeiling(ceiling)
+        val di = EFFORT_ORDER.indexOf(desired)
+        val ci = EFFORT_ORDER.indexOf(cap)
+        // 未知档位（端点私有取值）不参与钳制，原样放行 —— 钳制只管四档白名单
+        if (di < 0 || ci < 0) return desired
+        return if (di > ci) cap else desired
+    }
+
     /** 旧版本只有布尔键时：true 迁移为 deep、false 迁移为 auto（行为不变） */
     fun normalize(raw: String?, legacyEnabled: Boolean = false): String = when (raw) {
         MODE_AUTO, MODE_DEEP, MODE_OFF -> raw
@@ -49,6 +106,7 @@ internal object ThinkingPolicy {
      * @param legacyEnabled 旧 `ai_thinking` 布尔；只在 auto 档参与（deep/off 由档位本身决定）
      * @param autoThinkEligible 当前轮是否允许自动开思考（无图、无答题指令、非闲聊、非高置信路由）
      * @param prefersThinking 当前模型是否属于思考系家族（见 [ModelPresets.prefersThinking]）
+     * @param ceiling effort 天花板钳制（2a）：用户可设上限，null = 默认 high（不钳）
      */
     fun decide(
         mode: String,
@@ -57,6 +115,7 @@ internal object ThinkingPolicy {
         prefersThinking: Boolean,
         model: String,
         baseUrl: String,
+        ceiling: String? = null,
     ): Decision {
         val normalized = normalize(mode, legacyEnabled)
         val enabled = when (normalized) {
@@ -67,7 +126,10 @@ internal object ThinkingPolicy {
         val effort = if (!enabled) {
             null
         } else {
-            supportedEffort(model, baseUrl, if (normalized == MODE_DEEP) "high" else "medium")
+            clampEffort(
+                supportedEffort(model, baseUrl, if (normalized == MODE_DEEP) EFFORT_HIGH else EFFORT_MEDIUM),
+                ceiling,
+            )
         }
         val reason = when (normalized) {
             MODE_DEEP -> "用户选择深度思考"
@@ -79,6 +141,30 @@ internal object ThinkingPolicy {
             }
         }
         return Decision(normalized, enabled, effort, reason)
+    }
+
+    /**
+     * ★ 2a 三档语义升级（2026-12-01）：按主循环阶段给出本轮 `reasoning_effort`。
+     *
+     * - **off 短路**：恒 null —— 思考必关、任何阶段/后续升档机制都不可能碰 off，
+     *   通道网关的 minimal 兜底在 OpenAiService 层自行生效；
+     * - **auto 阶段自适应**：探测/执行/续做轮 medium（与轮首默认档一致，零行为变化），
+     *   **收尾总结轮降 low** —— 收尾只给结论，深思考纯烧钱烧时间（3 轮 × 60s+ 的
+     *   常见量级）；autoThinkEligible=false 的轮在 [decide] 就关了思考，不进本函数；
+     * - **deep 硬地板**：恒 high，**任何阶段都不降档**（子代理本就恒 high，同地板）。
+     *
+     * 所有出口统一经 [clampEffort]：用户设的天花板压过档位语义。
+     * 返回 null = 不覆盖（沿用构造参数档位；off 档即此形态）。
+     */
+    fun phaseEffort(mode: String, phase: Phase, ceiling: String? = null): String? {
+        val normalized = normalize(mode)
+        if (normalized == MODE_OFF) return null
+        val desired = when {
+            normalized == MODE_DEEP -> EFFORT_HIGH
+            phase == Phase.SUMMARY -> EFFORT_LOW
+            else -> EFFORT_MEDIUM
+        }
+        return clampEffort(desired, ceiling)
     }
 
     /** 该模型@端点是否接受指定的思考档位；不接受时返回 null（服务端默认档） */

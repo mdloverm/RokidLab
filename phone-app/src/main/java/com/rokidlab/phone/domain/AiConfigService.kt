@@ -7,6 +7,7 @@ import com.rokidlab.phone.glasses.AiChannel
 import com.rokidlab.phone.glasses.CxrLHiRokidSession.Companion.AI_PREFS
 import com.rokidlab.phone.glasses.CxrLHiRokidSession.Companion.KEY_AI_API_KEY
 import com.rokidlab.phone.glasses.CxrLHiRokidSession.Companion.KEY_AI_BASE_URL
+import com.rokidlab.phone.glasses.CxrLHiRokidSession.Companion.KEY_AI_EFFORT_CEILING
 import com.rokidlab.phone.glasses.CxrLHiRokidSession.Companion.KEY_AI_LOCAL_MODEL
 import com.rokidlab.phone.glasses.CxrLHiRokidSession.Companion.KEY_AI_LOCAL_PARAMS
 import com.rokidlab.phone.glasses.CxrLHiRokidSession.Companion.KEY_AI_LOCAL_THINK_LEGACY
@@ -200,6 +201,26 @@ class AiConfigService(private val session: com.rokidlab.phone.glasses.CxrLHiRoki
     fun getThinkMode(): String {
         val prefs = session.appContext.getSharedPreferences(AI_PREFS, 0)
         return ThinkingPolicy.normalize(prefs.getString(KEY_AI_THINK_MODE, null), isThinkingEnabled())
+    }
+
+    /**
+     * effort 天花板钳制（2a，2026-12-01）：`minimal/low/medium/high` 之一，
+     * 任何路径下发的 `reasoning_effort` 不得越过它（ThinkingPolicy.clampEffort 统一出口）。
+     * 默认 high = 不钳。非法值经 [ThinkingPolicy.normalizeCeiling] 归一化。
+     */
+    fun getEffortCeiling(): String {
+        val prefs = session.appContext.getSharedPreferences(AI_PREFS, 0)
+        return ThinkingPolicy.normalizeCeiling(prefs.getString(KEY_AI_EFFORT_CEILING, null))
+    }
+
+    /** 持久化 effort 天花板（全局生效：眼镜语音与手机聊天共用同一在线槽位） */
+    fun setEffortCeiling(effort: String) {
+        runCatching {
+            session.appContext.getSharedPreferences(AI_PREFS, 0).edit()
+                .putString(KEY_AI_EFFORT_CEILING, effort)
+                .apply()
+        }
+        Log.i(TAG, "AI effort ceiling = $effort")
     }
 
     /** 持久化在线模型长思考开关（全局生效：眼镜语音与手机聊天共用同一在线槽位） */

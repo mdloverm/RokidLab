@@ -632,6 +632,13 @@
     <string name="chat_think_mode_auto">自动</string>
     <string name="chat_think_mode_deep">深度思考</string>
     <string name="chat_think_mode_off">关闭</string>
+    <!-- 2a：effort 天花板钳制（ThinkPickPanel 底部小节） -->
+    <string name="chat_think_ceiling_title">思考档位上限</string>
+    <string name="chat_think_ceiling_desc">自动/深度思考发出的思考强度不会超过这里设的上限（默认「高」= 不限制）</string>
+    <string name="chat_effort_minimal">最省</string>
+    <string name="chat_effort_low">低</string>
+    <string name="chat_effort_medium">中</string>
+    <string name="chat_effort_high">高</string>
     <string name="chat_think_mode_hint">自动＝按任务判断；深度思考＝用更高思考档位；关闭＝强制不思考</string>
     <string name="chat_think_desc_auto">跟随模型默认：推理模型照常思考，普通模型直接回答</string>
     <string name="chat_think_desc_deep">用更高思考档位处理复杂问题（更慢、更耗 token；输出预算不变）</string>

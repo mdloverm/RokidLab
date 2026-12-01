@@ -172,6 +172,7 @@ import com.rokidlab.phone.design.BrewWarning
 import com.rokidlab.phone.design.theme.BrewThemeManager
 import com.rokidlab.phone.ai.llm.ThinkingPolicy
 import com.rokidlab.phone.glasses.CxrLHiRokidSession
+import com.rokidlab.phone.glasses.CxrLHiRokidSession.Companion.KEY_AI_EFFORT_CEILING
 import com.rokidlab.phone.glasses.CxrLHiRokidSession.Companion.KEY_AI_THINKING
 import com.rokidlab.phone.glasses.CxrLHiRokidSession.Companion.KEY_AI_THINK_MODE
 import com.rokidlab.phone.glasses.PhotoQuizFlow
@@ -200,6 +201,10 @@ private fun readThinkMode(prefs: android.content.SharedPreferences): String =
         prefs.getString(KEY_AI_THINK_MODE, null),
         prefs.getBoolean(KEY_AI_THINKING, false),
     )
+
+/** ★ 2a 读 effort 天花板：非法/缺省 → high（不钳），归一化在 ThinkingPolicy */
+private fun readEffortCeiling(prefs: android.content.SharedPreferences): String =
+    ThinkingPolicy.normalizeCeiling(prefs.getString(KEY_AI_EFFORT_CEILING, null))
 /** 是否已在乐奇页就通知权限做过首次提示（只主动弹一次，拒绝后不再打扰） */
 private const val KEY_NOTIF_PERM_PROMPTED = "notif_perm_prompted_for_lab"
 
@@ -399,6 +404,9 @@ internal fun ChatModule(app: LabApplication) {
     // 「思考深度」：auto（默认）/ deep（深度思考）/ off —— 见 ThinkPickPanel 与 KEY_AI_THINK_MODE。
     // 默认 auto：既有安全行为（思考吞输出预算导致工具调用空轮的教训固化在默认档里）。
     var thinkMode by remember { mutableStateOf(readThinkMode(prefs)) }
+    // ★ 2a「effort 天花板」（minimal/low/medium/high，默认 high = 不钳）：
+    //   用户显式约束压过档位语义 —— 阶段自适应与后续升档机制都不得越过（clampEffort 统一出口）。
+    var effortCeiling by remember { mutableStateOf(readEffortCeiling(prefs)) }
     // 「拍照问 AI」流程进行中
     var photoAsking by remember { mutableStateOf(false) }
     // 知识库管理弹窗
@@ -914,6 +922,15 @@ internal fun ChatModule(app: LabApplication) {
             .putBoolean(KEY_AI_THINKING, mode == ThinkingPolicy.MODE_DEEP)
             .apply()
         Log.i(TAG, "AI thinking mode = $mode")
+    }
+
+    /** ★ 2a 切 effort 天花板：仅写 mode 串键（无旧布尔包袱）；下游统一经 clampEffort 消费 */
+    fun setEffortCeiling(effort: String) {
+        effortCeiling = ThinkingPolicy.normalizeCeiling(effort)
+        prefs.edit()
+            .putString(KEY_AI_EFFORT_CEILING, effortCeiling)
+            .apply()
+        Log.i(TAG, "AI effort ceiling = $effortCeiling")
     }
 
     // ── 供应商 / 思考深度弹出面板 + 输入栏供应商图标 ──────────────
@@ -2173,10 +2190,12 @@ internal fun ChatModule(app: LabApplication) {
         if (showThinkPanel) {
             ThinkPickPanel(
                 current = thinkMode,
+                currentCeiling = effortCeiling,
                 onSelect = { mode ->
                     setThinkMode(mode)
                     showThinkPanel = false
                 },
+                onSelectCeiling = { effort -> setEffortCeiling(effort) },
                 onDismiss = { showThinkPanel = false },
             )
         }

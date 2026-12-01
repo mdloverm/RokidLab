@@ -964,6 +964,8 @@ class OpenAiService(
         attempts: Int = 2,
         toolChoice: String? = null,
         responseFormatType: String? = null,
+        /** reasoning_effort 每轮取值覆盖（2a 阶段自适应，语义同 [chatTurnStream] 的同名参数） */
+        effortOverride: String? = null,
     ): ChatTurn {
         // 网络瞬断/服务商抖动时重试一次：一次失败即整轮失败对用户太不友好（30s 超时后直接没回复）
         var lastError: Exception? = null
@@ -1081,6 +1083,14 @@ class OpenAiService(
          * 不适用）。端点不认时自动撤掉重试并记住（见 [responseFormatRejected]）。
          */
         responseFormatType: String? = null,
+        /**
+         * reasoning_effort 的**每轮取值覆盖**（2a 阶段自适应，2026-12-01）：非空时用它
+         * 而非构造参数 [reasoningEffort] —— 档位策略在轮首冻结思考开关（thinkingEnabled），
+         * 但档位值按主循环阶段（探测/执行/收尾）逐轮变化（ThinkingPolicy.phaseEffort）。
+         * 仅 thinkingEnabled 时有意义；与通道关思考矩阵 [ReasoningEffortMatrix.minimalEffortFor]
+         * 互斥（一开一关）。被拒退避共用 reasoningEffortRejected。
+         */
+        effortOverride: String? = null,
     ): ChatTurn {
         var lastError: Exception? = null
         // 本端点是否带上 stream_options.include_usage（唯一能拿到真实 token 用量的手段）；
@@ -1097,10 +1107,10 @@ class OpenAiService(
         val channelEffort = if (!thinkingEnabled) {
             com.rokidlab.phone.ai.llm.ReasoningEffortMatrix.minimalEffortFor(baseUrl, model)
         } else null
-        // 本轮是否附带 reasoning_effort（思考深度分档）：思考开启用 profile 档位，
-        // 通道关思考用矩阵 minimal；被拒过都不再带
+        // 本轮是否附带 reasoning_effort（思考深度分档）：思考开启用 profile 档位
+        // （2a：[effortOverride] 每轮覆盖优先），通道关思考用矩阵 minimal；被拒过都不再带
         var effortOptIn = allowReasoningEffort(baseUrl, model) &&
-            ((thinkingEnabled && reasoningEffort != null) || channelEffort != null)
+            ((thinkingEnabled && (effortOverride ?: reasoningEffort) != null) || channelEffort != null)
         // 本轮是否附带 tool_choice / response_format：调用方给了 + 被拒过不再带
         var toolChoiceOptIn = toolChoice != null && allowToolChoice(baseUrl, model)
         var responseFormatOptIn = responseFormatType != null && allowResponseFormat(baseUrl, model)
@@ -1116,7 +1126,8 @@ class OpenAiService(
                 val turn = streamOnce(
                     messages, tools, accumulator, isCancelled,
                     readTimeout ?: readTimeoutMs, usageOptIn, thinkingOptIn, effortOptIn,
-                    effortValue = channelEffort,
+                    // 2a：effortOverride 只在思考开启时非空，channelEffort 只在关闭时非空 —— 互斥取或
+                    effortValue = channelEffort ?: effortOverride,
                     maxTokensOverride = if (lengthRetryUsed) MAX_TOKENS_LENGTH_RETRY else 0,
                     toolChoice = if (toolChoiceOptIn) toolChoice else null,
                     responseFormatType = if (responseFormatOptIn) responseFormatType else null,
@@ -1504,6 +1515,8 @@ class OpenAiService(
         maxTokensOverride: Int = 0,
         toolChoice: String? = null,
         responseFormatType: String? = null,
+        /** reasoning_effort 每轮取值覆盖（2a 阶段自适应，语义同 [chatTurnStream] 的同名参数） */
+        effortOverride: String? = null,
     ): ChatTurn {
         // temperature / thinking / reasoning_effort / tool_choice / response_format 五个字段
         // 都可能被服务端单独拒绝：各撤一次原地重试（与流式路径兜底同款）。
@@ -1516,14 +1529,15 @@ class OpenAiService(
             com.rokidlab.phone.ai.llm.ReasoningEffortMatrix.minimalEffortFor(baseUrl, model)
         } else null
         var withEffort = allowReasoningEffort(baseUrl, model) &&
-            ((thinkingEnabled && reasoningEffort != null) || channelEffort != null)
+            ((thinkingEnabled && (effortOverride ?: reasoningEffort) != null) || channelEffort != null)
         var withToolChoice = toolChoice != null && allowToolChoice(baseUrl, model)
         var withResponseFormat = responseFormatType != null && allowResponseFormat(baseUrl, model)
         while (true) {
             try {
                 return chatTurnOnceInternal(
                     messages, tools, readTimeout, withTemperature, withThinking, withEffort,
-                    effortValue = channelEffort,
+                    // 2a：effortOverride 只在思考开启时非空，channelEffort 只在关闭时非空 —— 互斥取或
+                    effortValue = channelEffort ?: effortOverride,
                     maxTokensOverride = maxTokensOverride,
                     toolChoice = if (withToolChoice) toolChoice else null,
                     responseFormatType = if (withResponseFormat) responseFormatType else null,
