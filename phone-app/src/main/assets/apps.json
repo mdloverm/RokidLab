@@ -1,20 +1,19 @@
 {
     "schemaVersion":  1,
-    "generatedAt":  "2026-10-25T00:00:00.000Z",
-    "brewVersion":  "5.1",
-    "brewVersionCode":  36,
+    "generatedAt":  "2026-12-01T00:00:00.000Z",
+    "brewVersion":  "5.9",
+    "brewVersionCode":  45,
     "brewIconUrl":  "",
-    "brewApkUrl":  "https://gitee.com/dlover1314/RokidLab/releases/download/v5.1/RokidLab-v5.1-release.apk",
-    "brewReleaseUrl":  "https://gitee.com/dlover1314/RokidLab/releases/tag/v5.1",
-    "brewNotes":  "眼镜 WiFi 配置 + 版本门控 + HUD 主题定时",
+    "brewApkUrl":  "https://gitee.com/dlover1314/RokidLab/releases/download/v5.9/RokidLab-v5.9-release.apk",
+    "brewReleaseUrl":  "https://gitee.com/dlover1314/RokidLab/releases/tag/v5.9",
+    "brewNotes":  "DSH 宿主能力扩展 + Trae/WorkBuddy 接入 + 双端 IMU + 主题体系增强",
     "brewChanges":  [
-                        "眼镜 WiFi 配置：设置页直接为眼镜配置与手机同网的 WiFi，投屏/文件管理前先检查",
-                        "眼镜端版本门控：两端版本比对，旧版在首页显示更新横幅",
-                        "HUD 主题定时/情景联动：按时间段或电量、AI 状态自动切换主题",
-                        "一句话快路：放歌等高频动作与查询直接执行，不再多走两轮模型",
-                        "AI 后台任务排队：定时自主任务不再打断正在进行的对话",
-                        "眼镜端省电：灭屏停轮询、暂停 IMU 采样、停 HUD 帧循环",
-                        "内嵌眼镜端更新为 5.1（需重装眼镜端生效）"
+                        "DSH 宿主能力扩展：座位系统、事件总线、沙箱、主题桥、命令与槽位台账",
+                        "Trae 与 WorkBuddy 接入：登录卡片、协议适配、忙碌与轮换调度",
+                        "双端 IMU：眼镜端头部运动流与手机端运动流增强，视频帧解码",
+                        "主题体系：自定义主题构建器、图片取色、主题推送、开机 cinema",
+                        "会话投影：注册表与检查点缓存，长会话恢复更快",
+                        "内嵌眼镜端更新为 5.9（需重装眼镜端生效）"
                     ],
     "apps":  [
                  {

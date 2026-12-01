@@ -52,3 +52,12 @@ adb_dev.txt
 adb_install.txt
 apk_find.txt
 deliverables/promo-video/
+.trae-html-share-packages/
+generated-images/
+sess_now.jsonl
+trae_test.jsonl
+ui.xml
+.trae/tmp_*.png
+.trae/commit_msg_*.txt
+.trae/documents/
+.trae/petprobe/
