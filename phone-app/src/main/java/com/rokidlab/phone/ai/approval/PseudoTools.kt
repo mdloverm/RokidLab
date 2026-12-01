@@ -62,6 +62,12 @@ internal object PseudoTools {
         //    若改成抛异常驱动，重试会把同一个问题重复弹给用户。
         AskUser.TOOL_NAME to ToolRisk.READ_ONLY,
         LongTermMemoryManager.TOOL_NAME to ToolRisk.LOCAL_SIDE_EFFECT,
+        // run_code（4b-2，PTC 唯一具名工具）：程序本体在沙箱 QuickJS 里跑，自身只做本机
+        // 计算——但**嵌套派发**会触发真实工具的副作用（写文件/发消息…），而 DSH 明确
+        // "Programs are never replayed automatically"（程序跑过一轮后部分效果可能已落地，
+        // 自动重放 = 重复副作用）。LOCAL_SIDE_EFFECT ⇒ 副作用口径（失败不重试），
+        // 且不进无人值守只读白名单。
+        com.rokidlab.phone.ai.ptc.PtcRunCode.RUN_CODE_NAME to ToolRisk.LOCAL_SIDE_EFFECT,
     )
 
     /** 伪工具风险档；非伪工具返回 null（由调用方回落到真实工具的风险表） */

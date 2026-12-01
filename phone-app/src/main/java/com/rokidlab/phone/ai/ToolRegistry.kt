@@ -498,6 +498,8 @@ object ToolRegistry {
         com.rokidlab.phone.ai.AgentPlan.TOOL_NAME to R.string.ai_tool_update_plan_name,
         com.rokidlab.phone.ai.AskUser.TOOL_NAME to R.string.ai_tool_ask_user_name,
         com.rokidlab.phone.ai.LongTermMemoryManager.TOOL_NAME to R.string.ai_tool_manage_memory_name,
+        // run_code（4b-2，PTC 唯一具名工具）：过程卡片显示名（否则渲染 wire name）
+        com.rokidlab.phone.ai.ptc.PtcRunCode.RUN_CODE_NAME to R.string.ai_tool_run_code_name,
     )
 
     /**

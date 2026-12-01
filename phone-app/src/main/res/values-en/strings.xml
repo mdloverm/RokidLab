@@ -1632,6 +1632,7 @@
     <string name="ai_tool_update_plan_name">Plan Task</string>
     <string name="ai_tool_ask_user_name">Ask for Your Pick</string>
     <string name="ai_tool_manage_memory_name">Remember Preference</string>
+    <string name="ai_tool_run_code_name">Run Program</string>
     <string name="ai_tool_open_aiui_app_name">Open Agent App</string>
     <string name="ai_tool_open_aiui_app_desc">Demo on phone or open on glasses</string>
     <string name="ai_tool_install_aiui_project_name">Install Chat-Generated AIUI Project</string>

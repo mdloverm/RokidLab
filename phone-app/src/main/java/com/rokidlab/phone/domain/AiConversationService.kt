@@ -1466,6 +1466,18 @@ class AiConversationService(private val session: com.rokidlab.phone.glasses.CxrL
          * UI 当前会话的分组配置错套到自己身上。null = UI 泳道回退全局单例。
          */
         val turnContext: com.rokidlab.phone.ai.session.AgentTurnContext? = null,
+
+        /**
+         * **PTC 轮的 guest 绑定集**（4b-2，2026-12-01）：本轮装配集合**全集**的名字
+         * （真实工具 + 伪工具，用户拍板——「模型在 SDK 声明段看到的」与「程序内调得动的」
+         * 同源）。空集 = 非 PTC 轮（run_code 不在 pseudoToolNames、绑定桥不构造，
+         * run_code 直调走既有未知工具教学路径）。
+         *
+         * ⚠️ 装配侧在 ptcMode 分支**不做**域子集/冻结面/路由收窄——PTC 轮绑定集恒为
+         * 全量（同 buildTools 全量路径的口径），因为模型直调面只有 run_code 一条，
+         * 子集装配的省 token 逻辑对它无意义。
+         */
+        val ptcToolNames: Set<String> = emptySet(),
     )
 
     /**
@@ -1729,6 +1741,11 @@ private fun executeToolInTurn(
                 val groupDisabledSkills =
                     turnGroupDisabledSkills(ctx.turnContext)
                 return when (tc.name) {
+                    // run_code（PTC 唯一具名工具，4b-2）：程序在沙箱 QuickJS 里执行，
+                    // 全部工具调用经绑定桥回到 [executeToolInTurn]（审批/收窄/核验同源）。
+                    // 副作用口径：程序不自动重放（DSH），maxAttempts 已在上方取 1。
+                    com.rokidlab.phone.ai.ptc.PtcRunCode.RUN_CODE_NAME ->
+                        runPtcProgram(tc, ctx)
                     com.rokidlab.phone.ai.LongTermMemoryManager.TOOL_NAME ->
                         com.rokidlab.phone.ai.LongTermMemoryManager.execute(
                             session.appContext, tc.arguments,
@@ -1806,6 +1823,53 @@ private fun executeToolInTurn(
         // 明确要求模型分析原因并换策略（改参数/换工具/拆任务），禁止原样重试同一调用。
         //⚠️ 这段**可以**引用错误串：它只回填给本轮模型，不进长期记忆库。
         return com.rokidlab.phone.ai.LessonText.retryGuidance(lastError?.message)
+    }
+
+    /**
+     * **run_code 程序执行**（阶段四 4b-2，2026-12-01）：解析直调参数 → 沙箱执行 → 结果回填。
+     *
+     * ## 嵌套派发的同源与边界
+     *
+     * 绑定桥（[com.rokidlab.phone.ai.ptc.PtcToolBridge]）的 dispatch 闭包直接走
+     * [executeToolInTurn] —— 审批闸门 / 分组收窄 / 伪工具分支 / 效果核验**全部同源**，
+     * 程序内到达的工具调用与直调走同一份安全语义（DSH：嵌套执行用共享守卫管线）。
+     *
+     * 但**刻意不经** [runToolInTurn]：DSH 语义「只有外层 curated 结果进模型历史」——
+     * 嵌套 toolCall/toolResult 若落进会话历史，下轮请求会同时看到嵌套结果与外层
+     * run_code 结果（上下文重复 + 配对污染）。过程可见性靠审批链既有的
+     * AWAITING_CONFIRM 上报（闸门在嵌套派发里照常发）；成对的 ptc-dispatch
+     * 子派发事件留 4b-3。
+     *
+     * ## 线程与重试
+     *
+     * `runBlocking` 阻塞当前工具泳道线程等待 QuickJS（跑在 Dispatchers.Default）；
+     * 绑定派发切 Dispatchers.IO 并被桥内 Mutex 串行（authorizationSink 全局
+     * set/restore 的 LIFO 保证），无死锁。重试：程序不自动重放（PseudoTools 把
+     * run_code 登记为 LOCAL_SIDE_EFFECT ⇒ maxAttempts=1）。
+     */
+    private fun runPtcProgram(
+        tc: com.rokidlab.phone.ai.ToolCallInfo,
+        ctx: TurnExecContext,
+    ): String {
+        val parsed = com.rokidlab.phone.ai.ptc.PtcRunCode.parseArgs(tc.arguments)
+        val guest = when (parsed) {
+            is com.rokidlab.phone.ai.ptc.PtcRunCode.Parsed.Invalid -> {
+                Log.w(TAG, "run_code rejected: invalid args (${parsed.message.take(80)})")
+                return parsed.message
+            }
+            is com.rokidlab.phone.ai.ptc.PtcRunCode.Parsed.Ok -> parsed.guest
+        }
+        val bridge = com.rokidlab.phone.ai.ptc.PtcToolBridge(outerCallId = tc.id) { callId, name, argsJson ->
+            executeToolInTurn(
+                com.rokidlab.phone.ai.ToolCallInfo(id = callId, name = name, arguments = argsJson),
+                ctx,
+            )
+        }
+        val outcome = kotlinx.coroutines.runBlocking {
+            com.rokidlab.phone.ai.ptc.PtcEngine.run(guest, bridge.bindings(ctx.ptcToolNames))
+        }
+        Log.i(TAG, "run_code done: ok=${outcome.ok} timeout=${outcome.timeout} logs=${outcome.logs.size}")
+        return com.rokidlab.phone.ai.ptc.PtcRunCode.toolResult(outcome)
     }
 
     /**
@@ -2837,13 +2901,54 @@ private fun executeToolInTurn(
                 if (continuationTurn) {
                     Log.i(TAG, "continuation turn: skip menu probe, give full toolset (text=${text.take(20)})")
                 }
+                // ★ PTC 模式（阶段四 4b-2，2026-12-01）：装配面收敛为唯一具名工具 run_code。
+                //   - 开关 AiConfigService（ai_ptc_mode，默认关）；无人值守 / 本地轻量不进
+                //     （各自白名单口径优先，PTC 语义叠加只会添乱）；
+                //   - **绑定集 = 本轮装配集合全集**（真实工具 + 伪工具，用户拍板）：模型在
+                //     SDK 声明段看到的 = guest 程序内调得动的，伪工具经 executeToolInTurn
+                //     的伪工具分支到达；
+                //   - 与意图路由/菜单模式互斥（menuModeActive 追加 !ptcMode）：run_code
+                //     没有"点名"概念，探测面反而诱导模型直调清单里的工具（必失败）。
+                val ptcMode = session.aiConfig.isPtcMode() && !localLight && !readOnlyTools
+                // PTC 轮的全量 schema（绑定集 + SDK 声明段的数据源；schemaCache 兜住重复取用）。
+                // 口径与 buildTools 全量路径逐字一致（AGENT_DOMAINS / phoneOnly / 分组收窄）。
+                val ptcSchemas: List<JSONObject> = if (ptcMode) {
+                    ToolRegistry.schemasFor(
+                        session.appContext,
+                        ToolRegistry.SESSION_AGENT_DOMAINS,
+                        excludeGlassesTools = phoneOnly,
+                        groupScope = groupToolScope,
+                    )
+                } else {
+                    emptyList()
+                }
+                // PTC_ONLY 指令 + SDK 工具声明段（DSH tools:ptc-only + tools:sdk 的拼接形），
+                // 由 buildSystemMessage 追加在稳定头部尾部（null = 非 PTC 轮不进提示词）
+                val ptcSdkSection: String? = if (ptcMode) {
+                    buildString {
+                        append(com.rokidlab.phone.ai.ptc.PtcRunCode.PTC_ONLY_INSTRUCTION)
+                        append("\n\n【宿主工具声明（程序内调用）】\n")
+                        append(com.rokidlab.phone.ai.ptc.PtcSdkRenderer.render(ptcSchemas))
+                    }
+                } else {
+                    null
+                }
+                // 绑定集：全量 schema 名 + 伪工具名。nameOf 对形状异常的 schema 返回缺省，
+                // 不会让坏条目拖垮整轮（与 ToolRegistry.namesOf 同一份解析）。
+                val ptcToolNames: Set<String> = if (ptcMode) {
+                    ptcSchemas.mapNotNull { ToolRegistry.nameOf(it) }.toSet() +
+                        pseudoToolEntries.map { it.first }
+                } else {
+                    emptySet()
+                }
                 // ★ 冻结会话不再进菜单模式（P1-1，2026-11-30）：pickedToolHistory 非空 =
                 //   会话已确立过任务工具面 —— 后续任务轮直接装配冻结面（Tier0 ∪ 累计集），
                 //   不再每次挂菜单文本做探测（清单外能力走 subsetNote 的 [NEED_TOOLS] 逃生舱）。
                 //   菜单探测只在会话首轮（累计集还空着）发生一次；点名/路由并入后即冻结。
+                //   4b-2：PTC 轮恒不进菜单模式（见上方 ptcMode 注释）。
                 var menuModeActive = !fastPathActive && routedToolNames == null && !localLight &&
                     !readOnlyTools && imageBase64 == null && instruction == null && !continuationTurn &&
-                    pickedToolHistory.isEmpty()
+                    pickedToolHistory.isEmpty() && !ptcMode
                 // 探测轮 = 菜单模式的第一轮（不流式；响应后菜单收束，后续轮转常规处理）
                 var menuProbeActive = menuModeActive
                 // 可用工具随会话推进可变：主 Agent 全量域起步；命中 AIUI 生成场景后切到精简
@@ -2937,6 +3042,12 @@ private fun executeToolInTurn(
                 }
                 var activeTools = when {
                     fastPathActive -> mutableListOf()
+                    // ★ PTC 轮（4b-2）：工具面收敛为唯一具名工具 run_code——伪工具不挂
+                    //   Schema（模型不直调它们，guest 程序内经绑定到达）；全部工具改为
+                    //   SDK 声明进提示词段（ptcSdkSection）。assembledToolNames 随之收窄为
+                    //   {run_code} ⇒ buildSystemMessage 的可选能力条款全部被 has() 关掉，
+                    //   「提示词引导直调的工具」与「直调面」天然同源。
+                    ptcMode -> mutableListOf(com.rokidlab.phone.ai.ptc.PtcRunCode.schema())
                     // ★ 会话冻结轮 / 本轮路由命中轮：统一装配冻结面。路由名已在上方并入
                     //   累计集，residentToolset 天然包含本轮路由结果 —— 比旧"裸路由子集"
                     //   多带的 Tier0 是常驻成本（~7 个 Schema），换来跨轮前缀稳定。
@@ -3075,6 +3186,8 @@ private fun executeToolInTurn(
                                 localMode = localLight,
                                 availableTools = assembledToolNames,
                                 projectRules = projectRules(),
+                                // PTC 轮（4b-2）：PTC_ONLY 指令 + SDK 工具声明段（稳定头部尾部）
+                                ptcSdkSection = ptcSdkSection,
                             ),
                         )
                         // 本轮**之前**的历史（不含本轮）：本轮用户消息在下面单独构造 ——
@@ -3199,7 +3312,10 @@ private fun executeToolInTurn(
                     phoneOnly = phoneOnly,
                     readOnlyTools = readOnlyTools,
                     localLight = localLight,
-                    pseudoToolNames = pseudoToolEntries.map { it.first }.toSet(),
+                    pseudoToolNames = pseudoToolEntries.map { it.first }.toSet() +
+                        // run_code 只在 PTC 轮进「已知名」清单（4b-2）：非 PTC 轮它不在
+                        // 装配面，直调走既有未知工具教学路径（模型学到「没有这个工具」）
+                        (if (ptcMode) setOf(com.rokidlab.phone.ai.ptc.PtcRunCode.RUN_CODE_NAME) else emptySet()),
                     longTermOn = longTermOn,
                     userText = text,
                     // 供 [executeToolInTurn] 上报「正在等你确认」/「你已取消」两条过程步骤
@@ -3214,6 +3330,8 @@ private fun executeToolInTurn(
                     // ★ 4a-2：工具执行侧的分组收窄（SkillRegistry 排除表 / 子代理
                     //   Schema 收窄）按本轮上下文解析 —— 见 TurnExecContext.turnContext
                     turnContext = turnContext,
+                    // ★ 4b-2：PTC 轮的 guest 绑定集（本轮装配集合全集，空 = 非 PTC 轮）
+                    ptcToolNames = ptcToolNames,
                 )
 
                 var reply = ""

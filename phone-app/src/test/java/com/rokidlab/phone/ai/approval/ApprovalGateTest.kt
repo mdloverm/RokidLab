@@ -146,9 +146,9 @@ class ApprovalGateTest {
             )
         }
         assertEquals(
-            "伪工具应恰为 8 个（4 个原有 + 2026-09-20 新增的技能管理三件套 + " +
-                "2026-10-12 新增的 ask_user 决策点伪工具；新增/删除都要同步这里）",
-            8,
+            "伪工具应恰为 9 个（4 个原有 + 技能管理三件套 + ask_user 决策点伪工具 + " +
+                "4b-2 新增的 run_code PTC 唯一具名工具；新增/删除都要同步这里）",
+            9,
             PseudoTools.names().size,
         )
     }

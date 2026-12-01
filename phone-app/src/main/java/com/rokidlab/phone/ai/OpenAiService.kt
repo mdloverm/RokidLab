@@ -434,6 +434,16 @@ class OpenAiService(
          * 代码/项目类任务注入。调用方保证**每任务只读一次、任务内逐字节稳定**（缓存前缀纪律）。
          */
         projectRules: String? = null,
+        /**
+         * PTC 模式提示词段（阶段四 4b-2，2026-12-01；null = 非 PTC 轮）。
+         * 由调用方拼好：[com.rokidlab.phone.ai.ptc.PtcRunCode.PTC_ONLY_INSTRUCTION]
+         * （DSH tools:ptc-only）+ SDK 工具声明（DSH tools:sdk，见
+         * [com.rokidlab.phone.ai.ptc.PtcSdkRenderer]）。PTC 轮 tools 只下发 run_code
+         * 一条，全部工具改为声明文本进系统提示。
+         * ⚠️ 放稳定头部**尾部**：工具集变化才失效一次缓存前缀，与 availableTools
+         * 切换同性质（低频事件）。
+         */
+        ptcSdkSection: String? = null,
     ): JSONObject {
         val systemMsg = JSONObject()
         systemMsg.put("role", "system")
@@ -710,6 +720,11 @@ class OpenAiService(
             // 这里显式禁止；消费侧还有 ReplySanitizer 兜底，两道防线都要留。
             append("\n- 不要用任何标签或标记包裹回复（如 <answer>…</answer>），直接输出正文")
             append("\n- 直接给结论，不要复述问题，不要描述「根据工具结果」这类过程")
+            // PTC 模式（4b-2）：唯一具名工具指令 + SDK 工具声明段（DSH tools:ptc-only /
+            // tools:sdk）。放稳定头部最尾——前面的字节全部保持稳定，工具集变化才断一次缓存前缀。
+            ptcSdkSection?.let { section ->
+                append("\n\n").append(section)
+            }
         }
         systemMsg.put("content", systemContent)
         return systemMsg

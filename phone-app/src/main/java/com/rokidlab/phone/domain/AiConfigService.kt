@@ -10,6 +10,7 @@ import com.rokidlab.phone.glasses.CxrLHiRokidSession.Companion.KEY_AI_BASE_URL
 import com.rokidlab.phone.glasses.CxrLHiRokidSession.Companion.KEY_AI_EFFORT_CEILING
 import com.rokidlab.phone.glasses.CxrLHiRokidSession.Companion.KEY_AI_LOCAL_MODEL
 import com.rokidlab.phone.glasses.CxrLHiRokidSession.Companion.KEY_AI_TASK_TOKEN_CAP
+import com.rokidlab.phone.glasses.CxrLHiRokidSession.Companion.KEY_AI_PTC_MODE
 import com.rokidlab.phone.glasses.CxrLHiRokidSession.Companion.KEY_AI_LOCAL_PARAMS
 import com.rokidlab.phone.glasses.CxrLHiRokidSession.Companion.KEY_AI_LOCAL_THINK_LEGACY
 import com.rokidlab.phone.glasses.CxrLHiRokidSession.Companion.KEY_AI_MODE
@@ -241,6 +242,27 @@ class AiConfigService(private val session: com.rokidlab.phone.glasses.CxrLHiRoki
                 .apply()
         }
         Log.i(TAG, "AI task token cap = ${cap.coerceAtLeast(0L)}")
+    }
+
+    /**
+     * **PTC 模式开关**（阶段四 4b-2，2026-12-01）：开启后对话工具面对模型收敛为唯一具名
+     * 工具 `run_code`，全部工具在 guest 程序内经 `tools.*` 绑定到达（DSH
+     * tool-executor-ptc 语义）。装配侧消费点在 AiConversationService（buildTools /
+     * menuModeActive / SDK 提示词段 / 绑定桥）；无人值守与本地轻量轮不进 PTC。
+     * 默认关；设置页入口等语义稳定（4b-3 之后）再接。
+     */
+    fun isPtcMode(): Boolean =
+        session.appContext.getSharedPreferences(AI_PREFS, 0)
+            .getBoolean(KEY_AI_PTC_MODE, false)
+
+    /** 持久化 PTC 模式开关 */
+    fun setPtcMode(enabled: Boolean) {
+        runCatching {
+            session.appContext.getSharedPreferences(AI_PREFS, 0).edit()
+                .putBoolean(KEY_AI_PTC_MODE, enabled)
+                .apply()
+        }
+        Log.i(TAG, "AI ptc mode = $enabled")
     }
 
     /** 持久化在线模型长思考开关（全局生效：眼镜语音与手机聊天共用同一在线槽位） */

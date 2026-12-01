@@ -1651,6 +1651,7 @@
     <string name="ai_tool_update_plan_name">制定任务计划</string>
     <string name="ai_tool_ask_user_name">请你拍板</string>
     <string name="ai_tool_manage_memory_name">记住偏好</string>
+    <string name="ai_tool_run_code_name">运行程序</string>
     <string name="ai_tool_open_aiui_app_name">打开智能体应用</string>
     <string name="ai_tool_open_aiui_app_desc">在手机上演示或送到眼镜打开</string>
     <string name="ai_tool_install_aiui_project_name">安装对话生成的AIUI项目</string>

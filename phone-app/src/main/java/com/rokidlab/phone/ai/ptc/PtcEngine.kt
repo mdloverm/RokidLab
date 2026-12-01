@@ -60,6 +60,12 @@ object PtcEngine {
         val error: String?,
         /** QuickJS 执行超时命中（evaluationTimeoutMillis 中断） */
         val timeout: Boolean,
+        /**
+         * guest `console.log/error` 的捕获文本（4b-2）：DSH run_code 结果的 `logs`
+         * 数据源。仍同步进 logcat（真机排障通道不撤）。失败/超时路径同样带回——
+         * 回填层用它给模型展示「程序死前打印了什么」。
+         */
+        val logs: List<String> = emptyList(),
     ) {
         val ok: Boolean get() = error == null
     }
@@ -75,18 +81,25 @@ object PtcEngine {
         bindings: Map<String, PtcBinding> = emptyMap(),
     ): RunOutcome {
         val quickJs = QuickJs.create(Dispatchers.Default)
+        // console 捕获（4b-2）：DSH 把 console 输出作为 run_code 结果的 logs 回填模型；
+        // 本引擎同步进 logcat 并带回给调用方（[RunOutcome.logs]）
+        val logs = mutableListOf<String>()
         try {
             quickJs.memoryLimit = guest.memoryLimitBytes ?: PtcGuest.DEFAULT_MEMORY_LIMIT_BYTES
             guest.maxStackSize?.let { quickJs.maxStackSize = it }
 
             // console 绑定（DSH RESERVED_BINDING_GLOBALS 的第一项）：guest 的
-            // console.log/error 进 logcat，真机排障时能看到 guest 的打印
+            // console.log/error 进 logcat + [RunOutcome.logs]，真机排障与模型回填同源
             quickJs.define("console") {
                 function("log") { args: Array<Any?> ->
-                    Log.i(TAG, "guest: ${PtcMarshalling.argToJson(args.getOrNull(0))}")
+                    val line = PtcMarshalling.argToJson(args.getOrNull(0))
+                    Log.i(TAG, "guest: $line")
+                    logs.add(line)
                 }
                 function("error") { args: Array<Any?> ->
-                    Log.w(TAG, "guest error: ${PtcMarshalling.argToJson(args.getOrNull(0))}")
+                    val line = PtcMarshalling.argToJson(args.getOrNull(0))
+                    Log.w(TAG, "guest error: $line")
+                    logs.add(line)
                 }
             }
 
@@ -97,7 +110,7 @@ object PtcEngine {
                 }
             }
 
-            val code = when (guest.format) {
+            val code = toolsNamespacePrelude(bindings.keys) + when (guest.format) {
                 PtcFormat.FUNCTION_BODY -> PtcGuestSource.wrapFunctionBody(guest.source)
                 PtcFormat.SCRIPT -> guest.source
             }
@@ -111,6 +124,7 @@ object PtcEngine {
                 resultJson = if (result == null) null else PtcMarshalling.argToJson(result),
                 error = null,
                 timeout = false,
+                logs = logs.toList(),
             )
         } catch (e: TimeoutCancellationException) {
             Log.w(TAG, "guest evaluation timed out after ${guest.timeoutMs}ms")
@@ -118,18 +132,44 @@ object PtcEngine {
                 resultJson = null,
                 error = "guest evaluation timed out after ${guest.timeoutMs}ms",
                 timeout = true,
+                logs = logs.toList(),
             )
         } catch (e: QuickJsException) {
             Log.w(TAG, "guest evaluation failed: ${e.message}")
-            return RunOutcome(resultJson = null, error = e.message ?: "quickjs error", timeout = false)
+            return RunOutcome(
+                resultJson = null,
+                error = e.message ?: "quickjs error",
+                timeout = false,
+                logs = logs.toList(),
+            )
         } catch (e: CancellationException) {
             throw e
         } catch (e: Throwable) {
             Log.w(TAG, "guest run failed unexpectedly: ${e.message}", e)
-            return RunOutcome(resultJson = null, error = "${e.javaClass.simpleName}: ${e.message}", timeout = false)
+            return RunOutcome(
+                resultJson = null,
+                error = "${e.javaClass.simpleName}: ${e.message}",
+                timeout = false,
+                logs = logs.toList(),
+            )
         } finally {
             runCatching { quickJs.close() }
                 .onFailure { Log.w(TAG, "quickjs close failed: ${it.message}") }
         }
     }
+
+    /**
+     * `tools` 命名空间前奏（4b-2，DSH binding `{ global: 'tools', functions }` 的等义形）：
+     * 绑定注册为**全局 async 函数**（4b-1 验证过的通道），前奏把它们的引用收进一个
+     * 冻结的 `tools` 对象——guest 按 DSH 约定 `await tools.<名字>(args)` 调用。
+     *
+     * 放在 guest 源码**之前** evaluate：function-body 的 IIFE 体内 `tools` 经全局作用域
+     * 链解析到它。工具名是 snake_case 标识符（ToolRegistry 注册纪律），可直接做对象键。
+     */
+    private fun toolsNamespacePrelude(bindingNames: Set<String>): String =
+        if (bindingNames.isEmpty()) {
+            ""
+        } else {
+            "globalThis.tools = Object.freeze({${bindingNames.joinToString(",") { "$it: $it" }}});\n"
+        }
 }
