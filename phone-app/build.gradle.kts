@@ -898,6 +898,16 @@ dependencies {
     // （2026-10-02 起替代「字符数 ≈ token」的经验换算，见 ai/compaction/TokenMeter）
     implementation("com.knuddels:jtokkit:1.1.0")
 
+    // quickjs-kt：QuickJS 的 Kotlin 绑定（4b PTC 执行引擎，2026-12-01 选型定稿）。
+    // ES2020+ 完整（async/await 是 DSH guest 语义的硬需求），Promise↔Kotlin 协程
+    // 互操作匹配「guest await → 宿主工具」绑定模型，单 ABI .so ~0.5MB。
+    // 选型依据见 project_memory「4b 引擎选型定稿」；仅 arm64-v8a（build.gradle 顶部 abiFilters）。
+    // ⚠️ 版本钉 1.0.0-alpha13 的原因：全部稳定版（≥1.0.1）都用 Kotlin 2.3/2.4 编译，
+    // 其类元数据超出项目 Kotlin 2.0.21 编译器的读取范围（编译期 FIR 崩溃）；alpha13 是
+    // 唯一 Kotlin 2.0 构建的版本。其 API 与稳定版差异只有执行超时实现（稳定版内建
+    // evaluationTimeoutMillis，alpha 走 withTimeout+取消中断）——见 PtcEngine。
+    implementation("io.github.dokar3:quickjs-kt-android:1.0.0-alpha13")
+
     implementation(libs.androidx.activity.compose)
     implementation(platform(libs.androidx.compose.bom))
     implementation(libs.androidx.compose.ui)
