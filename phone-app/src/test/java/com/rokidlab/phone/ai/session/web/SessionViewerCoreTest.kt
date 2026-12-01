@@ -240,6 +240,50 @@ class SessionViewerCoreTest {
         assertEquals(10, j.getInt("totalRecords"))
     }
 
+    // ═══════════════════════ SSE 跟随路由（4c-2） ═══════════════════════
+
+    @Test
+    fun `follow without token is forbidden`() {
+        val o = core.route("GET", "/follow", emptyMap())
+        o as SessionViewerCore.Outcome.Handled
+        assertTrue(o.response.status.startsWith("403"))
+    }
+
+    @Test
+    fun `follow parses session and afterSeq`() {
+        val o = core.route("GET", "/follow", mapOf("token" to token, "session" to "s1", "afterSeq" to "7"))
+        assertEquals(SessionViewerCore.Outcome.Follow("s1", 7L), o)
+    }
+
+    @Test
+    fun `follow afterSeq defaults to zero and invalid falls back`() {
+        val missing = core.route("GET", "/follow", mapOf("token" to token, "session" to "s1"))
+        assertEquals(SessionViewerCore.Outcome.Follow("s1", 0L), missing)
+        val invalid = core.route("GET", "/follow", mapOf("token" to token, "session" to "s1", "afterSeq" to "abc"))
+        assertEquals(SessionViewerCore.Outcome.Follow("s1", 0L), invalid)
+    }
+
+    @Test
+    fun `follow rejects invalid session id`() {
+        val o = core.route("GET", "/follow", mapOf("token" to token, "session" to "../evil"))
+        o as SessionViewerCore.Outcome.Handled
+        assertTrue(o.response.status.startsWith("400"))
+    }
+
+    @Test
+    fun `follow rejects missing session param`() {
+        val o = core.route("GET", "/follow", mapOf("token" to token))
+        o as SessionViewerCore.Outcome.Handled
+        assertTrue(o.response.status.startsWith("400"))
+    }
+
+    @Test
+    fun `follow via handle falls back to 501`() {
+        // handle 的"一次请求一次响应"形状给不了流式；socket 层必须走 route
+        val r = get("/follow", "token" to token, "session" to "s1")
+        assertTrue(r.status.startsWith("501"))
+    }
+
     // ═══════════════════════ HTML 页 ═══════════════════════
 
     @Test

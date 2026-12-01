@@ -5,6 +5,7 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.util.Log
 import com.rokidlab.phone.ai.AgentSessionManager
+import com.rokidlab.phone.ai.session.SessionLog
 import com.rokidlab.phone.store.ChatStateHolder
 import java.io.BufferedReader
 import java.io.InputStreamReader
@@ -16,11 +17,13 @@ import java.security.SecureRandom
 import java.util.concurrent.atomic.AtomicReference
 
 /**
- * 会话事件流 Web 查看器的 **socket 接线层**（4c-1）。
+ * 会话事件流 Web 查看器的 **socket 接线层**（4c-1；4c-2 加入 SSE 跟随）。
  *
  * 职责只剩三件事：监听、拆 HTTP 请求、把响应写出去 —— 全部业务判定（路由/认证/分页/
  * 投影）在 [SessionViewerCore]（纯 JVM，单测覆盖）。HTTP 解析沿 [com.rokidlab.phone.ai.AiuiProject]
  * 的 AixHttpServer 先例（手写极简 server；⚠️ 整个请求只建一个 BufferedReader）。
+ * 4c-2：每连接一个线程（SSE 长连接不能占 accept 循环），`/follow` 转给
+ * [SessionFollowStream]（回填 + 实时推送 + 心跳，纯 JVM 可单测）。
  *
  * ## 安全边界（4c-1 定案）
  *  - **只绑 127.0.0.1**：局域网内其它设备不可达，PC 经 `adb forward tcp:<port> tcp:<port>` 访问；
@@ -120,7 +123,12 @@ object SessionViewerServer {
                     if (running.get()) Log.e(TAG, "accept error", e)
                     break
                 }
-                handle(client)
+                // 4c-2：per-connection 线程。SSE 跟随（/follow）是长连接——
+                // 原串行 accept 循环里直接 handle 会让一条跟随连接堵死所有其它请求
+                Thread { handle(client) }.apply {
+                    name = "session-viewer-conn"
+                    isDaemon = true
+                }.start()
             }
         }.apply {
             name = "session-viewer-io"
@@ -137,10 +145,11 @@ object SessionViewerServer {
         }
 
         /**
-         * 单连接处理：读请求行 + 头 → 拆 path/query → 交给核心 → 写响应。
+         * 单连接处理：读请求行 + 头 → 拆 path/query → 交给核心路由 → 写响应。
          *
-         * 串行处理（accept 循环里直接 handle）：单用户调试场景没有并发收益，
-         * 换多线程只会多一份"响应乱序"的心智负担。15s soTimeout 兜住不收头的连接。
+         * 普通路由（[SessionViewerCore.Outcome.Handled]）一次写完即关；
+         * `/follow`（[SessionViewerCore.Outcome.Follow]）转 [follow] 流式接管。
+         * soTimeout 15s 只约束读请求头阶段，不影响 SSE 的持续写出。
          */
         private fun handle(client: Socket) {
             try {
@@ -155,23 +164,59 @@ object SessionViewerServer {
                     }
                     val parts = requestLine.split(" ")
                     if (parts.size < 2) {
-                        write(client, SessionViewerCore.Response("400 Bad Request", "text/plain", "bad request"))
+                        write(s, SessionViewerCore.Response("400 Bad Request", "text/plain", "bad request"))
                         return
                     }
                     val method = parts[0]
                     val target = parts[1]
                     val path = target.substringBefore('?').substringBefore('#')
                     val query = parseQuery(target.substringAfter('?', ""))
-                    val response = runCatching { core.handle(method, path, query) }
+                    val outcome = runCatching { core.route(method, path, query) }
                         .getOrElse {
                             Log.w(TAG, "request failed: $method $path", it)
-                            SessionViewerCore.Response("500 Internal Server Error", "text/plain", "internal error")
+                            SessionViewerCore.Outcome.Handled(
+                                SessionViewerCore.Response("500 Internal Server Error", "text/plain", "internal error"),
+                            )
                         }
-                    write(client, response)
+                    when (outcome) {
+                        is SessionViewerCore.Outcome.Handled -> write(s, outcome.response)
+                        is SessionViewerCore.Outcome.Follow -> follow(s, outcome)
+                    }
                 }
             } catch (e: Exception) {
                 Log.w(TAG, "connection error", e)
             }
+        }
+
+        /**
+         * SSE 跟随连接（4c-2）：写 `text/event-stream` 响应头后把连接交给
+         * [SessionFollowStream]（回填 + 实时推送 + 心跳），它返回即连接结束。
+         * 订阅接 [SessionLog.addAppendObserver]（全局观察者）；会话过滤/去重在流内。
+         */
+        private fun follow(client: Socket, target: SessionViewerCore.Outcome.Follow) {
+            val out = client.getOutputStream()
+            out.write(
+                ("HTTP/1.1 200 OK\r\n" +
+                    "Content-Type: text/event-stream\r\n" +
+                    "Cache-Control: no-cache\r\n" +
+                    "Connection: close\r\n" +
+                    "\r\n").toByteArray(Charsets.UTF_8),
+            )
+            out.flush()
+            Log.i(TAG, "follow start: ${target.sessionId} afterSeq=${target.afterSeq}")
+            SessionFollowStream(
+                backfill = { AgentSessionManager.recordsOf(app, target.sessionId) },
+                subscribe = { handler -> SessionLog.addAppendObserver(handler) },
+            ).run(
+                sessionId = target.sessionId,
+                afterSeq = target.afterSeq,
+                write = { chunk ->
+                    out.write(chunk.toByteArray(Charsets.UTF_8))
+                    out.flush()
+                },
+                stopped = { !running.get() || client.isClosed },
+            )
+            Log.i(TAG, "follow ended: ${target.sessionId}")
         }
 
         private fun parseQuery(raw: String): Map<String, String> {

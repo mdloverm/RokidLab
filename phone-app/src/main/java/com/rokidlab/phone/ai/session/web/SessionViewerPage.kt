@@ -101,6 +101,7 @@ function loadSessions() {
 }
 
 function openSession(id) {
+  stopFollow();
   curId = id; afterSeq = 0; tab = "events";
   document.getElementById("main").innerHTML = "";
   api("/session/" + encodeURIComponent(id) + "/view").then(function (res) { return res.json(); }).then(function (v) {
@@ -118,8 +119,9 @@ function renderFrame(v) {
   var tabs = document.createElement("div"); tabs.className = "tabs";
   var b1 = document.createElement("button"); b1.textContent = "事件流"; b1.onclick = function () { tab = "events"; markTab(); renderEvents(true); };
   var b2 = document.createElement("button"); b2.textContent = "模型可见历史"; b2.onclick = function () { tab = "history"; markTab(); renderHistory(v); };
+  var b3 = document.createElement("button"); b3.id = "tab-follow"; b3.textContent = "跟随"; b3.onclick = toggleFollow;
   b1.className = "on"; b1.id = "tab-events"; b2.id = "tab-history";
-  tabs.appendChild(b1); tabs.appendChild(b2);
+  tabs.appendChild(b1); tabs.appendChild(b2); tabs.appendChild(b3);
   var body = document.createElement("div"); body.id = "content";
   main.appendChild(sum); main.appendChild(tabs); main.appendChild(body);
   function markTab() {
@@ -150,6 +152,8 @@ function renderEvents(reset) {
       var more = document.getElementById("more");
       if (more) more.remove();
       (j.records || []).forEach(function (r) { c.appendChild(evRow(r)); });
+      // 跟随的游标来源：始终对齐"已显示到的最大 seq"（含未点加载更多的中间态）
+      if (j.lastSeq > afterSeq) afterSeq = j.lastSeq;
       if (j.hasMore) {
         var b = document.createElement("button");
         b.id = "more"; b.textContent = "加载更多（已显示 " + c.children.length + " / " + j.total + "）";
@@ -171,6 +175,30 @@ function evRow(r) {
   body.onclick = function () { body.classList.toggle("open"); };
   d.appendChild(head); d.appendChild(body);
   return d;
+}
+
+// ═══ SSE 跟随（4c-2）：/follow 实时追加，与分页共用 evRow 渲染 ═══
+var es = null;
+function stopFollow() {
+  if (es) { es.close(); es = null; }
+  var b = document.getElementById("tab-follow");
+  if (b) { b.textContent = "跟随"; b.className = ""; }
+}
+function toggleFollow() {
+  if (es) { stopFollow(); return; }
+  var b = document.getElementById("tab-follow");
+  if (!curId || !b) return;
+  b.className = "on"; b.textContent = "停止跟随";
+  es = new EventSource("/follow?token=" + encodeURIComponent(TOKEN) + "&session=" + encodeURIComponent(curId) + "&afterSeq=" + afterSeq);
+  es.onmessage = function (e) {
+    var r = JSON.parse(e.data);
+    if (r.seq > afterSeq) afterSeq = r.seq;
+    if (tab !== "events") return;
+    var c = document.getElementById("content");
+    c.appendChild(evRow(r));
+    document.getElementById("main").scrollTop = document.getElementById("main").scrollHeight;
+  };
+  es.onerror = function () { stopFollow(); };
 }
 
 loadSessions();

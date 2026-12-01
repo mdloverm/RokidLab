@@ -48,6 +48,16 @@ internal class SessionViewerCore(
         val body: String,
     )
 
+    /**
+     * 一次路由的结果（4c-2）：普通路由包成 [Handled] 由 socket 层一次写完；
+     * [Follow] 是 **SSE 长连接**——响应头/心跳/断连都由 socket 层接管，
+     * 核心层只回答"跟随哪个会话、从哪个 seq 开始"。
+     */
+    sealed class Outcome {
+        data class Handled(val response: Response) : Outcome()
+        data class Follow(val sessionId: String, val afterSeq: Long) : Outcome()
+    }
+
     /** 事件流文件元信息（Android 侧从 `AgentSessionManager.sessionFiles` 装配） */
     data class SessionInfo(
         val id: String,
@@ -83,27 +93,57 @@ internal class SessionViewerCore(
     }
 
     /**
-     * 处理一个请求。`path` 已去掉 query（socket 层拆好），`query` 的值已 URL 解码。
-     * 任何路由异常都收口成 4xx/5xx 响应，绝不向 socket 层抛。
+     * 兼容入口（4c-1 语义不变，单测沿用）：把 [Outcome.Follow] 收口成 501 ——
+     * follow 需要流式接管连接，本方法"一次请求一次响应"的形状给不了，
+     * socket 层必须走 [route]。
      */
-    fun handle(method: String, path: String, query: Map<String, String>): Response {
-        if (!tokenMatches(query["token"])) return Response(R_FORBIDDEN, CT_JSON, errJson("bad token").toString())
+    fun handle(method: String, path: String, query: Map<String, String>): Response =
+        when (val o = route(method, path, query)) {
+            is Outcome.Handled -> o.response
+            is Outcome.Follow ->
+                Response(R_NOT_IMPLEMENTED, CT_JSON, errJson("follow requires SSE socket handling").toString())
+        }
+
+    /**
+     * 完整路由（4c-2）：普通路由的判定全部收在这里；异常收口成 4xx/5xx 的约定不变，
+     * 绝不向 socket 层抛。`path` 已去掉 query（socket 层拆好），`query` 的值已 URL 解码。
+     */
+    fun route(method: String, path: String, query: Map<String, String>): Outcome {
+        if (!tokenMatches(query["token"])) {
+            return Outcome.Handled(Response(R_FORBIDDEN, CT_JSON, errJson("bad token").toString()))
+        }
         // 只处理 GET；事件流是只读资源，POST/PUT/DELETE 一律没有意义
         if (!method.equals("GET", ignoreCase = true)) {
-            return Response(R_NOT_IMPLEMENTED, CT_JSON, errJson("only GET is supported").toString())
+            return Outcome.Handled(Response(R_NOT_IMPLEMENTED, CT_JSON, errJson("only GET is supported").toString()))
         }
         return when {
-            path == "/ui" -> Response(R_OK, CT_HTML, SessionViewerPage.html())
-            path == "/sessions" -> Response(R_OK, CT_JSON, sessionsJson().toString())
+            path == "/ui" -> Outcome.Handled(Response(R_OK, CT_HTML, SessionViewerPage.html()))
+            path == "/sessions" -> Outcome.Handled(Response(R_OK, CT_JSON, sessionsJson().toString()))
 
-            path.startsWith("/session/") && path.endsWith("/events") ->
-                eventsJson(sessionIdOf(path) ?: return badSession(path), query)
+            // SSE 跟随（flat 路由，不在 /session/ 下）：会话 id 与游标经 query 传
+            path == "/follow" -> followOutcome(query)
 
-            path.startsWith("/session/") && path.endsWith("/view") ->
-                viewJson(sessionIdOf(path) ?: return badSession(path))
+            path.startsWith("/session/") && path.endsWith("/events") -> {
+                val id = sessionIdOf(path) ?: return Outcome.Handled(badSession(path))
+                Outcome.Handled(eventsJson(id, query))
+            }
 
-            else -> Response(R_NOT_FOUND, CT_JSON, errJson("no such route: $path").toString())
+            path.startsWith("/session/") && path.endsWith("/view") -> {
+                val id = sessionIdOf(path) ?: return Outcome.Handled(badSession(path))
+                Outcome.Handled(viewJson(id))
+            }
+
+            else -> Outcome.Handled(Response(R_NOT_FOUND, CT_JSON, errJson("no such route: $path").toString()))
         }
+    }
+
+    /** `/follow` 的参数校验：session 白名单（同路径 id 口径）+ afterSeq 游标（缺省/非法都按 0） */
+    private fun followOutcome(query: Map<String, String>): Outcome {
+        val id = query["session"].orEmpty()
+        if (!SESSION_ID.matches(id)) {
+            return Outcome.Handled(Response(R_BAD_REQUEST, CT_JSON, errJson("invalid session id").toString()))
+        }
+        return Outcome.Follow(id, queryLong(query, "afterSeq", 0L))
     }
 
     // ═══════════════════════ 路由实现 ═══════════════════════
