@@ -525,6 +525,32 @@ class AiConversationService(private val session: com.rokidlab.phone.glasses.CxrL
         t.start()
     }
 
+    /**
+     * 工具输出全文落盘（3b）：存 App 私有 `filesDir/tool_outputs/`，写前清理超量旧档。
+     * 存档是「按需回读」的临时层不是永久记录：超量删最旧。任何失败只降级为
+     * "没存上"（预览消息已带截断说明，不影响本轮）。
+     */
+    private fun archiveToolOutput(c: com.rokidlab.phone.ai.ToolOutputCheckpoint.Checkpointed) {
+        runCatching {
+            val dir = java.io.File(session.appContext.filesDir, "tool_outputs")
+            dir.mkdirs()
+            val olds = dir.listFiles()?.sortedBy { it.lastModified() }.orEmpty()
+            val over = olds.size - com.rokidlab.phone.ai.ToolOutputCheckpoint.MAX_ARCHIVE_FILES
+            if (over >= 0) {
+                olds.take(over + 1).forEach { it.delete() }
+            }
+            val f = java.io.File(dir, c.fileName)
+            // 字节上限（防失控输出无限写盘）：超限硬截（存档是第二份，头尾预览已进消息）
+            val bytes = c.fullText.toByteArray(Charsets.UTF_8)
+            val capped = if (bytes.size > com.rokidlab.phone.ai.ToolOutputCheckpoint.MAX_ARCHIVE_BYTES) {
+                bytes.take(com.rokidlab.phone.ai.ToolOutputCheckpoint.MAX_ARCHIVE_BYTES.toInt()).toByteArray()
+            } else {
+                bytes
+            }
+            f.writeBytes(capped)
+        }.onFailure { Log.w(TAG, "archive tool output failed: ${it.message}") }
+    }
+
     /** 当前代际对应的生成 Job（与 [aiGenSeq] 同生命周期；null = 没有在跑的生成） */
     @Volatile
     private var activeGenJob: Pair<Long, Job>? = null
@@ -3236,11 +3262,25 @@ private fun executeToolInTurn(
                 // 工具循环：支持多步任务（先查时间再设定时等），同时防止模型反复请求工具导致死循环
                 // ★ 2c：上限 = loopCeiling（异常检测器）。跑满即预算推导异常（见循环出口）。
                 var loopRanOut = false
+                // 3b：工具输出存档的序号源（存档文件名确定性要求单调；注入而非组件内取时钟）
+                var archiveSeq = 0L
                 for (round in 0 until loopCeiling) {
                     // ★ 2d：上一回答已触顶（用户说「继续」接续而来）→ 不发请求直接收尾告知
                     if (taskTokenExhausted) {
                         Log.i(TAG, "skip tool loop: task token cap already reached (baseline=$taskSpentBase)")
                         break
+                    }
+                    // ★ 3b pre-step pressure（对齐 DSH agent/pre-step）：每次模型请求前跑一次
+                    //   压力压缩预检。改造前压缩只在轮后（recordTurn→trimIfNeeded）与溢出失败后
+                    //  （CONTEXT_OVERFLOW 恢复）发生 —— 长任务单轮 22 个工具轮的 in-flight 消息
+                    //   只能先付一次「必然失败的请求」才知道超了。轮首预检超预算时先压当前投影
+                    //  （buildMessages 每轮从当前投影重建，天然吃到压缩后的历史），省掉失败请求；
+                    //   未超预算时这是条廉价的字符快路径（连编码都不用），无 IO。
+                    //   ⚠️ 溢出恢复路径（catch 分支）不变 —— 两者是"事前预防/事后补救"互补。
+                    if (!localLight) {
+                        runCatching { agentSession.trimIfNeeded() }
+                            .onSuccess { r -> if (r != null) Log.i(TAG, "pre-step compaction: $r") }
+                            .onFailure { Log.w(TAG, "pre-step compaction skipped: ${it.message}") }
                     }
                     // 每轮清空增量缓冲：本轮推给 UI 的正文就是"这一轮说到哪"，
                     // 跨轮累积会把多段不相干的话拼成一段假正文（工具轮 content 通常为空）
@@ -4393,21 +4433,33 @@ private fun executeToolInTurn(
                             }.onFailure { Log.w(TAG, "recordLesson failed: ${it.message}") }
                         }
 
-                        // 工具输出截断：dumpsys/df 等可能返回超长文本，全量回填浪费 session.token 且易超模型上下文。
-                        // 超过上限截断为开头预览 + 明确提示（模型通常只用开头几行结论；
-                        // 若确实需要更多可说明已截断让模型如实回复）。实现见 ToolRegistry.truncateToolOutput。
-                        // load_skill 系列返回的是技能说明书/章节全文，必须完整给模型，跳过截断。
-                        // read_code_file 返回项目源码全文，同样跳过截断（截断会导致模型基于残缺代码改写）。
+                        // 工具输出压缩存档（3b 升级，改造前为丢弃式截断）：dumpsys/df/run_shell 等
+                        // 可能返回超长文本，全量回填浪费 session.token 且易超模型上下文。
+                        // 超过上限改为「头+尾双预览 + 全文落盘」：全文存 filesDir/tool_outputs
+                        //（报错常在输出中后段，丢弃式截断下模型只能原样重跑同一命令再截断一次），
+                        // 消息里带文件名与回读指引，模型可 read_text_file(scope="tool_outputs") 取中段。
+                        // load_skill 系列返回技能说明书/章节全文、read_code_file 返回项目源码全文，
+                        // 都必须完整给模型，跳过存档（截断会导致模型基于残缺代码改写）。
                         val skipTruncate = tc.name == com.rokidlab.phone.ai.SkillRegistry.TOOL_NAME ||
                             tc.name == com.rokidlab.phone.ai.SkillRegistry.TOOL_NAME_SECTION ||
                             tc.name == ToolRegistry.TOOL_READ_CODE_FILE
-                        val result = if (skipTruncate) {
-                            raw
+                        val checkpoint = if (skipTruncate) {
+                            null
                         } else {
-                            com.rokidlab.phone.ai.truncateToolOutput(raw)
+                            com.rokidlab.phone.ai.ToolOutputCheckpoint.prepare(raw, tc.name, archiveSeq++)
                         }
-                        if (result !== raw) {
-                            Log.w(TAG, "tool ${tc.name} output truncated: ${raw.length} chars")
+                        val result = if (checkpoint != null) {
+                            archiveToolOutput(checkpoint)
+                            checkpoint.message
+                        } else {
+                            raw
+                        }
+                        if (checkpoint != null) {
+                            Log.w(
+                                TAG,
+                                "tool ${tc.name} output checkpointed: ${checkpoint.rawLength} chars " +
+                                    "-> tool_outputs/${checkpoint.fileName}",
+                            )
                         }
                         // ⚠️ 只记**工具名与长度**，绝不记参数正文（2026-10-10 用户反馈：生成的源码 /
                         //    shell 脚本正文经这一行原样漏进了系统日志 logcat）。参数与结果全文另有

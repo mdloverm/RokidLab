@@ -379,9 +379,11 @@ class GoldenAgentEvalTest {
     @Test
     fun `C10 工具输出截断保护上下文`() {
         val long = "x".repeat(5000)
-        val truncated = truncateToolOutput(long)
-        assertTrue(truncated.length < 2000)
-        assertTrue(truncated.contains("已截断"))
-        assertEquals("短输出原样返回", "ok", truncateToolOutput("ok"))
+        // 3b：截断升级为「头+尾预览 + 全文存档」——预览仍小于 2000，全文保留在 fullText
+        val checkpoint = ToolOutputCheckpoint.prepare(long, "dumpsys", seq = 1)!!
+        assertTrue(checkpoint.message.length < 2000)
+        assertTrue(checkpoint.message.contains("已截断"))
+        assertEquals("存档全文逐字节一致", long, checkpoint.fullText)
+        assertTrue("短输出原样返回", ToolOutputCheckpoint.prepare("ok", "dumpsys", seq = 2) == null)
     }
 }

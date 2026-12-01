@@ -1392,31 +1392,6 @@ object ToolRegistry {
 
 }
 
-/** 工具输出回填截断上限（防超长 dumpsys 等撑爆模型上下文 / 浪费 token） */
-private const val TOOL_OUTPUT_MAX_CHARS = 4000
-/** 截断后保留的开头预览字符数 */
-private const val TOOL_OUTPUT_PREVIEW_CHARS = 1500
-
-/**
- * 工具执行结果回填截断（纯函数，可单测）：
- * 超长输出（dumpsys/df/应用列表等）全量回填会浪费 token 且易超模型上下文，
- * 超过上限时保留开头预览 + 明确截断说明（模型通常只用开头结论；必要时如实告知已截断）。
- *
- * @param raw 工具原始返回文本
- * @param maxChars 超长阈值（超过才截断）
- * @param previewChars 截断后保留的开头字符数
- * @return 截断后的回填文本（未超长时原样返回）
- */
-internal fun truncateToolOutput(
-    raw: String,
-    maxChars: Int = TOOL_OUTPUT_MAX_CHARS,
-    previewChars: Int = TOOL_OUTPUT_PREVIEW_CHARS,
-): String {
-    if (raw.length <= maxChars) return raw
-    return raw.take(previewChars) +
-        "\n…（工具输出过长已截断，仅保留开头 $previewChars 字符，原始 ${raw.length} 字符）"
-}
-
 // ===== AIUI/代码生成回合的回复收敛 =====
 
 /** AIUI/代码生成回合允许保留的模型回复最大长度：超过视为把源码/全文当成了回复 */

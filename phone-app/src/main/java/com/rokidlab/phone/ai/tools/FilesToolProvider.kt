@@ -174,7 +174,8 @@ internal object FilesToolProvider : ToolProvider {
             schema = toolSchema(
                 name = "read_text_file",
                 description = "读取**手机本地**文本文件完整内容。scope=\"project\" 读项目工程目录；" +
-                    "scope=\"downloads\" 读下载目录（path 传相对路径，如 项目名/app.json 或 xxx.txt）。" +
+                    "scope=\"downloads\" 读下载目录（path 传相对路径，如 项目名/app.json 或 xxx.txt）；" +
+                    "scope=\"tool_outputs\" 读工具输出的完整存档（超长输出被截断时按消息里给的文件名回读）。" +
                     "不确定路径先 list_files 或 search_files 定位。**不要凭印象回答文件内容**——必须先读。" +
                     "⚠️ 读**眼镜**存储用 read_glasses_file；没说哪端先问一句「手机还是眼镜？」。",
                 parameters = mapOf(
@@ -182,8 +183,8 @@ internal object FilesToolProvider : ToolProvider {
                     "properties" to mapOf(
                         "scope" to mapOf(
                             "type" to "string",
-                            "enum" to listOf("project", "downloads"),
-                            "description" to "工作区，默认 project",
+                            "enum" to listOf("project", "downloads", "tool_outputs"),
+                            "description" to "工作区，默认 project；tool_outputs=超长工具输出的存档目录",
                         ),
                         "project" to mapOf("type" to "string", "description" to "项目名（project 作用域必填；downloads 作用域可省略，会自动取路径首段）"),
                         "path" to mapOf("type" to "string", "description" to "文件相对路径，如 app.json、pages/index/index.ink（downloads 作用域写 项目名/文件名，或直接 文件名）"),

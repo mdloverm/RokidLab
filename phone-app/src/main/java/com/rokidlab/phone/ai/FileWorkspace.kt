@@ -48,6 +48,13 @@ object FileWorkspace {
     /** 系统下载目录：列表 / 读 / 删（用户在文件管理器里也能看到的那份） */
     const val SCOPE_DOWNLOADS = "downloads"
 
+    /**
+     * 3b：工具输出存档作用域（App 私有 `filesDir/tool_outputs`，**只读**）。
+     * 超长工具输出全文落盘（写入方在 AiConversationService.archiveToolOutput），
+     * 模型按消息里给的文件名经 read_text_file 回读中段。
+     */
+    const val SCOPE_TOOL_OUTPUTS = "tool_outputs"
+
     /** 单次读取回填给模型的上限（超出截断并说明，避免顶爆上下文） */
     private const val MAX_READ_CHARS = 60_000
 
@@ -153,7 +160,11 @@ object FileWorkspace {
     }
 
     private fun scopeOf(raw: String): String =
-        if (raw.trim().equals(SCOPE_DOWNLOADS, ignoreCase = true)) SCOPE_DOWNLOADS else SCOPE_PROJECT
+        when {
+            raw.trim().equals(SCOPE_DOWNLOADS, ignoreCase = true) -> SCOPE_DOWNLOADS
+            raw.trim().equals(SCOPE_TOOL_OUTPUTS, ignoreCase = true) -> SCOPE_TOOL_OUTPUTS
+            else -> SCOPE_PROJECT
+        }
 
     private fun relPathOf(file: File, root: File): String =
         file.relativeTo(root).path.replace('\\', '/')
@@ -420,8 +431,40 @@ object FileWorkspace {
     // ═══════════════════════════════════════════════════════
 
     fun readTextFile(context: Context, scope: String, project: String, path: String): String =
-        if (scopeOf(scope) == SCOPE_DOWNLOADS) readDownload(context, project, path)
-        else readProject(context, project, path)
+        when (scopeOf(scope)) {
+            SCOPE_DOWNLOADS -> readDownload(context, project, path)
+            SCOPE_TOOL_OUTPUTS -> readToolOutput(context, path)
+            else -> readProject(context, project, path)
+        }
+
+    /**
+     * 3b：工具输出存档回读（只读，目录边界硬校验）。
+     * 写入方与文件名规则见 [ToolOutputCheckpoint]（AiConversationService.archiveToolOutput）。
+     */
+    private fun readToolOutput(context: Context, path: String): String {
+        val segs = splitRel(path) ?: return "读取失败：路径不合法（$path）"
+        val dir = File(context.filesDir, "tool_outputs")
+        val target = runCatching { File(dir, segs.joinToString("/")).canonicalPath }.getOrNull()
+            ?: return "读取失败：路径不合法（$path）"
+        // 防越界：解析后必须仍在存档目录内（与 resolveInProject 同款边界纪律）
+        if (!target.startsWith(dir.canonicalPath + File.separator)) {
+            return "读取失败：路径越出存档目录（$path）"
+        }
+        val file = File(target)
+        if (!file.exists()) return "读取失败：「tool_outputs/$path」不存在（存档可能已被清理）"
+        if (file.length() > MAX_READ_BYTES) {
+            return "读取失败：存档过大（${file.length()} 字节），拒绝读取"
+        }
+        val raw = runCatching { TextEncoding.decode(file.readBytes()) }.getOrElse {
+            return "读取失败：无法读取存档（${it.message}）"
+        }
+        return if (raw.length > MAX_READ_CHARS) {
+            "「tool_outputs/$path」共 ${raw.length} 字符，已截断为前 $MAX_READ_CHARS 字符：\n" +
+                raw.take(MAX_READ_CHARS) + "\n\n（已截断。）"
+        } else {
+            "「tool_outputs/$path」完整内容（${raw.length} 字符）：\n$raw"
+        }
+    }
 
     private fun readProject(context: Context, project: String, path: String): String {
         val proj = project.trim()

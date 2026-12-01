@@ -387,6 +387,19 @@ private val boundSessionId: String get() = binding.id
         return r
     }
 
+    /**
+     * 非强制压力压缩（3b 轮内预检入口，2026-12-01）：未超预算快速返回 null。
+     * 调用点在 AiConversationService 工具循环的**每轮请求前**（对齐 DSH agent/pre-step）——
+     * 与轮后 trimIfNeeded（改造前唯一触发点）和溢出失败后的 compactNow 是
+     * 「事前预防 / 轮后收纳 / 事后补救」三层互补。
+     */
+    internal fun trimIfNeeded(): CompactionResult? {
+        val st = storeOrNull() ?: return null
+        val r = st.trimIfNeeded()
+        if (r != null) Log.i(TAG, "pre-step trimIfNeeded: $r")
+        return r
+    }
+
     /** 压缩策略快照（日志/诊断用） */
     internal fun policy(): CompactionPolicy = storeOrNull()?.policy ?: CompactionPolicy.DEFAULT
 
