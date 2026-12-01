@@ -2201,6 +2201,13 @@ private fun executeToolInTurn(
          * 语义是**追加**到全局人设之后（见 `OpenAiService.buildSystemMessage`），不是替换。
          */
         sessionPrompt: String? = null,
+        /**
+         * **本轮渲染面端口**（4a-1）：token 计量/总闸/产物文件卡的输出通道。
+         * null = UI 泳道默认实现（写 `ChatStateHolder`，与改造前行为逐字一致）；
+         * headless 泳道（4a-2/4a-3）传 [com.rokidlab.phone.ai.session.AgentTurnSurface.QUIET]
+         * 或自有实现（落事件流/通知栏）——内核不再直依赖 UI 状态持有器。
+         */
+        surface: com.rokidlab.phone.ai.session.AgentTurnSurface? = null,
     ) {
         // 串行化所有 AI 下行发送：聊天发送 / ASR push / 文件轮询 / SDK 上行多个并发入口
         // 在 WiFi 稳定连接时全部命中快速路径，同一 CXRLink 并发 sendCustomCmd 会与
@@ -2234,6 +2241,31 @@ private fun executeToolInTurn(
         var glassSpoken = ""
         // 云萌音色预合成的 PCM（reply ready 后填充；发送段起播用，null = 未启用/准备失败）
         var cloudPcm: ByteArray? = null
+
+        // ★ 本轮渲染面端口（4a-1）：null = UI 泳道默认装配（写 ChatStateHolder，行为不变）。
+        //   内核对 UI 状态持有器的直写点（token 总闸/实时计量/产物文件卡）全部经此转发，
+        //   headless 泳道传 QUIET 时这些输出天然跳过，不再写进没人看的全局 Compose 状态。
+        val turnSurface =
+            surface ?: com.rokidlab.phone.ai.session.AgentTurnSurface(
+                onTokenCap = { cap ->
+                    com.rokidlab.phone.store.ChatStateHolder.setLiveTokenCap(cap)
+                },
+                onTokenTotal = { total ->
+                    com.rokidlab.phone.store.ChatStateHolder.setLiveTokens(total)
+                },
+                onArtifactFile = { proj, rel, mirror ->
+                    // ★ 工具循环线程不是主线程：文件卡要写 Compose 状态列表，
+                    //   统一切回主线程（[ChatStateHolder.runOnMain] 是唯一入口）
+                    com.rokidlab.phone.store.ChatStateHolder.runOnMain {
+                        com.rokidlab.phone.store.ChatStateHolder.addFile(
+                            isUser = false,
+                            path = mirror.absolutePath,
+                            name = "$proj/$rel",
+                            chars = mirror.length().toInt(),
+                        )
+                    }
+                },
+            )
 
         try {
         // ===== 步骤-1: （可选）先打断官方乐奇会话 =====
@@ -2570,9 +2602,8 @@ private fun executeToolInTurn(
                 val tokenBudget = com.rokidlab.phone.ai.compaction.TokenBudget
                     .forWindow(route.capabilities.contextWindow)
                 // ★ 2e：预算进度展示的总闸值（过程卡「≈N / cap tokens」）
-                com.rokidlab.phone.store.ChatStateHolder.setLiveTokenCap(
-                    tokenBudget.totalCap.takeIf { it > 0 },
-                )
+                //   4a-1：经本轮渲染面端口转发（UI 泳道写 ChatStateHolder，行为不变）
+                turnSurface.onTokenCap?.invoke(tokenBudget.totalCap.takeIf { it > 0 })
                 // 预算自感知（Agent 缺口「自我认知」）：把本轮轮次预算如实写进提示词，
                 // 让模型有能力规划"把额度花在哪" —— 旧行为是触顶后静默截断，
                 // 模型和用户都不知道为什么任务只做了一半。
@@ -3190,7 +3221,8 @@ private fun executeToolInTurn(
                 var budgetExhausted = false
                 // tokenBudget 的创建在上下文装配期（预算文案要读同一个实例，见上方注释）。
                 // 新一轮开始：清掉上一轮的实时 token 计数（过程卡在生成中才会重新显示）
-                com.rokidlab.phone.store.ChatStateHolder.setLiveTokens(null)
+                //   4a-1：经本轮渲染面端口转发（UI 泳道写 ChatStateHolder，行为不变）
+                turnSurface.onTokenTotal?.invoke(null)
                 var tokenExhausted = false
                 // ★ 2d 任务级跨段 token 总闸：单轮总闸（tokenBudget.shouldStop）的生命周期 =
                 //   **一次回答**；用户说「继续」新开实例累计清零 —— "无限继续"等于无限预算。
@@ -4646,8 +4678,9 @@ private fun executeToolInTurn(
                     val estOutput = com.rokidlab.phone.ai.compaction.TokenMeter.count(turn.content ?: "")
                     val charged = tokenBudget.chargeRound(turn.usage, estNewInput, estOutput)
                     // ★ 实时 token 计量（2026-10-12 对标 Codex）：每轮计费后刷新的累计值，
-                    //   过程卡在生成中显示「≈N tokens」（ChatStateHolder.liveTokens）。
-                    com.rokidlab.phone.store.ChatStateHolder.setLiveTokens(tokenBudget.total)
+                    //   过程卡在生成中显示「≈N tokens」。
+                    //   4a-1：经本轮渲染面端口转发（UI 泳道写 ChatStateHolder.liveTokens，行为不变）
+                    turnSurface.onTokenTotal?.invoke(tokenBudget.total)
                     if (turn.usage != null || estNewInput + estOutput > 0) {
                         Log.i(
                             TAG,
@@ -4911,16 +4944,9 @@ private fun executeToolInTurn(
                                 val mirror = java.io.File(appCtx.filesDir, "aiui_projects/$realProj/$rel")
                                 if (mirror.isFile) {
                                     android.util.Log.i(TAG, "codegen file card: $proj/$rel (${mirror.length()}B)")
-                                    // ★ 工具循环线程不是主线程：文件卡要写 Compose 状态列表，
-                                    //   统一切回主线程（[ChatStateHolder.runOnMain] 是唯一入口）
-                                    com.rokidlab.phone.store.ChatStateHolder.runOnMain {
-                                        com.rokidlab.phone.store.ChatStateHolder.addFile(
-                                            isUser = false,
-                                            path = mirror.absolutePath,
-                                            name = "$proj/$rel",
-                                            chars = mirror.length().toInt(),
-                                        )
-                                    }
+                                    // 4a-1：经本轮渲染面端口转发——主线程切换与 ChatStateHolder.addFile
+                                    //   都收进 UI 泳道默认实现，headless 泳道（QUIET）天然跳过
+                                    turnSurface.onArtifactFile?.invoke(realProj, rel, mirror)
                                 }
                             }
                         }
