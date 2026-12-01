@@ -2303,6 +2303,18 @@ private fun executeToolInTurn(
                     com.rokidlab.phone.ai.ToolIntentRouter.route(text) == null
                 // ★ 2a：effort 天花板（用户显式约束压过档位语义；decide 与每轮 phaseEffort 同源钳制）
                 val effortCeiling = session.aiConfig.getEffortCeiling()
+                // ★ 2b：任务复杂度评估（唯一纯函数 ComplexityHint，effort 升档与预算放宽
+                //   同源消费）—— 本轮用户输入定稿后评估一次、整轮冻结（planSteps 2c 接入）。
+                val complexity = com.rokidlab.phone.ai.llm.ComplexityHint.evaluate(text)
+                Log.i(
+                    TAG,
+                    "complexity hint = $complexity (len=${text.length}, " +
+                        "actions=${com.rokidlab.phone.ai.llm.ComplexityHint.actionRoundCap(
+                            MAX_ACTION_ROUNDS, complexity,
+                        )}/${com.rokidlab.phone.ai.llm.ComplexityHint.readonlyRoundCap(
+                            MAX_READONLY_ROUNDS, complexity,
+                        )})",
+                )
                 val thinkingDecision = com.rokidlab.phone.ai.llm.ThinkingPolicy.decide(
                     mode = thinkMode,
                     legacyEnabled = session.isThinkingEnabled(),
@@ -2524,10 +2536,17 @@ private fun executeToolInTurn(
                 // 让模型有能力规划"把额度花在哪" —— 旧行为是触顶后静默截断，
                 // 模型和用户都不知道为什么任务只做了一半。
                 val budgetNote = if (localLight) null else {
+                    // ★ 2b 同源放宽：提示词里的轮次额度必须与结算处读同一份 cap
+                    //   （ComplexityHint 唯一放宽源）—— 否则"模型按 12 轮规划、实际 18 轮"
+                    //   各说各话（同 TokenBudget 的 totalCap 教训）。
                     com.rokidlab.phone.ai.ContextAssembly.budgetNote(
                         maxTotalRounds = MAX_TOTAL_ROUNDS,
-                        maxReadonlyRounds = MAX_READONLY_ROUNDS,
-                        maxActionRounds = MAX_ACTION_ROUNDS,
+                        maxReadonlyRounds = com.rokidlab.phone.ai.llm.ComplexityHint.readonlyRoundCap(
+                            MAX_READONLY_ROUNDS, complexity,
+                        ),
+                        maxActionRounds = com.rokidlab.phone.ai.llm.ComplexityHint.actionRoundCap(
+                            MAX_ACTION_ROUNDS, complexity,
+                        ),
                         maxAutoContinues = MAX_AUTO_CONTINUES,
                         // token 上限读**执行收尾判定的同一个预算实例**（窗口未知时两档都是
                         // 0 = 不限，文案整句省略；给一个猜的数反而会让模型按错误假设分配步骤）
@@ -3183,7 +3202,7 @@ private fun executeToolInTurn(
                         else -> com.rokidlab.phone.ai.llm.ThinkingPolicy.Phase.EXECUTE
                     }
                     val roundEffortOverride = com.rokidlab.phone.ai.llm.ThinkingPolicy.phaseEffort(
-                        thinkMode, roundPhase, effortCeiling,
+                        thinkMode, roundPhase, effortCeiling, complexity,
                     )
                     // 用户打断（有更新代际的请求进入）或链路已被替换：放弃后续生成，尽快让出 aiSendLock
                     if (isSuperseded()) {
@@ -4532,11 +4551,20 @@ private fun executeToolInTurn(
                         )
                         break
                     }
-                    if (actionRounds >= MAX_ACTION_ROUNDS || readOnlyRounds >= MAX_READONLY_ROUNDS) {
+                    // ★ 2b 同源放宽：分账上限经 ComplexityHint（COMPLEX ×1.5 有界）——
+                    //   与提示词 budgetNote 读同一份 cap，"说的"与"做的"不可能分叉
+                    val actionRoundCap = com.rokidlab.phone.ai.llm.ComplexityHint.actionRoundCap(
+                        MAX_ACTION_ROUNDS, complexity,
+                    )
+                    val readonlyRoundCap = com.rokidlab.phone.ai.llm.ComplexityHint.readonlyRoundCap(
+                        MAX_READONLY_ROUNDS, complexity,
+                    )
+                    if (actionRounds >= actionRoundCap || readOnlyRounds >= readonlyRoundCap) {
                         Log.i(
                             TAG,
                             "tool loop budget exhausted at round=$round " +
-                                "(action=$actionRounds/$MAX_ACTION_ROUNDS, readonly=$readOnlyRounds/$MAX_READONLY_ROUNDS)",
+                                "(action=$actionRounds/$actionRoundCap, readonly=$readOnlyRounds/$readonlyRoundCap, " +
+                                "complexity=$complexity)",
                         )
                         // ── 自动续做（缺口「把活干完」）────────────────────────────────────
                         // 分账额度触顶 ≠ 任务做完：总轮次硬顶往往还有余量，而旧实现在这里直接

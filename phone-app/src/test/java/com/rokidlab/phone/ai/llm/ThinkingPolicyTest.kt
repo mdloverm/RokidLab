@@ -225,4 +225,70 @@ class ThinkingPolicyTest {
         assertTrue(d.thinkingEnabled)
         assertEquals("low", d.effort)
     }
+
+    // ═══════════════ 2b：complexityHint 升档（同源消费 ComplexityHint）═══════════════
+
+    /** ★ 2b 核心契约：复杂任务的执行/续做轮升 high；探测/收尾轮不升；off 不受影响 */
+    @Test
+    fun `复杂任务升档只发生在执行与续做轮`() {
+        val c = ComplexityHint.Hint.COMPLEX
+        // auto + 执行/续做轮 + 复杂任务 → high
+        assertEquals(
+            "high",
+            ThinkingPolicy.phaseEffort(
+                ThinkingPolicy.MODE_AUTO, ThinkingPolicy.Phase.EXECUTE, null, c,
+            ),
+        )
+        assertEquals(
+            "high",
+            ThinkingPolicy.phaseEffort(
+                ThinkingPolicy.MODE_AUTO, ThinkingPolicy.Phase.CONTINUE, null, c,
+            ),
+        )
+        // 探测/收尾轮不升：点名与总结不吃深思考的收益
+        assertEquals(
+            "medium",
+            ThinkingPolicy.phaseEffort(
+                ThinkingPolicy.MODE_AUTO, ThinkingPolicy.Phase.PROBE, null, c,
+            ),
+        )
+        assertEquals(
+            "low",
+            ThinkingPolicy.phaseEffort(
+                ThinkingPolicy.MODE_AUTO, ThinkingPolicy.Phase.SUMMARY, null, c,
+            ),
+        )
+        // NORMAL/LIGHT 任务保持 medium（默认行为不变）
+        assertEquals(
+            "medium",
+            ThinkingPolicy.phaseEffort(
+                ThinkingPolicy.MODE_AUTO, ThinkingPolicy.Phase.EXECUTE, null,
+                ComplexityHint.Hint.NORMAL,
+            ),
+        )
+        // deep 硬地板不受复杂度影响（本就恒 high）；off 短路不受影响
+        assertEquals(
+            "high",
+            ThinkingPolicy.phaseEffort(
+                ThinkingPolicy.MODE_DEEP, ThinkingPolicy.Phase.EXECUTE, null, c,
+            ),
+        )
+        assertNull(
+            ThinkingPolicy.phaseEffort(
+                ThinkingPolicy.MODE_OFF, ThinkingPolicy.Phase.EXECUTE, null, c,
+            ),
+        )
+    }
+
+    /** 复杂度升档仍受天花板钳制：complex 想升 high、天花板 medium 时落 medium */
+    @Test
+    fun `复杂任务升档受天花板钳制`() {
+        assertEquals(
+            "medium",
+            ThinkingPolicy.phaseEffort(
+                ThinkingPolicy.MODE_AUTO, ThinkingPolicy.Phase.EXECUTE, "medium",
+                ComplexityHint.Hint.COMPLEX,
+            ),
+        )
+    }
 }

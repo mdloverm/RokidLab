@@ -144,24 +144,36 @@ internal object ThinkingPolicy {
     }
 
     /**
-     * ★ 2a 三档语义升级（2026-12-01）：按主循环阶段给出本轮 `reasoning_effort`。
+     * ★ 2a 三档语义升级（2026-12-01）+ 2b complexityHint 升档（同源，2026-12-01）：
+     * 按主循环阶段给出本轮 `reasoning_effort`。
      *
      * - **off 短路**：恒 null —— 思考必关、任何阶段/后续升档机制都不可能碰 off，
      *   通道网关的 minimal 兜底在 OpenAiService 层自行生效；
      * - **auto 阶段自适应**：探测/执行/续做轮 medium（与轮首默认档一致，零行为变化），
      *   **收尾总结轮降 low** —— 收尾只给结论，深思考纯烧钱烧时间（3 轮 × 60s+ 的
      *   常见量级）；autoThinkEligible=false 的轮在 [decide] 就关了思考，不进本函数；
+     *   ★ 2b：执行/续做轮遇 COMPLEX 任务升 high —— 复杂任务（[ComplexityHint] 唯一
+     *   判定）值得多想；探测/收尾轮**不**升（点名与总结都不吃深思考的收益）；
      * - **deep 硬地板**：恒 high，**任何阶段都不降档**（子代理本就恒 high，同地板）。
      *
-     * 所有出口统一经 [clampEffort]：用户设的天花板压过档位语义。
+     * 所有出口统一经 [clampEffort]：用户设的天花板压过档位语义与复杂度升档。
      * 返回 null = 不覆盖（沿用构造参数档位；off 档即此形态）。
      */
-    fun phaseEffort(mode: String, phase: Phase, ceiling: String? = null): String? {
+    fun phaseEffort(
+        mode: String,
+        phase: Phase,
+        ceiling: String? = null,
+        /** 2b：任务复杂度（ComplexityHint 唯一评估）；null = NORMAL（默认行为不变） */
+        complexity: ComplexityHint.Hint? = null,
+    ): String? {
         val normalized = normalize(mode)
         if (normalized == MODE_OFF) return null
         val desired = when {
             normalized == MODE_DEEP -> EFFORT_HIGH
             phase == Phase.SUMMARY -> EFFORT_LOW
+            phase == Phase.PROBE -> EFFORT_MEDIUM
+            // 2b：复杂任务的执行/续做轮升档（唯一评估源 ComplexityHint，同源消费）
+            complexity == ComplexityHint.Hint.COMPLEX -> EFFORT_HIGH
             else -> EFFORT_MEDIUM
         }
         return clampEffort(desired, ceiling)
