@@ -9,6 +9,7 @@ import com.rokidlab.phone.glasses.CxrLHiRokidSession.Companion.KEY_AI_API_KEY
 import com.rokidlab.phone.glasses.CxrLHiRokidSession.Companion.KEY_AI_BASE_URL
 import com.rokidlab.phone.glasses.CxrLHiRokidSession.Companion.KEY_AI_EFFORT_CEILING
 import com.rokidlab.phone.glasses.CxrLHiRokidSession.Companion.KEY_AI_LOCAL_MODEL
+import com.rokidlab.phone.glasses.CxrLHiRokidSession.Companion.KEY_AI_TASK_TOKEN_CAP
 import com.rokidlab.phone.glasses.CxrLHiRokidSession.Companion.KEY_AI_LOCAL_PARAMS
 import com.rokidlab.phone.glasses.CxrLHiRokidSession.Companion.KEY_AI_LOCAL_THINK_LEGACY
 import com.rokidlab.phone.glasses.CxrLHiRokidSession.Companion.KEY_AI_MODE
@@ -221,6 +222,25 @@ class AiConfigService(private val session: com.rokidlab.phone.glasses.CxrLHiRoki
                 .apply()
         }
         Log.i(TAG, "AI effort ceiling = $effort")
+    }
+
+    /**
+     * **手动任务级 token 总预算**（阶段二 2d 兜底，2026-12-01）：增量口径 token 数。
+     * 0 = 无手动值（回落到按窗口派生的任务级总闸，见 TokenBudget.taskLevelCap）。
+     * UI 入口在 2e 消耗可见化时接入，本阶段先供 prefs/API 层使用。
+     */
+    fun getTaskTokenCap(): Long =
+        session.appContext.getSharedPreferences(AI_PREFS, 0)
+            .getLong(KEY_AI_TASK_TOKEN_CAP, 0L)
+
+    /** 持久化手动任务级 token 总预算（0 = 清除手动值，回落派生） */
+    fun setTaskTokenCap(cap: Long) {
+        runCatching {
+            session.appContext.getSharedPreferences(AI_PREFS, 0).edit()
+                .putLong(KEY_AI_TASK_TOKEN_CAP, cap.coerceAtLeast(0L))
+                .apply()
+        }
+        Log.i(TAG, "AI task token cap = ${cap.coerceAtLeast(0L)}")
     }
 
     /** 持久化在线模型长思考开关（全局生效：眼镜语音与手机聊天共用同一在线槽位） */

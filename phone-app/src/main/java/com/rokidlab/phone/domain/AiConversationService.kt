@@ -3173,6 +3173,31 @@ private fun executeToolInTurn(
                 // 新一轮开始：清掉上一轮的实时 token 计数（过程卡在生成中才会重新显示）
                 com.rokidlab.phone.store.ChatStateHolder.setLiveTokens(null)
                 var tokenExhausted = false
+                // ★ 2d 任务级跨段 token 总闸：单轮总闸（tokenBudget.shouldStop）的生命周期 =
+                //   **一次回答**；用户说「继续」新开实例累计清零 —— "无限继续"等于无限预算。
+                //   本闸的累计跨多次「继续」（基线存任务快照 tokenSpent），触顶不再自动续做、
+                //   终态并入 BUDGET_TOKEN（"别烧钱"同语义）。手动兜底值经
+                //   session.aiConfig.getTaskTokenCap()（0 = 回落按窗口派生）。
+                var taskTokenExhausted = false
+                val taskTokenCap = com.rokidlab.phone.ai.compaction.TokenBudget.taskLevelCap(
+                    session.aiConfig.getTaskTokenCap(),
+                    route.capabilities.contextWindow,
+                )
+                val taskSpentBase =
+                    com.rokidlab.phone.ai.AgentTaskStore.taskTokenSpent(session.appContext)
+                if (taskTokenCap > 0) {
+                    Log.i(TAG, "task-level token cap = $taskTokenCap (baseline=$taskSpentBase)")
+                }
+                // ★ 2d：上一回答已把任务累计顶满（用户说「继续」接续而来）→ 预置触顶位，
+                //   工具循环首轮直接短路（不发请求），收尾说明如实告知任务预算已尽
+                if (taskTokenCap > 0 && taskSpentBase >= taskTokenCap) {
+                    taskTokenExhausted = true
+                    Log.i(
+                        TAG,
+                        "task token cap already reached before loop " +
+                            "(baseline=$taskSpentBase >= cap=$taskTokenCap)",
+                    )
+                }
                 // 已自动续做次数（分账额度触顶后自动再开一段，见 MAX_AUTO_CONTINUES）
                 var autoContinues = 0
                 // 计划驱动续做次数（todo 驱动重入，见 MAX_PLAN_CONTINUES）：模型给出"收尾"回复
@@ -3208,6 +3233,11 @@ private fun executeToolInTurn(
                 // ★ 2c：上限 = loopCeiling（异常检测器）。跑满即预算推导异常（见循环出口）。
                 var loopRanOut = false
                 for (round in 0 until loopCeiling) {
+                    // ★ 2d：上一回答已触顶（用户说「继续」接续而来）→ 不发请求直接收尾告知
+                    if (taskTokenExhausted) {
+                        Log.i(TAG, "skip tool loop: task token cap already reached (baseline=$taskSpentBase)")
+                        break
+                    }
                     // 每轮清空增量缓冲：本轮推给 UI 的正文就是"这一轮说到哪"，
                     // 跨轮累积会把多段不相干的话拼成一段假正文（工具轮 content 通常为空）
                     streamedBuf.setLength(0)
@@ -4571,6 +4601,35 @@ private fun executeToolInTurn(
                         )
                         break
                     }
+                    // ★ 2d 任务级跨段总闸：基线（任务快照，跨多次「继续」）+ 本回答累计 ≥ cap。
+                    //   与单轮总闸同款不续做语义 —— 触顶条件本身是"这个任务已经花了这么多"，
+                    //   续做只会放大超支。实时判定走内存（基线 + tokenBudget.total），落账统一
+                    //   在轮循环出口一次完成（见循环后 chargeTokens）。
+                    if (!taskTokenExhausted && taskTokenCap > 0 &&
+                        taskSpentBase + tokenBudget.total >= taskTokenCap
+                    ) {
+                        taskTokenExhausted = true
+                        Log.w(
+                            TAG,
+                            "task-level token cap reached: baseline=$taskSpentBase + " +
+                                "this-turn=${tokenBudget.total} >= cap=$taskTokenCap",
+                        )
+                        if (!localLight) {
+                            com.rokidlab.phone.ai.AgentTaskStore.markStatus(
+                                session.appContext,
+                                com.rokidlab.phone.ai.AgentTaskStore.STATUS_BUDGET_EXHAUSTED,
+                                "任务 token 总预算用尽（跨多次续做累计，可续做）",
+                                userText = text,
+                            )
+                        }
+                        onTrace?.invoke(
+                            AgentStep.framework(
+                                "任务 token 总预算用尽（含之前续做的累计），就此收尾",
+                                id = "task_token_exhausted",
+                            )
+                        )
+                        break
+                    }
                     // ★ 2b/2c 同源：结算处读轮循环外冻结的同一份 cap（复杂度 + 计划驱动），
                     //   与提示词 budgetNote 一致 —— "说的"与"做的"不可能分叉
                     if (actionRounds >= actionRoundCap || readOnlyRounds >= readonlyRoundCap) {
@@ -4666,6 +4725,13 @@ private fun executeToolInTurn(
                             "-- budget derivation anomaly, treating as exhausted",
                     )
                     budgetExhausted = true
+                }
+                // ★ 2d：本回答增量并入任务级累计（统一一次落账，实时触顶判定走内存基线）。
+                //   无任务槽位/已完成/过期的调用在 chargeTokens 内部跳过（闲聊不计入）。
+                if (tokenBudget.total > 0) {
+                    com.rokidlab.phone.ai.AgentTaskStore.chargeTokens(
+                        session.appContext, tokenBudget.total,
+                    )
                 }
                 // 工具轮预算用尽或某轮空返回，仍无最终回复：必须先带 tools 再请求一次强制生成总结。
                 // AIUI/代码生成回合模型可能仍需调 save_code_file 等工具落盘；摘掉工具会导致它只能
@@ -4817,15 +4883,21 @@ private fun executeToolInTurn(
                 //      收敛**之后**追加才保得住；
                 //   ③ 放在 sanitize 之后：这段文案由框架拼，不走清洗器，避免被误伤。
                 //   下一轮的续做由 AgentTaskStore.pendingContext 注入（说「继续」即接续）。
-                if (budgetExhausted || tokenExhausted) {
+                if (budgetExhausted || tokenExhausted || taskTokenExhausted) {
                     val stopNote = if (localLight) {
                         // 本地轻量模式不落任务快照（markStatus 全程被 !localLight 挡住），
                         // 读快照会拿到旧会话的残留 —— 退化为不带步骤的通用说明
-                        val reason = if (tokenExhausted) "本轮 token 预算用尽" else "本轮工具轮次预算用尽"
+                        // ★ 2d：任务级触顶与单轮总闸同文案语义（"别烧钱"）
+                        val reason = if (tokenExhausted || taskTokenExhausted) {
+                            "本轮 token 预算用尽"
+                        } else {
+                            "本轮工具轮次预算用尽"
+                        }
                         "（$reason，先做到这里。对我说「继续」我可以接着做。）"
                     } else {
                         com.rokidlab.phone.ai.AgentTaskStore.budgetStopNote(
-                            session.appContext, tokenExhausted = tokenExhausted,
+                            session.appContext,
+                            tokenExhausted = tokenExhausted || taskTokenExhausted,
                         )
                     }
                     reply = (reply + "\n\n" + stopNote).trim()
@@ -4849,7 +4921,9 @@ private fun executeToolInTurn(
                 //   "max-tokens is sticky" 原样语义）。
                 agentTurn?.finish(
                     com.rokidlab.phone.ai.session.TurnEndReason.resolveTurnEnd(
-                        tokenExhausted = tokenExhausted,
+                        // ★ 2d：任务级跨段总闸触顶与单轮总闸同终态（BUDGET_TOKEN）——
+                        //   两者都是"token 总闸触发"，用户解释口径一致（本轮烧了 vs 任务累计烧了）
+                        tokenExhausted = tokenExhausted || taskTokenExhausted,
                         roundBudgetExhausted = budgetExhausted,
                         markerLeak = markerLeakSeen,
                         maxTokensTruncated = truncatedThisTurn,

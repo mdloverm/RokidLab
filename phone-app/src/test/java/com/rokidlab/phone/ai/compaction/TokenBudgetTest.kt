@@ -190,4 +190,36 @@ class TokenBudgetTest {
         assertTrue("真实口径应标 server=real：${real.summary()}", real.summary().contains("server=real"))
         assertTrue("估算口径应标 server=estimated：${est.summary()}", est.summary().contains("server=estimated"))
     }
+
+    // ═══════════════ 2d：任务级跨段总闸（2026-12-01）═══════════════
+
+    /**
+     * 手动值 > 0 直接采用（显式兜底压过一切派生）；0/负数 = 无手动值回落派生。
+     */
+    @Test
+    fun `任务级总闸手动值优先`() {
+        assertEquals(123_456L, TokenBudget.taskLevelCap(123_456L, 131_000))
+        // 手动 0 → 回落派生
+        val derived = TokenBudget.taskLevelCap(0L, 131_000)
+        assertEquals(TokenBudget.forWindow(131_000).totalCap * 3L, derived)
+        // 负数当无手动值处理（防御）
+        assertEquals(derived, TokenBudget.taskLevelCap(-5L, 131_000))
+    }
+
+    /** 窗口未知且无手动值 = 不限（同 forWindow 的"不猜数"原则：猜的上限=随机截断） */
+    @Test
+    fun `任务级总闸窗口未知时不猜数`() {
+        assertEquals(0L, TokenBudget.taskLevelCap(0L, 0))
+        // 但手动值仍生效（用户显式兜底不依赖窗口）
+        assertEquals(50_000L, TokenBudget.taskLevelCap(50_000L, 0))
+    }
+
+    /** 派生 = 单次回答 totalCap × 3（一个任务约三次完整回答的工作量） */
+    @Test
+    fun `任务级总闸派生量级`() {
+        // 8k 窗口：单次 32k → 任务 96k
+        assertEquals(96_000L, TokenBudget.taskLevelCap(0L, 8_000))
+        // 2M 窗口：单次被 MAX_TOTAL 钳到 400k → 任务 1.2M
+        assertEquals(1_200_000L, TokenBudget.taskLevelCap(0L, 2_000_000))
+    }
 }

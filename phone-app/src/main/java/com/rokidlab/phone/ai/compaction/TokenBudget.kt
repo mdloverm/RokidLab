@@ -165,5 +165,28 @@ internal class TokenBudget(
 
         /** 单轮下限：窗口再小也要允许一次正常规模的输出（且要大于系统提示词量级） */
         private const val MIN_PER_ROUND = 4_000
+
+        /**
+         * **任务级跨段总闸**（阶段二 2d，2026-12-01）。
+         *
+         * ## 为什么需要它
+         * [forWindow] 的总闸生命周期 = **一次回答**（launchAiGeneration 内，跨自动续做/
+         * 计划续做段同实例累计）。用户说「继续」→ 新实例 → 累计清零 —— 于是"无限
+         * 继续"就是无限预算，任务级成本没有任何闸门。本函数给出**任务级**（跨多次
+         * 「继续」）的 cap，记账落任务快照（AgentTaskStore.taskTokenSpent）。
+         *
+         * ## 口径
+         * @param manual 用户手动总预算（>0 时**直接采用** —— 显式兜底压过一切派生，
+         *   增量口径的 token 数）
+         * @param contextWindow 模型窗口；派生 = 单次回答 totalCap × 3（一个任务允许
+         *   约三次完整回答的工作量，与 MAX_AUTO_CONTINUES=2 的分段语义量级一致）
+         * @return 0 = 不限（窗口未知且无手动值 —— 同 forWindow 的"不猜数"原则：
+         *   拿猜的数当上限等于随机截断）
+         */
+        fun taskLevelCap(manual: Long, contextWindow: Int): Long {
+            if (manual > 0) return manual
+            if (contextWindow <= 0) return 0L
+            return forWindow(contextWindow).totalCap * 3L
+        }
     }
 }

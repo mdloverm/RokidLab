@@ -206,6 +206,8 @@ class CxrLHiRokidSession(
         /** effort 天花板钳制（2a，minimal/low/medium/high）：auto 阶段自适应与后续升档
          *  机制（complexityHint）都不得越过它；默认 high = 不钳 */
         internal const val KEY_AI_EFFORT_CEILING = "ai_effort_ceiling"
+        /** 手动任务级 token 总预算（2d 兜底，Long 增量口径）：0 = 回落按窗口派生的总闸 */
+        internal const val KEY_AI_TASK_TOKEN_CAP = "ai_task_token_cap"
         internal const val KEY_KEY_QUIZ_ENABLED = "key_quiz_enabled"
         /** 「连续对话（多轮免唤醒）」开关：眼镜端每轮 Lab 回复的 TTS 播完后自动重开官方 AI 会话 */
         internal const val KEY_KEY_CONTINUE_DIALOG = "chat_continue_dialog"

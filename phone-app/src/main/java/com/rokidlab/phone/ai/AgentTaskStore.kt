@@ -100,12 +100,15 @@ object AgentTaskStore {
         var status: String,
         var createdAt: Long,
         var updatedAt: Long,
+        /** ★ 2d：任务级 token 累计（跨多次「继续」的增量口径合计，见 [chargeTokens]） */
+        var tokenSpent: Long = 0L,
     ) {
         fun toJson(): JSONObject = JSONObject().apply {
             put("goal", goal)
             put("status", status)
             put("createdAt", createdAt)
             put("updatedAt", updatedAt)
+            put("tokenSpent", tokenSpent)
             lastError?.let { put("lastError", it) }
             put("steps", JSONArray().apply {
                 steps.forEach { s ->
@@ -144,6 +147,7 @@ object AgentTaskStore {
                     status = j.optString("status", STATUS_RUNNING),
                     createdAt = j.optLong("createdAt"),
                     updatedAt = j.optLong("updatedAt"),
+                    tokenSpent = j.optLong("tokenSpent", 0L),
                 )
             }
         }
@@ -310,6 +314,35 @@ object AgentTaskStore {
     fun clear(context: Context) {
         runCatching { file(context).delete() }
         Log.i(TAG, "cleared")
+    }
+
+    /**
+     * **任务级 token 记账**（阶段二 2d，2026-12-01）：把一次回答的增量消耗并入任务累计。
+     *
+     * 口径：与 TokenBudget 同为**增量**（输出 + 新增输入），调用方传 `tokenBudget.total`
+     * （一次回答的合计）。只记**未完成**任务（done/过期/无槽位不记 —— 闲聊问答不计入，
+     * 否则"任务级总闸"会把日常对话也扣额度）。
+     *
+     * 性能：轮循环结束/触顶收尾各调**一次**（不是每轮）—— 循环内的实时触顶判定用
+     * 内存基线（基线 + tokenBudget.total），进程被杀最多丢一次回答的账（TokenBudget
+     * 本身也是内存态，同级别损失）。
+     */
+    fun chargeTokens(context: Context, charged: Int) {
+        if (charged <= 0) return
+        val snap = load(context) ?: return
+        if (snap.status == STATUS_DONE) return
+        if (System.currentTimeMillis() - snap.updatedAt > TTL_MS) return
+        snap.tokenSpent += charged.toLong()
+        save(context, snap)
+        Log.i(TAG, "chargeTokens: +$charged, task total=${snap.tokenSpent}")
+    }
+
+    /** 任务级 token 累计（[chargeTokens] 的读端；无槽位/done/过期 = 0） */
+    fun taskTokenSpent(context: Context): Long {
+        val snap = load(context) ?: return 0L
+        if (snap.status == STATUS_DONE) return 0L
+        if (System.currentTimeMillis() - snap.updatedAt > TTL_MS) return 0L
+        return snap.tokenSpent
     }
 
     // ═══════════════════════════════════════════════════
