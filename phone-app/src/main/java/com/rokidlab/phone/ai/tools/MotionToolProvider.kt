@@ -7,6 +7,7 @@ import com.rokidlab.phone.ai.ToolRegistry
 import com.rokidlab.phone.ai.ToolRisk
 import com.rokidlab.phone.app.LabApplication
 import com.rokidlab.phone.glasses.AiChannel
+import com.rokidlab.phone.glasses.HeadMotionStream
 import com.rokidlab.phone.glasses.HeadUpConfig
 import com.rokidlab.phone.glasses.MotionBuffer
 import com.rokidlab.phone.glasses.MotionPatternDetector
@@ -21,7 +22,7 @@ import kotlin.math.sqrt
 /**
  * MotionToolProvider —— 「头动感知」域：把眼镜 IMU 变成模型可查询的能力（v1 查询层）。
  *
- * 数据链路：眼镜端 HeadImuService（~20Hz 采样，500ms 批量）→ CXR 通道 →
+ * 数据链路：眼镜端 HeadImuService（~20Hz 采样，50ms 批量）→ CXR 通道 →
  * [MotionBuffer] 环形缓冲（60s）→ 本 provider 查询输出。
  *
  * 为什么是「查询」而不是「事件」：v1 让 AI 自己看数据下判断（点头/摇头/静止），
@@ -35,16 +36,18 @@ internal object MotionToolProvider : ToolProvider {
     const val TOOL_GET_MOTION_HISTORY = "get_motion_history"
     const val TOOL_SET_MOTION_RULE = "set_motion_rule"
     const val TOOL_REMOVE_MOTION_RULE = "remove_motion_rule"
+    const val TOOL_CONTROL_HEAD_MOTION = "control_head_motion"
 
     /** 缓冲数据陈旧判定阈值：超过则重发 imu_start 并短暂等待（懒重启兜底） */
     private const val STALE_MS = 5_000L
-    /** 懒重启后等待新鲜数据的最长时间（眼镜端 500ms 一批，3s 足够首批回流） */
+    /** 懒重启后等待新鲜数据的最长时间（眼镜端 50ms 一批，3s 足够首批回流） */
     private const val REARM_WAIT_MS = 3_000L
     /** 历史序列每方向最多输出点数（防 60s 窗口输出膨胀） */
     private const val MAX_SERIES_POINTS = 120
 
     override val toolNames = setOf(
         TOOL_GET_HEAD_POSE, TOOL_GET_MOTION_HISTORY, TOOL_SET_MOTION_RULE, TOOL_REMOVE_MOTION_RULE,
+        TOOL_CONTROL_HEAD_MOTION,
     )
 
     override fun tools(): List<ToolEntry> = listOf(
@@ -55,6 +58,7 @@ internal object MotionToolProvider : ToolProvider {
             descriptionRes = R.string.ai_tool_get_head_pose_desc,
             category = ToolRegistry.ToolCategory.GLASSES,
             risk = ToolRisk.READ_ONLY,
+            sideEffect = false,
             requiresGlasses = true,
             statusText = "正在读取头部姿态…",
             schema = toolSchema(
@@ -77,6 +81,7 @@ internal object MotionToolProvider : ToolProvider {
             descriptionRes = R.string.ai_tool_get_motion_history_desc,
             category = ToolRegistry.ToolCategory.GLASSES,
             risk = ToolRisk.READ_ONLY,
+            sideEffect = false,
             requiresGlasses = true,
             statusText = "正在读取动作历史…",
             schema = toolSchema(
@@ -105,6 +110,7 @@ internal object MotionToolProvider : ToolProvider {
             descriptionRes = R.string.ai_tool_set_motion_rule_desc,
             category = ToolRegistry.ToolCategory.GLASSES,
             risk = ToolRisk.LOCAL_SIDE_EFFECT,
+            sideEffect = false,
             requiresGlasses = true,
             statusText = "正在设置头动规则…",
             schema = toolSchema(
@@ -153,6 +159,7 @@ internal object MotionToolProvider : ToolProvider {
             descriptionRes = R.string.ai_tool_remove_motion_rule_desc,
             category = ToolRegistry.ToolCategory.GLASSES,
             risk = ToolRisk.LOCAL_SIDE_EFFECT,
+            sideEffect = false,
             requiresGlasses = true,
             statusText = "正在删除头动规则…",
             schema = toolSchema(
@@ -170,6 +177,54 @@ internal object MotionToolProvider : ToolProvider {
                 ),
             ),
         ),
+        ToolEntry(
+            name = TOOL_CONTROL_HEAD_MOTION,
+            group = ToolRegistry.DOMAIN_GLASSES,
+            displayNameRes = R.string.ai_tool_control_head_motion_name,
+            descriptionRes = R.string.ai_tool_control_head_motion_desc,
+            category = ToolRegistry.ToolCategory.GLASSES,
+            risk = ToolRisk.READ_ONLY,
+            sideEffect = false,
+            requiresGlasses = true,
+            /**
+             * pageOnly：主模型调它拿不到帧流（返回只是一句状态文本），与 control_phone_motion 同型。
+             * 页面经 list_tools 发现、经 ToolGateway.call 直达；生成期模型靠 lab-runtime.md §9.04 写订阅代码。
+             */
+            pageOnly = true,
+            statusText = "正在订阅眼镜姿态…",
+            schema = toolSchema(
+                name = TOOL_CONTROL_HEAD_MOTION,
+                description = "订阅 / 退订**眼镜 IMU 的数值帧流**，供 AIUI 页面在 onMessage 里画实时头姿 / 波形。" +
+                    "仅供 AIUI 页面调用（主模型看不到本工具）。\n" +
+                    "调用 start 后，宿主按 rateHz 推 `{type:'headMotion', frames:[…]}` 的 hostMessage；" +
+                    "帧字段与 `phoneMotion` 同形：`{t, ax,ay,az, hasGyro, gx,gy,gz, hasRotation, qw,qx,qy,qz}`，" +
+                    "一包可能带 1~4 帧（上游眼镜端亮屏 20Hz / 息屏 5Hz 批量上行，页面侧不可能超过上游）。" +
+                    "默认 10Hz，最高 20Hz。\n" +
+                    "⚠️ 页面**跑在眼镜宿主上**时，直接用 `new Accelerometer()/Gyroscope()/AbsoluteOrientationSensor()`" +
+                    "延迟更低，优先用传感器；本工具主要给「页面跑在手机上、却要看眼镜 IMU」这种跨宿主场景。" +
+                    "onHide / 卸载时必须调 action=stop；忘记退订会在 60 秒租约到期后自动停（但会保留头动规则需要的上游流）。" +
+                    "拿不到数据先看 status 的计数与眼镜是否在线，**不要编造姿态数值或动作结论**。",
+                parameters = mapOf(
+                    "type" to "object",
+                    "properties" to mapOf(
+                        "action" to mapOf(
+                            "type" to "string",
+                            "enum" to listOf("start", "stop", "status"),
+                            "description" to "start=订阅（幂等续租）/ stop=退订 / status=查看运行状态与计数",
+                        ),
+                        "rateHz" to mapOf(
+                            "type" to "integer",
+                            "description" to "start 时的推送频率，1~20，默认 10；多订阅者取最高值",
+                        ),
+                        "owner" to mapOf(
+                            "type" to "string",
+                            "description" to "订阅者标识（字母数字下划线连字符，1~32 字符），默认 page；同一页面 start/stop 必须用同一个 owner",
+                        ),
+                    ),
+                    "required" to emptyList<String>(),
+                ),
+            ),
+        ),
     )
 
     override fun execute(context: Context, name: String, args: JSONObject): String {
@@ -178,6 +233,7 @@ internal object MotionToolProvider : ToolProvider {
             TOOL_GET_MOTION_HISTORY -> execMotionHistory(context, args)
             TOOL_SET_MOTION_RULE -> execSetMotionRule(context, args)
             TOOL_REMOVE_MOTION_RULE -> execRemoveMotionRule(context, args)
+            TOOL_CONTROL_HEAD_MOTION -> execControlHeadMotion(context, args)
             else -> throw IllegalArgumentException("未知工具: $name")
         }
     }
@@ -234,6 +290,40 @@ internal object MotionToolProvider : ToolProvider {
         MotionRuleEngine.remove(target.id)
         syncImuStreamWithRules(context)
         return "已删除头动规则「${target.name}」"
+    }
+
+    /**
+     * 眼镜 IMU 数值帧流：start = 武装上游 + 起流；stop = 退订后按规则态回收上游。
+     *
+     * 与 [syncImuStreamWithRules] 的分工：本工具只在页面活着时额外需要上游流，
+     * 所以 stop 后必须回到「规则态」而不是无条件关流，否则会误伤头动规则 / 摇头息屏。
+     */
+    private fun execControlHeadMotion(context: Context, args: JSONObject): String {
+        val action = args.optString("action", "status").trim().lowercase()
+        val owner = args.optString("owner").trim().ifBlank { "page" }
+        return when (action) {
+            "start" -> {
+                val app = context.applicationContext as? LabApplication
+                    ?: return "订阅失败：应用上下文不可用。"
+                if (!app.hasCxrL()) {
+                    return "订阅失败：眼镜尚未连接。请先在 AIUI 应用管理里连上眼镜再调本工具；" +
+                        "拿不到数据时不要编造姿态数值或动作结论。"
+                }
+                val session = runCatching { app.cxrL }.getOrNull()
+                    ?: return "订阅失败：眼镜会话未就绪。请稍后重试；不要编造姿态数值。"
+                // imu_start 幂等：已有规则流在跑时重复下发无副作用
+                runCatching { session.deviceControl.sendImuControl(true) }
+                    .onFailure { Log.w(TAG, "head stream imu_start failed: ${it.message}") }
+                HeadMotionStream.start(owner, args.optInt("rateHz", HeadMotionStream.DEFAULT_RATE_HZ))
+            }
+            "stop" -> {
+                val r = HeadMotionStream.stop(owner)
+                syncImuStreamWithRules(context)
+                r
+            }
+            "status" -> HeadMotionStream.status()
+            else -> "action 只支持 start/stop/status。"
+        }
     }
 
     /**

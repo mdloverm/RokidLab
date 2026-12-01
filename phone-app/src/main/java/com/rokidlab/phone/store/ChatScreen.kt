@@ -140,6 +140,7 @@ import com.rokidlab.phone.ai.KbDocInfo
 import com.rokidlab.phone.ai.KnowledgeBase
 import com.rokidlab.phone.ai.PhoneFinder
 import com.rokidlab.phone.ai.SkillRegistry
+import com.rokidlab.phone.ai.dsh.DshCommandLedger
 import com.rokidlab.phone.ai.dsh.PetSkinStore
 import com.rokidlab.phone.ai.dsh.ThemeProfile
 import com.rokidlab.phone.ai.dsh.ThemeStore
@@ -169,7 +170,10 @@ import com.rokidlab.phone.design.BrewText
 import com.rokidlab.phone.design.BrewTextBright
 import com.rokidlab.phone.design.BrewWarning
 import com.rokidlab.phone.design.theme.BrewThemeManager
+import com.rokidlab.phone.ai.llm.ThinkingPolicy
 import com.rokidlab.phone.glasses.CxrLHiRokidSession
+import com.rokidlab.phone.glasses.CxrLHiRokidSession.Companion.KEY_AI_THINKING
+import com.rokidlab.phone.glasses.CxrLHiRokidSession.Companion.KEY_AI_THINK_MODE
 import com.rokidlab.phone.glasses.PhotoQuizFlow
 import com.rokidlab.phone.platform.InteractiveRunManager
 import kotlinx.coroutines.Dispatchers
@@ -187,21 +191,15 @@ private const val CHAT_PREFS = "chat_prefs"
  *  上传前 ChatAttachments 还会另做压缩，画质损失为零。 */
 private const val CHAT_THUMB_MAX_PX = 1024
 private const val KEY_DEEPSEEK = "deepseek_key"
-/** 与 CxrLHiRokidSession.KEY_AI_THINKING 同键（shared 存储 chat_prefs），UI 直接持久化，无需等会话初始化 */
-private const val KEY_AI_THINKING = "ai_thinking"
-/** 思考深度（auto | deep | off）：auto=跟随既有安全默认（推理模型照常思考、普通模型显式关）；
- *  deep=开启长思考（放开大预算）；off=尽可能关闭。写时与旧布尔 ai_thinking 两键同步，
- *  于是 isThinkingEnabled() 的整条消费链路（AiConversationService → LlmRegistry.Options）零改动。 */
-private const val KEY_AI_THINK_MODE = "ai_think_mode"
+/** 思考深度与旧布尔的键统一在 CxrLHiRokidSession.Companion，UI 直接持久化，无需等会话初始化。
+ *  三档语义（auto/deep/off）与迁移规则统一在 ThinkingPolicy，避免 UI 与下游各写一份。 */
 
 /** 读思考深度：优先 mode 串；老版本只有布尔 → true 迁移为 deep、false 迁移为 auto（行为不变） */
-private fun readThinkMode(prefs: android.content.SharedPreferences): String {
-    val mode = prefs.getString(KEY_AI_THINK_MODE, null)
-    return when (mode) {
-        "auto", "deep", "off" -> mode
-        else -> if (prefs.getBoolean(KEY_AI_THINKING, false)) "deep" else "auto"
-    }
-}
+private fun readThinkMode(prefs: android.content.SharedPreferences): String =
+    ThinkingPolicy.normalize(
+        prefs.getString(KEY_AI_THINK_MODE, null),
+        prefs.getBoolean(KEY_AI_THINKING, false),
+    )
 /** 是否已在乐奇页就通知权限做过首次提示（只主动弹一次，拒绝后不再打扰） */
 private const val KEY_NOTIF_PERM_PROMPTED = "notif_perm_prompted_for_lab"
 
@@ -281,6 +279,11 @@ internal data class ChatMsg(
      * 字段与 JSONL fb 持久化保留，待未来有统计/回流需求再接回入口。
      */
     val feedback: Int? = null,
+    /**
+     * 本条回复是否半截（被中断 / 预算用尽，事件流 `TurnEndReason` 派生）。
+     * 气泡内显示轻量「（半截）」标记（P1-8）。旧历史默认 false，无需迁移。
+     */
+    val partial: Boolean = false,
 )
 
 /**
@@ -310,7 +313,7 @@ internal data class MsgUsage(
  * 两者必须同源（同一次 `lastTurn` 快照）：分开取两次会在"取完轮号又结束了一轮"时错位，
  * 而错位的后果是**编辑/删除作用到别的消息上** —— 比数字错更严重。
  */
-internal data class TurnStamp(val turn: Int, val usage: MsgUsage)
+internal data class TurnStamp(val turn: Int, val usage: MsgUsage, val partial: Boolean = false)
 
 /**
  * 「/」快捷菜单的一条**内置指令**（label 同时是键入路径的精确匹配词）。
@@ -901,13 +904,14 @@ internal fun ChatModule(app: LabApplication) {
     }
 
 /**
-     * 切思考深度：mode 串 + 旧布尔两键同步写，isThinkingEnabled() 的消费方零改动
+     * 切思考深度：mode 串 + 旧布尔两键同步写。
+     * 下游统一读 getThinkMode()（mode 串优先）；旧布尔只留作老版本迁移兼容。
      */
     fun setThinkMode(mode: String) {
         thinkMode = mode
         prefs.edit()
             .putString(KEY_AI_THINK_MODE, mode)
-            .putBoolean(KEY_AI_THINKING, mode == "deep")
+            .putBoolean(KEY_AI_THINKING, mode == ThinkingPolicy.MODE_DEEP)
             .apply()
         Log.i(TAG, "AI thinking mode = $mode")
     }
@@ -946,6 +950,7 @@ internal fun ChatModule(app: LabApplication) {
                 modelCalls = snap.modelCalls,
                 elapsedMs = snap.elapsedMs,
             ),
+            partial = snap.partial,
         )
     }
 
@@ -1040,7 +1045,7 @@ internal fun ChatModule(app: LabApplication) {
                         //   取消，launch 静默永不执行（答案蒸发同族缺陷）。finalizeLastAi
                         //   内部 runOnMain 自行切主线程。
                         val stamp = currentTurnStamp(turnBefore)
-                        ChatStateHolder.finalizeLastAi(reply, stamp?.usage, stamp?.turn)
+                        ChatStateHolder.finalizeLastAi(reply, stamp?.usage, stamp?.turn, stamp?.partial ?: false)
                     },
                     onDelta = { delta ->
                         // 流式增量：边生成边显示（appendAiDelta 内部 runOnMain 切主线程）
@@ -1168,7 +1173,7 @@ internal fun ChatModule(app: LabApplication) {
         // 「重画矢量图 / 找外部 URL」两条弯路（2026-10-21 用户实测）。带上 file:// 路径后，
         // hud_image 等接受本地路径的工具可直接引用；路径随用户消息进历史，后续轮也能引用。
         val modelText = if (img != null) {
-            text + "\n（刚发送图片的本地路径：${img.fileUrl}；要把这张图用于 HUD 等场景时，直接把这个路径传给接受本地路径的工具，如 hud_image）"
+            text + "\n（刚发送图片的本地路径：${img.fileUrl}；要把这张图用于 HUD、按图做主题配色等场景时，直接把这个路径传给接受本地路径的工具，如 hud_image 或 make_theme；用户说「图片当壁纸」时给 make_theme 传 wallpaper=true）"
         } else {
             text
         }
@@ -1508,7 +1513,7 @@ internal fun ChatModule(app: LabApplication) {
                 // 与回答因此落在同一个气泡组里，和打字路径的观感一致
                 onReply = { reply ->
                     val stamp = currentTurnStamp(glassesTurnMark.get())
-                    ChatStateHolder.finalizeTraceReply(reply, stamp?.usage, stamp?.turn)
+                    ChatStateHolder.finalizeTraceReply(reply, stamp?.usage, stamp?.turn, stamp?.partial ?: false)
                 },
             )
         } catch (e: Exception) {
@@ -1534,8 +1539,10 @@ internal fun ChatModule(app: LabApplication) {
         ChatHeader(
             onOpenSettings = { showSettings = true },
             onToggleLocalOnly = {
-                // 立即落盘 + 更新内存标志：开关按「每次发送时读取」实现，
-                // 因此下一步发消息就生效，不用重连、也不会打断正在进行的对话。
+                // 立即落盘 + 更新内存标志（开关按「每次发送时读取」，下一句就生效）。
+                // 2026-11-27 需求5：切换内部还会完全断开 / 重建眼镜端链路（见
+                // LabApplication.setChatLocalOnlyEnabled）—— 开本机 = 停保活 + 停 ASR 桥 +
+                // cleanup 断 CXR；关本机 = 重新拉起眼镜端 RokidLink 并重启 ASR 桥。
                 val next = !localOnly
                 localOnly = next
                 app.setChatLocalOnlyEnabled(next)
@@ -1932,6 +1939,8 @@ internal fun ChatModule(app: LabApplication) {
                         BubbleAppear(fresh = msg.id == appearId) {
                             ChatBubble(
                                 msg,
+                                // P1-8：半截回复的气泡内轻量标记（事件流 TurnEndReason 派生）
+                                partial = msg.partial,
                                 // nerv 排版（2026-11-24 多皮肤拆包）：主题 layoutStyle=="nerv" 时
                                 // 用户气泡直角+左色条、标题竖条、引用条、渐变分隔线
                                 nerv = nervLayout,
@@ -1960,6 +1969,10 @@ internal fun ChatModule(app: LabApplication) {
                                     null
                                 },
                                 typing = typing,
+                                // 第十二批：插件回合尾巴 seat 的挂载判据 ——
+                                // AI 消息 + 该条不是正在流式的那条（= 这一轮已收尾）
+                                isLatestTurn = !msg.isUser && msg.turn != null &&
+                                    (!sending || msg.id != messages.lastOrNull()?.id),
                                 // 计划入口不在气泡里了（移到输入框上方那一行的 PlanChip，见下方）
                             )
                         }
@@ -2423,12 +2436,14 @@ internal fun ChatModule(app: LabApplication) {
                 programMode = programMode,
                 programLabel = latestRun?.label,
             )
-            Spacer(Modifier.height(8.dp))
+            ChatInputDockSeat() // B2：输入区 dock seat——空座=原 Spacer(8.dp)，见 DshSeatHost
             // 下层工具行：左＝供应商图标（已配置则画该品牌图标，未配置默认云图标）+ 思考深度（默认自动）
             // + 原顶部标题栏的四个功能图标（本机模式 / 拍照 / 知识库 / 清空，风格与左边两个统一）；
             // 右＝附件（上拉菜单：文件 / 图片）+ 发送/停止（纯图标圆钮）
             Row(verticalAlignment = Alignment.CenterVertically) {
-                // 供应商图标：已配置在线槽位（有密钥）时显示品牌图标，否则默认云图标
+                // 供应商图标：已配置在线槽位（有密钥）时显示品牌图标，否则默认云图标。
+                // 有官方全彩 logo（如 WorkBuddy 猫头）优先用 logo（不 tint，原色才是品牌色）
+                val providerLogo = activeProviderId?.let { ProviderIcons.logoOf(it) } ?: 0
                 val providerRes = activeProviderId?.let { ProviderIcons.resOf(it) } ?: 0
                 val providerAccent =
                     activeProviderId?.let { providerAccentOf(it) } ?: BrewMuted
@@ -2441,7 +2456,13 @@ internal fun ChatModule(app: LabApplication) {
                         showThinkPanel = false
                     },
                 ) {
-                    if (providerRes != 0) {
+                    if (providerLogo != 0) {
+                        Image(
+                            painter = painterResource(providerLogo),
+                            contentDescription = null,
+                            modifier = Modifier.size(20.dp),
+                        )
+                    } else if (providerRes != 0) {
                         Icon(
                             painter = painterResource(providerRes),
                             contentDescription = null,
@@ -2724,7 +2745,10 @@ internal fun ChatModule(app: LabApplication) {
     // 插件宠物覆盖层（2026-11-22）：开关开启且侧栏 store 有可运行插件时，
     // 全屏透明 WebView 跑插件自绘宠物（点击/拖拽/AI 反应全是插件自带），
     // 同时隐藏原生 ChatPet（一个屏幕一只宠物）。放在 ChatSidePanel 之前 = 侧栏盖住它。
-    LaunchedEffect(sending) { DshPetOverlayState.labBusy = sending }
+    // C-M4：labBusy 直写改经 DshEventPush.setBusy——语义不变，上升沿补发 turn/start。
+    // 阶段 B（2026-11-24）：原行原地改写挂上状态适配器（ensureInit + 发轮沿广告
+    // lab/contextWindow），ChatModule 零净增行——逻辑全在 DshStatusPush。
+    LaunchedEffect(sending) { DshStatusPush.onSendingEdge(sending, app, ctx); DshEventPush.setBusy(sending) }
     // 进聊天页先无条件恢复持久化状态（prefs 开关 + 侧栏插件勾选）——之前 sync 藏在
     // DshPetOverlay 里、而它只在 liveEnabled=true 时才组合，重启后永远读不回开关（死锁）。
     LaunchedEffect(Unit) { DshPetOverlayState.sync(ctx) }
@@ -2832,6 +2856,10 @@ internal fun ChatModule(app: LabApplication) {
 
     // 消息级操作：引用 / 复制 / 编辑重发 / 重新生成 / 删除
     actionTarget?.let { target ->
+        // ⚠️ 这里保持**零净增**：反馈的最新快照与写入都已收口到 ChatMessageActionsDialog
+        //    （见其 onFeedback 默认参数）。ChatModule 已顶到 ART 校验器方法体上限，
+        //    而 let{} 是 inline，任何新增局部变量/Lambda 都会内联进主方法体 →
+        //    registers 继续上涨 → VerifyError（2026-11-21 / 11-29 两次真机踩过）。
         ChatMessageActionsDialog(
             msg = target,
             canRegenerate = canRewind(target),
@@ -3029,6 +3057,22 @@ private fun ChatInputField(
     // ⚠️ 与 @ 菜单互斥：输入同时以 / 开头又以 @ 结尾（"/foo@"）时只显示 / 菜单
     //    （两个 popup 同时展开会重叠，见下方 @ 菜单的 expanded 条件）。
     var slashDismissed by remember { mutableStateOf(false) }
+    // C3（第十一批）：popupSelect 的待选项（非空 = 弹选择器）。值是「命令 + 插件给的选项」。
+    var pluginCmdOptions by remember {
+        mutableStateOf<Pair<DshCommandLedger.Command, List<DshCommandDispatch.CommandOption>>?>(null)
+    }
+    /** 执行回调：处理数 0 = 插件没接手 ⇒ 填进输入框并说明（不假装已执行）。 */
+    fun afterRun(cmd: DshCommandLedger.Command, handled: Int) {
+        if (handled == 0) {
+            onInputChange("/${cmd.name}")
+            Toast.makeText(
+                ctx,
+                ctx.getString(R.string.chat_slash_plugin_cmd_decl_only, cmd.name),
+                Toast.LENGTH_SHORT,
+            ).show()
+        }
+        slashDismissed = false
+    }
     var slashSkills by remember { mutableStateOf<List<SkillRegistry.SkillMeta>>(emptyList()) }
     val slashActive = input.startsWith("/") && !input.contains(" ") && !input.contains("\n")
     LaunchedEffect(slashActive) {
@@ -3173,7 +3217,21 @@ private fun ChatInputField(
             } else {
                 slashSkills.filter { it.name.contains(slashQuery) || it.description.contains(slashQuery) }
             }
-            if (visibleCommands.isEmpty() && visibleSkills.isEmpty()) {
+            // C3（2026-11-24）：插件命令（DshCommandLedger 台账）。台账不是 Compose 状态，
+            // 菜单展开时读一次即可（命令注册发生在插件 load 时，非高频变化）。
+            val pluginCommands = remember(slashActive) {
+                if (slashActive) DshCommandDispatch.menuCommands() else emptyList()
+            }
+            val visiblePluginCmds = if (slashQuery.isBlank()) {
+                pluginCommands
+            } else {
+                pluginCommands.filter {
+                    it.name.contains(slashQuery, ignoreCase = true) ||
+                        it.label.contains(slashQuery, ignoreCase = true) ||
+                        it.description.contains(slashQuery, ignoreCase = true)
+                }
+            }
+            if (visibleCommands.isEmpty() && visibleSkills.isEmpty() && visiblePluginCmds.isEmpty()) {
                 Text(
                     text = stringResource(R.string.chat_slash_no_match),
                     color = BrewMuted,
@@ -3244,6 +3302,118 @@ private fun ChatInputField(
                         slashDismissed = false
                     },
                 )
+            }
+            // 插件命令（C3）：派发回插件所在表面执行；没有插件处理则把 /name 填进输入框
+            // 让用户决定（不静默失败——"点了没反应"比"填进输入框"更糟）。
+            visiblePluginCmds.forEach { cmd ->
+                DropdownMenuItem(
+                    text = {
+                        Column {
+                            Text(
+                                text = "/${cmd.name}",
+                                color = BrewText,
+                                fontSize = 13.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                text = cmd.description.ifBlank { cmd.label },
+                                color = BrewMuted,
+                                fontSize = 11.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    },
+                    leadingIcon = {
+                        Icon(
+                            imageVector = Icons.Outlined.Terminal,
+                            contentDescription = null,
+                            tint = BrewInfo,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    },
+                    onClick = {
+                        onHaptic()
+                        // C3（第十一批）：官方 CommandUiSpec 三步流程 ——
+                        // prepare 问 kind → action 直接 run / popupSelect 先拉选项 → run。
+                        // 插件没给 spec（kind=""）时 __dshRunCommand 回落 command/execute 约定。
+                        DshCommandDispatch.prepare(cmd.surface, cmd.name) { kind ->
+                            if (kind == "popupSelect") {
+                                DshCommandDispatch.requestOptions(cmd.surface, cmd.name) { options ->
+                                    if (options.isEmpty()) {
+                                        // 插件没给选项（返回空/抛错/超时）：如实提示，不硬执行
+                                        Toast.makeText(
+                                            ctx,
+                                            ctx.getString(R.string.chat_slash_plugin_cmd_no_options, cmd.name),
+                                            Toast.LENGTH_SHORT,
+                                        ).show()
+                                        slashDismissed = false
+                                    } else {
+                                        // 选项只有一个 ⇒ 免选择器直接执行（少一次点击）
+                                        if (options.size == 1) {
+                                            DshCommandDispatch.run(
+                                                cmd.surface, cmd.name, options[0].id,
+                                            ) { afterRun(cmd, it) }
+                                        } else {
+                                            pluginCmdOptions = cmd to options
+                                            slashDismissed = true
+                                        }
+                                    }
+                                }
+                            } else {
+                                DshCommandDispatch.run(cmd.surface, cmd.name, "") { afterRun(cmd, it) }
+                            }
+                        }
+                    },
+                )
+            }
+        }
+        // C3（第十一批）：popupSelect 的选择器（官方 options() 拉来的候选项）。
+        // 用 DropdownMenu 而不是 ModalBottomSheet：它锚在输入框旁、点外面即关，
+        // 与 "/" 菜单同一交互族（用户不会觉得跳了一层）。
+        val pending = pluginCmdOptions
+        DropdownMenu(
+            expanded = pending != null,
+            onDismissRequest = { pluginCmdOptions = null },
+            modifier = Modifier.widthIn(max = 280.dp),
+        ) {
+            pending?.let { (cmd, options) ->
+                Text(
+                    text = "/${cmd.name}",
+                    color = BrewMuted,
+                    fontSize = 11.sp,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+                )
+                options.forEach { opt ->
+                    DropdownMenuItem(
+                        text = {
+                            Column {
+                                Text(
+                                    text = opt.label,
+                                    color = BrewText,
+                                    fontSize = 13.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                if (opt.description.isNotBlank()) {
+                                    Text(
+                                        text = opt.description,
+                                        color = BrewMuted,
+                                        fontSize = 11.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
+                        },
+                        onClick = {
+                            onHaptic()
+                            pluginCmdOptions = null
+                            DshCommandDispatch.run(cmd.surface, cmd.name, opt.id) { afterRun(cmd, it) }
+                        },
+                    )
+                }
             }
         }
     }

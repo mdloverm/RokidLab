@@ -326,6 +326,10 @@ class MainActivity : AppCompatActivity() {
         // 保活残留的旧会话（上次退出未 cleanup）：先释放连接，新会话干净重连。
         // 蓝牙 HID 等系统级能力不受影响（HID 注册与 Activity 无关）。
         if (app.hasCxrL()) {
+            // 会话替换：旧会话的 ASR 桥必须显式停掉 —— cleanup() 已不再停桥
+            // （桥要跨 CXR 操作周期存活，作为眼镜端判活主信号），若不停，
+            // 旧桥的 pushClient 会与新会话的 pushClient 抢同一条 RFCOMM 通道互踢。
+            app.cxrL.asrBridge.stop()
             app.cxrL.cleanup()
         }
         cxrL = CxrLHiRokidSession(
@@ -353,8 +357,11 @@ class MainActivity : AppCompatActivity() {
         cxrL.glassesWifiReportListener = { json ->
             applyGlassesWifiLive(GlassesWifiLive.fromJson(json))
         }
-        // 保活开启时启动前台保活服务（通知栏常驻，防系统回收后台能力）
-        (application as LabApplication).startKeepAliveService()
+        // 保活开启时启动前台保活服务（通知栏常驻，防系统回收后台能力）；
+        // 本机模式下链路已整体断开（需求5），不启动（服务自愈也已被 ensureHeadlessSession 拦截）
+        if (!(application as LabApplication).chatLocalOnlyEnabled) {
+            (application as LabApplication).startKeepAliveService()
+        }
         // 如果之前已授权，同步前置条件状态
         if (cxrL.hasAuthorization()) {
             prerequisitesState = prerequisitesState.copy(authorized = true)
@@ -611,6 +618,12 @@ class MainActivity : AppCompatActivity() {
             Log.i(TAG, "keep-alive enabled: preserving background links on destroy")
         } else {
             // 保活关闭：彻底清理（现状行为）
+            if (isFinishing) {
+                // 真退出（旋转/配置变更重建不算）：推送长连接是眼镜端 IdleExitGuard
+                // 的判活主信号，Lab 真退出必须停桥 —— 否则手机后台进程里的 pushClient
+                // 持续重连已死的推送服务，眼镜端也不会按 15s 空闲退出省电。
+                cxrL.asrBridge.stop()
+            }
             cxrL.cleanup()
             (application as LabApplication).hidManager.destroy()
         }
@@ -716,6 +729,36 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
+     * 引导安装步「跳过」（2026-11-27 需求4）。
+     *
+     * 旧实现的 bug：跳过只改 [prerequisitesState]，不写 [LabApplication.rokidLinkInstalled]
+     * 运行时缓存 —— 跳过后眼镜端一连上（onConnectionChanged / onCreate）再次
+     * checkRokidLinkInstallation，缓存仍是 false → ADB 探测确认未安装 →
+     * syncPrerequisitesRokidLink(false) 把引导拦回 INSTALL_LINK，点多少次跳过都会再弹。
+     *
+     * 现在的语义：
+     *  1. 运行时缓存置 true（**不**走 setRokidLinkInstalled —— 那会误写
+     *     rokidLinkEverInstalled 持久化"已装过"标记）：此后所有安装探测缓存命中短路，
+     *     本会话不再被翻回；本会话结束后缓存随进程消失，下次启动若仍未安装会重新提示；
+     *  2. 三个镜像状态同步置已安装（跳过 = 不想被打扰，各功能页不再显示"未安装"卡）；
+     *  3. 自动切「本机模式」（LabApplication.setChatLocalOnlyEnabled(true)）——
+     *     用户明确表示暂时不用眼镜端，聊天直接走手机侧模型（切回：聊天页眼镜图标）。
+     */
+    internal fun skipRokidLinkInstallStep() {
+        val app = application as LabApplication
+        app.rokidLinkInstalled = true
+        prerequisitesState = prerequisitesState.copy(rokidLinkInstalled = true)
+        linkUpdateAvailable = false
+        screenMirrorState = screenMirrorState.copy(rokidLinkInstalled = true)
+        phoneMirrorState = phoneMirrorState.copy(rokidLinkInstalled = true)
+        fileManagerState = fileManagerState.copy(rokidLinkInstalled = true)
+        log(getString(R.string.guide_skip_link_local_only))
+        Toast.makeText(this, getString(R.string.guide_skip_link_local_only), Toast.LENGTH_LONG).show()
+        // 本机模式切换内部会断开眼镜端链路（需求5）：跳过安装 = 不用眼镜，顺势断干净
+        app.setChatLocalOnlyEnabled(true)
+    }
+
+    /**
      * 重算「眼镜端 RokidLink 是否落后于手机端内置版本」。
      *
      * 三态判定在 [LinkVersionGate.needsUpdate]：true = 落后（亮横幅）；false = 一致或反超；
@@ -764,6 +807,9 @@ class MainActivity : AppCompatActivity() {
     internal fun applyGlassesWifiLive(parsed: GlassesWifiLive?) {
         if (parsed == null) return
         runOnUiThread { glassesWifiLive = parsed }
+        // 修复2（2026-11-27 需求）：使用中眼镜连上 WiFi 时，若推送通道还挂在蓝牙 RFCOMM 上
+        // 则踢断重连自动切 WiFi（防抖/护栏在 AsrBridgeCoordinator.onGlassesWifiLive 内）。
+        runCatching { cxrL.asrBridge.onGlassesWifiLive(parsed.connected) }
     }
 
     // ════════════════════════════════════════════════════════════════

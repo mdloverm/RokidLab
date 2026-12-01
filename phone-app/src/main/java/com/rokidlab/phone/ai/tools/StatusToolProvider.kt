@@ -59,6 +59,7 @@ internal object StatusToolProvider : ToolProvider {
             descriptionRes = R.string.ai_tool_get_agent_status_desc,
             hidden = true,
             risk = ToolRisk.READ_ONLY,
+            sideEffect = false,
             statusText = "正在自检运行状态…",
             schema = toolSchema(
                 name = "get_agent_status",
@@ -76,6 +77,7 @@ internal object StatusToolProvider : ToolProvider {
             descriptionRes = R.string.ai_tool_read_recent_logs_desc,
             hidden = true,
             risk = ToolRisk.READ_ONLY,
+            sideEffect = false,
             statusText = "正在读取运行日志…",
             schema = toolSchema(
                 name = "read_recent_logs",
@@ -115,10 +117,11 @@ internal object StatusToolProvider : ToolProvider {
             displayNameRes = R.string.ai_tool_search_past_conversations_name,
             descriptionRes = R.string.ai_tool_search_past_conversations_desc,
             risk = ToolRisk.READ_ONLY,
+            sideEffect = false,
             statusText = "正在检索历史对话…",
             schema = toolSchema(
                 name = "search_past_conversations",
-                description = "在历史聊天记录里做关键词检索。结果**按会话分组**，每条都标明它属于哪个会话。当用户提到以前聊过、但当前上下文里没有的事时调用，例如「我们上次聊的那个定时任务叫什么」「我之前问过你什么」「我上周让你记的那个事」。⚠️ 返回里标为「其他会话」的内容**不是**当前这次对话发生的 —— 用户问「刚才聊了什么」时只能用当前会话（或你自己的上下文）回答，不能把其他会话的内容说成\"刚才\"。不要用它查长期记忆（那用 manage_memory）或知识库（那用 search_knowledge_base）。",
+                description = "在历史聊天记录里做关键词检索，结果**按会话分组**。用户提到以前聊过、但当前上下文没有的事时调用（「上次聊的那个定时任务叫什么」「我之前问过你什么」）。⚠️ 标为「其他会话」的内容**不是**当前对话——用户问「刚才聊了什么」只能用当前会话（或你的上下文）回答，不能把其他会话说成\"刚才\"。查长期记忆用 manage_memory，知识库用 search_knowledge_base。",
                 parameters = mapOf(
                     "type" to "object",
                     "properties" to mapOf(
@@ -139,6 +142,7 @@ internal object StatusToolProvider : ToolProvider {
             displayNameRes = R.string.ai_tool_list_sessions_name,
             descriptionRes = R.string.ai_tool_list_sessions_desc,
             risk = ToolRisk.READ_ONLY,
+            sideEffect = false,
             statusText = "正在列出历史对话…",
             schema = toolSchema(
                 name = "list_sessions",
@@ -157,10 +161,11 @@ internal object StatusToolProvider : ToolProvider {
             displayNameRes = R.string.ai_tool_read_session_name,
             descriptionRes = R.string.ai_tool_read_session_desc,
             risk = ToolRisk.READ_ONLY,
+            sideEffect = false,
             statusText = "正在读取历史对话…",
             schema = toolSchema(
                 name = "read_session",
-                description = "按**发生顺序**读某个会话的完整事件流：用户说了什么、AI回了什么、调用了哪些工具（含参数与返回）、注入了哪些上下文（长期记忆/知识库/技能）、哪几轮被压缩过。用于回答「上次那个报错最后怎么解决的」「我当时让你做的那件事后来怎么样了」——这类问题需要**过程**，不是结论，search_past_conversations 给不了。sessionId 从 list_sessions 取；不传则读当前会话。内容较长时只返回开头一段，末尾会告诉你可以用 fromSeq 接着读。",
+                description = "按**发生顺序**读某会话的完整事件流：用户/AI 各说了什么、调了哪些工具（含参数与返回）、注入了哪些上下文（长期记忆/知识库/技能）、哪几轮被压缩。用于需要**过程**而非结论的问题（「上次那个报错最后怎么解决的」）——search_past_conversations 给不了过程。sessionId 从 list_sessions 取；不传读当前会话。内容长时只返回开头一段，末尾提示用 fromSeq 接着读。",
                 parameters = mapOf(
                     "type" to "object",
                     "properties" to mapOf(
@@ -177,6 +182,7 @@ internal object StatusToolProvider : ToolProvider {
             displayNameRes = R.string.ai_tool_session_trace_name,
             descriptionRes = R.string.ai_tool_session_trace_desc,
             risk = ToolRisk.READ_ONLY,
+            sideEffect = false,
             statusText = "正在查看工具调用链…",
             schema = toolSchema(
                 name = "session_trace",
@@ -199,6 +205,7 @@ internal object StatusToolProvider : ToolProvider {
             displayNameRes = R.string.ai_tool_list_mcp_servers_name,
             descriptionRes = R.string.ai_tool_list_mcp_servers_desc,
             risk = ToolRisk.READ_ONLY,
+            sideEffect = false,
             statusText = "正在读取 MCP 服务器状态…",
             schema = toolSchema(
                 name = "list_mcp_servers",
@@ -230,7 +237,7 @@ internal object StatusToolProvider : ToolProvider {
             },
             schema = toolSchema(
                 name = "manage_proactive",
-                description = "查看或切换「主动性」面板的七个功能开关（与聊天输入栏 Bolt 面板同一组开关）。action=\"list\"：看当前场景与各开关状态。action=\"toggle\"：切换单个开关，feature 取 ritual（早晚安）/ briefing（日程简报）/ care（关怀提醒）/ followup（主动回访）/ idle_chat（空闲闲聊）/ vision（走走拍拍）/ notify（消息摘要），on 传 true/false。当用户说「别再主动跟我打招呼了」（关 idle_chat，或按用户意思关整组）、「把日程简报打开」「把消息摘要关了」时调用。免打扰时段、闲聊频率等细项仍请用户到面板里调。",
+                description = "查看或切换「主动性」面板的七个功能开关（与聊天输入栏 Bolt 面板同一组开关）。action=\"list\"：看当前场景与各开关状态；\"toggle\"：切换单个开关，feature 取 ritual（早晚安）/ briefing（日程简报）/ care（关怀提醒）/ followup（主动回访）/ idle_chat（空闲闲聊）/ vision（走走拍拍）/ notify（消息摘要），on 传 true/false。用户说「别再主动跟我打招呼」（关 idle_chat，或按意思关整组）、「把日程简报打开」「把消息摘要关了」时调用。免打扰时段、闲聊频率等细项请用户到面板里调。",
                 parameters = mapOf(
                     "type" to "object",
                     "properties" to mapOf(

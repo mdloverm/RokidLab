@@ -106,6 +106,7 @@
 | `ping` | `r`(最大扩散半径)、`interval`(秒) | 扩散脉冲（必须带 anim 外的 interval） |
 | `text` | `content`、`size`(px,8–48,默认24)、`align`(left/center,默认left)、`dir`(down=逐字符纵排,步进 size×1.2,x,y 为首字符锚点)、`hollow`(**2026-10-30** true=空心字,描边填充,描边宽=size/14 随字号缩放)、`mw`(**2026-10-30 v2.3** marquee 裁剪窗口宽 px,40–480,仅 marquee 动画消费,缺省 0=滚到有效区域右缘)、`font`(**2026-10-30 v2.4** mono/bold/italic/bolditalic 字体**样式**,不做字体族) | 文本（x,y = 基线锚点；content 或 bind 必有其一，≤20 字符；**P1-1：content 支持 `\n` 显式换行，≤4 行、每行 ≤20 字符，中文可用**——行距 size×1.2，align 逐行生效；不做自动 wrap：measureText 跨设备有 1 字级差异，双端不一致。字形以眼镜端系统字体为准，小字号中文可读性待实测。带 marquee 时单行上限放宽到 60、align 忽略，见「marquee 跑马灯」节；`content` 可内联 `{expr:算式}` 插值，见「content 插值」节） |
 | `image` | `id`、`w`、`h`、`anchor`(topleft)、`mask`(circle/round)、`blend`(screen/add/multiply) | 位图主视觉（x,y = 显示框中心，图按 contain 居中适配 w×h 框；`anchor:"topleft"` 时 x,y = 框左上角；居中构图直接写 x:0,y:0，免手算；id 为 `hud_image` 工具登记的资源 id；不支持 stroke/fillInk/width/dash；mask/blend 见「图片主视觉」节） |
+| `video`（2026-11-25 透明视频） | `id`、`w`、`h`、`loop`(缺省 true 循环)、`speed`(0.25–4,缺省 1)、`mask`(circle/round)、`blend`(screen/add/multiply)、`rot`(自转度) | 透明视频主视觉（x,y = 显示框中心，同 image 语义；id 为 `hud_video` 工具登记的资源 id；**必须带 alpha 的透明 webm/VP9**；眼镜端独立 WebView 浮层播放——Chromium 原生保 alpha，MediaPlayer 会丢透明变黑底；支持 `expr:` 逐帧动画如 `x:"expr:sin(t*0.4)*100"` 来回溜达；上限 2，见「视频主视觉」节） |
 
 ### 图片主视觉（hud_image 两步式）
 
@@ -151,6 +152,28 @@ image/rect/brackets/ruler 支持（其他 type 写即拒）；不能与 x/y/w/h 
 再下发场景 DSL —— 重启、换机、登记表被顶掉后应用主题，图依然完整。
 推送失败不阻塞场景下发（眼镜端画虚线占位框兜底，重新应用一次即可恢复）。
 对话微调已存主题：`glass_hud` `action=load`（返回主题 DSL 原文**并记为编辑底稿**）→ `action=edit` + ops 微调 → `save` 同名覆盖（不传 scene 即保存底稿）。
+
+### 视频主视觉（hud_video 两步式，2026-11-25）
+
+透明视频不内嵌 DSL（体积/护栏都装不下），同样**先资源后场景**两步：
+
+1. 模型调 `hud_video` 工具传**本地 webm 文件路径**（如桌宠皮肤 `assets/webm/<动画名>.webm`）→
+   手机端读文件（≤10MB）→ base64 → 按 6000 字符/片分片逐片下发（`TOPIC_HUD_VIDEO`，
+   片间 15ms 节流）→ 眼镜端按 id 攒齐 total 片 → base64 解码落盘 `filesDir/hud_videos/<id>.webm`；
+2. 在 `glass_hud` 的 scene 里引用 `{"type":"video","id":"vid1","x":0,"y":0,"w","h"}`，
+   可选 `loop`（缺省 true）/`speed`（0.25–4）/`mask`/`blend`/`rot`。
+
+**为什么用透明 WebView 播放**：VP9 的 alpha 在 Matroska 里是独立附加帧，Android
+`MediaPlayer`/`SurfaceView` 路径会丢弃 alpha（宠物变黑底方块）；Chromium `<video>` 原生渲染
+alpha。眼镜端 `HudOverlayController.makeVideoView` 为每个 video 元素挂一个透明、
+不可触焦点 WebView 子浮层，坐标按场景元素 x/y/w/h（中心原点）换算成窗口位置。
+任一分片失败 ⇒ 眼镜端缺片不落盘 ⇒ 场景里该 video 无浮层（静默跳过，日志
+`video overlay skipped`），重调一次 `hud_video` 即恢复。
+
+**约束**：单场景 ≤2 个 video（每个一个浮层）；视频必须带 alpha（透明背景 webm），
+不透明视频请转图用 `hud_image`（体积小一个量级）；只收本地路径，不收 http(s)。
+链接断开/眼镜重连后 `hud_videos/` 落盘文件仍在，但场景重建需重新下发场景 DSL
+（`rebuildVideoOverlays` 按 videoId 找已落盘文件，无需重传视频本身）。
 
 ### 局部更新协议（action=edit，2026-10-30）
 
@@ -381,6 +404,7 @@ unread/gps_speed/gps_bearing/steps/music_pos/clock_h/clock_m/clock_s，2026-10-3
 | bind 元素数 | 8 |
 | text 内容长度 | 20 字符（带 marquee 动画的 text 单行放宽到 60，见「marquee 跑马灯」；含 `{expr:}` 插值时按原文 ≤40、≤4 段，见「content 插值」） |
 | image 元素数 | 4（引用的**不同资源 id** 也 ≤4：帧序列与多图共享 4 槽位图缓存） |
+| video 元素数 | 2（引用的**不同资源 id** 也 ≤2：每个 video 一个 WebView 浮层，内存/合成开销远大于位图） |
 | 坐标/半径 | 钳制到 [-50, 530]×[-50, 690] |
 
 > 2026-10-26：`image 元素数` 上限 2→4（2 槽太紧：主视觉+底图即满；240×240×4 ≈ 230KB/张，

@@ -2,6 +2,7 @@ package com.rokidlab.phone.domain
 
 import android.util.Log
 import com.rokid.cxr.Caps
+import com.rokidlab.phone.ai.llm.ThinkingPolicy
 import com.rokidlab.phone.glasses.AiChannel
 import com.rokidlab.phone.glasses.CxrLHiRokidSession.Companion.AI_PREFS
 import com.rokidlab.phone.glasses.CxrLHiRokidSession.Companion.KEY_AI_API_KEY
@@ -12,6 +13,7 @@ import com.rokidlab.phone.glasses.CxrLHiRokidSession.Companion.KEY_AI_LOCAL_THIN
 import com.rokidlab.phone.glasses.CxrLHiRokidSession.Companion.KEY_AI_MODE
 import com.rokidlab.phone.glasses.CxrLHiRokidSession.Companion.KEY_AI_MODEL
 import com.rokidlab.phone.glasses.CxrLHiRokidSession.Companion.KEY_AI_THINKING
+import com.rokidlab.phone.glasses.CxrLHiRokidSession.Companion.KEY_AI_THINK_MODE
 import com.rokidlab.phone.glasses.CxrLHiRokidSession.Companion.KEY_AI_USE_LOCAL
 import com.rokidlab.phone.glasses.CxrLHiRokidSession.Companion.KEY_QUIZ_INSTRUCTION
 import com.rokidlab.phone.util.SecretStore
@@ -188,6 +190,17 @@ class AiConfigService(private val session: com.rokidlab.phone.glasses.CxrLHiRoki
     /** 在线模型长思考是否开启（默认关闭：思考吞输出预算导致工具调用空轮，已实测） */
     fun isThinkingEnabled(): Boolean =
         session.appContext.getSharedPreferences(AI_PREFS, 0).getBoolean(KEY_AI_THINKING, false)
+
+    /**
+     * 思考深度档位（auto/deep/off）：三档语义的唯一来源。
+     *
+     * 读旧布尔只是迁移兼容（老版本没写过 mode 串）；不这么做的话升级用户的
+     * 「思考开」会被读成默认 auto。下游一律读本方法，不再只读 [isThinkingEnabled]。
+     */
+    fun getThinkMode(): String {
+        val prefs = session.appContext.getSharedPreferences(AI_PREFS, 0)
+        return ThinkingPolicy.normalize(prefs.getString(KEY_AI_THINK_MODE, null), isThinkingEnabled())
+    }
 
     /** 持久化在线模型长思考开关（全局生效：眼镜语音与手机聊天共用同一在线槽位） */
     fun setThinkingEnabled(enabled: Boolean) {

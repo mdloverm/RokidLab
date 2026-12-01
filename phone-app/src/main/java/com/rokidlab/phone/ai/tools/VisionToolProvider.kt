@@ -209,6 +209,7 @@ internal object VisionToolProvider : ToolProvider {
             // LOCAL_SIDE_EFFECT 而不是 READ_ONLY：它会**物理启动相机**，不应出现在
             // 无人值守的定时自主任务里（那里只装配 READ_ONLY 工具）。
             risk = ToolRisk.LOCAL_SIDE_EFFECT,
+            sideEffect = false,
             // OCR 转文字路径返回的是现实世界画面里的文字（广告牌/屏幕/纸张…），
             // 可能被人故意写上注入话术；视觉路径不返回文本，标记亦无副作用
             contentTrust = ToolContentTrust.UNTRUSTED_EXTERNAL,

@@ -138,6 +138,7 @@ internal object FfmpegToolProvider : ToolProvider {
             displayNameRes = R.string.ai_tool_ffmpeg_probe_name,
             descriptionRes = R.string.ai_tool_ffmpeg_probe_desc,
             risk = ToolRisk.READ_ONLY,
+            sideEffect = false,
             contentTrust = ToolContentTrust.UNTRUSTED_EXTERNAL,
             statusText = "正在读取媒体信息…",
             schema = toolSchema(

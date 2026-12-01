@@ -599,7 +599,7 @@ private fun HudRuleEditor(
                 // 跨零点提示（开始 > 结束 = 跨夜，如 22:00 → 07:00）
                 Text(
                     text = stringResource(R.string.hud_theme_sched_rule_time, "22:00", "07:00") +
-                        "（开始晚于结束 = 跨零点）",
+                        stringResource(R.string.hud_theme_sched_cross_day_hint),
                     color = BrewMuted,
                     fontSize = 11.sp,
                 )

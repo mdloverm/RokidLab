@@ -304,7 +304,8 @@ class SessionLogTest {
             ),
             UserMessage(turn = 2, text = "你好", source = MessageSource.IMAGE),
             AssistantAttempt(turn = 2, outcome = AttemptOutcome.OVERFLOW, detail = "400"),
-            AssistantMessage(turn = 2, text = "回复"),
+            // reasoning 必须给满：否则 encode/decode 漏写这个新字段时这条不会红
+            AssistantMessage(turn = 2, text = "回复", reasoning = "先想一步再回答"),
             ToolCall(turn = 3, step = 1, callId = "call_1", name = "get_weather", args = "{\"city\":\"北京\"}"),
             ToolResult(turn = 3, step = 1, callId = "call_1", name = "get_weather", content = "晴", truncated = true),
             ContextInject(turn = 3, origin = "knowledge", content = "《手册》第1块：…", truncated = true),

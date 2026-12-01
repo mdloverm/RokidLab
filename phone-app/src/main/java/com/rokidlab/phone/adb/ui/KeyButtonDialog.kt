@@ -192,7 +192,7 @@ fun KeyButtonDialog(
                 if (isConnecting) {
                     item {
                         Text(
-                            "正在连接眼镜...",
+                            context.getString(R.string.key_btn_connecting_glasses),
                             color = BrewMuted,
                             fontSize = 12.sp,
                             modifier = Modifier.padding(vertical = 4.dp),
@@ -201,7 +201,7 @@ fun KeyButtonDialog(
                 } else if (loading) {
                     item {
                         Text(
-                            "正在获取应用列表...",
+                            context.getString(R.string.key_btn_loading_apps),
                             color = BrewMuted,
                             fontSize = 12.sp,
                             modifier = Modifier.padding(vertical = 4.dp),
@@ -213,7 +213,7 @@ fun KeyButtonDialog(
                 if (!isConnecting && !loading && appPackages.isEmpty() && activeClient == null) {
                     item {
                         Text(
-                            "（未连接眼镜，请先连接）",
+                            context.getString(R.string.key_btn_not_connected),
                             color = BrewWarning,
                             fontSize = 12.sp,
                             modifier = Modifier.padding(vertical = 4.dp),
@@ -227,7 +227,7 @@ fun KeyButtonDialog(
                     SelectablePackageList(
                         packages = appPackages,
                         selectedPkg = config.shortPressPkg,
-                        emptyLabel = "（空 / 官方默认）",
+                        emptyLabel = context.getString(R.string.key_btn_empty_official_default),
                         onSelect = { pkg ->
                             config = config.copy(shortPressPkg = pkg)
                             saveConfig(config)
@@ -262,7 +262,7 @@ fun KeyButtonDialog(
                     SelectablePackageList(
                         packages = appPackages,
                         selectedPkg = config.longPressPkg,
-                        emptyLabel = "（空 / 官方默认）",
+                        emptyLabel = context.getString(R.string.key_btn_empty_official_default),
                         onSelect = { pkg ->
                             config = config.copy(longPressPkg = pkg)
                             saveConfig(config)
@@ -310,7 +310,7 @@ fun KeyButtonDialog(
                 if (!config.isAnyValid()) {
                     item {
                         Text(
-                            "两项都为空 → 发送后将清空眼镜端配置，恢复官方默认按键行为",
+                            context.getString(R.string.key_btn_both_empty_warning),
                             color = BrewWarning,
                             fontSize = 11.sp,
                             modifier = Modifier.padding(top = 6.dp),
@@ -363,10 +363,15 @@ private fun SelectablePackageList(
     emptyLabel: String? = null,
 ) {
     var expanded by remember { mutableStateOf(false) }
-    
+    val ctx = LocalContext.current
+
     val isOfficialDefault = selectedPkg.isBlank() && emptyLabel != null
     val displayText = selectedPkg.ifBlank {
-        emptyLabel ?: if (packages.isEmpty()) "暂无第三方应用，可手动输入包名" else "请选择第三方应用"
+        emptyLabel ?: if (packages.isEmpty()) {
+            ctx.getString(R.string.key_btn_no_third_party_app)
+        } else {
+            ctx.getString(R.string.key_btn_select_app)
+        }
     }
     val hasSelection = selectedPkg.isNotBlank() || isOfficialDefault
     val canExpand = packages.isNotEmpty()

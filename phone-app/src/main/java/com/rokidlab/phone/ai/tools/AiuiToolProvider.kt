@@ -60,7 +60,7 @@ internal object AiuiToolProvider : ToolProvider {
             statusText = "正在打开智能体应用…",
             schema = toolSchema(
                 name = "open_aiui_app",
-                description = "打开一个 AIUI 智能体应用（.aix 卡片应用，如「音乐播放」「天气查询」）。用户说「在手机上/手机上看/演示」→ target=phone（对话里浮出演示卡片，可全屏用触摸操作）；说「在眼镜上/推眼镜」或没说明 → target=glasses。「没说且看不出意图时，先问一句『在手机上看还是眼镜上看』再调用」，不要替用户决定。刚用 save_code_file 生成、还没安装到眼镜的项目也能直接打开：传它的 project 名即可（手机端就地打包演示，眼镜端推送后打开），不必先跑安装。target=phone 只适用于本机有源码或 .aix 的应用，内置官方智能体没有本地包只能 target=glasses。不要仅仅口头回复「已经打开/已经在播放」，必须实际调用本工具。",
+                description = "打开一个 AIUI 智能体应用（.aix 卡片应用，如「音乐播放」「天气查询」）。用户说「在手机上/演示」→ target=phone（对话里浮出演示卡片，可触摸操作）；说「在眼镜上/推眼镜」或没说明 → target=glasses；没说且看不出意图时先问一句「手机上看还是眼镜上看」，不要替用户决定。刚用 save_code_file 生成、还没安装到眼镜的项目也能直接打开：传 project 名即可，不必先安装。target=phone 只适用于本机有源码或 .aix 的应用，内置官方智能体没有本地包只能 target=glasses。不要口头回复「已经打开」，必须实际调用本工具。",
                 parameters = mapOf(
                     "type" to "object",
                     "properties" to mapOf(
@@ -117,7 +117,7 @@ internal object AiuiToolProvider : ToolProvider {
             summarize = { args -> "安装 AIUI 应用" },
             schema = toolSchema(
                 name = "install_aiui_project",
-                description = "把对话中已通过写文件工具生成的 AIUI 项目打包成 .aix 并推送到 Rokid 眼镜（登记后可语音打开/演示）。当用户说“把这个项目/应用装到眼镜上”“安装我做的 AI 应用”“打包这个 AIUI 项目”时调用；前提是先调用写文件工具生成该项目（须含 app.json 与 pages/index/index.ink）。本工具只负责打包推送，不自动打开（需用户确认后再用 open_aiui_app 演示，避免打断眼镜当前画面）。对已生成的项目做修改后重新安装到眼镜时，同样用本工具（同一 project 覆盖更新，源码有变化眼镜端会自动重新解压加载）。",
+                description = "把对话中已生成的 AIUI 项目打包成 .aix 并推送到 Rokid 眼镜（登记后可语音打开/演示）。用户说「把这个项目装到眼镜上」「安装我做的 AI 应用」「打包这个 AIUI 项目」时调用；前提是先用写文件工具生成项目（须含 app.json 与 pages/index/index.ink）。只负责打包推送，不自动打开（装完用户确认后再用 open_aiui_app 演示，避免打断眼镜当前画面）。修改后重装同样用本工具（同一 project 覆盖更新，源码变化眼镜端自动重新加载）。",
                 parameters = mapOf(
                     "type" to "object",
                     "properties" to mapOf(
@@ -134,6 +134,7 @@ internal object AiuiToolProvider : ToolProvider {
             displayNameRes = R.string.ai_tool_list_my_aiui_apps_name,
             descriptionRes = R.string.ai_tool_list_my_aiui_apps_desc,
             risk = ToolRisk.READ_ONLY,
+            sideEffect = false,
             requiresGlasses = true,
             statusText = "正在查看我的 AI 应用…",
             schema = toolSchema(
@@ -162,7 +163,7 @@ internal object AiuiToolProvider : ToolProvider {
             },
             schema = toolSchema(
                 name = "pull_official_aiui",
-                description = "把眼镜上已安装的官方 AIUI 智能体应用（商店下载，.aix 落在眼镜 AssistServer 私有 remote_sync 目录）拉取到手机：解包出可编辑源码 + 保留 .aix 本地包，登记进 AIUI 应用管理并标记为「官方」。清单来自眼镜日志中的云端同步记录（syncAgentList），拉包走眼镜 WebServer /server/downloadFile。触发口径：用户说“获取官方aiui/拉取官方智能体/把眼镜上的官方应用弄到手机/导入官方 AI 应用”等时调用。不传 appName = 拉取全部；传 appName（可模糊）= 只拉匹配的那个。拉取是幂等的：已拉过的应用自动跳过。拉取副本用独立 agentId，与眼镜官方包完全隔离 —— 删除记录只删手机端，永不触碰眼镜官方包。拉取后用户可直接“打开 <名字>”（走 Lab ink 宿主）或“修改 <名字>”。",
+                description = "把眼镜上已安装的**官方 AIUI 智能体**（商店下载，.aix 在眼镜 AssistServer 私有目录）拉取到手机：解包出可编辑源码 + 保留 .aix 本地包，登记进 AIUI 应用管理并标记「官方」。用户说「获取官方aiui/拉取官方智能体/把眼镜上的官方应用弄到手机」时调用。不传 appName = 拉取全部；传 appName（可模糊）= 只拉匹配的。拉取幂等（已拉过自动跳过）；副本用独立 agentId，与眼镜官方包完全隔离——删除记录只删手机端，永不触碰眼镜官方包。拉取后可直接「打开 <名字>」或「修改 <名字>」。",
                 parameters = mapOf(
                     "type" to "object",
                     "properties" to mapOf(
@@ -177,6 +178,7 @@ internal object AiuiToolProvider : ToolProvider {
             displayNameRes = R.string.ai_tool_list_page_tools_name,
             descriptionRes = R.string.ai_tool_list_page_tools_desc,
             risk = ToolRisk.READ_ONLY,
+            sideEffect = false,
             requiresGlasses = true,
             statusText = "正在读取页面工具清单…",
             schema = toolSchema(

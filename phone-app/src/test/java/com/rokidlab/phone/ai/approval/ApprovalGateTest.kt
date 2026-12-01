@@ -998,6 +998,13 @@ class ApprovalGateTest {
         // 两层判定：全局开关一层、分组收窄一层），且必须同在限流之前（被收窄拒掉的
         // 调用不该烧限流配额）。理由详见 ToolGuards.GroupScopeGuard 的 KDoc。
         //
+        // 2026-11-25：dsh-capability 插在 page-scope 之后（位置 2）。
+        // 理由：两条都是**纯查表的准入面判定**（零副作用、不看会话状态），必须排在任何
+        // 有状态判定（rate-limit）之前 —— 被准入面拒掉的请求不该消耗配额。
+        // 顺序放在 page-scope 之后而不是之前：page-scope 是"第三方制品能不能碰这批工具"
+        // 的上界（对所有第三方面一视同仁），能力面是它之内的下界（逐插件不同）。
+        // 上界先判，日志里"是边界拒的还是声明不足"就一眼可分。
+        //
         // 2026-11-22：remembered-approval 插在 8 与 9 之间（glasses-required 之后、
         // shell-stage 之前）—— 它是唯一显式 Allow 的 guard（「总是允许」记忆），
         // 位置即权力边界：只豁免"问不问用户"，不豁免任何准入 deny；也不许买断
@@ -1005,17 +1012,18 @@ class ApprovalGateTest {
         // ToolGuards.RememberedApprovalGuard 的 KDoc。
         assertEquals(
             listOf(
-                "page-scope",            // 1 页面准入面最外层（只对 AIUI_PAGE）
-                "unknown-tool",          // 2 名字压根不存在（真实 ∪ 伪工具）
-                "tool-disabled",         // 3 用户在设置页关掉了它
-                "group-scope",           // 4 当前聊天分组收窄了它（只对 CONVERSATION/AIUI_PAGE）
-                "unattended-scope",      // 5 无人值守下的只读∪媒体白名单（只对 CONVERSATION）
-                "rate-limit",            // 6 限流（有状态，排在纯判定之后：被拒的不扣配额）
-                "page-elevated-domain",  // 7 页面调 shell/screen 域强制确认（fail-closed）
-                "glasses-required",      // 8 本机模式下的眼镜依赖（只对 CONVERSATION）
-                "remembered-approval",   // 9 「总是允许」记忆（唯一显式 Allow，终止链）
-                "shell-stage",           // 10 run_shell 分阶段审批（更具体的判定优先）
-                "risk-confirmation",     // 11 外部副作用 → 用户确认
+                "page-scope",            // 1 第三方制品的准入面（AIUI_PAGE + DSH_PLUGIN）
+                "dsh-capability",        // 2 插件能力授权面（只对 DSH_PLUGIN，2026-11-25）
+                "unknown-tool",          // 3 名字压根不存在（真实 ∪ 伪工具）
+                "tool-disabled",         // 4 用户在设置页关掉了它
+                "group-scope",           // 5 当前聊天分组收窄了它（只对 CONVERSATION/AIUI_PAGE）
+                "unattended-scope",      // 6 无人值守下的只读∪媒体白名单（只对 CONVERSATION）
+                "rate-limit",            // 7 限流（有状态，排在纯判定之后：被拒的不扣配额）
+                "page-elevated-domain",  // 8 页面/插件调 shell/screen 域强制确认（fail-closed）
+                "glasses-required",      // 9 本机模式下的眼镜依赖（只对 CONVERSATION）
+                "remembered-approval",   // 10 「总是允许」记忆（唯一显式 Allow，终止链）
+                "shell-stage",           // 11 run_shell 分阶段审批（更具体的判定优先）
+                "risk-confirmation",     // 12 外部副作用 → 用户确认
             ),
             ToolGuards.default().map { it.id },
         )

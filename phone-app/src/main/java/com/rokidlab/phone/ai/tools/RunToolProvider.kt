@@ -52,6 +52,7 @@ internal object RunToolProvider : ToolProvider {
             displayNameRes = R.string.ai_tool_list_runs_name,
             descriptionRes = R.string.ai_tool_list_runs_desc,
             risk = ToolRisk.READ_ONLY,
+            sideEffect = false,
             contentTrust = ToolContentTrust.TRUSTED,
             statusText = "正在查看运行任务…",
             schema = toolSchema(
@@ -71,6 +72,7 @@ internal object RunToolProvider : ToolProvider {
             displayNameRes = R.string.ai_tool_read_run_output_name,
             descriptionRes = R.string.ai_tool_read_run_output_desc,
             risk = ToolRisk.READ_ONLY,
+            sideEffect = false,
             contentTrust = ToolContentTrust.UNTRUSTED_EXTERNAL,
             statusText = "正在读取任务输出…",
             schema = toolSchema(

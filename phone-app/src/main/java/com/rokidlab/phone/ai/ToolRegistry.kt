@@ -257,6 +257,7 @@ object ToolRegistry {
      */
     private val providers: List<com.rokidlab.phone.ai.tools.ToolProvider> = listOf(
         com.rokidlab.phone.ai.tools.InfoToolProvider,
+        com.rokidlab.phone.ai.tools.ExpandDomainToolProvider,
         com.rokidlab.phone.ai.tools.KnowledgeToolProvider,
         com.rokidlab.phone.ai.tools.GlassesToolProvider,
         com.rokidlab.phone.ai.tools.TimerToolProvider,
@@ -264,6 +265,7 @@ object ToolRegistry {
         com.rokidlab.phone.ai.tools.MediaToolProvider,
         com.rokidlab.phone.ai.tools.DisplayToolProvider,
         com.rokidlab.phone.ai.tools.GlassHudToolProvider,
+        com.rokidlab.phone.ai.tools.CustomThemeToolProvider,
         com.rokidlab.phone.ai.tools.WebToolProvider,
         com.rokidlab.phone.ai.tools.FilesToolProvider,
         com.rokidlab.phone.ai.tools.ShellToolProvider,
@@ -416,6 +418,14 @@ object ToolRegistry {
     internal fun allToolNames(): List<String> = entries.map { it.name }
 
     /**
+     * 域 → 域内工具条目（P1-2 expand_domain 的域目录/展开用，2026-11-30）。
+     * 含动态 provider —— 展开结果以**当前连接状态**为准（与 schemasFor 同一判据：
+     * 设置页禁用的工具不会被展开进来，因为 schemasFor 每轮读 prefs 校验）。
+     */
+    internal fun entriesInDomain(group: String): List<com.rokidlab.phone.ai.tools.ToolEntry> =
+        entries.filter { it.group == group }
+
+    /**
      * 全量目录（静态 provider + MCP 动态 provider）的 schema 形状问题（空 = 全部合规）。
      *
      * 存在理由（对齐 DSH 的注册期断言）：让「哪个工具的 schema 写错了」有一个
@@ -458,6 +468,19 @@ object ToolRegistry {
      */
     internal fun contentTrustOf(name: String): ToolContentTrust =
         entryByName[name]?.contentTrust ?: ToolContentTrust.TRUSTED
+
+    /**
+     * 取工具的**过程卡展示契约**（P1-5），供 `AgentStep.tool()` 装配过程行。
+     *
+     * 把"过程卡该显示什么"从 UI 侧的硬编码工具名表搬到工具自己的声明里：
+     * 新增内容类/命令类工具时只需在 provider 的 `ToolEntry.presentation` 写一条，
+     * 不再需要改 `AgentStep` 的白名单。
+     *
+     * 查不到声明时由 [ToolPresentation.resolve] 走兼容兜底（旧 4 张表的等价语义），
+     * 保证运行时 MCP 工具、伪工具、尚未迁移的工具行为逐字节不变。
+     */
+    internal fun presentationOf(name: String): ToolPresentation =
+        ToolPresentation.resolve(name, entryByName[name]?.presentation)
 
     /**
      * 伪工具的显示名（唯一产地）。

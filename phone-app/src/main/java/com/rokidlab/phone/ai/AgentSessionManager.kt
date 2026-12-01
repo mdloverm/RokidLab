@@ -396,8 +396,8 @@ private val boundSessionId: String get() = binding.id
      * 与 [SessionDump]（给模型读的连贯文本）同源不同形状：这里保留条目结构，
      * 界面才能按来源筛选、逐条展开看原文。
      */
-    fun trajectory(limit: Int = 300): List<com.rokidlab.phone.ai.session.SessionTrace.Item> =
-        storeOrNull()?.traceItems(limit).orEmpty()
+    fun trajectory(context: Context, limit: Int = 300): List<com.rokidlab.phone.ai.session.SessionTrace.Item> =
+        storeOrNull()?.traceItems(com.rokidlab.phone.ai.session.SessionText.of(context), limit).orEmpty()
 
     /** 轨迹规模摘要（顶部一行）；未绑定会话时返回 null */
     fun trajectorySummary(): com.rokidlab.phone.ai.session.SessionTrace.Summary? =
@@ -411,7 +411,10 @@ private val boundSessionId: String get() = binding.id
      *   也会改变模型的记忆上下文）。所以这里直接按 id 读文件，**不碰绑定状态**。
      */
     fun graphOf(context: Context, sessionId: String): com.rokidlab.phone.ai.session.SessionGraph.Graph =
-        com.rokidlab.phone.ai.session.SessionGraph.build(recordsOf(context, sessionId))
+        com.rokidlab.phone.ai.session.SessionGraph.build(
+            com.rokidlab.phone.ai.session.SessionText.of(context),
+            recordsOf(context, sessionId),
+        )
 
     /** 某个会话的 Markdown 导出（「导出记忆为 md」） */
     fun markdownOf(
@@ -420,6 +423,7 @@ private val boundSessionId: String get() = binding.id
         title: String,
         exportedAt: Long = System.currentTimeMillis(),
     ): String = com.rokidlab.phone.ai.session.SessionGraph.toMarkdown(
+        text = com.rokidlab.phone.ai.session.SessionText.of(context),
         records = recordsOf(context, sessionId),
         title = title,
         exportedAt = exportedAt,
@@ -467,6 +471,10 @@ private val boundSessionId: String get() = binding.id
                     outputChars = it.replyChars,
                     modelCalls = it.modelCalls,
                     elapsedMs = it.elapsedMs,
+                    // P1-8：半截回复的权威信号 = 本轮结束原因（被抢占 / 预算用尽 = 正文不完整）。
+                    // FAILED 由 ChatMsg.failed 的失败提示条承载，这里只标"有正文但没说完"。
+                    partial = it.reason == com.rokidlab.phone.ai.session.TurnEndReason.INTERRUPTED ||
+                        it.reason == com.rokidlab.phone.ai.session.TurnEndReason.BUDGET_EXHAUSTED,
                 )
             },
             sessionTotals = totals?.let {
@@ -526,6 +534,8 @@ data class ContextUsage(
         /** 本轮模型调用次数（>1 = 走了工具循环，用量偏高时的第一解释） */
         val modelCalls: Int?,
         val elapsedMs: Long?,
+        /** 本轮回复是否半截（被抢占 / 预算用尽），气泡内据此显示轻量标记 */
+        val partial: Boolean = false,
     ) {
         /** 服务端没返回真实用量 ⇒ 展示时必须标注为估算 */
         val estimated: Boolean get() = inputTokens == null

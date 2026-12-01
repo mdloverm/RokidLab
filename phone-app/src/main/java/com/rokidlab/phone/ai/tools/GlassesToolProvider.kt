@@ -82,11 +82,12 @@ internal object GlassesToolProvider : ToolProvider {
             displayNameRes = R.string.ai_tool_get_glasses_status_name,
             descriptionRes = R.string.ai_tool_get_glasses_status_desc,
             risk = ToolRisk.READ_ONLY,
+            sideEffect = false,
             requiresGlasses = true,
             statusText = "正在查询眼镜状态…",
             schema = toolSchema(
                 name = "get_glasses_status",
-                description = "查询 Rokid 眼镜的整体状态，一次返回三部分：①电量百分比与充电状态；②存储空间占用（已用/剩余）；③设备系统信息（型号、厂商、Android 版本、SDK 版本、序列号）。凡是问眼镜自身状况的都调用本工具 —— 「眼镜还有多少电」「要充电吗」「存储还剩多少」「内存够不够」「什么型号」「什么版本」「系统信息/设备信息」。数值由设备实时读取，不要凭印象回答。⚠️ 查**手机**的电量/音量/亮度用 get_phone_status。用户**没说哪一端时先问一句**「你是问手机还是眼镜？」（注意：手机与眼镜是两台独立设备，电量不通用）。",
+                description = "查询 Rokid 眼镜整体状态，一次返回：①电量与充电状态；②存储占用（已用/剩余）；③系统信息（型号、厂商、Android/SDK 版本、序列号）。问眼镜自身状况都调本工具（「眼镜还有多少电」「存储还剩多少」「什么型号/版本」）。数值实时读取，不要凭印象回答。⚠️ 查**手机**用 get_phone_status；没说哪端先问一句「手机还是眼镜？」（两台独立设备，电量不通用）。",
                 parameters = mapOf(
                     "type" to "object",
                     "properties" to mapOf<String, Any>(),
@@ -99,6 +100,7 @@ internal object GlassesToolProvider : ToolProvider {
             displayNameRes = R.string.ai_tool_list_glasses_apps_name,
             descriptionRes = R.string.ai_tool_list_glasses_apps_desc,
             risk = ToolRisk.READ_ONLY,
+            sideEffect = false,
             requiresGlasses = true,
             statusText = "正在查询应用列表…",
             schema = toolSchema(
@@ -163,7 +165,8 @@ internal object GlassesToolProvider : ToolProvider {
             },
             schema = toolSchema(
                 name = "manage_glasses_app",
-                description = "安装、停止或卸载 Rokid 眼镜上的应用。action=install 把手机上的 APK 装进眼镜（apkPath 必填，传 APK 在手机存储里的绝对路径，如 /sdcard/Download/xxx.apk；不确定路径先用 list_files(scope=\"downloads\") 查看，也可让用户把 APK 放进「下载」目录）；action=stop 强停眼镜上正在运行的应用；action=uninstall 卸载应用（不可恢复）。stop/uninstall 靠 appName（用户口中的应用名，原样转述）或 packageName（list_glasses_apps 列出的包名）定位。⚠️ 装与卸都会**先向用户确认**；卸载前先向用户复述应用名，确认后再动手。",
+                description = "安装、停止或卸载 Rokid 眼镜上的应用。action=install：把手机上的 APK 装进眼镜（apkPath 必填，APK 在手机存储的绝对路径，如 /sdcard/Download/xxx.apk；不确定先用 list_files(scope=\"downloads\") 查，也可让用户放进「下载」目录）；action=stop：强停运行中的应用；action=uninstall：卸载（不可恢复）。stop/uninstall 靠 appName（用户口中的应用名，原样转述）或 packageName（list_glasses_apps 列出）定位。\n" +
+                    "⚠️ 装与卸都**先向用户确认**；卸载前先复述应用名，确认后再动手。",
                 parameters = mapOf(
                     "type" to "object",
                     "properties" to mapOf(
@@ -195,6 +198,7 @@ internal object GlassesToolProvider : ToolProvider {
             displayNameRes = R.string.ai_tool_list_glasses_files_name,
             descriptionRes = R.string.ai_tool_list_glasses_files_desc,
             risk = ToolRisk.READ_ONLY,
+            sideEffect = false,
             requiresGlasses = true,
             statusText = "正在查看眼镜文件…",
             schema = toolSchema(
@@ -215,6 +219,7 @@ internal object GlassesToolProvider : ToolProvider {
             displayNameRes = R.string.ai_tool_read_glasses_file_name,
             descriptionRes = R.string.ai_tool_read_glasses_file_desc,
             risk = ToolRisk.READ_ONLY,
+            sideEffect = false,
             requiresGlasses = true,
             statusText = "正在读取眼镜文件…",
             schema = toolSchema(
@@ -284,12 +289,10 @@ internal object GlassesToolProvider : ToolProvider {
             schema = toolSchema(
                 name = "screen_mirror_glasses",
                 description = "把 Rokid **眼镜**屏幕实时投到**手机**上（或停止、查状态）。" +
-                    "action=\"start\"：手机上会打开投屏页并连眼镜（⚠️ 首次连接约需 5~15 秒，" +
-                    "App 不在前台时会失败并如实告知）。action=\"stop\"：断开并关闭手机上的投屏页。" +
-                    "action=\"status\"：只报当前状态，不改变任何东西。" +
+                    "action=\"start\"：手机打开投屏页并连眼镜（⚠️ 首次连接约 5~15 秒，App 不在前台会失败并如实告知）；" +
+                    "action=\"stop\"：断开并关掉手机投屏页；action=\"status\"：只报状态，不改任何东西。" +
                     "用户说「把眼镜画面投到手机上」「眼镜投屏」「别投了」时调用。" +
-                    "⚠️ 与 `screen_mirror` 方向相反（那个是把**手机**画面投到**眼镜**）——" +
-                    "用户**没说清哪一端时先问一句**「是把眼镜画面投到手机，还是把手机画面投到眼镜？」",
+                    "⚠️ 与 screen_mirror 方向相反（那个是**手机**投**眼镜**）——没说清哪端先问一句「眼镜投手机，还是手机投眼镜？」",
                 parameters = mapOf(
                     "type" to "object",
                     "properties" to mapOf(

@@ -57,11 +57,7 @@ internal object DisplayToolProvider : ToolProvider {
             sideEffect = true,
             schema = toolSchema(
                 name = "show_image",
-                description = "显示一张图片：默认渲染在手机端对话气泡里；若眼镜已连接，会同时同步到眼镜端悬浮显示（约 12 秒后自动消失）。" +
-                    "当用户说“显示图片”“显示封面”“给我看张图”“把刚才那张图发出来”时调用。" +
-                    "imageUrl 支持两种：① http/https 直链；② 容器内文件路径（/mnt/lab/、/mnt/download/ 下已存在的图片，如拍照落盘、ffmpeg 处理后产物），" +
-                    "本地文件**不需要**先上传，直接传容器路径即可。" +
-                    "若用户只说“显示封面”或想看在播歌曲的封面，可以不传 imageUrl，会自动显示当前播放歌曲的封面。",
+                description = "显示一张图片：默认渲染在手机端对话气泡里；眼镜已连接时同时悬浮显示（约 12 秒后自动消失）。用户说「显示图片」「显示封面」「给我看张图」时调用。imageUrl 两种：① http/https 直链；② 容器内路径（/mnt/lab/、/mnt/download/ 下的图片，如拍照落盘、ffmpeg 产物）——本地文件**不需要**先上传，直接传容器路径。用户只想看在播歌曲封面时可不传 imageUrl，自动显示当前封面。",
                 parameters = mapOf(
                     "type" to "object",
                     "properties" to mapOf(

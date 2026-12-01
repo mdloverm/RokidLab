@@ -9,6 +9,7 @@ import android.net.Uri
 import android.provider.OpenableColumns
 import android.util.Base64
 import android.util.Log
+import com.rokidlab.phone.R
 import com.rokidlab.phone.ai.TextEncoding
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -135,7 +136,8 @@ internal object ChatAttachments {
                 }
             }
         }.onFailure { Log.w(TAG, "displayName failed: ${it.message}") }
-        return uri.lastPathSegment?.substringAfterLast('/')?.takeIf { it.isNotBlank() } ?: "文件"
+        return uri.lastPathSegment?.substringAfterLast('/')?.takeIf { it.isNotBlank() }
+            ?: ctx.getString(R.string.chat_attachment_file_fallback)
     }
 
     /**

@@ -15,6 +15,7 @@ import com.rokidlab.phone.ai.GlassToolConfirmChannel
 import com.rokidlab.phone.ai.NetGuard
 import com.rokidlab.phone.ai.ToolRegistry
 import com.rokidlab.phone.ai.ToolRisk
+import com.rokidlab.phone.ai.dsh.PetSkinStore
 import com.rokidlab.phone.glasses.AiChannel
 import com.rokidlab.phone.glasses.GlassesHandshake
 import com.rokidlab.phone.glasses.HudDataHub
@@ -23,6 +24,7 @@ import com.rokidlab.phone.glasses.HudParts
 import com.rokidlab.phone.glasses.HudRenderer
 import com.rokidlab.phone.glasses.HudThemeStore
 import com.rokidlab.phone.glasses.LinkProtocol
+import com.rokidlab.phone.platform.ProotShell
 import com.rokidlab.phone.store.ChatStateHolder
 import org.json.JSONArray
 import org.json.JSONObject
@@ -106,7 +108,9 @@ internal object GlassHudToolProvider : ToolProvider {
         return context.createConfigurationContext(cfg).getString(R.string.hud_preview_title)
     }
 
-    override val toolNames = setOf("glass_hud", "hud_display", "hud_image")
+    override val toolNames = setOf(
+        "glass_hud", "hud_display", "hud_image", "hud_video", "pet_to_glasses", "pet_action",
+    )
 
     /**
      * 面向模型的 DSL 速查（规范全文见 docs/hud-dsl.md）。要短：模型每轮都背着它。
@@ -178,13 +182,18 @@ v2 参数化与表达式（一套积木组合出效果，不再逐个加 type）
             sideEffect = true,
             schema = toolSchema(
                 name = "glass_hud",
+                // 2026-11-30 描述瘦身（批 A）：DSL_CHEATSHEET（~8.6k 字符）不再常驻 description
+                // （它随 tools 数组进每个请求，哪怕这轮与 HUD 无关也全价/缓存价背一遍），
+                // 改由**首次调用本工具的结果**下发（DSH tool-search 的懒加载模式）——
+                // 只有真要设计 HUD 的会话才付这份语法成本。描述只留：触发词、排他、
+                // load_skill(hud-design) 纪律（HudCheatsheetTest 钉住必须含这两个词）、
+                // 流程与 scene 一致性纪律、主题管理动作表。
                 description = "为眼镜设计并显示生成式 HUD 悬浮层（叠加在表盘之上的图形装饰层，非应用）。当用户说「给眼镜加个 HUD」「HUD 主题/设计 HUD 主题/换个 HUD 主题」「贾维斯界面」「魔法阵风格」「在右上角加个装饰」「关掉 HUD」时调用。" +
                     "⚠️ 排他：HUD 主题/悬浮层一律用本工具，不要用 aiui-dev 技能或 save_code_file/AIUI 应用做 HUD（那是网页小程序路线，不是 HUD）。" +
-                    "⚠️ 创作纪律必读：动手写 scene 前**必须先调用 load_skill(name=\"hud-design\")**——意象→设计推导链（构图/配色/动效必须回溯到用户当轮意象）、默认套路黑名单、多样性铁律、正交示例、参考图工作流都在该技能里。跳过它直接凭下面的语法骨架生成，会产出千篇一律的「默认科幻脸」。" +
-                    "流程：先 action=preview 给用户看手机端预览（实时动画卡）——preview 传了新 scene 时系统会自动附一张渲染帧给你，**先看图自查**（构图与用户意象是否一致、元素有无重叠/越界、墨色层次、密度），有偏差就先修正再交用户；中途随时可用 action=look 主动取帧自查。按反馈修改，满意后 action=try 让用户在眼镜上试戴 60 秒，用户认可后 action=apply 常驻。⚠️ 常驻即入库：用户说「常驻/留下/一直显示/就这样用」时 apply **必须带 name**（从意象取名，如「眼睛」「赛博雨夜」；用户说过名字就用用户的），常驻同时存入主题库——apply 不带 name 只显示不保存，重启/切场景就找不回来了；用户明确说「不用保存」才省略 name。" +
-                    "⚠️ scene 一致性（最高优先级纪律，2026-10-25 实测失守后加强）：对同一个设计做 try/apply/save 时**禁止重新生成 scene**——不传 scene 即自动沿用上一次 preview/try/apply 的 scene。用户说「预览/试戴/上屏/保存/就这个/可以」等动作词而没有要求修改设计时，一律不传 scene；只有用户明确说「改/换/调整/重新设计」时才动 scene。⚠️ 修改/微调一律用 action=edit（ops 只输出改动部分，不重传整段）——整段重传大 scene 会撞模型单轮输出上限导致 JSON 被截断（截断的调用必然失败）；推倒重来才整段重传。" +
-                    "主题管理：用户说「保存这个主题/存为主题」用 action=save（带 name）；「列出我的主题」用 action=list；「用 xx 主题/切到 xx」用 action=use（带 name，直接常驻下发）；「改一下 xx 主题」用 action=load（带 name，返回原文并记为编辑底稿）→ action=edit + ops 微调 → action=save 同名覆盖（save 不传 scene 即保存当前底稿）。" +
-                    DSL_CHEATSHEET,
+                    "⚠️ 创作纪律：动手写 scene 前**必须先调用 load_skill(name=\"hud-design\")**（意象→设计推导链、默认套路黑名单、多样性铁律、参考图工作流都在该技能里）。**完整 DSL 语法速查（场景 JSON 写法/元素/数据绑定/护栏，与解析器同版本）在首次调用本工具的结果里自动返回**——写 scene 前先调一次本工具（任意 action，如 look）拿到速查再照语法写。" +
+                    "流程：先 action=preview 出手机预览（显式传新 scene 时自动附渲染帧，**先看图自查**：构图是否合意象、元素有无重叠越界、墨色层次、密度）；不满意就改了再 preview，满意后 action=try 试戴 60 秒，认可后 action=apply 常驻。⚠️ apply **必须带 name**（从意象取名）才会存入主题库，不带只显示不保存、重启即丢；用户明确说「不用保存」才省略。" +
+                    "⚠️ scene 一致性（最高优先级）：对同一设计做 try/apply/save **禁止重新生成 scene**——不传 scene 即自动沿用上一次。用户说「预览/试戴/上屏/保存/就这个/可以」等动作词而没有要求修改设计时一律不传 scene；只有明确说「改/换/调整/重新设计」才动 scene。修改/微调一律用 action=edit（ops 只输出改动，不重传整段——大 scene 整段重传会撞模型单轮输出上限被截断，必失败）；推倒重来才整段重传。" +
+                    "主题管理：「保存这个主题」=save（带 name）；「列出我的主题」=list；「用 xx/切到 xx」=use（带 name，常驻下发）；「改一下 xx 主题」=load（返回原文并记为编辑底稿）→ edit 微调 → save 同名覆盖（save 不传 scene 即保存底稿）。",
                 parameters = mapOf(
                     "type" to "object",
                     "properties" to mapOf(
@@ -244,11 +253,10 @@ v2 参数化与表达式（一套积木组合出效果，不再逐个加 type）
             sideEffect = true,
             schema = toolSchema(
                 name = "hud_display",
-                description = "把实时数据写到眼镜 HUD：两条路——① text：一条短文本（≤20 字符）写入 tool_result 数据键；" +
+                description = "把实时数据写到眼镜 HUD：① text：一条短文本（≤20 字符）写入 tool_result 数据键；" +
                     "② data：批量写 ext.* 动态数据键（{\"键短名\":\"值\"}，值≤20 字符，空串=清除该键，" +
-                    "键会自动加 ext. 前缀，如 {\"mood\":\"calm\"} → ext.mood），" +
-                    "常驻场景里绑定 {\"bind\":{\"key\":\"ext.mood\",...}} 的元素立即更新——这是自定义数据进 HUD 的入口" +
-                    "（如专注分钟数、心情、倒计时状态、来自搜索/其他工具结果的数值）。" +
+                    "键自动加 ext. 前缀），常驻场景里 bind 到该键的元素立即更新——自定义数据进 HUD 的入口" +
+                    "（如专注分钟数、心情、来自搜索/其他工具结果的数值）。" +
                     "text 与 data 至少给一个。仅当 apply 过含相应绑定的场景才可见——没有就先 glass_hud 设计一个。" +
                     "眼镜未连接时数据暂存（重连自动补发），手机预览实时可见。",
                 parameters = mapOf(
@@ -280,11 +288,7 @@ v2 参数化与表达式（一套积木组合出效果，不再逐个加 type）
             sideEffect = true,
             schema = toolSchema(
                 name = "hud_image",
-                description = "为 HUD 场景登记一张主视觉图片（两步式第一步）：传入图片地址（http/https URL、**本地文件路径** file:// 或绝对路径、或 base64），" +
-                    "返回资源 id 与尺寸；然后在 glass_hud 的 scene 里用 {\"type\":\"image\",\"id\":\"<返回的id>\",\"x\",\"y\",\"w\",\"h\"} 引用。" +
-                    "适合「HUD 中间用这张图」的需求：登记后把 image 元素放构图重心，矢量元素做配套装饰。" +
-                    "用户在对话里发过图时，该轮用户消息会附带给它一个 file:// 本地路径 —— 直接传那个路径（手机端自己读文件解码），不要改画矢量图、也不要找外部 URL。" +
-                    "最多登记 4 张，新登记会顶掉最旧的（返回的 id 随之过期）。",
+                description = "为 HUD 场景登记一张主视觉图片（两步式第一步）：传图片地址（http/https URL、file:// 本地路径、或 base64）返回资源 id 与尺寸；再在 glass_hud 的 scene 里用 {\"type\":\"image\",\"id\":\"<id>\",\"x\",\"y\",\"w\",\"h\"} 引用。用户在对话里发过图时，直接传该轮附带的 file:// 路径（手机端自己解码），不要改画矢量图、也不要找外部 URL。最多 4 张，新登记顶掉最旧（旧 id 随之过期）。",
                 parameters = mapOf(
                     "type" to "object",
                     "properties" to mapOf(
@@ -297,14 +301,93 @@ v2 参数化与表达式（一套积木组合出效果，不再逐个加 type）
                 ),
             ),
         ),
+        ToolEntry(
+            name = "hud_video",
+            group = ToolRegistry.DOMAIN_DISPLAY,
+            displayNameRes = R.string.ai_tool_hud_video_name,
+            descriptionRes = R.string.ai_tool_hud_video_desc,
+            risk = ToolRisk.LOCAL_SIDE_EFFECT,
+            statusText = "正在推送 HUD 视频…",
+            // ⚠️ 视频资源必须先于引用它的 glass_hud 场景到达眼镜端（先推资源后推场景），
+            //   必须与 glass_hud 保序 ⇒ sideEffect（与 hud_image 同因）
+            sideEffect = true,
+            schema = toolSchema(
+                name = "hud_video",
+                description = "为 HUD 场景登记一段透明视频（两步式第一步）：传入本地 webm 文件路径（如桌宠皮肤的动画 webm），" +
+                    "返回资源 id；然后在 glass_hud 的 scene 里用 {\"type\":\"video\",\"id\":\"<返回的id>\",\"x\",\"y\",\"w\",\"h\"} 引用。" +
+                    "视频必须带 alpha 通道（透明背景 webm），眼镜端以透明浮层原样播放；最多登记 2 段，新登记顶掉最旧。" +
+                    "适合「桌宠动画/角色动效上眼镜」的需求；纯静态图请用 hud_image（体积小得多）。",
+                parameters = mapOf(
+                    "type" to "object",
+                    "properties" to mapOf(
+                        "video" to mapOf(
+                            "type" to "string",
+                            "description" to "webm 文件的本地路径（file:// 或绝对路径，如 /sdcard/Download/Lab/dsh-host/<皮肤>/assets/webm/<动画名>.webm）",
+                        ),
+                    ),
+                    "required" to listOf("video"),
+                ),
+            ),
+        ),
+        // ── 桌宠一键上眼镜（2026-11-26）：把"取资源→推视频→推场景"三步合成一句话 ──
+        ToolEntry(
+            name = "pet_to_glasses",
+            group = ToolRegistry.DOMAIN_DISPLAY,
+            displayNameRes = R.string.ai_tool_pet_to_glasses_name,
+            descriptionRes = R.string.ai_tool_pet_to_glasses_desc,
+            risk = ToolRisk.LOCAL_SIDE_EFFECT,
+            statusText = "正在把桌宠送到眼镜…",
+            sideEffect = true,
+            schema = toolSchema(
+                name = "pet_to_glasses",
+                description = "一句话把当前已激活的桌宠（含它正在播放的待机/刚做的动作）送到眼镜上常驻显示。" +
+                    "内部自动完成：定位桌宠皮肤→取其 idle 透明 webm→推视频资源→推 HUD 场景（loop 循环）。" +
+                    "用户说「把宠物弄到眼镜」「桌宠去眼镜」「在眼镜上显示宠物」等即调本工具，" +
+                    "不要为了它去手拼 hud_video + glass_hud 两步。要播指定动作请用 pet_action。",
+                parameters = mapOf(
+                    "type" to "object",
+                    "properties" to mapOf<String, Any>(),
+                ),
+            ),
+        ),
+        ToolEntry(
+            name = "pet_action",
+            group = ToolRegistry.DOMAIN_DISPLAY,
+            displayNameRes = R.string.ai_tool_pet_action_name,
+            descriptionRes = R.string.ai_tool_pet_action_desc,
+            risk = ToolRisk.LOCAL_SIDE_EFFECT,
+            statusText = "正在让桌宠做动作…",
+            sideEffect = true,
+            schema = toolSchema(
+                name = "pet_action",
+                description = "让眼镜上的桌宠做一个指定动作（中文名，如「优雅女仆舞」「蓝鲸现世」「东张西望」）。" +
+                    "自动按名字在桌宠皮肤动画池里找对应 webm→推视频资源→推 HUD 场景播一次→播完自动恢复待机。" +
+                    "用户说「让宠物跳个舞」「宠物做个蓝鲸现世」「让它东张西望」等即调本工具。" +
+                    "动作名拿不准时先不传 action 调一次，会返回可用动作清单让用户选。",
+                parameters = mapOf(
+                    "type" to "object",
+                    "properties" to mapOf(
+                        "action" to mapOf(
+                            "type" to "string",
+                            "description" to "动作中文名（模糊匹配，如「优雅女仆舞」「蓝鲸现世」）；留空则返回当前皮肤可用动作清单",
+                        ),
+                    ),
+                ),
+            ),
+        ),
     )
 
     override fun execute(context: Context, name: String, args: JSONObject): String {
         ensureCustomFontLoader(context)
+        // 任何非「宠物上眼镜」的 HUD 操作都停掉桌宠轮播，避免抢占眼镜的单场景槽
+        if (name != "pet_to_glasses") stopPetAutoPlay()
         return when (name) {
             "glass_hud" -> executeGlassHud(context, args)
             "hud_display" -> pushHudData(args)
             "hud_image" -> executeHudImage(context, args)
+            "hud_video" -> executeHudVideo(context, args)
+            "pet_to_glasses" -> executePetToGlasses(context)
+            "pet_action" -> executePetAction(context, args)
             else -> throw IllegalArgumentException("未知工具: $name")
         }
     }
@@ -322,9 +405,19 @@ v2 参数化与表达式（一套积木组合出效果，不再逐个加 type）
         }
     }
 
+    /**
+     * 速查是否已随工具结果发过（2026-11-30 批 A 描述瘦身）。
+     * DSL_CHEATSHEET 从 description 挪到**首次调用结果**下发（懒加载）：进程内一次即可
+     * ——工具结果落在会话历史里，同会话后续轮一直可回看；解析报错也自带纠错提示，
+     * 历史被压缩丢掉速查时模型重写 scene 报错后会经 lastParseError 自愈。
+     * 不按会话重置的代价：换会话后若首调不拿速查就写 scene 且一次写对，速查缺席
+     * ——概率低且无行为损失（速查是语法参考，不是许可）。
+     */
+    private var cheatsheetDelivered = false
+
     private fun executeGlassHud(context: Context, args: JSONObject): String {
         val action = args.optString("action").trim()
-        return when (action) {
+        val result = when (action) {
             "preview" -> preview(context, args)
             "try" -> push(context, args, action)
             "apply" -> push(context, args, action)
@@ -339,6 +432,13 @@ v2 参数化与表达式（一套积木组合出效果，不再逐个加 type）
             "part_list" -> listParts(context)
             else -> "action 必须是 preview/try/apply/look/hide/save/list/use/load/edit/part_save/part_list"
         }
+        // 批 A：首次调用自动附带完整语法速查（成功/失败结果都带——失败时模型当场就有
+        // 语法可修正，不必再绕一轮）。速查进的是本轮工具结果消息，不占 tools 数组。
+        if (cheatsheetDelivered) return result
+        cheatsheetDelivered = true
+        return "【HUD 场景 DSL 完整语法速查（首次调用自动附带，写/改 scene 时照此语法；创作规范见技能 hud-design）】\n" +
+            DSL_CHEATSHEET +
+            "\n【速查结束】本次调用结果：\n" + result
     }
 
     // ── preview ──────────────────────────────────────────────────
@@ -1033,6 +1133,333 @@ v2 参数化与表达式（一套积木组合出效果，不再逐个加 type）
             if (r == 0) GlassesPush.OK else GlassesPush.FAILED
         }.onFailure { Log.w(TAG, "push hud_image failed: ${it.message}") }
             .getOrDefault(GlassesPush.FAILED)
+    }
+
+    /** 单段视频体积上限（10MB）：VP9 透明 webm 实测 400–600KB/段，超限多半是拿错了文件 */
+    private const val MAX_VIDEO_BYTES = 10L * 1024 * 1024
+
+    /** 片间节流（ms）：CXR 是串行链，紧循环直发 ~135 片容易打满队列（AIUI sourceStream 片少未暴露） */
+    private const val VIDEO_CHUNK_INTERVAL_MS = 15L
+
+    /** 桌宠一次性动作播完后回待机的延时（webm 时长解析不可靠，取保守值） */
+    private const val ACTION_RETURN_MS = 4_000L
+
+    /** 已登记视频的 id 序号与 LRU（眼镜端同款 2 槽；id 失效语义与 hud_image 一致） */
+    private val videoLock = Any()
+    private val registeredVideos = LinkedHashMap<String, String>() // id -> 本地源路径
+    private var videoSeq = 0
+
+    // ── 桌宠自动轮播（2026-11-26）：像手机端 client.js 一样随机换动作 ──────────
+    /** 轮播节奏：回 idle 后静置多久再抽下一个。每轮要重推动作+idle 两段 webm（约 270 片），
+     *  CXR 串行链不宜太密 —— 10s 静置约 18s 一轮，既有变化又不打满队列。 */
+    private const val PET_IDLE_GAP_MS = 10_000L
+    /** 单次动作的观看时长（回 idle 的延时；webm 多为 8–10s） */
+    private const val PET_ACTION_VIEW_MS = 8_000L
+
+    /** 世代计数：每次启动/停止自增，旧循环的回调靠它自我失效（防取消后复燃） */
+    private var petAutoGen = 0
+    private val petAutoHandler = Handler(Looper.getMainLooper())
+    /** 随机源（仅主线程访问）与上一个动作名（避免连续重复同一个） */
+    private val petRandom = java.util.Random()
+    private var petLastAction: String? = null
+
+    /** 停掉桌宠自动轮播：世代自增使在途回调失效；手动动作/其他 HUD 操作时调用 */
+    private fun stopPetAutoPlay() {
+        petAutoGen += 1
+        petLastAction = null
+    }
+
+    /**
+     * 抽取本拍要播的动作名（纯函数，单测可覆盖）。
+     * [roll] = 0..99 的权重骰：>=25 才播动作，其余本拍只待机（模拟 client.js idle 高权重）。
+     * 排除上一个动作避免连续重复；空池/只待机返回 null。
+     */
+    internal fun pickPetActionName(
+        names: List<String>,
+        lastAction: String?,
+        roll: Int,
+        pick: Int,
+    ): String? {
+        if (roll < 25 || names.isEmpty()) return null
+        val pool = if (lastAction == null) names else names.filter { it != lastAction }
+        if (pool.isEmpty()) return null
+        return pool[Math.floorMod(pick, pool.size)]
+    }
+
+    /**
+     * 启动桌宠自动轮播：从当前皮肤的中文动作池按权重随机抽一个推到眼镜试播，
+     * [PET_ACTION_VIEW_MS] 后回 idle，再静置 [PET_IDLE_GAP_MS] 抽下一个，如此往复。
+     * 逻辑放在手机端（眼镜只是显示器），对齐桌宠 client.js 的 animationWeights 思路：
+     * idle 高权重时只回待机不插播，其余权重抽动作；不重复上一个动作。
+     */
+    private fun startPetAutoPlay(context: Context, assets: PetAssets) {
+        val gen = ++petAutoGen
+        val appCtx = context.applicationContext
+        fun scheduleNext(delayMs: Long) {
+            petAutoHandler.postDelayed({
+                if (gen != petAutoGen) return@postDelayed // 已被取消/被新循环取代
+                tickPetAuto(appCtx, assets, gen) { d -> scheduleNext(d) }
+            }, delayMs)
+        }
+        scheduleNext(PET_IDLE_GAP_MS)
+    }
+
+    /** 轮播一拍：抽动作（可能决定本拍只待机）→推 try→延时回 idle→排下一拍 */
+    private fun tickPetAuto(
+        context: Context,
+        assets: PetAssets,
+        gen: Int,
+        next: (Long) -> Unit,
+    ) {
+        val animDir = assets.animDir
+        val files = animDir?.listFiles { f -> f.isFile && f.name.endsWith(".webm", true) }
+            ?.map { it.name.removeSuffix(".webm") } ?: emptyList()
+        // 权重：25% 本拍只待机（模拟 client.js idle 高权重），其余抽一个动作；不重复上一个
+        val action = pickPetActionName(
+            files, petLastAction, petRandom.nextInt(100), petRandom.nextInt(Int.MAX_VALUE),
+        )
+        if (action == null) {
+            next(PET_IDLE_GAP_MS) // 本拍纯待机/无可用动作，稍后再抽
+            return
+        }
+        val file = java.io.File(animDir, "$action.webm")
+        val id = registerAndPushWebm(context, file) ?: run {
+            Log.w(TAG, "petAuto: push action failed ${file.name}")
+            next(PET_IDLE_GAP_MS)
+            return
+        }
+        petLastAction = action
+        // 试播动作（try 不顶掉常驻语义，但眼镜端是单场景，try 会替换当前 apply；
+        // 到期回 idle 由本轮播统一负责，不再走 scheduleReturnToIdle 以免双重定时器）
+        val r = pushVideoScene(context, id, loop = false, apply = false)
+        if (r != GlassesPush.OK) {
+            Log.w(TAG, "petAuto: scene failed ${pushNote(r)}")
+        }
+        petAutoHandler.postDelayed({
+            if (gen != petAutoGen) return@postDelayed
+            // 回 idle 常驻
+            assets.idle?.let { idle ->
+                val idleId = registerAndPushWebm(context, idle)
+                if (idleId != null) pushVideoScene(context, idleId, loop = true, apply = true)
+            }
+            next(PET_IDLE_GAP_MS)
+        }, PET_ACTION_VIEW_MS)
+    }
+
+    /**
+     * hud_video（2026-11-26）：读本地透明 webm → base64 → 按 [AiChannel.VIDEO_CHUNK_CHARS]
+     * 分片逐片下发（TOPIC_HUD_VIDEO）→ 眼镜端攒齐落盘 hud_videos/<id>.webm。
+     * 只收本地路径：视频体积大，走 URL/下载链路既慢又难鉴权；桌宠动画等资源本来就在本机。
+     */
+    private fun executeHudVideo(context: Context, args: JSONObject): String {
+        val raw = args.optString("video").trim()
+        if (raw.isEmpty()) return "缺 video 字段（本地 webm 文件路径）"
+        if (raw.startsWith("http://") || raw.startsWith("https://")) {
+            return "不支持 http(s) 地址：视频体积大，请改传本地文件路径（如桌宠皮肤 assets/webm/ 下的动画文件）"
+        }
+        val path = raw.removePrefix("file://")
+        val file = java.io.File(path)
+        if (!file.isFile) return "本地视频不存在：$path"
+        if (file.length() > MAX_VIDEO_BYTES) {
+            return "视频过大（${file.length() / 1024}KB > ${MAX_VIDEO_BYTES / 1024}KB）：请换更短的动画片段"
+        }
+        val bytes = runCatching { file.readBytes() }.getOrElse {
+            return "视频读取失败：${it.message?.take(120)}"
+        }
+        val b64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
+        val id: String
+        synchronized(videoLock) {
+            videoSeq += 1
+            id = "vid$videoSeq"
+            registeredVideos[id] = file.absolutePath
+            while (registeredVideos.size > HudDsl.MAX_VIDEOS) {
+                registeredVideos.entries.iterator().let { it.next(); it.remove() }
+            }
+        }
+        val push = sendVideoToGlasses(context, id, b64)
+        val note = when (push) {
+            GlassesPush.OK -> "视频已分片下发眼镜端。"
+            GlassesPush.NOT_CONNECTED -> "眼镜未连接，视频暂未下发（连接后重新调 hud_video 一次即可）。"
+            GlassesPush.UNSUPPORTED -> "眼镜端版本过旧不支持 HUD 视频，手机端登记不受影响。"
+            else -> "视频下发眼镜端失败（分片中途可能缺失），请重调一次 hud_video。"
+        }
+        return "已登记 HUD 视频：id=$id（${file.name}，${bytes.size / 1024}KB，${b64.length / AiChannel.VIDEO_CHUNK_CHARS + 1} 片）。$note\n" +
+            "下一步：在 glass_hud 的 scene 里引用 {\"type\":\"video\",\"id\":\"$id\",\"x\":0,\"y\":0,\"w\":..,\"h\":..}" +
+            "（坐标语义与 image 相同：x,y=框中心相对画面中心的偏移，居中写 0,0；可选 loop:true 循环、speed:0.5~2 变速；" +
+            "视频元素也支持 expr: 逐帧动画——如 x:\"expr:sin(t*0.4)*100\" 让它来回溜达）。"
+    }
+
+    /**
+     * 分片下发视频资源（先资源后场景，与 [sendImageToGlasses] 同因必须保序）。
+     * 逐片 [AiChannel.encodeHudVideo] → TOPIC_HUD_VIDEO；任一片失败即中止（眼镜端缺片不落盘，重推即可）。
+     */
+    private fun sendVideoToGlasses(context: Context, id: String, b64: String): GlassesPush {
+        if (GlassesHandshake.supports(LinkProtocol.Cap.HUD) == false) return GlassesPush.UNSUPPORTED
+        val session = GlassToolConfirmChannel.global.liveSession() ?: return GlassesPush.NOT_CONNECTED
+        val link = session.cxrLink ?: return GlassesPush.NOT_CONNECTED
+        return runCatching {
+            val chunks = AiChannel.chunkBase64(b64, AiChannel.VIDEO_CHUNK_CHARS)
+            var sent = 0
+            for ((idx, piece) in chunks.withIndex()) {
+                val caps = Caps()
+                for (f in AiChannel.encodeHudVideo(id, idx, chunks.size, piece)) caps.write(f)
+                val r = session.rawSendCustomCmd(link, AiChannel.TOPIC_HUD_VIDEO, caps)
+                if (r != 0) {
+                    Log.w(TAG, "push hud_video id=$id chunk $idx/${chunks.size} -> $r（中止）")
+                    return GlassesPush.FAILED
+                }
+                sent += 1
+                if (VIDEO_CHUNK_INTERVAL_MS > 0 && idx < chunks.size - 1) {
+                    Thread.sleep(VIDEO_CHUNK_INTERVAL_MS)
+                }
+            }
+            Log.i(TAG, "push hud_video id=$id chunks=$sent b64Len=${b64.length} -> OK")
+            GlassesPush.OK
+        }.onFailure { Log.w(TAG, "push hud_video failed: ${it.message}") }
+            .getOrDefault(GlassesPush.FAILED)
+    }
+
+    // ── 桌宠一键上眼镜（2026-11-26）──────────────────────────────────
+    // 用户口径：说一句「把宠物弄到眼镜」就显示、「让宠物跳个舞」就做动作。
+    // 这两条把 hud_video（资源）+ glass_hud（场景）两步合成一步，避免让模型手拼 DSL。
+    // 资源全部来自当前激活皮肤的本地 webm（已导入、已归一化），零网络、零外部内容。
+
+    /** 桌宠动画资源定位结果：idle 待机 webm + 中文名动画池目录（可能 null） */
+    private data class PetAssets(
+        val idle: java.io.File?,
+        val animDir: java.io.File?,
+        val skinName: String,
+    )
+
+    /**
+     * 定位当前激活桌宠的资源。两条来源（对齐 [PetSkinStore] 已归一化的结构）：
+     *  1. `videos["idle"]` —— 五相位归一化资源（所有皮肤都有，稳定）
+     *  2. 宿主共享盘 `dsh-host/<skinId>/assets/webm/` —— dsh 官方 106 个中文名动画池（ pet_action 用）
+     * 两个来源都只在 App 已导入的本地文件里找，绝不扫外部存储任意路径。
+     */
+    private fun resolvePetAssets(context: Context): PetAssets {
+        val skin = PetSkinStore.activeSkin ?: run {
+            PetSkinStore.loadActive(context)
+            PetSkinStore.activeSkin
+        }
+        val idle = skin?.videos?.get("idle")?.let { java.io.File(it).takeIf { f -> f.isFile } }
+        val hostRoot = java.io.File(ProotShell.shareStatus(context).hostPath, "dsh-host")
+        val animDir = skin?.id?.let { id ->
+            java.io.File(java.io.File(hostRoot, id), "assets/webm").takeIf { it.isDirectory }
+        }
+        return PetAssets(idle, animDir, skin?.name ?: "默认桌宠")
+    }
+
+    /** 按中文动作名在动画池里找 webm：精确 > 包含 > 被包含，避免"舞"匹配到一堆 */
+    private fun findActionFile(dir: java.io.File?, action: String): java.io.File? {
+        if (dir == null || action.isBlank()) return null
+        val want = action.trim().removeSuffix(".webm")
+        val files = dir.listFiles { f -> f.isFile && f.name.endsWith(".webm", true) } ?: return null
+        val exact = files.firstOrNull { it.name.removeSuffix(".webm") == want }
+        if (exact != null) return exact
+        val contains = files.filter { it.name.contains(want, true) }
+        if (contains.size == 1) return contains.first()
+        // 动作名被文件名包含（用户说"女仆舞"，文件名"优雅女仆舞"）
+        val reverse = files.filter { want.contains(it.name.removeSuffix(".webm"), true) }
+        return reverse.singleOrNull()
+    }
+
+    /** 分配 video id + 读字节 + 分片推送（复用 [executeHudVideo] 同款链路），返回 id；失败 null */
+    private fun registerAndPushWebm(context: Context, file: java.io.File): String? {
+        if (!file.isFile || file.length() > MAX_VIDEO_BYTES) return null
+        val bytes = runCatching { file.readBytes() }.getOrNull() ?: return null
+        val b64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
+        val id = synchronized(videoLock) {
+            videoSeq += 1
+            val v = "vid$videoSeq"
+            registeredVideos[v] = file.absolutePath
+            while (registeredVideos.size > HudDsl.MAX_VIDEOS) {
+                registeredVideos.entries.iterator().let { it.next(); it.remove() }
+            }
+            v
+        }
+        return if (sendVideoToGlasses(context, id, b64) == GlassesPush.OK) id else null
+    }
+
+    /**
+     * 拼一个 video HUD 场景并 apply 常驻/try 试播。
+     * 尺寸按桌宠 webm 的原生 16:9 + DSL 设计空间 480×640 取满宽：w=480 h=270。
+     * 旧版 200×130（≈1.54）比 16:9 更方，contain 后上下留白 —— 绿屏上就是「绿色边框」。
+     * 2026-11-26 起眼镜端把视频画进 DSL 画布（不再是独立浮层），满宽无留白。
+     */
+    private fun pushVideoScene(context: Context, id: String, loop: Boolean, apply: Boolean): GlassesPush {
+        val el = JSONObject()
+            .put("type", "video").put("id", id)
+            .put("x", 0).put("y", 0).put("w", 480).put("h", 270)
+            .put("loop", loop)
+        val dsl = JSONObject().put("v", 1)
+            .put("scene", org.json.JSONArray().put(el)).toString()
+        return sendToGlasses(context, if (apply) "apply" else "try", dsl)
+    }
+
+    /** toast/日志用：推眼镜失败原因 */
+    private fun pushNote(r: GlassesPush): String = when (r) {
+        GlassesPush.OK -> ""
+        GlassesPush.NOT_CONNECTED -> "眼镜未连接，请连上后重试"
+        GlassesPush.APP_NOT_READY -> "眼镜端 RokidLink 未就绪"
+        GlassesPush.UNSUPPORTED -> "眼镜端版本过旧，不支持 HUD 视频"
+        else -> "下发失败，请重试"
+    }
+
+    /** 播完自动回待机：延时重推 idle 场景（一次性动作场景是 try，几秒后 apply 回 idle） */
+    private fun scheduleReturnToIdle(context: Context, idleFile: java.io.File) {
+        Handler(Looper.getMainLooper()).postDelayed({
+            runCatching {
+                val id = registerAndPushWebm(context, idleFile) ?: return@postDelayed
+                pushVideoScene(context, id, loop = true, apply = true)
+                Log.i(TAG, "pet_action: returned to idle scene id=$id")
+            }.onFailure { Log.w(TAG, "pet_action return-to-idle failed: ${it.message}") }
+        }, ACTION_RETURN_MS)
+    }
+
+    /** 取当前桌宠 → 推 idle 到眼镜常驻 */
+    private fun executePetToGlasses(context: Context): String {
+        val assets = resolvePetAssets(context)
+        val idle = assets.idle ?: return "当前桌宠没有可用的待机动画（idle webm），请先确认桌宠已正确导入。" +
+            "皮肤：${assets.skinName}"
+        val id = registerAndPushWebm(context, idle)
+            ?: return "桌宠视频推送失败（${pushNote(GlassesPush.FAILED)}）；文件：${idle.name}"
+        val r = pushVideoScene(context, id, loop = true, apply = true)
+        val note = pushNote(r)
+        return if (note.isEmpty()) {
+            // 启动随机轮播（像手机桌宠一样自己换动作），有动作池才轮得起来
+            if (assets.animDir?.isDirectory == true) startPetAutoPlay(context, assets)
+            "已把「${assets.skinName}」送到眼镜，正在循环播放待机动画。" +
+                if (assets.animDir?.isDirectory == true) " 它会像在手机上一样，每隔几秒随机换一个动作。" else ""
+        } else {
+            "视频已登记，但场景下发失败：$note"
+        }
+    }
+
+    /** 按动作名推一次性动画，播完回待机；不传 action 时给出可用动作清单 */
+    private fun executePetAction(context: Context, args: JSONObject): String {
+        val assets = resolvePetAssets(context)
+        val action = args.optString("action").trim()
+        if (action.isEmpty()) {
+            val names = assets.animDir?.listFiles { f -> f.isFile && f.name.endsWith(".webm", true) }
+                ?.map { it.name.removeSuffix(".webm") }?.sorted() ?: emptyList()
+            return if (names.isEmpty()) {
+                "当前桌宠「${assets.skinName}」没有中文名动画池。可以说「把宠物弄到眼镜」先看待机形象。"
+            } else {
+                "「${assets.skinName}」支持 ${names.size} 个动作。请说一个名字，例如「${names.first()}」。\n" +
+                    names.joinToString("、")
+            }
+        }
+        val file = findActionFile(assets.animDir, action)
+            ?: return "没找到动作「$action」。可以说「让宠物做动作」不带名字，我会列出全部可用动作。"
+        val id = registerAndPushWebm(context, file)
+            ?: return "动作视频推送失败，请重试。"
+        val r = pushVideoScene(context, id, loop = false, apply = false)
+        val note = pushNote(r)
+        if (note.isNotEmpty()) return "动作视频已登记，但场景下发失败：$note"
+        // 播完回待机（若当前皮肤有 idle）
+        assets.idle?.let { scheduleReturnToIdle(context, it) }
+        return "眼镜上的桌宠正在做「${file.name.removeSuffix(".webm")}」，稍后自动回到待机。"
     }
 
     /**

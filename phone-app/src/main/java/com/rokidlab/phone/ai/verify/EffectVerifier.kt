@@ -2,6 +2,9 @@ package com.rokidlab.phone.ai.verify
 
 import android.content.Context
 import android.util.Log
+import com.rokidlab.phone.ai.dsh.WallpaperStore
+import com.rokidlab.phone.ai.llm.ToolOutputContract
+import com.rokidlab.phone.design.theme.BrewThemeManager
 import com.rokidlab.phone.glasses.HudThemeStore
 import com.rokidlab.phone.platform.ProotShell
 import com.rokidlab.phone.store.buildImageRequest
@@ -77,6 +80,7 @@ object EffectVerifiers {
         "show_image" to ShowImageEffectChecker,
         "glass_hud" to GlassHudEffectChecker,
         "send_sms" to SmsEffectChecker,
+        "make_theme" to MakeThemeEffectChecker,
     )
 
     /** 防漂移测试读口：核验器 key 集合 */
@@ -228,6 +232,16 @@ internal object GlassHudEffectChecker : ToolEffectChecker {
     override fun check(context: Context, args: JSONObject, toolResult: String): EffectVerification? {
         val action = args.optString("action").trim()
         val name = args.optString("name").trim()
+        if (action == "edit") {
+            // P1-6：edit 分支返回的是编辑后的 HUD 场景 DSL JSON（root.toString()）。
+            // 大 scene 被模型截断成半截 JSON 是实测高频故障——模型拿到半截结构仍可能宣称"改好了"。
+            // 输出契约校验只认 {…} 形态且必需键齐全；非 JSON 的错误文本由其它分支处理。
+            return ToolOutputContract.checkJsonObject(
+                result = toolResult,
+                requiredKeys = setOf("v", "bg", "scene"),
+                claim = "编辑后的 HUD 场景 DSL",
+            )
+        }
         return when (action) {
             "save" -> {
                 if (!toolResult.startsWith("主题「")) return null // 失败/缺参文本已诚实
@@ -265,6 +279,48 @@ internal fun verifyThemeClaim(
             "主题「$name」已确认入库（id=${state.themeId}）" +
                 if (requireResident) "，眼镜常驻状态指向该主题" else "",
         )
+}
+
+/**
+ * make_theme 的效果核验（2026-11-27）：守「工具说已换色 ↔ 设计层当前配色 id 真是它」这条等号。
+ *
+ * provider 成功文本里带 `id=<主题id>`；核验时读 [BrewThemeManager.activeCustomId] 对账。
+ * 失败文本（「主题生成失败…」）已诚实、不核验；文本里没 id（异常分支）也不核验。
+ *
+ * 🚨 眼镜配色推送无 sink 属**如实声明**，不是失败——provider 文本已写明「眼镜端不会变色」，
+ * 核验器不把「眼镜没变」判成 Failed（那是设计内状态，不是声明与状态不符）。
+ */
+internal object MakeThemeEffectChecker : ToolEffectChecker {
+
+    /** 激活 id 探针（测试注入；生产 = BrewThemeManager 真实状态）。 */
+    @Volatile
+    internal var activeIdProbe: () -> String? = { BrewThemeManager.activeCustomId }
+
+    /** 激活壁纸探针（测试注入；生产 = WallpaperStore 真实状态）；主题带壁纸才核验。 */
+    @Volatile
+    internal var activeWallpaperIdProbe: () -> String? = { WallpaperStore.activeWallpaper?.id }
+
+    override fun check(context: Context, args: JSONObject, toolResult: String): EffectVerification? {
+        if (toolResult.startsWith("主题生成失败") || toolResult.startsWith("主题生成异常")) return null
+        val id = Regex("id=(custom-[0-9a-f-]+)").find(toolResult)?.groupValues?.get(1) ?: return null
+        val active = activeIdProbe()
+        if (active != id) {
+            return EffectVerification.Failed(
+                "工具宣称主题「$id」已应用到手机端，但当前激活配色 id=${active ?: "无"}——不要向用户宣称已换色",
+            )
+        }
+        // 「图片当壁纸」的等号：宣称背景已换 ⇔ 当前激活壁纸真是那张图。
+        // 壁纸失败时工具文本只说失败、不带壁纸 id，这里自然不核验。
+        val claimedWallpaper = Regex("壁纸 id=(dsh-wall-[0-9A-Za-z-]+)")
+            .find(toolResult)?.groupValues?.get(1)
+        if (claimedWallpaper != null && activeWallpaperIdProbe() != claimedWallpaper) {
+            return EffectVerification.Failed(
+                "工具宣称聊天背景已设为壁纸 $claimedWallpaper，但当前激活壁纸 id=${activeWallpaperIdProbe() ?: "无"}" +
+                    "——不要向用户宣称背景已换",
+            )
+        }
+        return EffectVerification.Verified("主题已激活（id=$id）")
+    }
 }
 
 /**

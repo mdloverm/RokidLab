@@ -3,6 +3,7 @@ package com.rokidlab.phone.ai
 import android.content.Context
 import android.util.Log
 import com.rokid.cxr.Caps
+import com.rokidlab.phone.R
 import com.rokidlab.phone.glasses.AiChannel
 import com.rokidlab.phone.permission.PermissionBridge
 import java.util.concurrent.ConcurrentHashMap
@@ -135,7 +136,8 @@ internal object AskUserChannel {
             val s = GlassToolConfirmChannel.global.liveSession() ?: return
             val link = s.cxrLink ?: return
             val caps = Caps()
-            val hint = "我有一个问题需要你选择，请拿出手机查看"
+            // 2026-11-27：硬编码文案迁语言包（本对象 init 时存了 appContext）
+            val hint = appContext?.getString(R.string.ask_user_tts_hint) ?: return
             AiChannel.encodeTtsPlay(hint).forEach { caps.write(it) }
             val r = s.rawSendCustomCmd(link, AiChannel.TOPIC_TTS_PLAY, caps)
             if (r == 0) {

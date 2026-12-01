@@ -420,12 +420,12 @@ private fun RecordNodeRow(
                 )
                 node.turn?.let {
                     Spacer(Modifier.width(5.dp))
-                    Text(text = "第 $it 轮", color = BrewDim, fontSize = 10.sp)
+                    Text(text = stringResource(R.string.session_turn_badge, it), color = BrewDim, fontSize = 10.sp)
                 }
                 if (node.excludedFromContext) {
                     Spacer(Modifier.width(5.dp))
                     Text(
-                        text = "不进上下文",
+                        text = stringResource(R.string.session_excluded_from_context),
                         color = BrewRed.copy(alpha = 0.8f),
                         fontSize = 10.sp,
                     )
@@ -460,7 +460,10 @@ private fun RecordNodeRow(
             // 配对标注：窄屏上跨节点画长连线会糊成一团，用标注说清"这条属于哪次调用"
             linkedSeq?.let {
                 Text(
-                    text = if (linkedIsResult) "← 调用于 #$it" else "→ 结果在 #$it",
+                    text = stringResource(
+                        if (linkedIsResult) R.string.session_link_result_at else R.string.session_link_called_at,
+                        it,
+                    ),
                     color = color.copy(alpha = 0.85f),
                     fontSize = 10.sp,
                     modifier = Modifier.padding(top = 2.dp),
@@ -468,7 +471,7 @@ private fun RecordNodeRow(
             } ?: run {
                 if (node.kind == SessionGraph.Kind.TOOL_CALL) {
                     Text(
-                        text = "→ 没有结果（可能崩溃或被中断）",
+                        text = stringResource(R.string.session_tool_no_result),
                         color = BrewRed.copy(alpha = 0.85f),
                         fontSize = 10.sp,
                         modifier = Modifier.padding(top = 2.dp),
@@ -584,9 +587,9 @@ private fun exportMarkdown(ctx: Context, title: String, content: String): String
     }
     val resolver = ctx.contentResolver
     val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
-        ?: throw IllegalStateException("无法在下载目录创建文件")
+        ?: throw IllegalStateException(ctx.getString(R.string.chat_save_download_create_failed))
     resolver.openOutputStream(uri)?.use { it.write(content.toByteArray(Charsets.UTF_8)) }
-        ?: throw IllegalStateException("无法写入下载目录")
+        ?: throw IllegalStateException(ctx.getString(R.string.chat_save_download_write_failed))
     values.clear()
     values.put(MediaStore.Downloads.IS_PENDING, 0)
     resolver.update(uri, values, null, null)

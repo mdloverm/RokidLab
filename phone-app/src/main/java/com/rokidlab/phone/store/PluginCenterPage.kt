@@ -62,6 +62,7 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.zIndex
 import com.rokidlab.phone.R
 import com.rokidlab.phone.ai.SkillRegistry
+import com.rokidlab.phone.ai.dsh.DshCapabilities
 import com.rokidlab.phone.ai.dsh.DshCategorySupport
 import com.rokidlab.phone.ai.dsh.DshDownloadEvent
 import com.rokidlab.phone.ai.dsh.DshDownloadPhase
@@ -72,6 +73,7 @@ import com.rokidlab.phone.ai.dsh.DshPluginCenterSupport
 import com.rokidlab.phone.ai.dsh.DshPluginMetaCache
 import com.rokidlab.phone.ai.dsh.DshSidePanelImporter
 import com.rokidlab.phone.ai.dsh.DshThemeImporter
+import com.rokidlab.phone.ai.dsh.DshVersionCompat
 import com.rokidlab.phone.ai.dsh.DshWallpaperImporter
 import com.rokidlab.phone.ai.dsh.McpTarballInstaller
 import com.rokidlab.phone.ai.dsh.DshSkillTarballInstaller
@@ -95,6 +97,7 @@ import com.rokidlab.phone.design.BrewInfo
 import com.rokidlab.phone.design.BrewMagenta
 import com.rokidlab.phone.design.BrewMuted
 import com.rokidlab.phone.design.BrewPanel
+import com.rokidlab.phone.design.BrewText
 import com.rokidlab.phone.design.BrewPanelHi
 import com.rokidlab.phone.design.BrewPurple
 import com.rokidlab.phone.design.BrewSuccess
@@ -1289,6 +1292,11 @@ private fun PluginCard(
     }
     val rec = remember(plugin) { DshPluginIndex.recommended(plugin) }
     val installable = isInstallable(plugin, cardMeta?.description)
+    // A0：兼容结论由纯函数给出；卡片只显示异常态，详情始终显示（见 showCompatBadge 注释）
+    val compatBadge = remember(plugin) {
+        DshPluginCenterSupport.compatInfo(plugin)
+            ?.takeIf { DshPluginCenterSupport.showCompatBadge(it) }
+    }
 
     Row(
         modifier = Modifier
@@ -1375,8 +1383,18 @@ private fun PluginCard(
                     modifier = Modifier.padding(top = 2.dp),
                 )
             }
-            // 徽标行（2026-11-23 用户反馈撤下「社区/官方/未验证」tier——全是启发式
-            // 推断、每个卡都写「社区」毫无信息量）：只保留「可更新」提示
+            // 徽标行（2026-11-23 用户反馈撤下「社区/官方/未验证」tier——全是启发式推断、
+            // 每个卡都写「社区」毫无信息量）。A0 的兼容徽标不同：它是版本契约判定而非身份
+            // 猜测，且只在异常态出现；判不出来一律显式「未验证」。
+            compatBadge?.let { c ->
+                Text(
+                    stringResource(compatLabelRes(c.state)),
+                    color = compatColor(c.state),
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Medium,
+                    modifier = Modifier.padding(top = 2.dp),
+                )
+            }
             val updateText = installed?.takeIf { it.updateAvailable }?.let {
                 rec?.let { r -> stringResource(R.string.plugin_center_update_badge, r.version) }
             }
@@ -1418,6 +1436,50 @@ private fun PluginCard(
                 )
         }
     }
+}
+
+// ── A0 版本兼容徽标：三态 → 文案/颜色映射 ─────────────────────────────
+// 与已撤下的「社区/官方」信任徽章不同：兼容态静默，只在明确不兼容/判不出来时出现。
+private fun compatLabelRes(state: DshPluginCenterSupport.CompatState): Int = when (state) {
+    DshPluginCenterSupport.CompatState.COMPATIBLE -> R.string.plugin_center_compat_ok
+    DshPluginCenterSupport.CompatState.INCOMPATIBLE -> R.string.plugin_center_compat_incompatible
+    DshPluginCenterSupport.CompatState.UNVERIFIED -> R.string.plugin_center_compat_unverified
+}
+
+private fun compatColor(state: DshPluginCenterSupport.CompatState): Color = when (state) {
+    DshPluginCenterSupport.CompatState.COMPATIBLE -> BrewSuccess
+    DshPluginCenterSupport.CompatState.INCOMPATIBLE -> BrewCoral
+    DshPluginCenterSupport.CompatState.UNVERIFIED -> BrewAmber
+}
+
+private fun compatEvidenceRes(evidence: DshVersionCompat.Evidence): Int = when (evidence) {
+    DshVersionCompat.Evidence.RUNTIME_PROBE -> R.string.plugin_center_evidence_runtime
+    DshVersionCompat.Evidence.STATIC_CONTRACT -> R.string.plugin_center_evidence_static
+    DshVersionCompat.Evidence.UNVERIFIED -> R.string.plugin_center_evidence_unverified
+}
+
+/**
+ * 阶段 D：能力授予结论的文案与配色。
+ *
+ * BRIDGED（2026-11-24 新增档）= 「Lab 有承载，接线即可」——用成功绿而非警告色：
+ * 这类插件在 Lab 里**是能真正干活的**，旧版把它们一律标红是低估了 Lab。
+ */
+private fun capGrantRes(grant: DshCapabilities.Grant): Int = when (grant) {
+    DshCapabilities.Grant.GRANTED -> R.string.plugin_center_caps_granted
+    DshCapabilities.Grant.WIRED -> R.string.plugin_center_caps_wired
+    DshCapabilities.Grant.BRIDGED -> R.string.plugin_center_caps_bridged
+    DshCapabilities.Grant.PARTIAL -> R.string.plugin_center_caps_partial
+    DshCapabilities.Grant.GATED -> R.string.plugin_center_caps_gated
+    DshCapabilities.Grant.DENIED -> R.string.plugin_center_caps_denied
+}
+
+private fun capGrantColor(grant: DshCapabilities.Grant): Color = when (grant) {
+    DshCapabilities.Grant.GRANTED -> BrewSuccess
+    DshCapabilities.Grant.WIRED -> BrewSuccess
+    DshCapabilities.Grant.BRIDGED -> BrewInfo
+    DshCapabilities.Grant.PARTIAL -> BrewWarning
+    DshCapabilities.Grant.GATED -> BrewInfo
+    DshCapabilities.Grant.DENIED -> BrewCoral
 }
 
 /** 商店行尾随药丸：实心（可点）或描边（纯状态展示）。 */
@@ -1964,6 +2026,7 @@ private fun FeaturedCard(
  * 2026-11-23 对齐应用商店详情页）+ 完整描述 + 已装/可更新 + 主页/仓库链接 +
  * 路由建议 + 大安装按钮 + 版本历史。tier「官方/社区/未验证」信任徽章已撤下——
  * 索引无类型字段，tier 全是启发式推断，展示出来反而误导。
+ * A0 新增的「DSH 版本兼容」不是信任推断，而是 engines.dsh 契约判定，带证据级别展示。
  * 主页/仓库只展示不做点击导航（与 SidePanelSection 同一条「纯展示」边界）。
  */
 @Composable
@@ -1994,6 +2057,8 @@ private fun PluginDetailPage(
         }
     }
     val rec = remember(plugin) { DshPluginIndex.recommended(plugin) }
+    // A0：详情页无条件展示兼容结论（含兼容态与证据级别），卡片只展示异常态
+    val compat = remember(plugin) { DshPluginCenterSupport.compatInfo(plugin) }
     // 安装钮判据与列表同口径（六条安装通道），但用本页二级定性后的 route
     val installable = route.target == PluginClassifier.Target.MCP ||
         route.target == PluginClassifier.Target.SKILL ||
@@ -2126,6 +2191,32 @@ private fun PluginDetailPage(
                         }
                     }
                 }
+                compat?.let { c ->
+                    item(key = "compat") {
+                        Column(Modifier.padding(top = 10.dp)) {
+                            Text(
+                                stringResource(compatLabelRes(c.state)),
+                                color = compatColor(c.state),
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium,
+                            )
+                            Text(
+                                stringResource(
+                                    R.string.plugin_center_compat_baseline,
+                                    c.baseline,
+                                    stringResource(compatEvidenceRes(c.evidence)),
+                                ),
+                                color = BrewMuted,
+                                fontSize = 11.sp,
+                            )
+                            // 判据原文（如 "runtime … not in range …"）：让用户能看到为什么，
+                            // 而不是只看到一句无法复核的「不兼容」。
+                            c.detail?.let { reason ->
+                                Text(reason, color = BrewMuted, fontSize = 11.sp)
+                            }
+                        }
+                    }
+                }
                 (plugin.description?.display("zh") ?: meta?.description)?.let { desc ->
                     item(key = "desc") {
                         Text(
@@ -2134,6 +2225,179 @@ private fun PluginDetailPage(
                             fontSize = 13.sp,
                             modifier = Modifier.padding(top = 12.dp),
                         )
+                    }
+                }
+                // ── 阶段 D（2026-11-24）：能力声明 → Lab 授予结论 ──
+                // 判据来源是 package.json 的 dsh.capabilities（DshPluginMetaCache 缓存的
+                // manifest 原文）。Lab 插件跑在 WebView 沙箱而不是 cordis 进程，所以绝大多数
+                // 能力架构性不可用——这里**如实分档**，不让用户以为"装了就有这些权限"。
+                item(key = "caps") {
+                    val caps = remember(meta?.packageJson) {
+                        DshPluginCenterSupport.capabilitySummary(meta?.packageJson)
+                    }
+                    Column(Modifier.padding(top = 14.dp)) {
+                        Text(
+                            stringResource(R.string.plugin_center_caps_title),
+                            color = BrewTextBright,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        when {
+                            caps == null -> {
+                                Text(
+                                    stringResource(R.string.plugin_center_caps_unsupported_title),
+                                    color = BrewMuted,
+                                    fontSize = 12.sp,
+                                    modifier = Modifier.padding(top = 4.dp),
+                                )
+                                Text(
+                                    stringResource(R.string.plugin_center_caps_unsupported_hint),
+                                    color = BrewMuted,
+                                    fontSize = 11.sp,
+                                )
+                            }
+                            caps.declared == 0 -> Text(
+                                stringResource(R.string.plugin_center_caps_none),
+                                color = BrewMuted,
+                                fontSize = 12.sp,
+                                modifier = Modifier.padding(top = 4.dp),
+                            )
+                            else -> {
+                                Text(
+                                    stringResource(
+                                        R.string.plugin_center_caps_summary,
+                                        caps.declared, caps.granted + caps.wired, caps.bridged,
+                                        caps.partial, caps.gated, caps.denied,
+                                    ),
+                                    color = BrewMuted,
+                                    fontSize = 11.sp,
+                                    modifier = Modifier.padding(top = 4.dp),
+                                )
+                                caps.verdicts.forEach { v ->
+                                    Row(
+                                        modifier = Modifier.padding(top = 4.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Text(
+                                            v.capability,
+                                            color = BrewText,
+                                            fontSize = 12.sp,
+                                            modifier = Modifier.weight(1f),
+                                        )
+                                        Text(
+                                            stringResource(capGrantRes(v.grant)),
+                                            color = capGrantColor(v.grant),
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.Medium,
+                                        )
+                                    }
+                                    // 承载方（真实域/类名）：BRIDGED 时这是"能用什么"的答案，
+                                    // 比闸门名更有信息量，所以优先展示它
+                                    v.bridge?.let { b ->
+                                        Text(
+                                            b,
+                                            color = BrewMuted,
+                                            fontSize = 10.sp,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                    // 闸门名（真实存在的 guard 类名）：说明"归谁管"
+                                    v.gate?.let { g ->
+                                        Text(
+                                            g,
+                                            color = BrewMuted,
+                                            fontSize = 10.sp,
+                                        )
+                                    }
+                                }
+                                if (caps.unknown.isNotEmpty()) {
+                                    Text(
+                                        stringResource(
+                                            R.string.plugin_center_caps_unknown,
+                                            caps.unknown.joinToString(", "),
+                                        ),
+                                        color = BrewMuted,
+                                        fontSize = 11.sp,
+                                        modifier = Modifier.padding(top = 4.dp),
+                                    )
+                                }
+                                if (caps.incompatible) {
+                                    Text(
+                                        stringResource(R.string.plugin_center_caps_blocked),
+                                        color = BrewWarning,
+                                        fontSize = 11.sp,
+                                        modifier = Modifier.padding(top = 6.dp),
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+                // ── C 诊断 UI（2026-11-24）：实验室运行时汇总 ──
+                // ⚠️ 这是**全局**运行时（所有插件的表面/服务/命令），不是本插件的 ——
+                // 标题下方明写作用域，避免用户误读成"这个插件占了这些"。
+                item(key = "runtime") {
+                    val diag = remember(metaTick) {
+                        DshPluginCenterSupport.runtimeDiagnostics()
+                    }
+                    Column(Modifier.padding(top = 14.dp)) {
+                        Text(
+                            stringResource(R.string.plugin_center_runtime_title),
+                            color = BrewTextBright,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Text(
+                            stringResource(R.string.plugin_center_runtime_scope_hint),
+                            color = BrewMuted,
+                            fontSize = 11.sp,
+                            modifier = Modifier.padding(top = 2.dp),
+                        )
+                        if (diag.idle) {
+                            Text(
+                                stringResource(R.string.plugin_center_runtime_idle),
+                                color = BrewMuted,
+                                fontSize = 12.sp,
+                                modifier = Modifier.padding(top = 6.dp),
+                            )
+                        } else {
+                            Text(
+                                stringResource(R.string.plugin_center_runtime_surfaces, diag.surfaceCount) +
+                                    " · " + stringResource(R.string.plugin_center_runtime_services, diag.hostedServiceCount) +
+                                    " · " + stringResource(R.string.plugin_center_runtime_commands, diag.commandCount),
+                                color = BrewText,
+                                fontSize = 12.sp,
+                                modifier = Modifier.padding(top = 6.dp),
+                            )
+                            if (diag.occupiedSeats.isNotEmpty()) {
+                                Text(
+                                    stringResource(
+                                        R.string.plugin_center_runtime_seats,
+                                        diag.occupiedSeats.joinToString(", ") { it.name },
+                                    ),
+                                    color = BrewMuted,
+                                    fontSize = 11.sp,
+                                    modifier = Modifier.padding(top = 2.dp),
+                                )
+                            }
+                            if (diag.stubServiceCount > 0) {
+                                Text(
+                                    stringResource(
+                                        R.string.plugin_center_runtime_stubs,
+                                        diag.stubServiceCount,
+                                    ),
+                                    color = BrewWarning,
+                                    fontSize = 11.sp,
+                                    modifier = Modifier.padding(top = 2.dp),
+                                )
+                                Text(
+                                    stringResource(R.string.plugin_center_runtime_stub_warn),
+                                    color = BrewWarning,
+                                    fontSize = 11.sp,
+                                )
+                            }
+                        }
                     }
                 }
                 plugin.homepage?.let { hp ->

@@ -36,7 +36,37 @@ internal object ScreenStateHub {
     @Volatile
     private var screenOn: Boolean = true
 
+    /**
+     * 手机是否在场（Lab 进程活着、链路连着）。默认 true = 保守态：没观测到断链前
+     * 不降频，避免误停功能（2026-11-26 省电改造：Lab 被划掉后 link 仍全量空转）。
+     * 由 [CxrBridgeCoordinator.checkDownlinkHealth] 用 `AsrPushServer.hasClient` 喂入。
+     */
+    @Volatile
+    private var phonePresent: Boolean = true
+
     val isScreenOn: Boolean get() = screenOn
+
+    /**
+     * 内容型负载是否该全速运行：屏幕亮 **且** 手机在场。
+     * - 屏幕灭 → 没人看：IMU/HUD/watcher 降频或停（原省电逻辑）；
+     * - 手机不在场（Lab 划掉）→ 这些负载没有消费者，继续跑纯属耗电。
+     * ⚠️ 本地能力（抬头唤醒 HeadUpController）不读本信号，仍只看 [isScreenOn]。
+     */
+    val isContentActive: Boolean get() = screenOn && phonePresent
+
+    /** 内容活跃态监听（参数 = [isContentActive]），与屏幕态 listener 分离，互不干扰 */
+    private val contentListeners = CopyOnWriteArrayList<(Boolean) -> Unit>()
+
+    /** 注册内容活跃态监听；立即以当前态回放一次 */
+    fun addContentListener(listener: (Boolean) -> Unit) {
+        contentListeners.add(listener)
+        runCatching { listener(isContentActive) }
+            .onFailure { Log.e(TAG, "content listener initial replay failed", it) }
+    }
+
+    fun removeContentListener(listener: (Boolean) -> Unit) {
+        contentListeners.remove(listener)
+    }
 
     /** 注册监听；立即以当前状态回调一次（见类注释：初始态回放） */
     fun addListener(listener: (Boolean) -> Unit) {
@@ -64,6 +94,26 @@ internal object ScreenStateHub {
         Log.i(TAG, "screen state -> ${if (on) "ON" else "OFF"}, notifying ${listeners.size} listeners")
         listeners.forEach { l ->
             runCatching { l(on) }.onFailure { Log.e(TAG, "screen listener failed", it) }
+        }
+        dispatchContentChange("screen ${if (on) "on" else "off"}")
+    }
+
+    /**
+     * 手机在场状态变化（由 [CxrBridgeCoordinator.checkDownlinkHealth] 喂入）。
+     * 复合态 [isContentActive] 变化才通知内容型负载，避免同态重复回调。
+     */
+    fun dispatchPhonePresence(present: Boolean) {
+        if (phonePresent == present) return
+        phonePresent = present
+        Log.i(TAG, "phone presence -> ${if (present) "HERE" else "AWAY"}, contentActive=$isContentActive")
+        dispatchContentChange("phone ${if (present) "here" else "away"}")
+    }
+
+    private fun dispatchContentChange(reason: String) {
+        val active = isContentActive
+        Log.i(TAG, "content active -> $active ($reason), notifying ${contentListeners.size} listeners")
+        contentListeners.forEach { l ->
+            runCatching { l(active) }.onFailure { Log.e(TAG, "content listener failed", it) }
         }
     }
 }

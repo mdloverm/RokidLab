@@ -50,6 +50,19 @@ class SessionProjectionTest {
         assertEquals(4, p.messageCount())
     }
 
+    @Test
+    fun `思考全文随 AssistantMessage 投影旧事件仍为 null`() {
+        val p = projectionOf(
+            TurnStart(1),
+            UserMessage(1, text = "想一下"),
+            AssistantMessage(1, text = "想完了", reasoning = "先算一遍再回答"),
+            TurnEnd(1, reason = TurnEndReason.COMPLETED),
+        )
+        assertEquals("先算一遍再回答", p.history().last().reasoning)
+        // 旧事件流没有 reasoning 字段：读不到就是 null，不伪造空串
+        assertNull(projectionOf(*turn(1, "你好", "你好呀")).history().last().reasoning)
+    }
+
     /** 失败尝试是"可观测但不能污染上下文"的典型 —— 这是事件流最直接的收益之一 */
     @Test
     fun `失败尝试不进模型历史`() {

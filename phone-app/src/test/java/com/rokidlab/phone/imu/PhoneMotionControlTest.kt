@@ -150,7 +150,7 @@ class PhoneMotionControlTest {
         assertNotNull(PhoneMotionRequestParser.parse("", null, 5).error)
         assertNotNull(PhoneMotionRequestParser.parse("SHUTDOWN", null, 5).error)
         assertNotNull(PhoneMotionRequestParser.parse("start", "bad owner!", 5).error)
-        assertNotNull(PhoneMotionRequestParser.parse("start", null, 20).error)
+        assertNotNull(PhoneMotionRequestParser.parse("start", null, 21).error)
         assertNotNull(PhoneMotionRequestParser.parse("start", null, 0).error)
 
         val ok = PhoneMotionRequestParser.parse(" START ", null, 5)

@@ -3,7 +3,7 @@ package com.rokidlab.phone.glasses
 /**
  * IMU 头动数据环形缓冲（v1 查询层）。
  *
- * 眼镜端 ~20Hz 批量上行（500ms/批）→ CxrLHiRokidSession 收到后写入这里；
+ * 眼镜端 ~20Hz 批量上行（50ms/批）→ CxrLHiRokidSession 收到后写入这里；
  * get_head_pose / get_motion_history 工具与 v2 MotionRuleEngine 从这里取数。
  * 只保留最近 [WINDOW_MS]（60s）≈1200 个样本，过期/超容即丢弃（环形语义）。
  *

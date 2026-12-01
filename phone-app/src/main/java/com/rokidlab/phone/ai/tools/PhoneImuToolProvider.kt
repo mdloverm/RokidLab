@@ -41,16 +41,12 @@ internal object PhoneImuToolProvider : ToolProvider {
             displayNameRes = R.string.ai_tool_get_phone_motion_name,
             descriptionRes = R.string.ai_tool_get_phone_motion_desc,
             risk = ToolRisk.READ_ONLY,
+            sideEffect = false,
             statusText = "正在读取手机姿态…",
             schema = toolSchema(
                 name = "get_phone_motion",
-                description = "读取**手机自身** IMU 的当前状态（三轴加速度、角速度、四元数与相对姿态角），" +
-                    "不需要连接眼镜、不需要任何权限。当用户问「我手机现在什么姿势」「手机是不是在动」" +
-                    "「帮我把手机放平了没」，或 AI 需要结合手机朝向/晃动做判断时调用。\n" +
-                    "⚠️ 数据口径：角度是相对设备自然方向的姿态（pitch/yaw/roll），**不是绝对罗盘朝向**；" +
-                    "部分国产机型没有陀螺仪或旋转向量传感器，此时结果会明确标注「无」，只给加速度数据。" +
-                    "返回「数据不可用」时请如实告知用户（息屏、省电限制或本机传感器缺失），" +
-                    "**绝对不要编造角度或动作数值**。需要判断「刚才做了什么动作」用 get_phone_motion_history。",
+                description = "读取**手机自身** IMU 当前状态（三轴加速度、角速度、四元数与相对姿态角），无需连接眼镜、无需权限。用户问「手机现在什么姿势」「手机是不是在动」，或 AI 需结合手机朝向/晃动判断时调用。\n" +
+                    "⚠️ 角度是相对设备自然方向的姿态（pitch/yaw/roll），**不是绝对罗盘朝向**；无陀螺仪/旋转向量的机型结果会标注「无」，只给加速度。返回「数据不可用」时如实告知（息屏、省电限制或传感器缺失），**绝不编造角度或动作数值**。判断「刚才做了什么动作」用 get_phone_motion_history。",
                 parameters = mapOf(
                     "type" to "object",
                     "properties" to emptyMap<String, Any>(),
@@ -64,6 +60,7 @@ internal object PhoneImuToolProvider : ToolProvider {
             displayNameRes = R.string.ai_tool_get_phone_motion_history_name,
             descriptionRes = R.string.ai_tool_get_phone_motion_history_desc,
             risk = ToolRisk.READ_ONLY,
+            sideEffect = false,
             statusText = "正在读取手机动作历史…",
             schema = toolSchema(
                 name = "get_phone_motion_history",
@@ -91,6 +88,7 @@ internal object PhoneImuToolProvider : ToolProvider {
             displayNameRes = R.string.ai_tool_control_phone_motion_name,
             descriptionRes = R.string.ai_tool_control_phone_motion_desc,
             risk = ToolRisk.READ_ONLY,
+            sideEffect = false,
             /**
              * pageOnly：主模型调它拿不到帧流（返回只是一句状态文本），反而会诱导
              * 「已经拿到数据」的幻觉，还可能白开一个常驻采样。与 get_cover_image 同型：
@@ -101,16 +99,9 @@ internal object PhoneImuToolProvider : ToolProvider {
             statusText = "正在订阅手机动作…",
             schema = toolSchema(
                 name = "control_phone_motion",
-                description = "订阅 / 退订**手机自身 IMU 的数值帧流**，供 AIUI 页面在 onMessage 里" +
-                    "自己识别走路、摇一摇、静止等动作。仅供 AIUI 页面调用（主模型看不到本工具）。\n" +
-                    "调用 start 后，宿主每 200ms 推一包 `{type:'phoneMotion', frames:[…]}` 的 hostMessage；" +
-                    "每包带 1 帧最新数值（t 墙钟毫秒、ax/ay/az，有陀螺仪时 gx/gy/gz，有旋转向量时四元数）" +
-                    "以及 caps 能力清单。**跨端只推数值，不推动作结论**：识别算法写在你自己的页面里，" +
-                    "以后加新玩法不用改原生。\n" +
-                    "⚠️ 必须在页面 onHide / 卸载时调 action=stop 退订；忘记退订也会在 60 秒租约到期后自动停。" +
-                    "本机没有陀螺仪 / 旋转向量时 caps 会如实写 false，缺的字段不要当 0 读数用。" +
-                    "本版上限 5Hz、每包 1 帧，适合走路步频与静止判定，不适合快速挥击的峰值检测。" +
-                    "戴眼镜时手机息屏仍采样依赖保活放行，拿不到数据时先查 status 的计数，不要编造动作。",
+                description = "订阅 / 退订**手机自身 IMU 的数值帧流**，供 AIUI 页面在 onMessage 里自己识别走路、摇一摇等动作。仅供 AIUI 页面调用（主模型看不到本工具）。\n" +
+                    "start 后宿主按 rateHz 推 `{type:'phoneMotion', frames:[…]}` 的 hostMessage（默认 5Hz=200ms 一包，最高 20Hz），每包带 1 帧最新数值（t 墙钟毫秒、ax/ay/az，有陀螺仪加 gx/gy/gz，有旋转向量加四元数）与 caps 能力清单。**跨端只推数值不推动作结论**：识别算法写在你自己的页面里。\n" +
+                    "⚠️ 页面 onHide/卸载时必须 action=stop（忘退订 60 秒租约也会自动停）；缺传感器时 caps 如实写 false，缺的字段不要当 0 读。实时波形/手势用 20Hz，步频与静止判定 5Hz 足够（更省电）；息屏仍采样依赖保活放行，拿不到数据先查 status 计数，不要编造动作。",
                 parameters = mapOf(
                     "type" to "object",
                     "properties" to mapOf(
@@ -121,7 +112,7 @@ internal object PhoneImuToolProvider : ToolProvider {
                         ),
                         "rateHz" to mapOf(
                             "type" to "integer",
-                            "description" to "start 时的推送频率，1~5，默认 5；多订阅者取最高值",
+                            "description" to "start 时的推送频率，1~20，默认 5；多订阅者取最高值",
                         ),
                         "owner" to mapOf(
                             "type" to "string",

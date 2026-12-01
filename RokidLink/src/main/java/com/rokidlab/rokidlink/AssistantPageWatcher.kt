@@ -83,7 +83,8 @@ internal class AssistantPageWatcher(
     init {
         // 灭屏停轮询、亮屏恢复（见类注释）。注意 addListener 会立即回放当前屏幕态：
         // 灭屏期间被创建时直接进入暂停态，不会先空转一轮。
-        ScreenStateHub.addListener { on -> if (on) resumePolling() else pausePolling() }
+        // 内容活跃态：手机划掉（Lab 不在）时也没必要再查手机助手页，一并暂停轮询。
+        ScreenStateHub.addContentListener { on -> if (on) resumePolling() else pausePolling() }
     }
 
     /**

@@ -65,6 +65,7 @@ internal object ScreenOpToolProvider : ToolProvider {
             displayNameRes = R.string.ai_tool_read_screen_name,
             descriptionRes = R.string.ai_tool_read_screen_desc,
             risk = ToolRisk.LOCAL_SIDE_EFFECT,
+            sideEffect = false,
             // 界面上的文字来自任意 App（别人发来的消息、网页、广告），可能夹带注入话术
             contentTrust = ToolContentTrust.UNTRUSTED_EXTERNAL,
             statusText = "正在读取手机界面…",
@@ -115,6 +116,7 @@ internal object ScreenOpToolProvider : ToolProvider {
             displayNameRes = R.string.ai_tool_swipe_screen_name,
             descriptionRes = R.string.ai_tool_swipe_screen_desc,
             risk = ToolRisk.LOCAL_SIDE_EFFECT,
+            sideEffect = false,
             // 滑动基本等于滚动/翻页，重放一次的代价很小 ⇒ 允许瞬时失败重试
             statusText = "正在滑动手机屏幕…",
             schema = toolSchema(
@@ -142,6 +144,7 @@ internal object ScreenOpToolProvider : ToolProvider {
             displayNameRes = R.string.ai_tool_press_key_name,
             descriptionRes = R.string.ai_tool_press_key_desc,
             risk = ToolRisk.LOCAL_SIDE_EFFECT,
+            sideEffect = false,
             statusText = "正在操作手机按键…",
             schema = toolSchema(
                 name = TOOL_KEY,

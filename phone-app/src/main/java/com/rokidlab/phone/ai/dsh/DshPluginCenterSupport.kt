@@ -135,6 +135,84 @@ internal object DshPluginCenterSupport {
         return 0
     }
 
+    // ══════════ ⑥ 版本兼容（A0，2026-11-24） ══════════
+
+    /**
+     * 一个插件的「推荐版本」是否兼容 Lab 对齐的 DSH 基线。
+     *
+     * 与 [DshPluginIndex.recommended] 分工：那边只选「最高非预发布版本」，**不判兼容性**
+     * （索引版本元数据的 engines.dsh 由本函数消费）。两者刻意分离——推荐是「装哪个」，
+     * 兼容是「能不能装」，混淆会让 UI 把不兼容版本当可装推荐（A0 要补的正是这个缺口）。
+     *
+     * 返回 null 表示无推荐版本；否则给出判定与证据级别（报告 §7.1）。
+     * 纯函数零 Android 依赖，可 JVM 单测。
+     */
+    fun versionCompat(plugin: DshPluginIndex.Plugin): VersionCompat? {
+        val rec = DshPluginIndex.recommended(plugin) ?: return null
+        return when (val verdict = DshVersionCompat.check(rec.enginesDsh)) {
+            DshVersionCompat.Verdict.Compatible -> VersionCompat(
+                version = rec.version,
+                ok = true,
+                evidence = DshVersionCompat.LAB_BASELINE.evidence,
+                detail = null,
+            )
+            is DshVersionCompat.Verdict.Incompatible -> VersionCompat(
+                version = rec.version,
+                ok = false,
+                evidence = DshVersionCompat.LAB_BASELINE.evidence,
+                detail = verdict.reason,
+            )
+            is DshVersionCompat.Verdict.Unverified -> VersionCompat(
+                version = rec.version,
+                ok = false,
+                evidence = DshVersionCompat.Evidence.UNVERIFIED,
+                detail = verdict.reason,
+            )
+        }
+    }
+
+    /** 推荐版本的兼容性结论。[evidence]=UNVERIFIED 时 UI 必须标注「未验证」而非当作兼容。 */
+    data class VersionCompat(
+        val version: String,
+        val ok: Boolean,
+        val evidence: DshVersionCompat.Evidence,
+        val detail: String?,
+    )
+
+    /** UI 用的三态（把 ok + evidence 收敛成一个互斥判据，避免各调用点各写一套 when 漏掉 UNVERIFIED）。 */
+    enum class CompatState { COMPATIBLE, INCOMPATIBLE, UNVERIFIED }
+
+    /**
+     * [versionCompat] 的展示态投影。[baseline] 一并带出，详情页显示判定基线，
+     * 让「兼容/不兼容」不是无根结论（报告 §7.1：判据必须带证据级别）。
+     */
+    data class CompatInfo(
+        val state: CompatState,
+        val version: String,
+        val evidence: DshVersionCompat.Evidence,
+        val detail: String?,
+        val baseline: String = DshVersionCompat.LAB_BASELINE.version,
+    )
+
+    /** null = 连推荐版本都没有，不展示任何兼容结论（不是「未验证」）。 */
+    fun compatInfo(plugin: DshPluginIndex.Plugin): CompatInfo? {
+        val v = versionCompat(plugin) ?: return null
+        // 证据优先：判不出来的即便 ok=false 也不能冒充「明确不兼容」。
+        val state = when {
+            v.evidence == DshVersionCompat.Evidence.UNVERIFIED -> CompatState.UNVERIFIED
+            v.ok -> CompatState.COMPATIBLE
+            else -> CompatState.INCOMPATIBLE
+        }
+        return CompatInfo(state, v.version, v.evidence, v.detail)
+    }
+
+    /**
+     * 卡片徽标仅在异常态出现：兼容态静默（2026-11-23 用户已撤下「社区/官方」信任徽章——
+     * 每张卡都显示同一个「兼容」同样是零信息量噪音）。详情页始终展示结论，信息无损。
+     */
+    fun showCompatBadge(info: CompatInfo?): Boolean =
+        info != null && info.state != CompatState.COMPATIBLE
+
     // ══════════ ③ 精选榜单（dsh.so top-rank） ══════════
 
     /**
@@ -195,5 +273,70 @@ internal object DshPluginCenterSupport {
         return count.entries
             .map { CategoryChip(it.key, titles[it.key] ?: it.key, it.value) }
             .sortedWith(compareByDescending<CategoryChip> { it.count }.thenBy { it.title })
+    }
+
+    // ══════════ ⑦ 运行时诊断快照（C，2026-11-24） ══════════
+
+    /**
+     * 三条台账（槽位 / 服务 / 命令）的统一诊断快照。
+     *
+     * 存在意义：C1 的目标是「两套服务面收敛成同一真相源」——收敛的验收物就是这一个
+     * 函数：**一次调用能看到插件在当前运行时到底占了多少座位、用了哪些服务、注册了
+     * 什么命令**，而不是三个地方各查各的。纯函数（只读台账），JVM 可测。
+     *
+     * @param surfaces 槽位台账快照（[DshSlotLedger.snapshot]）
+     * @param services 服务统一视图（[DshServiceBus.unifiedSnapshot]）
+     * @param commands 命令台账（[DshCommandLedger.list]）
+     */
+    fun runtimeDiagnostics(
+        surfaces: Map<String, DshSlotLedger.SurfaceReport> = DshSlotLedger.snapshot(),
+        services: List<DshServiceBus.UnifiedRow> = DshServiceBus.unifiedSnapshot(),
+        commands: List<DshCommandLedger.Command> = DshCommandLedger.list(),
+    ): RuntimeDiagnostics = RuntimeDiagnostics(
+        surfaceCount = surfaces.size,
+        occupiedSeats = surfaces.values
+            .flatMap { it.slots }
+            .mapNotNull { DshSeat.seatOf(it) }
+            .distinct()
+            .sortedBy { it.name },
+        hostedServiceCount = services.count { it.hosted },
+        stubServiceCount = services.count { it.stubConsumers.isNotEmpty() },
+        commandCount = commands.size,
+    )
+
+    /**
+     * 诊断结论。[stubServiceCount] 是**可信度关键指标**：>0 说明有插件在消费 Lab 没有真实现
+     * 的服务（走的是防崩垫片），这类插件的行为不可当作已验证（A0 证据纪律）。
+     */
+    data class RuntimeDiagnostics(
+        val surfaceCount: Int,
+        val occupiedSeats: List<DshSeat>,
+        val hostedServiceCount: Int,
+        val stubServiceCount: Int,
+        val commandCount: Int,
+    ) {
+        /** 一句话摘要（日志/详情页用）。 */
+        val summary: String
+            get() = "surfaces=$surfaceCount seats=${occupiedSeats.size} " +
+                "hosted=$hostedServiceCount stub=$stubServiceCount cmds=$commandCount"
+
+        /** 是否有任何运行时活动（全零 = 当前没有插件在跑东西，UI 显示"无活动"）。 */
+        val idle: Boolean
+            get() = surfaceCount == 0 && hostedServiceCount == 0 &&
+                stubServiceCount == 0 && commandCount == 0
+    }
+
+    // ══════════ ⑧ 能力声明（阶段 D，2026-11-24） ══════════
+
+    /**
+     * 从插件 package.json 原文解析能力声明并给出 Lab 授予结论。
+     *
+     * [packageJson] 来自 [DshPluginMetaCache]（`Meta.packageJson`，npm registry /latest 的
+     * manifest 原文）；null = 还没探测到 ⇒ 返回 null（不表态，不是"无能力"）。
+     * 解析到空数组 = 插件确实没声明能力 ⇒ 返回 0 条结论的 Summary（可展示"未声明"）。
+     */
+    fun capabilitySummary(packageJson: String?): DshCapabilities.Summary? {
+        if (packageJson == null) return null
+        return DshCapabilities.summarize(DshCapabilities.parseFromPackageJson(packageJson))
     }
 }

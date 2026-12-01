@@ -3,6 +3,7 @@ package com.rokidlab.phone.store
 import com.rokidlab.phone.ai.AgentStep
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -272,6 +273,54 @@ class ChatStateHolderTraceTest {
     fun `展开全部时返回完整步骤序列`() {
         val steps = listOf(saveStep("call_0")) + (1..8).map { cmdStep("call_$it") }
         assertEquals(steps, visibleTraceSteps(steps, showAll = true))
+    }
+
+    // ===== 2026-12-01 回归：快路回复不得并进上一轮的正文气泡 =====
+
+    /**
+     * 真机事故（2026-12-01）：turn1「查看我的当前位置」工具轮正常回复后，
+     * turn2「播放西厢」走 QuickActionRouter 直办快路（无锚点、无流式），
+     * finalizeLastAi 的兜底循环"从末尾找非用户非状态消息"命中了 turn1 的正文气泡，
+     * 新回复被 `\n\n` 追加进去、turn 还被覆盖成 2 —— 用户看到两条回复挤在一个气泡里。
+     * 修复：收尾候选必须属于本轮（[ChatStateHolder] belongsToCurrentTurn）。
+     */
+    @Test
+    fun `快路回复不得并进上一轮的正文气泡`() {
+        // turn 1：工具轮（锚点 + 流式正文 + 正常收尾清锚点）
+        ChatStateHolder.add(isUser = true, content = "查看我的当前位置")
+        ChatStateHolder.upsertTrace(toolStep("call_1", "get_location", AgentStep.State.OK))
+        ChatStateHolder.appendAiDelta("你现在在陕西省西安市新城区。")
+        ChatStateHolder.finalizeLastAi("你现在在陕西省西安市新城区。", turn = 1)
+        ChatStateHolder.finishTrace()
+
+        val turn1 = messages.first { !it.isUser && it.content.contains("陕西省") }
+        assertEquals(1, turn1.turn)
+
+        // turn 2：快路直办（无锚点无流式，直接 finalizeLastAi）—— 事故现场
+        ChatStateHolder.add(isUser = true, content = "播放西厢")
+        ChatStateHolder.finalizeLastAi("已开始播放《西厢》 - 后弦", turn = 2)
+
+        // 上一轮气泡：内容不被追加、轮号不被覆盖
+        assertFalse("上一轮回复不得被追加新内容", turn1.content.contains("西厢"))
+        assertEquals("上一轮气泡的轮号不得被覆盖", 1, turn1.turn)
+        // 本轮回复：独立新气泡、带本轮轮号
+        val turn2 = messages.last { !it.isUser && it.content.contains("西厢") }
+        assertTrue("本轮回复应是新气泡", turn2.id != turn1.id)
+        assertEquals(2, turn2.turn)
+    }
+
+    /** 正常流式收尾不受轮次校验影响：流式气泡创建时还没带轮号（turn=null），收尾才补 */
+    @Test
+    fun `本轮流式气泡收尾仍正常命中`() {
+        ChatStateHolder.add(isUser = true, content = "帮我查天气")
+        ChatStateHolder.appendAiDelta("好的，今天晴。")
+        // 正常收尾：fullContent 与流式已显示的一致 ⇒ preserveOnReplace 原样采用，不追加不新建
+        ChatStateHolder.finalizeLastAi("好的，今天晴。", turn = 3)
+
+        val replies = messages.filter { !it.isUser && !it.isStatus }
+        assertEquals("流式气泡应被收尾命中，不是新建第二条", 1, replies.size)
+        assertEquals("好的，今天晴。", replies[0].content)
+        assertEquals(3, replies[0].turn)
     }
 
     // ===== 构造器 =====

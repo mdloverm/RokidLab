@@ -75,9 +75,27 @@ internal class SessionLog(
          */
         const val TOOL_RESULT_MAX_CHARS = 1500
 
-        /** 按会话 id 定位事件流文件（落盘位置的唯一产地） */
-        fun fileFor(dir: File, sessionId: String): File =
-            File(File(dir, DIR_NAME), "$sessionId.jsonl")
+    /** 按会话 id 定位事件流文件（落盘位置的唯一产地） */
+    fun fileFor(dir: File, sessionId: String): File =
+        File(File(dir, DIR_NAME), "$sessionId.jsonl")
+
+        // ── C-M5（2026-11-24）：全局追加观察者 ──────────────────
+        // durable 事件源（assistant/message / tool/result 的官方粒度就在这里）。
+        // 只读侧信道：观察者拿到的 record 已落盘，**不得**修改它、不得阻塞
+        // （append 持有实例锁内调用，慢观察者会拖慢所有会话的写路径）；
+        // 观察者抛错被吞掉（runCatching），绝不影响写入本身。
+        //
+        // ⚠️ 观察者签名带**实例**（2026-11-24 阶段 B 状态适配器）：record 本身没有会话
+        // 身份（SessionRecord 只有 seq/ts/event），而投影/checkpoint 都按会话隔离——
+        // 订阅方只能从"哪条日志在写"推导会话 id。companion 观察者是全局列表，实例
+        // append 时以 `this` 派发。
+        private val appendObservers = java.util.concurrent.CopyOnWriteArrayList<(SessionLog, SessionRecord) -> Unit>()
+
+        /** 注册追加观察者；返回退订函数。幂等性由调用方保证（同 lambda 引用不重复注册）。 */
+        fun addAppendObserver(observer: (SessionLog, SessionRecord) -> Unit): () -> Unit {
+            appendObservers.add(observer)
+            return { appendObservers.remove(observer) }
+        }
 
         /**
          * 超长文本截断（[truncated] 同时返回，供事件的 `truncated` 字段使用）。
@@ -143,6 +161,9 @@ internal class SessionLog(
         /** 这条 assistant 是不是被打断的半截输出（2026-10-09 新增，默认 false 不落字段） */
         private const val KEY_PARTIAL = "partial"
 
+        /** assistant 轮的思考全文（2026-11-30 新增；旧文件读不到 = null，兼容旧会话） */
+        private const val KEY_REASONING = "reasoning"
+
         /**
          * 授权来源（2026-10-09 新增，见 [SideEffectIntent]）。
          *
@@ -168,6 +189,12 @@ internal class SessionLog(
 
     private val lock = Any()
 
+    /**
+     * 本日志的会话 id（文件名去掉扩展名）。观察者据此识别"哪条会话在写"——
+     * record 本身不带会话身份（SessionRecord 只有 seq/ts/event），这是唯一来源。
+     */
+    internal fun sessionId(): String = file.nameWithoutExtension
+
     // ═══════════════════════ 写 ═══════════════════════
 
     /**
@@ -192,6 +219,9 @@ internal class SessionLog(
             file.parentFile?.mkdirs()
             file.appendText(encode(record) + "\n")
             cachedLastSeq = seq
+            // C-M5：锁内派发保证观察者看到的 seq 顺序与落盘一致；runCatching 吞错，
+            // 观察者（主线程折转/后台队列）不阻塞——见 companion 处的观察者契约。
+            for (observer in appendObservers) runCatching { observer(this, record) }
             return record
         }
     }
@@ -313,6 +343,8 @@ internal class SessionLog(
                 o.put(KEY_TEXT, e.text)
                 // 同 truncated：默认值不落字段，文件里出现 partial 一律为 true
                 if (e.partial) o.put(KEY_PARTIAL, true)
+                // 空串按"没有思考"处理，不落字段（读侧 optString 空 ⇒ null）
+                e.reasoning?.takeIf { it.isNotBlank() }?.let { o.put(KEY_REASONING, it) }
             }
 
             is ToolCall -> {
@@ -434,6 +466,7 @@ internal class SessionLog(
                 step = step,
                 text = o.optString(KEY_TEXT),
                 partial = o.optBoolean(KEY_PARTIAL, false),
+                reasoning = o.optString(KEY_REASONING).ifBlank { null },
             )
 
             SessionEventKind.TOOL_CALL -> ToolCall(

@@ -72,7 +72,10 @@ internal object UnitParser {
             val literal = scanLiteral(cinemaJs, m.range.first) ?: continue
             parseUnit(literal, cinemaJs)?.let { units.put(it) }
         }
-        if (units.length() == 0) return null
+        // 14:19：unit 本体改由 boot.html 从 bundle 闭包自吐（真正按 DSH 数据走）。
+        // 这里即使正则解析不出 unit 也返回含 strings 的 JSON——strings 是壳 UI 文案
+        // （gateHint/skip/confirm），仍从 client.js 提取；返回 null 会让导入器误判
+        // 「主题没带动画」而整条不启用。units 可为空，boot.html 会优先自吐。
         val root = JSONObject()
         root.put("strings", stringsTable(clientJs))
         root.put("units", units)

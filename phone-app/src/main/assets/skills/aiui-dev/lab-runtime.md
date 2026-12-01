@@ -139,18 +139,12 @@ page { width: 450px; height: 360px; background-color: #000000FF; overflow: hidde
 - 与 §2.4 彩色版**不冲突**：`page` 是根容器、必须纯黑不透明，页面内部的卡片/分区仍可用 §2.4 的彩色 token 自由配色。
 - 这条规则同时解决手机端预览与眼镜端表现不一致的问题（两端共用同一份 ink 源码）。
 
-> **历史归因纠错（2026-10-04，勿再据旧说法排查）**：本节早前版本写
-> 「缺 `page` 样式 => 默认背景落在位图最外圈 => 眼镜上出现两条横贯整屏的亮线」。
-> 该归因**已证伪**：canvas 位图与 CSS 盒**完全 1:1**（实测 `bitmap=480x360` /
-> `style=480pxx360px`），最外 4 行与末 4 行**全部纯黑 `0,0,0,255`**，内容占满 `0..359`
-> ⇒ 位图内一根亮线都没有。
-> **真正根因（已修复）**：宿主 Activity 的**窗口没铺满屏幕** —— 主题 parent
-> `Theme.NoTitleBar.Fullscreen` 只去标题栏、不保证全屏尺寸 ⇒ 窗口小于屏幕，
-> 窗口边界处由系统合成层填出两条亮线。已用 `FLAG_FULLSCREEN` 修复
-> （见 `AiuiLinkActivity.onCreate`）。**与页面 CSS 无关**。
-> 本节规则**仍要遵守**（与官方对齐、避免默认样式污染），但它**不是**亮线的原因。
-> ⚠️ 另一条硬约束：**页面必须显式写 `width`/`height`，不要写 `height: 100%` 之类**
-> —— 眼镜屏是 480x640，写 100% 会让页面高 640，与官方 `fillxwrap` 语义不符。
+> **历史归因纠错（2026-10-04）**：早前版本把"缺 `page` 样式"当作眼镜亮线的原因，**已证伪**
+> —— canvas 位图与 CSS 盒 1:1、边缘全纯黑。**真正根因（已修）**：宿主 Activity 窗口没铺满屏
+> （`Theme.NoTitleBar.Fullscreen` 只去标题栏、不保证全屏尺寸，已用 `FLAG_FULLSCREEN` 修复，
+> 见 `AiuiLinkActivity.onCreate`）。本节规则仍要遵守（对齐官方、避免默认样式污染），但不是亮线原因。
+> ⚠️ **页面必须显式写 `width`/`height`，不要写 `height: 100%`** —— 眼镜屏 480x640，
+> 写 100% 会变 640 高，与官方 `fillxwrap` 语义不符。
 
 ## 7.1 配色
 - 背景用 `#000000`（透明底）：光波导对大面积高亮内容会产生光学鬼影（右上角倒置虚影），低亮度页面可显著抑制；**不要大面积铺 24% 以上的绿色填充**（泛光并遮蔽内容，官方 luminance rules 明令禁止）。
@@ -216,15 +210,14 @@ page { width: 450px; height: 360px; background-color: #000000FF; overflow: hidde
 - ⚠️ 官方 2026-11 新增 geo 分册（`apis-geo-maps` 系统导航 / `apis-geo-geolocation`）：
   `navigator.maps` 同样**未在本宿主配置**（同 geolocation，调用即抛错），
   导航/定位一律走 `Lab.callTool` 工具口；官方样例 `assets/*.ink/.js` 本地未同步。
-- 📌 官方 `apis.md` / `apis-navigator.md` 里指向 `./geo/geolocation.md` 的链接是**死链**（该文件不存在）
-  —— 别再按那条链去找文档，以本节的结论为准。
+- 📌 官方 `apis.md`/`apis-navigator.md` 指向 `./geo/geolocation.md` 的是**死链**（该文件不存在），别按那条链找文档。
 
 ### 9.02 工具清单与开放边界
 
 **不开放的只有 6 个**：`open_aiui_app`（页面打开自己＝自指递归）、`list_sessions` / `read_session` / `session_trace`（会读到用户的全部会话与完整事件流，页面是第三方制品不该能批量枚举导出）、`research_subtask`（只读子代理）/ `execute_subtask`（**write 型子代理**，能写本机状态——比 research_subtask 更危险，2026-10-02 加入）。调它们只会收到明确的拒绝文案，**别把它当成工具名写错**。
 ⚠️ `shell` 域与 `screen` 域是**带闸门开放**（2026-10-01 起）：能调用，但**每一次都会先向用户弹确认**，用户同意才执行、问不到用户（眼镜/手机都无确认通道）直接拒。页面里调用它们**不会**立刻执行——回调会等到用户点头或超时拒绝；⚠️ 超时可能较长（等用户确认），不要在页面里连续重试刷确认框。
 　· **`shell` 域全部 16 个**：`run_shell`、`install_packages`、`restore_container`、`snapshot_container`、`save_script`、`list_scripts`、`run_script`、`delete_script`、`start_web_preview`、`stop_web_preview`、`list_runs`、`read_run_output`、`write_run_input`、`stop_run`、`ffmpeg_convert`、`ffmpeg_probe`
-　　（2026-10-23 审计修：此前写"14 个"，漏了后进 shell 域的 `ffmpeg_convert` / `ffmpeg_probe`。⚠️ **这个数字会随新增工具继续漂**——判据以页面里 `list_tools` 的实时清单为准，文档数字只是当时的快照。）
+　　（2026-10-23 审计修：曾写"14 个"漏了 `ffmpeg_convert`/`ffmpeg_probe`。⚠️ 数字会随新增工具继续漂，**判据以 `list_tools` 实时清单为准**，本文数字只是快照。）
 　· **`screen` 域全部 5 个**：`read_screen`、`tap_screen`、`swipe_screen`、`press_key`、`type_text`
 　　（按域表述而非逐个点名，是为了以后新增工具时不会再漂——逐个列举的那一版已经漏过6 个。）
 　　⚠️ `delete_knowledge_doc`、`manage_glasses_app` 是**确认闸门 BLOCK 级**工具：它们出现在清单里，但页面路径必然被拒（不可恢复的操作只对对话中本人在场开放）。不确定现在能调什么，调 `list_tools` 拿一份实时清单。
@@ -234,7 +227,7 @@ page { width: 450px; height: 360px; background-color: #000000FF; overflow: hidde
 想让**眼镜上的页面**用手机 IMU（走路、摇一摇、静止判定），`sensorStart` 不行——它读的是页面所在宿主的传感器。唯一正确写法是订阅 `control_phone_motion`，数据以 `onMessage` 推送。工具是回调式，**禁止 `await` / `.then`**（见 §9.0）。
 
 ```js
-// onLoad：订阅（owner 自己定，start/stop 必须用同一个）
+// onLoad：订阅（owner 自己定，start/stop 必须用同一个）；实时波形把 rateHz 改 20
 globalThis.Lab.callTool('control_phone_motion', {action:'start', rateHz:5, owner:'game'}, function (r, e) { if (e) this.setData({note:String(e)}); });
 // onMessage：先转工具结果，再收数值帧
 onMessage(e) {
@@ -247,12 +240,38 @@ onMessage(e) {
 globalThis.Lab.callTool('control_phone_motion', {action:'stop', owner:'game'}, function () {});
 ```
 
-帧字段：`{t:墙钟ms, ax,ay,az, hasGyro, gx,gy,gz?, hasRotation, qw,qx,qy,qz?}`；包里的 `caps` 逐项报有无传感器，**缺的字段不要当 0 读数用**。默认 5Hz ⇒ 每 200ms 一包（`rateHz=1` 时每秒一包），每包 1 帧最新值抽样、不是完整波形 ⇒ 适合步频 / 静止，不适合快速挥击的峰值检测。租约 60 秒，忘记退订会自动停；长时间使用要周期性 `action:'start'` 续租。
+帧字段：`{t:墙钟ms, ax,ay,az, hasGyro, gx,gy,gz?, hasRotation, qw,qx,qy,qz?}`；包里的 `caps` 逐项报有无传感器，**缺的字段不要当 0 读数用**。`rateHz` 支持 1~20：默认 5Hz ⇒ 每 200ms 一包（`rateHz=1` 时每秒一包），要实时波形 / 快速手势就用 20Hz（约 50ms 一包）；每包 1 帧最新值抽样、不是完整波形。租约 60 秒，忘记退订会自动停；长时间使用要周期性 `action:'start'` 续租。
 
 ⚠️ 戴眼镜时手机多在口袋里息屏：宿主已给该订阅开息屏豁免，但仍依赖手机保活 / 电池白名单放行。收不到帧时先调 `action:'status'` 看「收到帧 / 发出包 / 丢弃包」计数，**别编造动作判定**。走路步频、摇一摇、静止的可复用算法见 `apis-phone-motion.md`（用 `load_skill_section` 读）。
 
+### 9.04 眼镜 IMU 数值帧流：`control_head_motion`（2026-11-27）
+
+眼镜 IMU 有两条路，按页面**跑在哪个宿主**选：
+
+| 页面宿主 | 推荐做法 | 说明 |
+|---|---|---|
+| 眼镜（AiuiLinkActivity） | `new Accelerometer() / Gyroscope() / AbsoluteOrientationSensor()` | 宿主传感器，延迟最低（约 20Hz），不需要工具 |
+| 手机（手机预览 / 手机侧页面） | `control_head_motion` | 跨宿主拿眼镜 IMU，走 CXR 帧流 |
+
+```js
+// onLoad：订阅（owner 自定，start/stop 必须一致）
+globalThis.Lab.callTool('control_head_motion', {action:'start', rateHz:20, owner:'dualimu'}, function (r, e) { if (e) this.setData({note:String(e)}); });
+onMessage(e) {
+  var m = (e && e.data) ? e.data : e;
+  if (typeof m === 'string') { try { m = JSON.parse(m); } catch (err) { return; } }
+  if (globalThis.Lab && globalThis.Lab.onHostMessage(e)) return;
+  if (m && m.type === 'headMotion') this.onFrames(m.frames);
+}
+// onHide：必须退订
+globalThis.Lab.callTool('control_head_motion', {action:'stop', owner:'dualimu'}, function () {});
+```
+
+帧字段与 `phoneMotion` 完全同形：`{t, ax,ay,az, hasGyro, gx,gy,gz, hasRotation, qw,qx,qy,qz}`（四元数 `qw,qx,qy,qz` 可直接用 `apis-device` 里的欧拉角公式）。一包可能带 1~4 帧；默认 10Hz，最高 20Hz。**上游是眼镜端 HeadImuService：亮屏 20Hz / 息屏 5Hz 批量上行**，页面侧不可能超过上游。租约 60 秒；`stop` 后上游流按头动规则 / 摇头息屏状态决定是否保留，不会被误关。收不到帧先 `action:'status'` 看计数与眼镜在线状态，**不要编造姿态数值**。
+
+⚠️ 页面跑在眼镜上时优先用传感器：同时再用 `control_head_motion` 等于把同一份数据画两遍，白占 CXR 带宽。
+
 ### 9.0 ⚠️ 宿主差异：定时器与工具调用（2026-11-07 ink 0.18 真机复测修正）
-**官方宿主（assistserver / AiuiInkRenderEngine）定时器完全可用**：官方《闪电战机》实机以 `setInterval(() => this.tick(), FRAME_MS)` 驱动弹幕射击主循环、全页数十处 `setTimeout`（aix 实包解析验证）。**Canvas 2D（`getContext('2d')` + `fillRect`/`drawImage`）+ `setInterval` 帧循环就是官方实时游戏的标准范式**（见 §9.0.1）。
+**官方宿主（assistserver / AiuiInkRenderEngine）定时器完全可用**：官方《闪电战机》实机以 `setInterval` 驱动弹幕主循环、数十处 `setTimeout`（aix 实包解析验证）。**Canvas 2D（`getContext('2d')`）+ `setInterval` 帧循环就是官方实时游戏的标准范式**（见 §9.0.1）。
 
 **Lab 自托管宿主（AiuiLinkActivity，内置 ink 0.18.0）**：2026-11-07 推 `ink-loop-probe.aix` 三态探针真机复测——
 - ✅ `setInterval` 回调**确实执行**，且回调里的**异步 `setData` 会触发重绘**：屏幕上 `LIVE`/`MS` 静置自涨，不需要按键；`setTimeout` 亦生效（按 Enter 重新 arm 后 WAIT→FIRED）；`Gyroscope.reading` 转动有值、静止归零。
@@ -264,7 +283,7 @@ globalThis.Lab.callTool('control_phone_motion', {action:'stop', owner:'game'}, f
   - ❌ 禁止 `await globalThis.Lab.callTool(...)` / `.then(...)` / `Promise.all` —— 未验证，页面会卡死。
   - 必须写 `globalThis.Lab` 或 `window.Lab`（裸 `Lab` 在页面 realm 不可用）。
   - 页面**必须**在 `onMessage` 里调 `globalThis.Lab.onHostMessage(e)`，否则永远收不到结果。
-- 📌 旧结论「QuickJS 沙箱不驱动事件循环、定时器回调零执行」来自 **2026-09-17 的 ink 0.13** 实测；2026-09-24 升级到 0.18 后从未复测，2026-10-02 那次「修正」只补了官方宿主、把旧结论原样沿用。**别再把 0.13 的结论套到 0.18。**
+- 📌 旧结论「定时器回调零执行」来自 2026-09-17 的 **ink 0.13**；0.18 已真机复测可用（上面几条）。**别把 0.13 的结论套到 0.18。**
 
 **手机预览（AiuiDemoActivity）**：同款 wasm ink 跑在普通 WebView，定时器可用（未单独复测，与自托管宿主同引擎）；拿不准就用 `open_aiui_app(target=phone)` 装 `ink-loop-probe.aix` 跑一次三态判据。
 

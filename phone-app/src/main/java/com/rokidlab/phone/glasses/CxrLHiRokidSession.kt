@@ -201,6 +201,8 @@ class CxrLHiRokidSession(
         /** 在线模型长思考开关（DeepSeek V4/V3.2 系生效）：默认关闭（推理吞预算→空轮）；
          *  与发送键旁的「思考」切换按钮共享此键（ChatScreen 直接读写同一 prefs） */
         internal const val KEY_AI_THINKING = "ai_thinking"
+        /** 思考深度档位（auto/deep/off）：与旧布尔同写，档位字符串是三档语义的唯一来源 */
+        internal const val KEY_AI_THINK_MODE = "ai_think_mode"
         internal const val KEY_KEY_QUIZ_ENABLED = "key_quiz_enabled"
         /** 「连续对话（多轮免唤醒）」开关：眼镜端每轮 Lab 回复的 TTS 播完后自动重开官方 AI 会话 */
         internal const val KEY_KEY_CONTINUE_DIALOG = "chat_continue_dialog"
@@ -330,7 +332,9 @@ class CxrLHiRokidSession(
      * 阻塞等待眼镜 AI 场景打开（供 KeyDown 后的下行链路在后台线程调用）。
      * @return true=收到场景打开通知；false=超时（调用方按兜底节奏继续即可）
      */
-    internal fun waitAiSceneOpen(timeoutMs: Long): Boolean {
+    internal fun waitAiSceneOpen(timeoutMs: Long): Boolean = waitAiSceneOpenInternal(timeoutMs)
+
+    private fun waitAiSceneOpenInternal(timeoutMs: Long): Boolean {
         val deadline = System.currentTimeMillis() + timeoutMs
         aiSceneLock.withLock {
             while (!aiSceneOpen) {
@@ -346,6 +350,7 @@ class CxrLHiRokidSession(
             return true
         }
     }
+
 
     /**
      * 环境音监听协调器（双模式：工具一次性听一段 / 顶栏耳朵按钮持续录入，必须在 asrBridge 之前初始化）。
@@ -379,7 +384,9 @@ class CxrLHiRokidSession(
         //（AiConversationService.abortCurrentAi → session.stopTtsOnGlass()），
         // 重复下发只会让同一事件产生两条帧（且第二条与下行序列争 aiCmdLock）。
         onAbortAi = {
-            abortCurrentAi()
+            // 眼镜侧 ABORT 标记只应取消**眼镜发起**的轮次；后台查询误发的 ABORT
+            // 不得把手机本地 run_shell 等长任务打断（2026-11-29 真机故障）。
+            abortCurrentAi(onlyIfGlassesTurn = true)
         },
         onPhotoAsk = { startPhotoAsk() },
         onToolCall = { payload -> handleAiuiToolCall(payload) },
@@ -557,6 +564,8 @@ class CxrLHiRokidSession(
     fun backfillOnlineApiKey(key: String) = aiConfig.backfillOnlineApiKey(key)
     fun isThinkingEnabled(): Boolean = aiConfig.isThinkingEnabled()
     fun setThinkingEnabled(enabled: Boolean) = aiConfig.setThinkingEnabled(enabled)
+    /** 思考深度档位（auto/deep/off）；下游决策必须读它，不能只读旧布尔 */
+    fun thinkMode(): String = aiConfig.getThinkMode()
     fun getAiConfig(): AiConfig = aiConfig.getAiConfig()
 
     // ═══════════════════════════════════════════════════
@@ -593,6 +602,7 @@ class CxrLHiRokidSession(
             onResult?.invoke(ok)
         })
     }
+
     /**
      * 下发抬头唤醒配置到眼镜端。
      *
@@ -775,7 +785,13 @@ class CxrLHiRokidSession(
         queueIfBusy: Boolean = false,
     ) = aiConversation.sendAiTextMessage(text, onResult, onReply, contextText, interruptOfficialFirst, skipTtsAudioFinished, showAsrResult, localTakeover, instruction, recordHistory, onDelta, onTrace, readOnlyTools, imageBase64, sessionPrompt, onGeneration, queueIfBusy)
 
-    fun abortCurrentAi() = aiConversation.abortCurrentAi()
+    /**
+     * @param onlyIfGlassesTurn true = 仅当在途轮由眼镜发起时才真的中止（防御眼镜侧
+     *   后台轮询误发 ABORT）；用户点停止/页面退出走默认 false，无条件中止。
+     */
+    fun abortCurrentAi(onlyIfGlassesTurn: Boolean = false) {
+        aiConversation.abortCurrentAi(onlyIfGlassesTurn)
+    }
 
     /**
      * 请求**暂停**当前生成（2026-11-22）：轮边界挂起、保留半截正文、任务标可续。
@@ -1458,7 +1474,16 @@ class CxrLHiRokidSession(
         // 审计修 2026-10-26：取消 legacy 判定计时，避免 cleanup 后把新会话误标 legacy
         helloLegacyJob?.cancel()
         helloLegacyJob = null
-        asrBridge.stop()
+        // ⚠️ 此处不再 asrBridge.stop()（2026-11-27 真机回归定论）：
+        // cleanup() 是每次 CXR 操作（query/install/launch/stop）的首尾常规步骤，
+        // 一次「查安装状态」= cleanup→connect→query→completeActiveOperation→cleanup，
+        // 旧实现每轮都把 ASR 桥（RFCOMM/WiFi 推送长连接 + 下行 ping job）整个停掉，
+        // 且操作结束后没有任何东西再拉起它 → 眼镜端 IdleExitGuard 推送信号断流，
+        // 15s 后误判「手机已退出」而停服务退进程（Lab 明明还开着）。
+        // 推送通道独立于 CXR 链路，跨 cleanup 存活正是它作为判活主信号的前提；
+        // start() 幂等（内部先停旧 pushClient 再重建），重连周期里重复调用安全。
+        // 真正需要停桥的只有两处，都在 MainActivity：会话替换（onCreate）与真退出
+        // （onDestroy 保活关 + isFinishing）。
         // 环境音监听随链路停（状态不持久，默认关 —— 重连后由用户显式再开）
         ambientListen.markLinkDown()
         // 补漏：取消其余遗留协程任务（原实现漏取消导致后台任务残留）
@@ -1488,7 +1513,13 @@ class CxrLHiRokidSession(
         // abortInFlightAi=false（连接重建场景）时只停播报、不 bump 代际，
         // 否则会连带废掉发起本次重连的那个请求自身。
         if (abortInFlightAi) {
-            abortCurrentAi()
+            // 兜底守卫：cleanup 绝大多数由 SDK 侧被动事件触发（ABORT 回调、链路超时、
+            // 后台查询收尾），这些事件不得取消「手机本地发起」的 AI 轮 —— 2026-11-29
+            // 真机两次复现：眼镜离线轮询 → cleanup() → 无条件 abortCurrentAi() →
+            // run_shell 在容器启动瞬间 InterruptedException。
+            // 眼镜真双击退出仍会中止眼镜轮（activeGenFromGlasses=true）；用户点停止
+            // 走不经过本方法的无条件路径，语义不变。
+            abortCurrentAi(onlyIfGlassesTurn = true)
         } else {
             stopTtsOnGlass()
         }
@@ -1708,7 +1739,7 @@ class CxrLHiRokidSession(
                         }
                     }
                     AiChannel.TOPIC_IMU_DATA -> {
-                        // v1 查询层：眼镜端 ~20Hz 头动数据批量上行（500ms/批），写入环形缓冲。
+                        // v1 查询层：眼镜端 ~20Hz 头动数据批量上行（50ms/批），写入环形缓冲。
                         // 消费方：get_head_pose / get_motion_history 工具与 v2 规则引擎。
                         // binder 线程只做解码+入缓冲（O(n) 拷贝，无阻塞）。
                         val samples = AiChannel.decodeImuData(capsToFieldList(data))
@@ -1832,6 +1863,9 @@ class CxrLHiRokidSession(
         delay(PROBE_ACK_TIMEOUT_MS)
         if (GlassesHandshake.lastHelloAtMs > before) {
             Log.d(TAG, "probe: glasses resident service healthy (hello refreshed)")
+            // 链路已就绪：推送长连接若尚未连通，立刻重连（否则眼镜端 pushControl 走 NO_CLIENT，
+            // 语音文字只能落文件兜底，表现为「必须先发一条文字消息，按键说话才通」）
+            asrBridge.ensurePushUp()
             // 同类横扫（审批手势保活）：probe 复活不走 onOpenAppResult，此前只补 IMU 流不补引擎 ——
             // 引擎没 start 时 MotionBuffer 有数据也没人消费（点头确认无反应）。init/start 均幂等。
             MotionRuleEngine.init(appContext)

@@ -402,4 +402,82 @@ class ChatMarkdownParseTest {
         assertNotNull(code)
         assertEquals("python", code!!.lang)
     }
+
+    // ══════ 裸 URL 尾随标点（2026-11-29 真机修）══════
+
+    @Test
+    fun `中文左括号后的说明文字不吞进链接`() {
+        // ★ 修复前只排了右括号 `）`，`http://127.0.0.1:8792（返回 HTTP 200）`
+        // 整体被识别成链接 ⇒ 用户点开是坏地址（真机实测反馈"地址连上后面的（返回"）。
+        val raw = "地址是 http://127.0.0.1:8792（返回 HTTP 200），日志在 /tmp/wb.log"
+        assertEquals("地址是 [http://127.0.0.1:8792](http://127.0.0.1:8792)（返回 HTTP 200），日志在 /tmp/wb.log", linkifyBareUrls(raw))
+    }
+
+    @Test
+    fun `成对标点左右两侧都当边界`() {
+        val raw = "见 http://a.example/p（说明）和 https://b.example/x(注)以及 http://c.example/q【按】"
+        val out = linkifyBareUrls(raw)
+        assertTrue("不得含左括号吞入：$out", !out.contains("p（说明"))
+        assertTrue("不得含半角左括号吞入：$out", !out.contains("x(注"))
+        assertTrue("不得含方括号吞入：$out", !out.contains("q【按"))
+        assertTrue("三个链接都还在：$out", out.contains("http://a.example/p") && out.contains("https://b.example/x") && out.contains("http://c.example/q"))
+    }
+
+    @Test
+    fun `原有尾随中文句号行为不变`() {
+        // 回归保护：修标点集合不能把既有正确行为弄坏
+        assertEquals("见 [https://x.com](https://x.com)。", linkifyBareUrls("见 https://x.com。"))
+    }
+
+    @Test
+    fun `没有 URL 时原样返回`() {
+        val raw = "普通回复，一个链接都没有"
+        assertEquals(raw, linkifyBareUrls(raw))
+    }
+
+    // ══════ 第十二批：插件代码块接管位的选块判据（claimedFenceIndex）══════
+
+    @Test
+    fun `未声明语言时一个块都不接管`() {
+        // fail-closed：插件注册了 fence 槽但没声明语言 ⇒ 不接管任何代码块
+        // （"抢走全部代码块"比"不接管"坏得多）
+        assertEquals(-1, claimedFenceIndex(listOf("mermaid", "dot"), emptySet()))
+    }
+
+    @Test
+    fun `只接管第一个匹配语言的块`() {
+        val langs = listOf("python", "mermaid", "mermaid")
+        assertEquals(1, claimedFenceIndex(langs, setOf("mermaid")))
+    }
+
+    @Test
+    fun `语言匹配不区分大小写`() {
+        assertEquals(0, claimedFenceIndex(listOf("Mermaid"), setOf("mermaid")))
+        assertEquals(0, claimedFenceIndex(listOf("mermaid"), setOf("MERMAID")))
+    }
+
+    @Test
+    fun `非代码块占位为 null 且不影响索引对齐`() {
+        // langs 与 blocks 索引对齐：null 段落占位，第 3 个才是代码块
+        val langs = listOf(null, null, "mermaid")
+        assertEquals(2, claimedFenceIndex(langs, setOf("mermaid")))
+    }
+
+    @Test
+    fun `没有匹配语言时返回负一`() {
+        assertEquals(-1, claimedFenceIndex(listOf("python", "bash"), setOf("mermaid")))
+        assertEquals(-1, claimedFenceIndex(emptyList(), setOf("mermaid")))
+    }
+
+    @Test
+    fun `多语言声明命中任意一个即接管`() {
+        val langs = listOf("bash", "plantuml")
+        assertEquals(1, claimedFenceIndex(langs, setOf("mermaid", "plantuml")))
+    }
+
+    @Test
+    fun `语言前缀不会被误当成匹配`() {
+        // "mermaid2" 不是 "mermaid"：精确相等，不做前缀匹配
+        assertEquals(-1, claimedFenceIndex(listOf("mermaid2"), setOf("mermaid")))
+    }
 }

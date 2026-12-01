@@ -55,6 +55,17 @@ internal data class ToolCallContext(
      * 闭环才成立。缺了本字段，"分组禁用"就只是省 token 的提示词级约定。
      */
     val groupDisabled: Boolean? = null,
+    /**
+     * dsh 插件声明的能力（`dsh.capabilities`）：**只对 [ToolSource.DSH_PLUGIN] 有意义**。
+     *
+     * null = 不是插件调用（或不表态）；空集 = 插件没声明任何能力 ⇒ 一个工具都不给。
+     *
+     * ★ 为什么挂在调用上下文里而不是让 guard 自己去查插件：
+     * [com.rokidlab.phone.ai.dsh.DshToolScope] 是纯函数（能力集 → 工具名集），
+     * 让判定链吃纯数据 ⇒ 整条链（含这条新边界）都能在 JVM 里单测，不必起 WebView。
+     * 与 [enabled] / [groupDisabled] 的"调用方算好带进来"是同一套纪律。
+     */
+    val dshCapabilities: Set<String>? = null,
 ) {
     /**
      * 风险档：伪工具（[PseudoTools]）→ 真实工具声明 → 未知名保守兜底。

@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Trae 官方标志（lobehub lobe-icons/packages/static-svg/icons/trae.svg 转 VectorDrawable）
+     path 原样保留（含相对命令），fillType=evenOdd 保持「外框实、内框空、双菱形实」的嵌套关系 -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <path
+        android:fillColor="#FF000000"
+        android:fillType="evenOdd"
+        android:pathData="M24,20.541H3.428v-3.426H0V3.4h24V20.54zM3.428,17.115h17.144V6.827H3.428v10.288zm8.573,-5.196l-2.425,2.424 -2.424,-2.424 2.424,-2.424 2.425,2.424zm6.857,-0.001l-2.424,2.423 -2.425,-2.423 2.425,-2.425 2.424,2.425z" />
+</vector>

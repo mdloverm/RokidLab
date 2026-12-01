@@ -156,4 +156,146 @@ class SseStreamAccumulatorTest {
         acc.onSseLine(toolCallLine(0, args = "{\"a\":1}"))
         assertTrue("工具名未知时不该回调", events.isEmpty())
     }
+
+    // ── 流完整性与流内错误帧（2026-11-29）──
+
+    @Test
+    fun `流内 error 帧立即终止并记录业务码`() {
+        val acc = SseStreamAccumulator()
+        acc.onSseLine("data: {\"choices\":[{\"delta\":{\"content\":\"前半\"}}]}")
+        val keep = acc.onSseLine(
+            "data: {\"error\":{\"code\":11128,\"message\":\"channel rejected\"}}",
+        )
+        assertFalse("错误帧必须停止读取", keep)
+        assertEquals("11128", acc.streamError?.code)
+        assertEquals("channel rejected", acc.streamError?.message)
+        assertFalse("错误帧不算正常终止", acc.isStreamComplete())
+        assertEquals("前半", acc.build().content) // 已推送的部分保留，不伪造成功
+    }
+
+    @Test
+    fun `finish_reason 与 DONE 都算终止信号`() {
+        val byReason = SseStreamAccumulator()
+        byReason.onSseLine(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}",
+        )
+        assertTrue(byReason.isStreamComplete())
+
+        val byDone = SseStreamAccumulator()
+        byDone.onSseLine("data: [DONE]")
+        assertTrue(byDone.isStreamComplete())
+
+        // 干净半关：零产出且无任何终止信号 → 上层据此判静默失败
+        val halfClosed = SseStreamAccumulator()
+        halfClosed.onSseLine("data: {\"choices\":[]}")
+        assertFalse(halfClosed.isStreamComplete())
+    }
+
+    /** 带 finish_reason 的 tool_call 行：截断场景必须用 org.json 拼，手写转义易错 */
+    private fun truncatedToolLine(args: String, finish: String): String {
+        val fn = JSONObject().put("name", "save_file").put("arguments", args)
+        val tc = JSONObject().put("index", 0).put("id", "c1").put("function", fn)
+        val choice = JSONObject()
+            .put("delta", JSONObject().put("tool_calls", JSONArray().put(tc)))
+            .put("finish_reason", finish)
+        return "data: " + JSONObject().put("choices", JSONArray().put(choice)).toString()
+    }
+
+    @Test
+    fun `max_tokens 截断的参数先自愈再保留调用`() {
+        val acc = SseStreamAccumulator()
+        acc.onSseLine(truncatedToolLine("{\"a\":1", "length"))
+        val calls = acc.build().toolCalls
+        assertEquals(1, calls.size)
+        assertEquals("{\"a\":1}", calls[0].arguments)
+    }
+
+    @Test
+    fun `max_tokens 截断且无法自愈的调用被丢弃`() {
+        val acc = SseStreamAccumulator()
+        acc.onSseLine(truncatedToolLine("not-json", "length"))
+        assertTrue("不可执行的半截调用不该下发", acc.build().toolCalls.isEmpty())
+    }
+
+    @Test
+    fun `非 length 结束不触发截断修复保持原行为`() {
+        // 等价性：没被 max_tokens 截断时，参数原样保留（即使看起来不完整）
+        val acc = SseStreamAccumulator()
+        acc.onSseLine(truncatedToolLine("{\"a\":1", "stop"))
+        assertEquals("{\"a\":1", acc.build().toolCalls[0].arguments)
+    }
+
+    // ── token 成本口径（2026-11-29）──
+
+    @Test
+    fun `缓存命中多字段取最大且不把缺失编成0`() {
+        val both = JSONObject(
+            """{"usage":{"prompt_tokens":100,"completion_tokens":10,
+               "prompt_cache_hit_tokens":30,"prompt_tokens_details":{"cached_tokens":50}}}""",
+        )
+        assertEquals(50, parseTokenUsage(both)?.promptCacheHitTokens)
+
+        val onlyDeepSeek = JSONObject(
+            """{"usage":{"prompt_tokens":100,"prompt_cache_hit_tokens":30}}""",
+        )
+        assertEquals(30, parseTokenUsage(onlyDeepSeek)?.promptCacheHitTokens)
+
+        // 上游没给该字段 = null，不是 0（0 是"确实没命中"，两者面板上必须分开）
+        val none = JSONObject("""{"usage":{"prompt_tokens":100}}""")
+        assertNull(parseTokenUsage(none)?.promptCacheHitTokens)
+    }
+
+    @Test
+    fun `max_tokens 按窗口收敛且未知窗口不动`() {
+        assertEquals(8192, OpenAiService.capByWindow(8192, 0))       // 未知窗口：零改动
+        assertEquals(8192, OpenAiService.capByWindow(8192, 128000))  // 大窗口：不收敛
+        assertEquals(2048, OpenAiService.capByWindow(8192, 4096))    // 小窗口：砍半
+        assertEquals(16000, OpenAiService.capByWindow(32000, 32000))
+        assertEquals(1024, OpenAiService.capByWindow(8192, 1024))    // 下限兜底
+    }
+
+    // ── 响应侧不许静默丢（2026-11-30 抄 DSH 流完整性契约）──
+
+    /** 构造一条 delta.tool_calls 里带指定形状条目的标准 SSE 行 */
+    private fun rawToolLine(tc: JSONObject): String {
+        val choice = JSONObject().put("delta", JSONObject().put("tool_calls", JSONArray().put(tc)))
+        return "data: " + JSONObject().put("choices", JSONArray().put(choice)).toString()
+    }
+
+    @Test
+    fun `缺 function 键的工具调用条目被计数不静默`() {
+        // 2026-11-30 Trae 真机事故形状：私有 function_call 键未被翻译层处理的漏网条目
+        val acc = SseStreamAccumulator()
+        acc.onSseLine(
+            rawToolLine(
+                JSONObject().put("index", 0).put("id", "call_x")
+                    .put("function_call", JSONObject().put("name", "get_weather").put("arguments", "{\"")),
+            ),
+        )
+        val turn = acc.build()
+        assertTrue("形状未翻译 ⇒ 无法产出可执行调用", turn.toolCalls.isEmpty())
+        assertEquals("必须留下丢弃计数（不许静默消失）", 1, acc.droppedToolCallFrames)
+    }
+
+    @Test
+    fun `纯垃圾空帧不误报计数`() {
+        // 三样全无（无 id / 无 function_call / 无 name）才算可安全忽略的空帧
+        val acc = SseStreamAccumulator()
+        acc.onSseLine(rawToolLine(JSONObject().put("index", 3)))
+        acc.build()
+        assertEquals(0, acc.droppedToolCallFrames)
+    }
+
+    @Test
+    fun `正常形状不计数`() {
+        val acc = SseStreamAccumulator()
+        acc.onSseLine(
+            rawToolLine(
+                JSONObject().put("index", 0).put("id", "c1")
+                    .put("function", JSONObject().put("name", "get_weather").put("arguments", "{}")),
+            ),
+        )
+        assertEquals(1, acc.build().toolCalls.size)
+        assertEquals(0, acc.droppedToolCallFrames)
+    }
 }

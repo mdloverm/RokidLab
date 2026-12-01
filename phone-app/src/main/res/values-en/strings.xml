@@ -229,6 +229,7 @@
     <string name="guide_install_link_continue_hint">Installation successful, proceeding to next step</string>
     <string name="guide_install_link_fail">Installation Failed</string>
     <string name="guide_install_link_fail_hint">Ensure the glasses are connected via Bluetooth, then retry</string>
+    <string name="guide_skip_link_local_only">Glasses install skipped — switched to phone-only mode (tap the glasses icon in chat to switch back)</string>
     <string name="guide_retry_btn">Retry Installation</string>
     <string name="guide_ready_title">All Set</string>
     <string name="guide_step1_title_local">Step 1: Select Rokid AI Version</string>
@@ -338,7 +339,7 @@
     <string name="side_theme_sub_wallpaper">Wallpaper</string>
     <string name="side_theme_sub_theme">Themes</string>
     <string name="side_theme_default_colors">Default theme (Ice Blue)</string>
-    <string name="side_theme_empty_theme">No custom themes yet — go to AI Tools → Plugin Center and extract from theme/skin plugins</string>
+    <string name="side_theme_empty_theme">No custom themes yet — go to AI Tools → Plugin Center, or just ask AI to make one from a photo</string>
     <string name="side_theme_sub_pet">Pets</string>
     <string name="side_theme_empty_wallpaper">No wallpapers yet — go to AI Tools → Plugin Center and extract from wallpaper/theme plugins</string>
     <string name="side_theme_empty_pet">No pet skins yet — go to AI Tools → Plugin Center and extract from pet plugins</string>
@@ -412,6 +413,98 @@
     <string name="chat_records_detail_show">Show details</string>
     <string name="chat_records_no_edit">This record has no matching message (legacy record or an unrecorded turn) — copy only.</string>
     <string name="chat_records_copied">Copied</string>
+    <string name="session_turn_badge">Turn %1$d</string>
+    <string name="session_excluded_from_context">Not in context</string>
+    <string name="session_link_result_at">↳ result at #%1$d</string>
+    <string name="session_link_called_at">↳ answers #%1$d</string>
+    <string name="session_tool_no_result">No result (may have crashed)</string>
+    <string name="session_turn_short">Turn %1$d</string>
+    <string name="ask_user_tts_hint">I have a question for you. Please check your phone.</string>
+    <string name="mcp_auth_ok">Authorization succeeded</string>
+    <string name="mcp_auth_error">Authorization failed: %1$s</string>
+    <string name="log_glass_app_launch_ok">%1$s launched</string>
+    <string name="log_glass_app_launch_fail">%1$s failed to launch</string>
+    <string name="log_key_config_sent">Key button config sent to glasses</string>
+    <string name="log_key_config_send_failed">Failed to send key button config</string>
+    <string name="trace_plan_hidden_steps">%1$d more steps not shown (plan has %2$d steps)</string>
+    <string name="mcp_status_connected">Connected · %1$d tools</string>
+    <string name="mcp_status_disconnected">Not connected</string>
+    <string name="date_month_day_pattern">MMM d</string>
+    <string name="date_year_month_day_pattern">MMM d, yyyy</string>
+
+    <!-- Conversation records / execution trace strings produced by SessionGraph & SessionTrace -->
+    <string name="sgraph_turn_start">Turn %1$d started (%2$s)</string>
+    <string name="sgraph_turn_end">Turn %1$d ended (%2$s)</string>
+    <string name="sgraph_usage_tokens">in %1$s / out %2$s</string>
+    <string name="sgraph_usage_unknown">Usage unknown (server did not return it)</string>
+    <string name="sgraph_model_calls">%1$d model calls</string>
+    <string name="sgraph_message_you">You: %1$s</string>
+    <string name="sgraph_message_assistant">Rokid: %1$s</string>
+    <string name="sgraph_attempt_failed">Attempt failed (%1$s)</string>
+    <string name="sgraph_tool_call">Call %1$s</string>
+    <string name="sgraph_tool_result">%1$s returned%2$s</string>
+    <string name="sgraph_truncated_suffix"> (truncated)</string>
+    <string name="sgraph_inject">Injected (%1$s)%2$s</string>
+    <string name="sgraph_compaction_start">Compaction started (%1$s)</string>
+    <string name="sgraph_compaction_summary">Compaction summary (covered %1$d events%2$s)</string>
+    <string name="sgraph_compaction_turns">, %1$d turns</string>
+    <string name="sgraph_compaction_done">Compaction finished</string>
+    <string name="sgraph_compaction_failed">Compaction failed</string>
+    <string name="sgraph_cut">Invalidated %1$d events (%2$s)</string>
+    <string name="sgraph_cut_digest_cleared">Rolling summary cleared too</string>
+    <string name="sgraph_cut_digest_kept">Rolling summary kept</string>
+    <string name="sgraph_authorized">Authorized %1$s (%2$s)</string>
+    <string name="sgraph_stage_evidence">Stage evidence: </string>
+    <string name="sgraph_reflect">Self-correction (%1$s)</string>
+    <string name="sgraph_reflect_marker_leak">No output (internal markers only)</string>
+    <string name="sgraph_reflect_repeated_call">Going in circles (same call repeated)</string>
+    <string name="sgraph_reflect_intent_mismatch">Said it would act but did not</string>
+    <string name="sgraph_reflect_unverified">Assumption unverified</string>
+    <string name="sgraph_source_text">Text</string>
+    <string name="sgraph_source_voice">Glasses voice</string>
+    <string name="sgraph_source_image">Photo</string>
+    <string name="sgraph_source_interject">Interjection</string>
+    <string name="sgraph_source_unknown">Unknown source</string>
+    <string name="sgraph_reason_completed">completed</string>
+    <string name="sgraph_reason_interrupted">interrupted</string>
+    <string name="sgraph_reason_failed">failed</string>
+    <string name="sgraph_reason_budget">turn budget exhausted</string>
+    <string name="sgraph_cut_expire">Long inactivity, treated as a new session</string>
+    <string name="sgraph_cut_drop_turn">Regenerate / edit &amp; resend</string>
+    <string name="sgraph_cut_manual">Manual clear</string>
+    <string name="sgraph_auth_user">User approved</string>
+    <string name="sgraph_auth_policy">Static policy allowed</string>
+    <string name="sgraph_auth_llm">LLM judge allowed</string>
+    <string name="sgraph_auth_denied">Denied</string>
+    <string name="sgraph_md_default_title">Conversation records</string>
+    <string name="sgraph_md_summary">> Exported at %1$s · %2$d turns · %3$d tool calls · %4$d events</string>
+    <string name="sgraph_md_shadowed">> %1$d of them are covered by compaction summaries (invisible to the model, records kept)</string>
+    <string name="sgraph_md_cut">> %1$d of them are invalidated (excluded from context)</string>
+    <string name="sgraph_md_turn_heading">## Turn %1$d</string>
+    <string name="sgraph_md_globals_heading">## History pruning &amp; maintenance</string>
+    <string name="sgraph_md_orphans_heading">## ⚠️ Tool calls without results</string>
+    <string name="sgraph_md_you">**You**: </string>
+    <string name="sgraph_md_assistant">**Rokid**: </string>
+    <string name="sgraph_md_tool_call">Call `%1$s`:</string>
+    <string name="sgraph_md_tool_result">Returned%1$s:</string>
+    <string name="trace_partial_suffix"> (partial)</string>
+    <string name="trace_tool_result">Returned %1$s%2$s</string>
+    <string name="trace_truncated_suffix"> (source truncated)</string>
+    <string name="trace_inject">Injected %1$s (%2$d chars%3$s)</string>
+    <string name="trace_inject_truncated">, truncated</string>
+    <string name="trace_attempt">Turn %1$d had a failed attempt (%2$s)</string>
+    <string name="trace_turn_start">Started (%1$s)</string>
+    <string name="trace_turn_end">Ended (%1$s)</string>
+    <string name="trace_end_reason">Reason: %1$s</string>
+    <string name="trace_model_calls">%1$d model calls</string>
+    <string name="trace_usage_tokens">in %1$s / out %2$s tokens</string>
+    <string name="trace_elapsed">Took %1$s s</string>
+    <string name="trace_compaction_start">Compaction started (%1$s)</string>
+    <string name="trace_compaction_summary">Compacted %1$d early events into a summary</string>
+    <string name="trace_compaction_end">Compaction finished</string>
+    <string name="trace_compaction_end_failed"> (failed)</string>
+    <string name="trace_cut">Invalidated %1$d events (%2$s) — excluded from model context, original text kept</string>
+    <string name="trace_clip_suffix">… (truncated)</string>
 
     <string name="chat_prompt_title">Session prompt</string>
     <string name="chat_prompt_hint">Applies to this conversation only and is appended after the persona — it never overrides tool rules. Empty = none.</string>
@@ -459,6 +552,11 @@
     <string name="chat_msg_copied">Copied</string>
     <string name="chat_msg_edit">Edit and resend</string>
     <string name="chat_msg_regenerate">Regenerate</string>
+    <string name="chat_msg_feedback_helpful">Helpful</string>
+    <string name="chat_msg_feedback_unhelpful">Not helpful</string>
+    <string name="chat_msg_feedback_helpful_done">Marked helpful (tap again to undo)</string>
+    <string name="chat_msg_feedback_unhelpful_done">Marked not helpful (tap again to undo)</string>
+    <string name="chat_msg_feedback_hint">Feedback is stored locally only</string>
     <string name="chat_msg_delete">Delete message</string>
     <string name="chat_msg_delete_title">Delete this message?</string>
     <string name="chat_msg_delete_message">This cannot be undone.</string>
@@ -481,6 +579,12 @@
     <string name="chat_code_stderr">stderr</string>
     <string name="chat_code_env_missing">Local Linux environment is not installed. Set it up in Settings → Local exec to run code.</string>
     <string name="chat_code_web_started">Web app started (%1$s). Tap the preview bar above the chat to open it.</string>
+    <string name="chat_code_web_running">Web app running: %1$s</string>
+    <string name="chat_attachment_file_fallback">File</string>
+    <string name="chat_save_download_create_failed">Unable to create file in Downloads</string>
+    <string name="chat_save_download_write_failed">Unable to write file content</string>
+    <string name="chat_save_picture_create_failed">Unable to create file in Pictures</string>
+    <string name="chat_save_picture_write_failed">Unable to write image content</string>
     <string name="chat_code_gui_unsupported">The container has no display server, so windowed apps (tkinter/pygame) cannot run. Ask the AI to rewrite it with remi (GUI shows in the preview bar) or as an HTML5 page.</string>
     <string name="chat_file_running">Started — see the run card below for output</string>
     <string name="chat_code_python_missing">python3 is not installed in the container. Install Python in Settings → Local exec.</string>
@@ -523,10 +627,10 @@
     <string name="chat_think_mode_auto">Auto</string>
     <string name="chat_think_mode_deep">Deep Thinking</string>
     <string name="chat_think_mode_off">Off</string>
-    <string name="chat_think_mode_hint">Auto follows the model default; Deep thinking allows long reasoning; Off disables it when possible</string>
+    <string name="chat_think_mode_hint">Auto decides per task; Deep uses a higher reasoning effort; Off forces reasoning off</string>
     <string name="chat_think_desc_auto">Follow the model default: reasoning models think, others answer directly</string>
-    <string name="chat_think_desc_deep">Long reasoning with a larger output budget — slower, more tokens</string>
-    <string name="chat_think_desc_off">Disable thinking when possible — faster and cheaper</string>
+    <string name="chat_think_desc_deep">Use a higher reasoning effort for complex tasks (slower, more tokens; output budget unchanged)</string>
+    <string name="chat_think_desc_off">Force reasoning off — faster and cheaper</string>
     <!-- Input bar: Send to model sheet + pending attachment bar -->
     <string name="chat_attach_title">Send to Model</string>
     <string name="chat_attach_file">Upload File</string>
@@ -594,6 +698,7 @@
     <string name="chat_provider_pick_empty">No provider configured yet. Add one in Manage Providers</string>
     <string name="chat_provider_pick_manage">Manage Providers</string>
     <string name="chat_provider_pick_more">%1$d more models</string>
+    <string name="chat_provider_pick_collapse">Collapse</string>
     <string name="chat_provider_switched">Switched to: %1$s</string>
     <string name="chat_provider_label_local">Local model · %1$s</string>
     <string name="chat_key_dialog_cancel">Cancel</string>
@@ -641,6 +746,32 @@
     <string name="chat_slash_clear_empty">No messages to clear</string>
     <string name="chat_slash_summary_prompt">Please summarize our conversation so far</string>
     <string name="chat_slash_skill_insert">Use the %1$s skill: </string>
+    <string name="chat_slash_plugin_cmd_decl_only">"%1$s" is a plugin command with no execution handler; filled into the input</string>
+    <string name="chat_slash_plugin_cmd_no_options">"%1$s" offered no options</string>
+
+    <string name="plugin_center_caps_title">Declared capabilities</string>
+    <string name="plugin_center_caps_none">This plugin declares no capabilities</string>
+    <string name="plugin_center_caps_unsupported_title">No capability declaration found</string>
+    <string name="plugin_center_caps_unsupported_hint">The manifest has not been fetched yet, so capabilities cannot be checked before install</string>
+    <string name="plugin_center_caps_summary">%1$d declared · %2$d native · %3$d bridged · %4$d partial · %5$d not wired · %6$d refused</string>
+    <string name="plugin_center_caps_blocked">None of the declared capabilities work in Lab</string>
+    <string name="plugin_center_caps_unknown">Also unlisted capabilities: %1$s (treated as unavailable)</string>
+    <string name="plugin_center_caps_granted">usable</string>
+    <string name="plugin_center_caps_bridged">usable via host bridge</string>
+    <string name="plugin_center_caps_wired">wired</string>
+    <string name="plugin_center_caps_partial">partial (degraded stand-in)</string>
+    <string name="plugin_center_caps_gated">needs a gate · not open yet</string>
+    <string name="plugin_center_caps_denied">unavailable</string>
+
+    <string name="plugin_center_runtime_title">Lab runtime</string>
+    <string name="plugin_center_runtime_scope_hint">Totals across all currently running plugins, not just this one</string>
+    <string name="plugin_center_runtime_idle">No plugin is running right now</string>
+    <string name="plugin_center_runtime_surfaces">%1$d active surfaces</string>
+    <string name="plugin_center_runtime_seats">Occupied seats: %1$s</string>
+    <string name="plugin_center_runtime_services">%1$d hosted services</string>
+    <string name="plugin_center_runtime_stubs">%1$d stand-in services</string>
+    <string name="plugin_center_runtime_stub_warn">A plugin is using stand-ins for services Lab does not implement; its behaviour is not verified</string>
+    <string name="plugin_center_runtime_commands">%1$d plugin commands registered</string>
     <string name="chat_suggest_translate">Translate a sentence for me</string>
     <string name="chat_suggest_joke">Tell me a joke</string>
     <string name="chat_suggest_edit_title">Customize suggestion</string>
@@ -747,6 +878,29 @@
     <string name="chat_settings_provider_model_manual">Model name (type it in)</string>
     <string name="chat_settings_provider_model_manual_hint">Enter a model ID, e.g. custom-model</string>
     <string name="chat_settings_provider_models_more">%1$d more models not listed</string>
+    <!-- WorkBuddy native provider (browser OAuth login, no PC/gateway needed) -->
+    <string name="workbuddy_title">WorkBuddy Account</string>
+    <string name="workbuddy_subtitle_login">Sign in via browser · use your WorkBuddy quota</string>
+    <string name="workbuddy_subtitle_logged">Signed in · use your WorkBuddy quota</string>
+    <string name="workbuddy_btn_login">Sign in</string>
+    <string name="workbuddy_btn_logout">Sign out</string>
+    <string name="workbuddy_btn_save_use">Use WorkBuddy</string>
+    <string name="workbuddy_status_waiting">Browser opened, sign in and return · %1$ds</string>
+    <string name="workbuddy_status_polling">Confirming sign-in…</string>
+    <string name="workbuddy_err_login">Sign-in failed: %1$s</string>
+    <string name="workbuddy_err_timeout">Sign-in timed out, please retry</string>
+    <string name="workbuddy_hint">Unofficial integration; may break if WorkBuddy changes its API</string>
+    <string name="trae_title">Trae Account</string>
+    <string name="trae_subtitle_login">Sign in via browser · use your Trae free credits</string>
+    <string name="trae_subtitle_logged">Signed in · use your Trae quota</string>
+    <string name="trae_btn_login">Sign in</string>
+    <string name="trae_btn_logout">Sign out</string>
+    <string name="trae_btn_save_use">Use Trae</string>
+    <string name="trae_status_waiting">Browser opened — it will return here automatically after authorization…</string>
+    <string name="trae_err_login">Sign-in failed: %1$s</string>
+    <string name="trae_err_timeout">Authorization timed out, please retry</string>
+    <string name="trae_login_ok">Signed in to Trae (%1$s)</string>
+    <string name="trae_hint">Unofficial integration; may break if Trae changes its API. Callback stays on loopback only</string>
     <string name="chat_settings_source_custom">Custom Service</string>
     <string name="chat_settings_official_hint">Uses the official Leqi AI. No configuration needed.</string>
     <string name="chat_settings_local_active_hint">Current local model: %1$s</string>
@@ -851,6 +1005,14 @@
     <string name="plugin_center_installed_badge">Installed %1$s</string>
     <string name="plugin_center_update_badge">Update → %1$s</string>
     <string name="plugin_center_rec_version">Recommended: %1$s</string>
+    <!-- A0: version compatibility badge (evidence level stays visible; unverified is never compatible) -->
+    <string name="plugin_center_compat_ok">DSH version compatible</string>
+    <string name="plugin_center_compat_incompatible">DSH version incompatible</string>
+    <string name="plugin_center_compat_unverified">DSH version unverified</string>
+    <string name="plugin_center_compat_baseline">Baseline: %1$s (%2$s)</string>
+    <string name="plugin_center_evidence_static">static contract</string>
+    <string name="plugin_center_evidence_unverified">unverified</string>
+    <string name="plugin_center_evidence_runtime">runtime probe</string>
     <string name="plugin_center_detail_back">Back</string>
     <string name="plugin_center_detail_homepage">Homepage: %1$s</string>
     <string name="plugin_center_detail_repo">Repository: %1$s</string>
@@ -1347,6 +1509,14 @@
     <string name="ai_tool_hud_display_desc">Write short text live onto the glasses HUD</string>
     <string name="ai_tool_hud_image_name">HUD image registry</string>
     <string name="ai_tool_hud_image_desc">Register an image as the HUD centerpiece</string>
+    <string name="ai_tool_make_theme_name">Custom theme palette</string>
+    <string name="ai_tool_make_theme_desc">Make and apply a Lab theme from a photo or a few colors in chat; the photo can also become the chat wallpaper</string>
+    <string name="ai_tool_hud_video_name">HUD video registry</string>
+    <string name="ai_tool_hud_video_desc">Register a transparent webm video for HUD scenes</string>
+    <string name="ai_tool_pet_to_glasses_name">Send pet to glasses</string>
+    <string name="ai_tool_pet_to_glasses_desc">Send the active desktop pet to the glasses in one step</string>
+    <string name="ai_tool_pet_action_name">Pet action</string>
+    <string name="ai_tool_pet_action_desc">Make the glasses pet perform a named action, then return to idle</string>
     <string name="ai_tool_search_web_name">Web Search</string>
     <string name="ai_tool_search_web_desc">Search the web</string>
     <string name="ai_tool_fetch_webpage_name">Read Webpage</string>
@@ -1510,6 +1680,8 @@
     <string name="ai_tool_screen_mirror_glasses_desc">Mirror the glasses screen to the phone, stop it, or check its status</string>
     <string name="ai_tool_search_past_conversations_name">Search Past Chats</string>
     <string name="ai_tool_search_past_conversations_desc">Search past chat history</string>
+    <string name="ai_tool_expand_domain_name">Expand tool domain</string>
+    <string name="ai_tool_expand_domain_desc">Load all tools of a domain on demand</string>
     <string name="ai_tool_list_sessions_name">List Past Chats</string>
     <string name="ai_tool_list_sessions_desc">List saved conversations</string>
     <string name="ai_tool_read_session_name">Read Past Chat</string>
@@ -1534,6 +1706,8 @@
     <string name="ai_tool_get_phone_motion_history_desc">Review recent phone motion series to detect shaking, movement or stillness</string>
     <string name="ai_tool_control_phone_motion_name">Phone motion stream</string>
     <string name="ai_tool_control_phone_motion_desc">Let an AIUI page subscribe to phone IMU frames and detect walking or shaking in the page</string>
+    <string name="ai_tool_control_head_motion_name">Glasses motion stream</string>
+    <string name="ai_tool_control_head_motion_desc">Let an AIUI page subscribe to glasses IMU frames for real-time head pose, acceleration and angular velocity</string>
     <string name="ai_tool_find_phone_name">Find my phone</string>
     <string name="ai_tool_find_phone_desc">Ring the phone to locate it (press the chat send key to stop)</string>
     <string name="chat_find_phone_stopped">Ringing stopped</string>
@@ -1578,6 +1752,7 @@
     <string name="hud_theme_sched_empty">No rules yet. Themes switch automatically once a rule matches.</string>
     <string name="hud_theme_sched_rule_time">Daily %1$s – %2$s</string>
     <string name="hud_theme_sched_rule_state">When %1$s</string>
+    <string name="hud_theme_sched_cross_day_hint">(Start after end = crosses midnight)</string>
     <string name="hud_theme_sched_edit_title">Edit rule</string>
     <string name="hud_theme_sched_kind_time">Time</string>
     <string name="hud_theme_sched_kind_state">State</string>
@@ -2069,12 +2244,21 @@
     <string name="key_btn_save_to_glasses">Save config to glasses</string>
     <string name="key_btn_sending">Sending key config to glasses... short=%1$s, long=%2$s</string>
     <string name="key_btn_security_note">⚠️ Security Notice: Launching a third-party app\'s Activity directly may bypass its authorization/payment verification. Ensure you have the right to use the app, or only launch your own apps. RokidLab is not responsible for any authorization issues arising from improper use.</string>
+    <string name="key_btn_connecting_glasses">Connecting to glasses...</string>
+    <string name="key_btn_loading_apps">Loading app list...</string>
+    <string name="key_btn_not_connected">(Glasses not connected. Please connect first.)</string>
+    <string name="key_btn_empty_official_default">(Empty / Official default)</string>
+    <string name="key_btn_both_empty_warning">Both fields are empty. Saving will clear the glasses config and restore the official default key behavior.</string>
+    <string name="key_btn_no_third_party_app">No third-party apps. Please enter a package name manually.</string>
+    <string name="key_btn_select_app">Please select a third-party app</string>
 
     <!-- WiFi Config -->
     <string name="wifi_config_timeout">WiFi config send timeout</string>
     <string name="wifi_config_failed">WiFi config send failed</string>
     <string name="wifi_config_sent">WiFi config sent to glasses: %1$s, result=%2$d</string>
     <string name="wifi_config_success">WiFi configured, glasses connected to %1$s</string>
+    <string name="wifi_ssid_required">Please enter a network name</string>
+    <string name="wifi_connect_failed">Connection failed</string>
 
     <!-- System Info -->
     <string name="section_device_info">Device Info</string>
@@ -2417,6 +2601,9 @@
     <string name="voice_node_file_saved_named">%1$s is ready</string>
     <string name="voice_node_research_done">Research done</string>
     <string name="voice_node_long_tool_done">This step is done</string>
+
+    <!-- Escape-hatch budget (P1-3): fixed closing notice when the model keeps emitting internal markers after its upgrade budget is exhausted -->
+    <string name="ai_marker_upgrade_exhausted">Sorry, I couldn\'t finish this: the model kept requesting tool grants, so I stopped retrying to avoid repeated cost. Try rephrasing, or split the request into smaller steps.</string>
 
     <!-- Pause/resume (long-press stop = pause): banner above the input bar after a round-boundary suspension -->
     <string name="chat_paused_banner">Paused, progress saved</string>

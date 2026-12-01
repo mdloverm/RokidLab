@@ -2,6 +2,7 @@ package com.rokidlab.phone.ai
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -292,6 +293,42 @@ class ToolIntentRouterTest {
         assertEquals(
             setOf("search_web", "fetch_webpage", "get_current_time"),
             ToolIntentRouter.BOOTSTRAP_TOOLS,
+        )
+    }
+
+    // ── 桌宠上眼镜（2026-11-26）─────────────────────────────────────────
+
+    @Test
+    fun `pet to glasses intent routes to the two pet tools`() {
+        for (msg in listOf(
+            "把宠物弄到眼镜上",
+            "桌宠去眼镜",
+            "让宠物跳个舞",
+            "让桌宠做个蓝鲸现世",
+        )) {
+            val routed = ToolIntentRouter.route(msg)
+            assertNotNull("应命中桌宠规则: $msg", routed)
+            assertTrue(
+                "应带 pet_to_glasses/pet_action: $msg -> $routed",
+                routed!!.contains("pet_to_glasses") || routed.contains("pet_action"),
+            )
+        }
+    }
+
+    @Test
+    fun `bare pet mention does not route`() {
+        // 裸「宠物/桌宠」是高置信排除项：闲聊「我家宠物好可爱」不该被路由成任务轮
+        assertNull(ToolIntentRouter.route("我家宠物好可爱"))
+        assertNull(ToolIntentRouter.route("桌宠真好玩"))
+    }
+
+    @Test
+    fun `pet tool does not hijack creation tasks`() {
+        // 收紧关键词后：宽泛的「让宠物…」不再命中；"写个…app"是造物任务，整体不路由
+        val routed = ToolIntentRouter.route("让宠物写个眼镜 app")
+        assertTrue(
+            "造物任务不得误带桌宠工具: $routed",
+            routed == null || !routed.contains("pet_to_glasses"),
         )
     }
 }

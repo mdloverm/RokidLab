@@ -629,6 +629,11 @@ internal class RokidLinkController(private val activity: MainActivity) {
      *   授权页是用户没预期的行为；未授权场景交给引导流程处理。
      */
     internal fun ensureRokidLinkRunning() {
+        // 本机模式（2026-11-27 需求5）：链路已整体断开，onResume 不得再自动拉起眼镜端
+        if ((activity.application as LabApplication).chatLocalOnlyEnabled) {
+            logAutoSkip("local-only mode, skip glasses RokidLink launch")
+            return
+        }
         val step = activity.prerequisitesState.currentGuideStep
         if (step != GuideStep.READY) {
             logAutoSkip("引导未完成 guideStep=$step (hostApp=${activity.prerequisitesState.hostApp?.id}, " +

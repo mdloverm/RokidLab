@@ -17,6 +17,8 @@ import org.junit.Test
  */
 class SessionTraceTest {
 
+    private val res: SessionText = TestAppRes.text
+
     private fun records(vararg events: SessionEvent): List<SessionRecord> {
         var seq = 0L
         return events.map { SessionRecord(seq = ++seq, ts = 1_000L + seq, event = it) }
@@ -24,7 +26,7 @@ class SessionTraceTest {
 
     @Test
     fun `按来源分类并保持时间正序`() {
-        val items = SessionTrace.items(
+        val items = SessionTrace.items(res, 
             records(
                 TurnStart(1),
                 UserMessage(1, text = "帮我查天气"),
@@ -54,7 +56,7 @@ class SessionTraceTest {
     @Test
     fun `注入条目标出来源与字数 详情是原文`() {
         val text = "1. 用户喜欢周杰伦\n2. 用户是学生"
-        val item = SessionTrace.items(records(ContextInject(1, origin = "memory", content = text))).single()
+        val item = SessionTrace.items(res, records(ContextInject(1, origin = "memory", content = text))).single()
         assertEquals(SessionTrace.Category.INJECT, item.category)
         assertTrue("标题要能看出注入了什么来源：${item.title}", item.title.contains("memory"))
         assertTrue("标题要给出规模：${item.title}", item.title.contains("${text.length} 字"))
@@ -63,7 +65,7 @@ class SessionTraceTest {
 
     @Test
     fun `工具调用的参数与返回原文都能展开`() {
-        val items = SessionTrace.items(
+        val items = SessionTrace.items(res, 
             records(
                 ToolCall(1, callId = "c1", name = "get_weather", args = "{\"city\":\"西安\"}"),
                 ToolResult(1, callId = "c1", name = "get_weather", content = "晴 31℃", truncated = true),
@@ -77,13 +79,13 @@ class SessionTraceTest {
 
     @Test
     fun `无参数的工具调用没有可展开的详情`() {
-        val item = SessionTrace.items(records(ToolCall(1, callId = "c", name = "get_current_time", args = "{}"))).single()
+        val item = SessionTrace.items(res, records(ToolCall(1, callId = "c", name = "get_current_time", args = "{}"))).single()
         assertNull("空参数不值得展开", item.detail)
     }
 
     @Test
     fun `压缩与作废各自成类且说明影响范围`() {
-        val items = SessionTrace.items(
+        val items = SessionTrace.items(res, 
             records(
                 CompactionSummary(turn = null, shadowedSeqs = listOf(1L, 2L, 3L, 4L), text = "[更早对话摘要]\n· 要点"),
                 VisibilityCut(turn = null, seqs = listOf(5L, 6L), reason = "drop_last_turn"),
@@ -100,7 +102,7 @@ class SessionTraceTest {
 
     @Test
     fun `结束条目带出本轮代价`() {
-        val items = SessionTrace.items(
+        val items = SessionTrace.items(res, 
             listOf(
                 SessionRecord(1, 1_000L, TurnStart(1)),
                 SessionRecord(
@@ -125,7 +127,7 @@ class SessionTraceTest {
     fun `只保留最后 N 条`() {
         val many = (1..10).map { UserMessage(1, text = "第 $it 句") }.toTypedArray()
         val all = records(*many)
-        val items = SessionTrace.items(all, limit = 3)
+        val items = SessionTrace.items(res, all, limit = 3)
         assertEquals(3, items.size)
         assertEquals("应保留最近的三条", listOf(8L, 9L, 10L), items.map { it.seq })
     }
@@ -133,7 +135,7 @@ class SessionTraceTest {
     @Test
     fun `超长详情被截断但标题仍可读`() {
         val huge = "x".repeat(9000)
-        val item = SessionTrace.items(records(AssistantMessage(1, text = huge))).single()
+        val item = SessionTrace.items(res, records(AssistantMessage(1, text = huge))).single()
         assertTrue("详情必须截断（否则一条超长返回会卡住界面）", item.detail!!.length < 9000)
         assertTrue(item.detail!!.length <= 4000 + 8)
         assertTrue("标题本身也是截断的摘要：${item.title}", item.title.length < 100)
@@ -162,6 +164,6 @@ class SessionTraceTest {
 
     @Test
     fun `空事件流得到空轨迹`() {
-        assertTrue(SessionTrace.items(emptyList()).isEmpty())
+        assertTrue(SessionTrace.items(res, emptyList()).isEmpty())
     }
 }

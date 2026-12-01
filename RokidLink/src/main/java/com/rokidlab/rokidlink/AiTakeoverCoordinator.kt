@@ -54,11 +54,28 @@ internal class AiTakeoverCoordinator(
         internal const val DECISION_CONTINUE = 1
         /** 播完收尾决策：空闲退出息屏（连续对话关，2026-11-17 用户报告的缺口） */
         internal const val DECISION_IDLE_EXIT = 2
+        /** 播完收尾决策：什么都不做（连续对话关 + 有持续展示内容，2026-11-26） */
+        internal const val DECISION_KEEP = 3
 
         /** 播完收尾决策（纯函数，[AiTakeoverPostReplyDecisionTest] 守护）：
          *  连续对话开关开 → 自动续听；关 → 空闲退出息屏（2026-11-17 用户报告的缺口）。 */
         internal fun postReplyDecision(continueDialogEnabled: Boolean): Int =
             if (continueDialogEnabled) DECISION_CONTINUE else DECISION_IDLE_EXIT
+
+        /**
+         * 播完收尾完整决策（纯函数，[AiTakeoverPostReplyDecisionTest] 守护，2026-11-26）。
+         * 在 [postReplyDecision] 基础上叠加「持续展示内容」门控：
+         * 路径 B 的 control_screen=off 是无差别强制灭屏，保亮 flag 挡不住；唯一正解是在决策点
+         * 判断「当前有没有正在给用户看的内容」。连续对话关 + 有歌词/视频/桌宠 → [DECISION_KEEP]，
+         * 否则用户说一句「显示歌词」→ Lab 回「好的」→ TTS 播完 2.4s 就黑屏。
+         * 连续对话开时优先续听（内容门控不干扰多轮对话）。
+         */
+        internal fun fullReplyDecision(continueDialogEnabled: Boolean, persistentHudContent: Boolean): Int =
+            when {
+                continueDialogEnabled -> DECISION_CONTINUE
+                persistentHudContent -> DECISION_KEEP
+                else -> DECISION_IDLE_EXIT
+            }
         /** 环境音 TTS 硬闸播完后的尾音窗：覆盖扬声器余音 + 云端 ASR 已起流那半句的收尾 */
         private const val TTS_SHIELD_TAIL_MS = 1_500L
         /**
@@ -550,9 +567,15 @@ internal class AiTakeoverCoordinator(
             Log.i(TAG, "continue dialog: skipped (official ai mode)")
             return
         }
-        when (postReplyDecision(KeyButtonService.isContinueDialogEnabled(service))) {
+        when (fullReplyDecision(
+            KeyButtonService.isContinueDialogEnabled(service),
+            service.hudHasPersistentContent(),
+        )) {
             DECISION_CONTINUE -> scheduleContinueDialog()
             DECISION_IDLE_EXIT -> scheduleReplyIdleExit()
+            // 2026-11-26：有持续展示内容（歌词/视频/桌宠）时不发播完息屏——
+            // 否则用户正看着就黑屏（真凶是这条 Lab 主动熄屏，不是系统 inactivity）。
+            DECISION_KEEP -> Log.i(TAG, "reply idle exit skipped: persistent HUD content showing (lyric/video)")
         }
     }
 
@@ -586,8 +609,14 @@ internal class AiTakeoverCoordinator(
                 ).show()
             }
             val sendTask = Runnable {
-                val ok = AsrPushServer.pushControl(LinkProtocol.MARKER_REPLY_IDLE_EXIT)
-                Log.i(TAG, "reply idle exit marker -> $ok (phone will send official control_screen=off)")
+                // 执行点二次校验（2026-11-26）：决策后 2.4s 内若推了歌词/视频场景，
+                // 此刻仍不熄屏；反之若场景已撤，则照常发。与决策点同一判据，幂等。
+                if (fullReplyDecision(false, service.hudHasPersistentContent()) == DECISION_KEEP) {
+                    Log.i(TAG, "reply idle exit suppressed at send: persistent HUD content showing")
+                } else {
+                    val ok = AsrPushServer.pushControl(LinkProtocol.MARKER_REPLY_IDLE_EXIT)
+                    Log.i(TAG, "reply idle exit marker -> $ok (phone will send official control_screen=off)")
+                }
             }
             pendingPostReplyTask = sendTask
             core.mainHandler.postDelayed(sendTask, IDLE_EXIT_HINT_LINGER_MS)

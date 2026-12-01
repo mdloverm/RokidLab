@@ -72,6 +72,13 @@ data class PetSkin(
      * media3 无 vp9 扩展可发布）。
      */
     val videos: Map<String, String> = emptyMap(),
+    /**
+     * 插件声明的 `dsh.capabilities`（第十五批，2026-11-25）：**仅 JS 皮肤（[jsPath] 非空）有意义**——
+     * 安装时从包内 package.json 抄进 meta（[DshPetSkinImporter.pickCapabilities]），
+     * 覆盖层据此给运行中的皮肤 client 授权（与 [SidePanelSection.capabilities] 同一条
+     * fail-closed 链路：空表 = 未声明 = 零授权）。无 JS 皮肤恒空表（纯素材皮肤不跑代码）。
+     */
+    val capabilities: List<String> = emptyList(),
     /** 主题包附带立绘（2026-11-24 用户拍板「一整套只显示一个主题条目」）：不进任何列表，只随主题激活/删除 */
     val hidden: Boolean = false,
 )
@@ -105,6 +112,14 @@ data class SidePanelSection(
      * 宿主提供 react/jsx-runtime/槽位/设置/语言服务，插件代码零改动。
      */
     val clientPath: String? = null,
+    /**
+     * 插件声明的 `dsh.capabilities`（阶段 D，2026-11-24）：安装时从 package.json 抄进 meta，
+     * WebView 创建时据此决定沙箱策略（只有声明了 `network:egress` 才放开出站请求）。
+     *
+     * ⚠️ 这是**沙箱加固的输入**，不是权限授予本身——空表 = 插件没声明，
+     * 策略按最保守处理（不放行出站），与 [DshCapabilities] 的 fail-closed 同源。
+     */
+    val capabilities: List<String> = emptyList(),
 )
 
 /**
@@ -124,6 +139,8 @@ object SidePanelSectionStore {
     private const val KEY_HOMEPAGE = "homepage"
     private const val KEY_AT = "installedAt"
     private const val KEY_CLIENT = "clientPath"
+    /** 阶段 D：能力声明（string 数组；空/缺失 = 未声明） */
+    private const val KEY_CAPS = "capabilities"
 
     fun rootDir(ctx: Context): File = File(ctx.filesDir, DIR)
 
@@ -200,6 +217,11 @@ object SidePanelSectionStore {
             homepage = o.optString(KEY_HOMEPAGE).ifBlank { null },
             installedAt = o.optLong(KEY_AT, 0L),
             clientPath = o.optString(KEY_CLIENT).ifBlank { null },
+            capabilities = o.optJSONArray(KEY_CAPS)?.let { arr ->
+                (0 until arr.length()).mapNotNull { i ->
+                    (arr.opt(i) as? String)?.takeIf { it.isNotBlank() }
+                }
+            } ?: emptyList(),
         )
     } catch (_: Throwable) {
         null
@@ -216,6 +238,7 @@ object SidePanelSectionStore {
         s.homepage?.let { put(KEY_HOMEPAGE, it) }
         put(KEY_AT, s.installedAt)
         s.clientPath?.let { put(KEY_CLIENT, it) }
+        if (s.capabilities.isNotEmpty()) put(KEY_CAPS, org.json.JSONArray(s.capabilities))
     }
 
     private fun readSection(ctx: Context, sectionId: String): SidePanelSection? {
@@ -264,6 +287,8 @@ object PetSkinStore {
     private const val KEY_JS = "js"
     private const val KEY_AT = "importedAt"
     private const val KEY_HIDDEN = "hidden"
+    /** 第十五批：dsh.capabilities（仅 JS 皮肤落，string 数组；空/缺失 = 未声明 = 零授权） */
+    private const val KEY_CAPS = "capabilities"
 
     // 2026-11-23 T3 全线放宽（用户口径：必须保证功能，边界放宽）——渲染端有 384px 解码
     // 天花板 + SoundPool 失败静默兜底，导入上限不再是功能的敌人。
@@ -403,6 +428,13 @@ object PetSkinStore {
             }
             jsRelPath = "client.js"
         }
+        // 第十五批：能力声明只随 JS 皮肤落盘——纯素材皮肤不跑代码，capabilities 留空
+        // （覆盖层对无 JS 皮肤根本不会调工具，落了也是误导授权面）
+        val caps = if (jsRelPath != null) {
+            extra?.capabilities.orEmpty().filter { it.isNotBlank() }
+        } else {
+            emptyList()
+        }
         return try {
             dir.mkdirs()
             if (sheetBytes != null) {
@@ -428,6 +460,7 @@ object PetSkinStore {
                 videos = videoPaths.mapValues { (_, rel) -> File(dir, rel).absolutePath },
                 framesPath = framesRelPath?.let { File(dir, it).absolutePath },
                 jsPath = jsRelPath?.let { File(dir, it).absolutePath },
+                capabilities = caps,
             )
             File(dir, "meta.json").writeText(toMetaJson(finalMeta).toString())
             ImportResult.Ok(finalMeta)
@@ -469,6 +502,11 @@ object PetSkinStore {
             } ?: emptyMap(),
             framesPath = o.optString(KEY_FRAMES).ifBlank { null },
             jsPath = o.optString(KEY_JS).ifBlank { null },
+            capabilities = o.optJSONArray(KEY_CAPS)?.let { arr ->
+                (0 until arr.length()).mapNotNull { i ->
+                    (arr.opt(i) as? String)?.takeIf { it.isNotBlank() }
+                }
+            } ?: emptyList(),
             hidden = o.optBoolean(KEY_HIDDEN, false),
         )
     } catch (_: Throwable) {
@@ -494,17 +532,45 @@ object PetSkinStore {
         }
         m.framesPath?.let { put(KEY_FRAMES, it) }
         m.jsPath?.let { put(KEY_JS, it) }
+        if (m.capabilities.isNotEmpty()) put(KEY_CAPS, org.json.JSONArray(m.capabilities))
         put(KEY_AT, m.importedAt)
         if (m.hidden) put(KEY_HIDDEN, true)
     }
 
+    /** internal 仅供单测 round-trip（save 路径内部用）。 */
+    internal fun toMetaJsonForTest(m: PetSkin): String = toMetaJson(m).toString()
+
     private fun readMeta(ctx: Context, skinId: String): PetSkin? {
         val f = File(File(rootDir(ctx), skinId), "meta.json")
-        if (!f.isFile) return null
-        val skin = parseMeta(f.readText()) ?: return null
-        // 路径安全：meta 里的 idle/busy/sounds/frames/videos/js 必须真在它自己的目录里（防 meta 被外部改动指向别处）
-        val dirPath = File(rootDir(ctx), skinId).canonicalPath + File.separator
-        fun inDir(path: String) = File(path).canonicalPath.startsWith(dirPath)
+        if (!f.isFile) {
+            android.util.Log.w("PetSkinStore", "readMeta($skinId): meta.json 不存在 at ${f.absolutePath}")
+            return null
+        }
+        val raw = f.readText()
+        val skin = parseMeta(raw)
+        if (skin == null) {
+            android.util.Log.w("PetSkinStore", "readMeta($skinId): parseMeta 失败，原始前 200 字: ${raw.take(200)}")
+            return null
+        }
+        // 路径安全：meta 里的 idle/busy/sounds/frames/videos/js 必须真在它自己的目录里（防 meta 被外部改动指向别处）。
+        // 同时 canonicalPath 与 absolutePath 都做前缀匹配——Android 多用户设备上 context.filesDir
+        // 可能返回 /data/user/0/... 而 canonicalPath 可能被解析成 /data/data/...（或反之），
+        // 两者必须同时放行，不能仅凭 canonicalPath 的 startsWith 就判越界。
+        val skinDir = File(rootDir(ctx), skinId)
+        val canonDir = skinDir.canonicalPath + File.separator
+        val absDir = skinDir.absolutePath + File.separator
+        android.util.Log.i("PetSkinStore", "readMeta($skinId): canonDir=$canonDir absDir=$absDir")
+        fun inDir(path: String): Boolean {
+            val file = File(path)
+            val canon = runCatching { file.canonicalPath }.getOrDefault(path)
+            val abs = file.absolutePath
+            val canonOk = canon.startsWith(canonDir)
+            val absOk = abs.startsWith(absDir)
+            if (!canonOk && !absOk) {
+                android.util.Log.w("PetSkinStore", "  inDir FAIL: path=$path canon=$canon(ok=$canonOk) abs=$abs(ok=$absOk)")
+            }
+            return canonOk || absOk
+        }
         val idleOk = inDir(skin.idlePath)
         val busyOk = skin.busyPath == null || inDir(skin.busyPath)
         val sheetOk = skin.spriteSheetPath == null || inDir(skin.spriteSheetPath)
@@ -512,7 +578,9 @@ object PetSkinStore {
         val videosOk = skin.videos.values.all { inDir(it) }
         val framesOk = skin.framesPath == null || inDir(skin.framesPath)
         val jsOk = skin.jsPath == null || inDir(skin.jsPath)
-        return if (idleOk && busyOk && sheetOk && soundsOk && videosOk && framesOk && jsOk) skin else null
+        val result = if (idleOk && busyOk && sheetOk && soundsOk && videosOk && framesOk && jsOk) skin else null
+        android.util.Log.i("PetSkinStore", "readMeta($skinId): idle=$idleOk busy=$busyOk sheet=$sheetOk sounds=$soundsOk videos=$videosOk frames=$framesOk js=$jsOk → ${if (result != null) "OK" else "BLOCKED"}")
+        return result
     }
 
     /** 解码校验结果：isFailure=true 时 failureReason 才有意义。 */
@@ -563,6 +631,12 @@ data class ExtraAssets(
      * VP9 alpha（media3 无可发布的 vp9 扩展）。
      */
     val videos: Map<String, Pair<String, ByteArray>> = emptyMap(),
+    /**
+     * 插件声明的 `dsh.capabilities`（第十五批）：导入器从包内 package.json 抄来，
+     * [PetSkinStore.saveImported] 只在 JS 皮肤（clientJs 非空）时落进 meta。
+     * 这是**沙箱授权的输入**而非授予本身——下游 `DshToolScope` 按 fail-closed 收窄。
+     */
+    val capabilities: List<String> = emptyList(),
 )
 
 /** 图片字节 → 落盘扩展名（决定渲染端走动图还是静态解码路径；认不出就 .bin 走静态） */

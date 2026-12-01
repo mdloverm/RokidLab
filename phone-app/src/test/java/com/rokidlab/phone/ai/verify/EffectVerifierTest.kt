@@ -213,6 +213,40 @@ class EffectVerifierTest {
         }
     }
 
+    // ─────────────── glass_hud edit：P1-6 输出契约 ───────────────
+
+    @Test
+    fun `glass_hud edit 返回半截 DSL JSON 被核验失败拦住`() {
+        val args = JSONObject().put("action", "edit").put("ops", org.json.JSONArray())
+        val halfJson = "{\"v\":1,\"bg\":{},\"scene\":[{\"type\":\"text\""
+        val out = EffectVerifiers.decorateWith(
+            mapOf("glass_hud" to GlassHudEffectChecker), ctx, "glass_hud", args, halfJson,
+        )
+        assertTrue("半截 JSON 必须追加核验失败，不许模型当成有效结果", out.contains("核验失败"))
+        assertTrue(out.contains("合法 JSON"))
+    }
+
+    @Test
+    fun `glass_hud edit 返回完整 DSL JSON 不追加任何文本`() {
+        val args = JSONObject().put("action", "edit").put("ops", org.json.JSONArray())
+        val fullJson = "{\"v\":1,\"bg\":{},\"scene\":[]}"
+        val out = EffectVerifiers.decorateWith(
+            mapOf("glass_hud" to GlassHudEffectChecker), ctx, "glass_hud", args, fullJson,
+        )
+        assertEquals("结构完整=Verified，不追加文本烧 token", fullJson, out)
+    }
+
+    @Test
+    fun `glass_hud edit 缺 scene 键被判结构失败`() {
+        val args = JSONObject().put("action", "edit").put("ops", org.json.JSONArray())
+        val out = EffectVerifiers.decorateWith(
+            mapOf("glass_hud" to GlassHudEffectChecker), ctx, "glass_hud", args,
+            "{\"v\":1,\"bg\":{}}",
+        )
+        assertTrue(out.contains("核验失败"))
+        assertTrue(out.contains("scene"))
+    }
+
     // ─────────────── 防漂移：核验器名单 ⊆ ToolRegistry 注册表 ───────────────
 
     @Test

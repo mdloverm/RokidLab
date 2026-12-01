@@ -64,6 +64,7 @@ internal object WebToolProvider : ToolProvider {
             displayNameRes = R.string.ai_tool_search_web_name,
             descriptionRes = R.string.ai_tool_search_web_desc,
             risk = ToolRisk.READ_ONLY,
+            sideEffect = false,
             // 搜索摘要由外部站点作者撰写，可能夹带提示词注入 → 回填走结构隔离
             contentTrust = ToolContentTrust.UNTRUSTED_EXTERNAL,
             statusText = "正在搜索网页…",
@@ -85,12 +86,14 @@ internal object WebToolProvider : ToolProvider {
             displayNameRes = R.string.ai_tool_fetch_webpage_name,
             descriptionRes = R.string.ai_tool_fetch_webpage_desc,
             risk = ToolRisk.READ_ONLY,
+            sideEffect = false,
             // 网页正文是典型的不可信外部内容（间接提示词注入的首要攻击面）
             contentTrust = ToolContentTrust.UNTRUSTED_EXTERNAL,
             statusText = "正在读取网页内容…",
             schema = toolSchema(
                 name = "fetch_webpage",
-                description = "读取一个具体网页链接的正文内容并转为纯文本（含网页标题）。配合 search_web 使用：当用户想了解某网页的详细内容、或需要总结某个搜索结果页面时，传入该网页完整链接调用本工具。返回的正文供你阅读后进行总结。正文末尾还会列出页面内的候选图片 URL（≤8 张 http/https 直链）——需要参考图、或要把图用于 HUD/绘图等场景时，直接用这些地址（如传给 hud_image），不必自己拼 URL。⚠️ 只能读 http:// 或 https:// 网址；file:// 或本机路径一律拒绝 —— 要看本机项目文件/代码请用 read_code_file（或 list_files 浏览），不要拿本工具试。",
+                description = "读取一个具体网页链接的正文并转纯文本（含网页标题），配合 search_web 用于总结某网页/搜索结果详情。正文末尾列出页面内候选图片 URL（≤8 张 http/https 直链）——需要参考图或把图用于 HUD/绘图时直接用这些地址（如传给 hud_image），不必自己拼 URL。\n" +
+                    "⚠️ 只能读 http/https；file:// 或本机路径一律拒绝——看本机项目文件用 read_code_file（或 list_files 浏览），不要拿本工具试。",
                 parameters = mapOf(
                     "type" to "object",
                     "properties" to mapOf(
@@ -112,7 +115,8 @@ internal object WebToolProvider : ToolProvider {
             statusText = "正在请求网络接口…",
             schema = toolSchema(
                 name = "http_request",
-                description = "发起一次 HTTP 请求访问网络接口（method 支持 GET/POST/PUT/PATCH/DELETE/HEAD，可自定义请求头与请求体），返回状态码、关键响应头与响应体文本。当用户要求「调一下某个接口」「查某个 API」「获取实时数据（汇率、公开数据、行情）」「提交表单/上传数据到某个接口」时用本工具——比 fetch_webpage 更通用（它能发 POST、带自定义头）。⚠️ 只支持 http/https 链接，优先 https（明文 http 在本 App 只对少数白名单域名放行，被拒时错误信息会提示）；GET/HEAD 不要传 body；响应体超过约 8000 字符会被截断，需要整份文件请改用 download_file。返回里带 HTTP 状态码：非 2xx 也照样把响应体给你，请据此判断是参数错了还是权限/额度问题，并把真实结果告诉用户，不要编造。",
+                description = "发起一次 HTTP 请求（method 支持 GET/POST/PUT/PATCH/DELETE/HEAD，可自定义请求头与请求体），返回状态码、关键响应头与响应体文本。用户要求「调接口/查 API/获取实时数据（汇率、公开数据、行情）/提交表单到接口」时用——比 fetch_webpage 更通用（能发 POST、带自定义头）。\n" +
+                    "⚠️ 只支持 http/https，优先 https（明文 http 仅少数白名单域名放行，被拒时错误信息会提示）；GET/HEAD 不要传 body；响应体超约 8000 字符截断，要整份文件改用 download_file。非 2xx 也返回响应体，据此判断参数错还是权限/额度问题，把真实结果告诉用户，不要编造。",
                 parameters = mapOf(
                     "type" to "object",
                     "properties" to mapOf(
@@ -146,7 +150,8 @@ internal object WebToolProvider : ToolProvider {
             statusText = "正在下载文件…",
             schema = toolSchema(
                 name = "download_file",
-                description = "把一个链接指向的文件下载到手机「下载」目录（大文件边下边写、不会占满内存；单个文件上限 200MB；同名文件会覆盖）。当用户说「下载这个文件/这个安装包/这首歌/这份 PDF」「把刚才那个链接存下来」，或需要把某个网络上的文件拿到本机时用它。⚠️ 只能下载 http/https 直链（需要登录或带鉴权头的地址会失败，那种情况改用 http_request 拿到内容后再用写文件工具落盘）。下完可配合 list_files(scope=\"downloads\") 查看、解压工具解包；不要用它下载网页正文（那用 fetch_webpage）。",
+                description = "把一个链接指向的文件下载到手机「下载」目录（边下边写不占内存；单文件上限 200MB；同名覆盖）。用户说「下载这个文件/安装包/这首歌/这份 PDF」或要把网络文件拿到本机时用。\n" +
+                    "⚠️ 只能 http/https 直链（需登录/带鉴权头的地址会失败，改用 http_request 拿到内容后落盘）。下完可 list_files(scope=\"downloads\") 查看、unzip_file 解包；下载网页正文用 fetch_webpage。",
                 parameters = mapOf(
                     "type" to "object",
                     "properties" to mapOf(

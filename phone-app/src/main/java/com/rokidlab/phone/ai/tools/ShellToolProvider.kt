@@ -3,8 +3,12 @@ package com.rokidlab.phone.ai.tools
 import com.rokidlab.phone.R
 import com.rokidlab.phone.ai.LabFileOutputs
 import com.rokidlab.phone.ai.LabMediaScan
+import com.rokidlab.phone.ai.CallStyle
+import com.rokidlab.phone.ai.OutputStyle
+import com.rokidlab.phone.ai.ResultStyle
 import com.rokidlab.phone.ai.ToolContentTrust
 import com.rokidlab.phone.ai.ToolConfirmPolicy
+import com.rokidlab.phone.ai.ToolPresentation
 import com.rokidlab.phone.ai.ToolRisk
 
 import android.content.Context
@@ -123,9 +127,19 @@ internal object ShellToolProvider : ToolProvider {
             sideEffect = true,
             contentTrust = ToolContentTrust.UNTRUSTED_EXTERNAL,
             statusText = "正在本机执行命令…",
+            presentation = ToolPresentation(
+                presentArgKeys = listOf("command"),
+                callStyle = CallStyle.COMMAND,
+                resultStyle = ResultStyle.FIRST_LINE,
+                outputStyle = OutputStyle.SHELL_OUTPUT,
+            ),
             schema = toolSchema(
                 name = TOOL_RUN,
-                description = "在这台手机上的一台 Linux 环境（Ubuntu 容器）里执行 shell 命令，返回退出码、标准输出与标准错误。用于用户要求「跑个命令/算一下/处理文件/写个脚本/用 python/grep 一下」这类需要真正执行的任务，例如统计、文本与数据处理、下载（curl/wget）、解压、调 python3 脚本。⚠️ 这里**不是**手机的 Android shell：pm/am/dumpsys/input/getprop 这类系统命令在容器里不存在，也不要指望真机 root（容器里的 root 是假的，只够 apt 用）。📁 **与手机交换文件走两个挂载点**：① /mnt/lab —— 用户已授予「所有文件访问」时直通手机的「下载/Lab」文件夹（系统文件管理器可见，双向读写）；未授权时在 App 私有目录（结果里会注明哪种）。用户给的输入文件让他放进「下载/Lab」，容器产出的成品写到 /mnt/lab 用户就能拿到。② /mnt/download —— **只读**镜像手机整个「下载」目录（同样需要「所有文件访问」；未授予时不存在）：save_code_file 存到「下载/<项目名>/」的项目从这里读，运行/预览它们就用这个路径。除这两个挂载点外不要猜 /sdcard 等任何手机路径（容器里不存在）。生成**可运行项目**（脚本/网页/服务）时优先写到 /mnt/lab/<项目名>/，之后运行与预览都从那里找。⚠️ **运行之前轮次生成的代码前不要凭记忆猜路径**：先 ls 确认文件实际位置，再显式传 cwd（省略 cwd 时沿用上一次成功执行的工作目录，首次为 /）。可用的东西：bash + 常用命令行工具。curl、wget、unzip、zip、xz-utils、jq 装环境时已预装，直接用（缺了才考虑 install_packages 补）。python3 / node / git / ffmpeg 属**可选组件**：缺 python3、git 时可自己用 install_packages 装，缺 node（用户没在本机执行环境里装 Node.js）只能如实告知并指引他去「设置 → 本机执行环境」安装，**不要试着用 apt 装 nodejs 顶替**。缺 ffmpeg（用户没装 FFmpeg 组件）同理只能如实告知并指引他去「设置 → 本机执行环境」安装，**不要用 apt install ffmpeg 顶替**（那条路会拉进约 30 个 deb、装后约 180 MB，而专用组件是两个共 102 MB 的静态二进制，且版本更新）。ffmpeg 组件装好后容器 PATH 里直接有 ffmpeg/ffprobe：常规转码/压缩/裁剪/抽音频用 ffmpeg_convert、探测信息用 ffmpeg_probe（结构化参数，优先）；滤镜链、多输入、流映射这类高级用法直接在 run_shell 里调 ffmpeg。⚠️ ffmpeg 是静态构建，**不认 http(s) URL 输入**（没有 DNS）：先用 curl/wget 下到 /mnt/lab 再处理。python3 已装时 `python` 与 `pip` 别名同样可用（已自动补符号链接）；pip 已配 break-system-packages，全局 pip install 可直接用。**java/javac 可能未预装**：先 `command -v javac` 探一下；缺时优先引导用户去「设置 → 本机执行环境」点 Java 的「安装」（OpenJDK 21，走国内 apt 镜像，下载约 82MB、装后约 300MB），用户同意由你代装时再用 install_packages 装 openjdk-21-jdk-headless（装前向用户说明体积与耗时）；用户只是随口一提时如实说明本机没装 Java 即可。**Python GUI 框架（tkinter/PyQt/Kivy 等）在容器里开不出窗口**（没有显示服务器和 GPU），不要装也不要跑——需要图形界面时按类型选：**按钮/表单/计算器/绘图板类 → 生成 remi 程序**（容器已装 remi，纯 Python 写窗口应用；用 ```python 代码块交给用户点运行即可，GUI 在聊天预览条自动打开，`start(MyApp, port=…)` 端口写什么都行——运行时已自动桥接，不要用 tkinter/pygame 思路写）；**游戏/动画类 → 生成 HTML5 canvas 网页**（start_web_preview 预览）；也可按需求做 AIUI 页面。⚠️ **缺命令要装包时用 install_packages 工具**，不要在 run_shell 里跑 `apt-get install`：那条通道不问用户、且 600s 超时上限会把装到一半的 dpkg 强杀（留下半配置状态）。命令里多级引号容易写错，建议把复杂逻辑写成 heredoc 或 `bash -c`。⚠️ 返回内容过长会被截断，所以**自己先过滤**：加 `head`/`tail`/`grep -c`/`wc -l`，不要直接 cat 一个大文件。若返回里说「本机执行环境还没安装」，就把这个事实如实告诉用户并指引他去「设置 → 本机执行环境」安装，**不要假装命令已经执行过**。⚠️ **别跑不会自己结束的命令**（常驻服务、事件循环不结束的脚本、等输入的交互程序）：它会把整轮对话钉到超时，用户界面一直停在「运行中」。这类活要么用 `timeout <秒> <命令>` 包一层，要么写成会自然退出的脚本，要么用 background=true 丢后台。**超时不是环境坏了**：环境自检正常时不要建议用户去查容器。音乐、电话、闹钟、网页搜索这些已有专用工具，不要用本工具绕道。",
+                description = "在手机的 Linux 容器（Ubuntu）里执行 shell 命令，返回退出码、stdout/stderr。用于「跑个命令/算一下/处理文件/写脚本/用 python/grep」这类需要真正执行的任务。⚠️ 这**不是** Android shell：pm/am/dumpsys/input/getprop 不存在，容器里的 root 是假的（只够 apt 用）。" +
+                "📁 交换文件只走两个挂载点：**/mnt/lab**=手机「下载/Lab」双向读写（未授权「所有文件访问」时为私有目录，结果里会注明；用户给的输入文件让他放进「下载/Lab」，成品写到 /mnt/lab 用户就能拿到）；**/mnt/download**=手机整个「下载」目录**只读**镜像（save_code_file 存到「下载/<项目名>/」的项目从这里读）。生成可运行项目写到 /mnt/lab/<项目名>/。除这两个挂载点外不要猜 /sdcard 等任何手机路径（容器里不存在）。" +
+                "⚠️ 运行之前轮次生成的代码前**先 ls 确认实际位置**，再显式传 cwd（省略=沿用上一次成功执行的目录，首次为 /）。" +
+                "预装：bash、curl、wget、unzip/zip/xz、jq 直接用；python3（python/pip 别名可用，pip 已配 break-system-packages，全局 pip install 直接用）。可选组件缺时：python3/git → 用 install_packages 装；**node/ffmpeg/java 缺时只能如实告知并引导用户去「设置 → 本机执行环境」安装，不要用 apt 顶替**（ffmpeg 的 apt 版拉 30 个 deb、装后 180MB 且更旧，专用组件是 102MB 静态二进制；装好后容器 PATH 直接有 ffmpeg/ffprobe——常规转码/压缩/抽音频优先用 ffmpeg_convert、探测用 ffmpeg_probe，滤镜链/多输入/流映射这类高级用法才在 run_shell 里直接调；⚠️ ffmpeg 是静态构建不认 http(s) URL，先 curl/wget 下到 /mnt/lab 再处理；java 引导装 OpenJDK 21，用户同意代装时 install_packages 装 openjdk-21-jdk-headless 并先说明体积耗时）。" +
+                "⚠️ 容器没有显示服务器/GPU，**Python GUI 框架（tkinter/PyQt/Kivy）开不出窗口**，不装也不跑。要图形界面按类型选：按钮/表单/计算器/绘图板 → 生成 remi 程序（容器已装 remi，纯 Python 写窗口应用，用 ```python 代码块交给用户点运行，GUI 在聊天预览条自动打开，start 端口写什么都行）；游戏/动画 → HTML5 canvas 网页（start_web_preview 预览）。缺命令要装包用 install_packages。",
                 parameters = mapOf(
                     "type" to "object",
                     "properties" to mapOf(

@@ -3,6 +3,7 @@ package com.rokidlab.phone.ai.tools
 import com.rokidlab.phone.R
 import com.rokidlab.phone.ai.ToolContentTrust
 import com.rokidlab.phone.ai.ToolConfirmPolicy
+import com.rokidlab.phone.ai.ToolPresentation
 import com.rokidlab.phone.ai.ToolRisk
 
 import android.content.Context
@@ -63,6 +64,7 @@ internal object FilesToolProvider : ToolProvider {
             displayNameRes = R.string.ai_tool_save_summary_txt_name,
             descriptionRes = R.string.ai_tool_save_summary_txt_desc,
             risk = ToolRisk.LOCAL_SIDE_EFFECT,
+            sideEffect = false,
             statusText = "正在生成并保存总结…",
             schema = toolSchema(
                 name = "save_summary_txt",
@@ -89,10 +91,12 @@ internal object FilesToolProvider : ToolProvider {
             //   注释里点名过 save_code_file，正是为此）。
             sideEffect = true,
             statusText = "正在生成代码文件…",
+            // P1-5：正文进 content 键，过程卡只显示目标文件参数
+            presentation = ToolPresentation(presentArgKeys = listOf("project", "file"), sizeNoteKey = "content"),
             schema = toolSchema(
                 name = "save_code_file",
-                description = "把生成的一段代码保存为项目文件，写入手机「下载/项目名/」目录。当用户要求「写代码/生成页面或应用/创建项目文件」等需要产出代码、脚本、配置或页面文件时使用。一次调用只写一个文件；一个项目有多个文件时按文件逐个调用，每次用相同的项目名。必须通过本工具把代码落盘，不要把整段代码直接当作回复内容发给用户，回复只简短告知项目名与文件数量。\n" +
-                    "⚠️ 写 .ink 页面或调手机端能力前，先用 load_skill 加载 aiui-dev 技能读 lab-runtime.md（SFC 四块结构、Lab.callTool 回调式写法、同步沙箱禁令都在那里，不在本desc 里重复）。要改已生成的文件先用 read_code_file 读真实内容再改，不要凭印象重编。",
+                description = "把生成的一段代码保存为项目文件，写入手机「下载/项目名/」。用户要求写代码/生成页面或应用/创建项目文件时使用。一次调用只写一个文件；多文件逐个调用，同一项目用相同项目名。必须用本工具落盘，不要把整段代码当回复发给用户，回复只简短告知项目名与文件数量。\n" +
+                    "⚠️ 写 .ink 页面或调手机端能力前，先用 load_skill 加载 aiui-dev 技能读 lab-runtime.md（SFC 四块结构、Lab.callTool 回调式写法、同步沙箱禁令都在那里）。改已生成的文件先用 read_code_file 读真实内容再改，不要凭印象重编。",
                 parameters = mapOf(
                     "type" to "object",
                     "properties" to mapOf(
@@ -110,10 +114,11 @@ internal object FilesToolProvider : ToolProvider {
             displayNameRes = R.string.ai_tool_read_code_file_name,
             descriptionRes = R.string.ai_tool_read_code_file_desc,
             risk = ToolRisk.READ_ONLY,
+            sideEffect = false,
             statusText = "正在读取项目源码…",
             schema = toolSchema(
                 name = "read_code_file",
-                description = "读取**手机本地**通过写文件工具生成的项目源码当前内容（读的是项目镜像，不改动任何文件）。⚠️ 读**眼镜**存储里的文本文件请用 read_glasses_file（用户没说哪一端时先问一句「是手机里的文件还是眼镜里的？」）。当用户说“修改/改一下/调整/优化/重做/对之前的 XXX 不满意”而对象是之前生成过的代码项目或 AIUI 智能体应用时必须先调用本工具：不确定要改哪个文件时可只传 project（返回该项目的文件清单），确定后带 file 读取对应文件的完整内容，再基于读到的真实源码用“保存代码文件”工具(save_code_file)覆盖写回同一 project 的同一路径，最后用“安装 AIUI 项目”工具(install_aiui_project)重新安装到眼镜（改完可先用 open_aiui_app 传 target=phone 在手机上演示确认，再送到眼镜）。禁止凭印象或记忆整文件重编——必须先读现网源码再动手，只重写受影响的文件。",
+                description = "读取**手机本地**项目镜像里已生成源码的当前内容（只读不改）。读**眼镜**存储用 read_glasses_file，没说哪端先问一句。「修改/改一下/重做/优化之前生成的代码或 AIUI 应用」必须先调本工具：不确定文件就只传 project（返回文件清单），确定后带 file 读全文，再基于真实源码用 save_code_file 覆盖写回同一 project 同一路径，最后 install_aiui_project 重装（可先 open_aiui_app target=phone 在手机上演示确认）。禁止凭印象整文件重编——必须先读现网源码，只重写受影响的文件。",
                 parameters = mapOf(
                     "type" to "object",
                     "properties" to mapOf(
@@ -135,13 +140,14 @@ internal object FilesToolProvider : ToolProvider {
             displayNameRes = R.string.ai_tool_list_files_name,
             descriptionRes = R.string.ai_tool_list_files_desc,
             risk = ToolRisk.READ_ONLY,
+            sideEffect = false,
             statusText = "正在查看文件…",
             schema = toolSchema(
                 name = "list_files",
-                description = "列出**手机本地**文件。scope=\"project\"（默认）列出 App 生成过的项目工程目录（filesDir 私有镜像）；" +
-                    "scope=\"downloads\" 列出系统下载目录里本 App 生成的文件。project 可选（下载目录下传项目名可只看某个项目）；" +
-                    "path 可选（project 作用域下的子目录，如 pages/index）。用户问「我生成过哪些文件」「那个项目里有什么」时先用本工具。" +
-                    "⚠️ 列**眼镜**存储里的文件请用 list_glasses_files。用户**没说哪一端时先问一句**「是手机里的文件还是眼镜里的？」。",
+                description = "列出**手机本地**文件。scope=\"project\"（默认）列 App 生成过的项目工程目录；" +
+                    "scope=\"downloads\" 列下载目录里本 App 生成的文件。project 可选（传项目名只看某项目）；" +
+                    "path 可选（project 下子目录，如 pages/index）。用户问「生成过哪些文件」「那个项目里有什么」先用本工具。" +
+                    "⚠️ 列**眼镜**存储用 list_glasses_files；没说哪端先问一句「手机还是眼镜？」。",
                 parameters = mapOf(
                     "type" to "object",
                     "properties" to mapOf(
@@ -163,13 +169,14 @@ internal object FilesToolProvider : ToolProvider {
             displayNameRes = R.string.ai_tool_read_text_file_name,
             descriptionRes = R.string.ai_tool_read_text_file_desc,
             risk = ToolRisk.READ_ONLY,
+            sideEffect = false,
             statusText = "正在读取文件…",
             schema = toolSchema(
                 name = "read_text_file",
-                description = "读取一个**手机本地**文本文件的完整内容。scope=\"project\" 读 App 项目工程目录里的文件；" +
-                    "scope=\"downloads\" 读系统下载目录里本 App 生成的文件（path 传相对路径，如 项目名/app.json 或 xxx.txt）。" +
-                    "读取前若不确定路径，先用 list_files 或 search_files 定位。**不要凭印象回答文件内容**——必须先读。" +
-                    "⚠️ 读**眼镜**存储里的文本文件请用 read_glasses_file。用户**没说哪一端时先问一句**「是手机里的文件还是眼镜里的？」。",
+                description = "读取**手机本地**文本文件完整内容。scope=\"project\" 读项目工程目录；" +
+                    "scope=\"downloads\" 读下载目录（path 传相对路径，如 项目名/app.json 或 xxx.txt）。" +
+                    "不确定路径先 list_files 或 search_files 定位。**不要凭印象回答文件内容**——必须先读。" +
+                    "⚠️ 读**眼镜**存储用 read_glasses_file；没说哪端先问一句「手机还是眼镜？」。",
                 parameters = mapOf(
                     "type" to "object",
                     "properties" to mapOf(
@@ -191,6 +198,7 @@ internal object FilesToolProvider : ToolProvider {
             displayNameRes = R.string.ai_tool_search_files_name,
             descriptionRes = R.string.ai_tool_search_files_desc,
             risk = ToolRisk.READ_ONLY,
+            sideEffect = false,
             statusText = "正在搜索文件…",
             schema = toolSchema(
                 name = "search_files",
@@ -218,16 +226,14 @@ internal object FilesToolProvider : ToolProvider {
             risk = ToolRisk.LOCAL_SIDE_EFFECT,
             sideEffect = true,
             statusText = "正在修改文件…",
+            presentation = ToolPresentation(presentArgKeys = listOf("path", "file")),
             schema = toolSchema(
                 name = "edit_text_file",
-                description = "修改**项目工程目录**里已有文本文件的内容（该目录是 App 私有镜像，也是后续安装 AIUI 项目读取的源）。" +
-                    "mode=\"append\" 追加到文件末尾（文件必须已存在）；mode=\"overwrite\" 整文件替换。" +
-                    "⚠️ **只改一小段时优先用 apply_patch**（不必读全文、不必重写整份，也不会误伤其它内容）。" +
-                    "本工具只适合「往末尾追加」或「整份重写」两种场景：" +
-                    "改中间某几行必须先 read_text_file 读到全文，再把**完整内容**用 overwrite 写回——" +
-                    "不要凭记忆只写改动片段，否则会丢掉其余内容。" +
-                    "两种写入都会自动备份原内容，改坏了可用「恢复文件」退回。" +
-                    "改完若要同步到手机下载目录，需用户重新执行「保存代码文件」或安装 AIUI 项目。",
+                description = "修改**项目工程目录**里已有文本文件（App 私有镜像，安装 AIUI 项目读取的源）。" +
+                    "mode=\"append\" 追加到末尾（文件须已存在）；mode=\"overwrite\" 整文件替换。" +
+                    "⚠️ 只改一小段优先用 apply_patch。改中间几行必须先 read_text_file 读全文，" +
+                    "再把**完整内容**用 overwrite 写回——不要凭记忆只写改动片段，会丢掉其余内容。" +
+                    "写入自动备份，改坏用 restore_file 退回；同步到下载目录需重新 save_code_file 或安装 AIUI 项目。",
                 parameters = mapOf(
                     "type" to "object",
                     "properties" to mapOf(
@@ -252,22 +258,13 @@ internal object FilesToolProvider : ToolProvider {
             risk = ToolRisk.LOCAL_SIDE_EFFECT,
             sideEffect = true,
             statusText = "正在应用补丁…",
+            presentation = ToolPresentation(presentArgKeys = listOf("path", "file")),
             schema = toolSchema(
                 name = "apply_patch",
-                description = "用**补丁**局部修改项目工程目录里的文件（只改动片段，不必读全文、不必重写整份）。" +
-                    "**改已有文件的一小段时优先用本工具**，不要用「修改文件」整份覆盖。\n" +
-                    "补丁写法（每行开头必须有前缀）：\n" +
-                    "  ` 空格` = 上下文行（原样保留）\n" +
-                    "  `-` = 删除这一行\n" +
-                    "  `+` = 新增这一行\n" +
-                    "  `@@` = 下一片段的开头（可写 `@@ 第 42 行` 之类的**大致位置提示**）\n" +
-                    "⚠️ 三个最容易踩的坑：①**空行必须写成单个空格**（` `）或 `+`，裸空行会被当成片段结束；" +
-                    "②上下文要够独特，同一段文字在文件里出现多次时工具会**拒绝**并告诉你是哪几行，" +
-                    "此时请多带几行上下文；③找不到或找到多处时工具**不会瞎改**，会如实报错并告诉你下一步，" +
-                    "这时先 read_text_file 确认当前内容再改。\n" +
-                    "⚠️ 每次应用前会自动备份原内容，改坏了可以用「恢复文件」退回。" +
-                    "新建文件用 operation=create（整份内容都用 + 写）。\n" +
-                    "⚠️ 本工具**不支持删除**文件：删除请用 delete_file（它带确认闸门，防误删）。",
+                description = "用**补丁**局部修改项目工程目录里的文件（只改动片段，不必读全文、不必重写整份）——改已有文件的一小段时优先于 edit_text_file 整份覆盖。\n" +
+                    "补丁每行开头必须有前缀：` `=上下文行（原样保留）、`-`=删除这一行、`+`=新增这一行、`@@`=片段开头（可写 `@@ 第 42 行` 这类大致位置提示）。\n" +
+                    "⚠️ 三个坑：①**空行必须写成单个空格**或 `+`，裸空行会被当成片段结束；②上下文要够独特——同段文字多处出现会**拒绝**并报行号，此时多带几行上下文；③找不到/多处命中时**不会瞎改**，会如实报错，先 read_text_file 确认内容再改。\n" +
+                    "每次应用前自动备份，改坏用 restore_file 退回。新建文件用 operation=create（整份内容都用 + 写）。不支持删除文件——删除用 delete_file（带确认闸门）。",
                 parameters = mapOf(
                     "type" to "object",
                     "properties" to mapOf(
@@ -299,15 +296,12 @@ internal object FilesToolProvider : ToolProvider {
             risk = ToolRisk.LOCAL_SIDE_EFFECT,
             sideEffect = true,
             statusText = "正在恢复文件…",
+            presentation = ToolPresentation(presentArgKeys = listOf("path", "file")),
             schema = toolSchema(
                 name = "restore_file",
-                description = "把**项目工程目录**里的文件回退到某次修改**之前**的备份。" +
-                    "每次「修改文件」都会自动先把原内容存成 `.文件名.时间戳.bak`（新建文件不产生备份）。" +
-                    "当你用修改/增量编辑改坏了文件、或者想撤销上一次改动时用它。" +
-                    "⚠️ 只传 project + path 即可，默认恢复到**最近一个**备份；" +
-                    "要从更早的版本恢复时，先用 read_text_file 之外的方式确认需要哪个备份名" +
-                    "（备份名格式：`.文件名.时间戳.bak`，传 backup 即可；不确定就别传 backup）。" +
-                    "⚠️ 恢复动作本身也会先备份当前内容，所以「恢复错了」还能再退回来。",
+                description = "把**项目工程目录**里的文件回退到某次修改前的备份。每次「修改文件」自动把原内容存成 `.文件名.时间戳.bak`（新建文件不产生备份）。改坏了文件或想撤销上次改动时用。" +
+                    "⚠️ 只传 project+path 即恢复到**最近一个**备份；要更早版本传 backup（格式 `.文件名.时间戳.bak`，不确定就别传）。" +
+                    "恢复动作本身也先备份当前内容，恢复错了还能再退回来。",
                 parameters = mapOf(
                     "type" to "object",
                     "properties" to mapOf(
@@ -347,13 +341,11 @@ internal object FilesToolProvider : ToolProvider {
             },
             schema = toolSchema(
                 name = "delete_file",
-                description = "删除文件或目录。scope=\"project\" 删项目工程目录里的文件/目录——**path 留空并传 project = 删除整个项目**" +
-                    "（会同时删掉下载目录里的公开副本；该项目若已安装/演示过，还会连带注销登记、删本地 .aix 包并尽力删除眼镜端副本——" +
-                    "眼镜未连接时会注明，可让它连接后再到 AI 应用管理页删）；scope=\"downloads\" 从系统下载目录删文件。" +
-                    "⚠️ project 作用域**单文件**删除会先自动备份原内容（可用「恢复文件」找回）；" +
-                    "目录、整个项目、下载目录的删除**不可恢复**。" +
-                    "用户只说「清理一下」「不要了」这类含糊表达时，**先用 list_files 确认清单**，" +
-                    "并明确告知将删除哪些文件，得到确认后再调用；不要自行扩大删除范围。",
+                description = "删除文件或目录。scope=\"project\"：**path 留空并传 project = 删除整个项目**" +
+                    "（连带删下载目录公开副本；若已安装/演示过还会注销登记、删本地 .aix 包并尽力删眼镜端副本，眼镜未连会注明）；" +
+                    "否则删项目内 path。scope=\"downloads\"：从系统下载目录删文件。" +
+                    "⚠️ project 单文件删除自动备份（restore_file 可找回）；目录、整个项目、下载目录删除**不可恢复**。" +
+                    "用户说「清理一下」「不要了」这类含糊表达时，**先用 list_files 确认清单**并告知将删哪些，获确认后再调；不自行扩大范围。",
                 parameters = mapOf(
                     "type" to "object",
                     "properties" to mapOf(
@@ -437,7 +429,8 @@ internal object FilesToolProvider : ToolProvider {
             statusText = "正在解压文件…",
             schema = toolSchema(
                 name = "unzip_file",
-                description = "解压手机「下载」目录里的一个 zip 到下载目录下的子文件夹（默认用压缩包名命名）。当用户说「解压这个压缩包」「把这个 zip 解开」时用它（配合 download_file 下载来的包正好闭环）。zipPath 传相对下载目录的路径，如 app.zip 或 资料/app.zip；不确定路径先用 list_files(scope=\"downloads\")。⚠️ 只支持 zip（rar/7z 不支持，那种请用「运行命令」在容器里处理）；压缩包里有非法条目名（路径穿越）或条目数/解压体积超限时会整包中止。",
+                description = "解压手机「下载」目录里的 zip 到下载目录下子文件夹（默认用包名命名），与 download_file 下载的包正好闭环。zipPath 传相对下载目录的路径，如 app.zip 或 资料/app.zip；不确定先 list_files(scope=\"downloads\")。\n" +
+                    "⚠️ 只支持 zip（rar/7z 用 run_shell 在容器里处理）；压缩包里有非法条目名（路径穿越）或条目数/解压体积超限会整包中止。",
                 parameters = mapOf(
                     "type" to "object",
                     "properties" to mapOf(
@@ -455,17 +448,15 @@ internal object FilesToolProvider : ToolProvider {
             descriptionRes = R.string.ai_tool_parse_document_desc,
             // 只读：不写任何东西，也不上传（PDF 走本机 OCR）→ 可以进无人值守的定时任务
             risk = ToolRisk.READ_ONLY,
+            sideEffect = false,
             // 文档内容来自用户之外（别人发来的文件），可能内含注入话术
             contentTrust = ToolContentTrust.UNTRUSTED_EXTERNAL,
             statusText = "正在解析文档…",
             schema = toolSchema(
                 name = "parse_document",
-                description = "把手机「下载」目录里的**文档**转成纯文本读出来，支持 docx / xlsx / pptx / pdf。" +
-                    "当用户说「把这个 Word/Excel/PPT/PDF 总结一下」「看看这份报告讲了什么」「表里第三列是什么」" +
-                    "这类需要读文档内容的请求时调用；不确定文件名先用 list_files(scope=\"downloads\") 看清单。" +
-                    "⚠️ 表格会按行取回（单元格用 | 分隔），PPT 按页、PDF 按页标注；PDF 走本机 OCR 识别，" +
-                    "可能有错字 —— 拿不准的数字要如实说明是识别结果，不要当成原文。" +
-                    "纯文本文件（txt/md/csv/json）不要用它，用 read_text_file。",
+                description = "把手机「下载」目录里的**文档**转成纯文本读出，支持 docx / xlsx / pptx / pdf。用户说「把这个 Word/Excel/PPT/PDF 总结一下」「看看这份报告」「表里第三列是什么」时调用；不确定文件名先 list_files(scope=\"downloads\")。" +
+                    "⚠️ 表格按行取回（单元格 | 分隔），PPT/PDF 按页标注；PDF 走本机 OCR 可能错字——拿不准的数字如实说明是识别结果，不要当成原文。" +
+                    "纯文本文件（txt/md/csv/json）用 read_text_file，不要用本工具。",
                 parameters = mapOf(
                     "type" to "object",
                     "properties" to mapOf(

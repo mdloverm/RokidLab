@@ -48,6 +48,7 @@ internal object InfoToolProvider : ToolProvider {
             displayNameRes = R.string.ai_tool_get_current_time_name,
             descriptionRes = R.string.ai_tool_get_current_time_desc,
             risk = ToolRisk.READ_ONLY,
+            sideEffect = false,
             statusText = "正在查看时间…",
             schema = toolSchema(
                 name = "get_current_time",
@@ -64,6 +65,7 @@ internal object InfoToolProvider : ToolProvider {
             displayNameRes = R.string.ai_tool_get_weather_name,
             descriptionRes = R.string.ai_tool_get_weather_desc,
             risk = ToolRisk.READ_ONLY,
+            sideEffect = false,
             statusText = "正在查询天气…",
             schema = toolSchema(
                 name = "get_weather",
@@ -84,6 +86,7 @@ internal object InfoToolProvider : ToolProvider {
             displayNameRes = R.string.ai_tool_calculate_name,
             descriptionRes = R.string.ai_tool_calculate_desc,
             risk = ToolRisk.READ_ONLY,
+            sideEffect = false,
             statusText = "正在精确计算…",
             schema = toolSchema(
                 name = "calculate",
@@ -103,6 +106,7 @@ internal object InfoToolProvider : ToolProvider {
             displayNameRes = R.string.ai_tool_get_location_name,
             descriptionRes = R.string.ai_tool_get_location_desc,
             risk = ToolRisk.READ_ONLY,
+            sideEffect = false,
             statusText = "正在获取位置…",
             schema = toolSchema(
                 name = "get_location",

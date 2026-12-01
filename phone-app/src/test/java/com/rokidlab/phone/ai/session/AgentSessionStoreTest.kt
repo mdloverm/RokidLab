@@ -880,7 +880,7 @@ class AgentSessionStoreTest {
             Thread {
                 try {
                     repeat(300) {
-                        store.traceItems()
+                        store.traceItems(TestAppRes.text)
                         store.loadedRecordCount()
                         store.history()
                         store.traceSummary()

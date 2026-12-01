@@ -390,15 +390,15 @@ internal object DshThemeImporter {
             val clientJsText = entries.firstOrNull {
                 it.path.substringAfterLast('/').endsWith("client.js") && it.bytes.size in 1..MAX_ENTRY_BYTES
             }?.bytes?.toString(Charsets.UTF_8)
+            // 14:19：unit 本体会由 boot.html 在 WebView 里从 bundle 闭包自吐，
+            // unit.json 退化为只提供 strings（UI 文案）+ 老包兜底。解析失败不再是
+            // 「不启用动画」的理由——只要 cinema.js 在，就交给壳去拿 unit。
             val unitJson = cinemaEntry?.let {
                 runCatching {
                     UnitParser.buildUnitJson(it.bytes.toString(Charsets.UTF_8), clientJsText)
-                }.getOrNull() ?: run {
-                    Log.w(TAG, "cinema bundle present but unit parse failed → native boot fallback")
-                    null
-                }
+                }.getOrNull()
             }
-            val cinemaOk = cinemaEntry != null && unitJson != null
+            val cinemaOk = cinemaEntry != null
 
             // ── 4) 逐档案落盘（皮肤 SVG + 图标 → 档案目录；meta 记录路径）→ 激活第一套 ──
             val saved = ArrayList<ThemeProfile>()
@@ -453,7 +453,9 @@ internal object DshThemeImporter {
                         fontEntries.forEach { e -> File(fonts, e.path.substringAfterLast('/')).writeBytes(e.bytes) }
                         if (fontEntries.isNotEmpty()) fontsDir = fonts.absolutePath
                         val uj = File(dir, "unit.json")
-                        uj.writeText(unitJson!!)
+                        // unitJson 解析失败时写空壳：strings 空、units 空；
+                        // unit 本体由 boot.html 从 bundle 闭包自吐，不依赖这里。
+                        uj.writeText(unitJson ?: "{\"strings\":{},\"units\":[]}")
                         unitJsonPath = uj.absolutePath
                     } catch (t: Throwable) {
                         Log.w(TAG, "cinema asset save failed: ${t.message}")
@@ -465,6 +467,8 @@ internal object DshThemeImporter {
                     name = spec.name,
                     source = sourceTag,
                     colors = spec.colors,
+                    // 阶段 A：完整原始 token 集随档案落盘（cssVars 是多文件合并后的最终级联结果）
+                    tokens = cssVars,
                     importedAt = spec.importedAt,
                     wallpaperId = wallpaperId,
                     petSkinId = petSkinId,

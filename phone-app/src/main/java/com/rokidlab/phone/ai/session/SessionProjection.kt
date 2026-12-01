@@ -141,6 +141,7 @@ internal class SessionProjection(private val records: List<SessionRecord>) {
                         role = ROLE_ASSISTANT,
                         content = e.text,
                         toolTrace = traceByTurn[e.turn].orEmpty(),
+                        reasoning = e.reasoning,
                     )
                 )
 

@@ -545,4 +545,82 @@ class AiChannelTest {
             .toMutableList().also { it[5] = "abc" }
         assertNull(AiChannel.decodeHeadUpConfig(fields))
     }
+
+    // ── hud_video（分片视频资源）──
+
+    @Test
+    fun `encodeHudVideo 格式为 cmd 版本 id idx total piece 且 roundtrip 无损`() {
+        val fields = AiChannel.encodeHudVideo("vid1", 2, 7, "QUJD")
+        assertEquals(listOf(
+            AiChannel.CMD_HUD_VIDEO,
+            AiChannel.SCHEMA_VERSION.toString(),
+            "vid1", "2", "7", "QUJD",
+        ), fields)
+        val chunk = AiChannel.decodeHudVideo(fields)!!
+        assertEquals("vid1", chunk.id)
+        assertEquals(2, chunk.idx)
+        assertEquals(7, chunk.total)
+        assertEquals("QUJD", chunk.piece)
+    }
+
+    @Test
+    fun `hud_video 非法载荷必须拒绝`() {
+        val good = AiChannel.encodeHudVideo("vid1", 0, 3, "QQ==")
+        assertNull(AiChannel.decodeHudVideo(good.take(5)))                      // 字段不足
+        assertNull(AiChannel.decodeHudVideo(listOf(AiChannel.CMD_HUD_IMAGE) + good.drop(1))) // cmd 不符
+        assertNull(AiChannel.decodeHudVideo(good.toMutableList().also { it[1] = "99" }))     // 版本不支持
+        assertNull(AiChannel.decodeHudVideo(good.toMutableList().also { it[2] = "" }))       // id 空白
+        assertNull(AiChannel.decodeHudVideo(good.toMutableList().also { it[3] = "abc" }))    // idx 非数值
+        assertNull(AiChannel.decodeHudVideo(good.toMutableList().also { it[3] = "3" }))      // idx >= total
+        assertNull(AiChannel.decodeHudVideo(good.toMutableList().also { it[3] = "-1" }))     // idx 负
+        assertNull(AiChannel.decodeHudVideo(good.toMutableList().also { it[4] = "0" }))      // total <= 0
+    }
+
+    @Test
+    fun `chunkBase64 恰好整除时片数与内容精确`() {
+        val b64 = "A".repeat(AiChannel.VIDEO_CHUNK_CHARS * 3)
+        val chunks = AiChannel.chunkBase64(b64, AiChannel.VIDEO_CHUNK_CHARS)
+        assertEquals(3, chunks.size)
+        assertTrue(chunks.all { it.length == AiChannel.VIDEO_CHUNK_CHARS })
+        assertEquals(b64, chunks.joinToString(""))
+    }
+
+    @Test
+    fun `chunkBase64 末段不足一片时保留短段`() {
+        val b64 = "B".repeat(AiChannel.VIDEO_CHUNK_CHARS + 137)
+        val chunks = AiChannel.chunkBase64(b64, AiChannel.VIDEO_CHUNK_CHARS)
+        assertEquals(2, chunks.size)
+        assertEquals(AiChannel.VIDEO_CHUNK_CHARS, chunks[0].length)
+        assertEquals(137, chunks[1].length)
+        assertEquals(b64, chunks.joinToString(""))
+    }
+
+    @Test
+    fun `chunkBase64 空串返回空列表且非法参数抛错`() {
+        assertTrue(AiChannel.chunkBase64("", AiChannel.VIDEO_CHUNK_CHARS).isEmpty())
+        assertTrue(AiChannel.chunkBase64("QQ==", 8).size == 1)
+        try {
+            AiChannel.chunkBase64("QQ==", 0)
+            assertTrue("chunkChars=0 必须抛错", false)
+        } catch (_: IllegalArgumentException) {
+        }
+    }
+
+    @Test
+    fun `分片下发模拟 攒齐后拼接可还原原始字节`() {
+        // 模拟真实链路：base64 → chunkBase64 → 逐片 encode → 逐片 decode → 按 idx 重排拼接 → base64 解码
+        val raw = ByteArray(20_000) { (it * 31 + 7).toByte() }
+        val b64 = java.util.Base64.getEncoder().encodeToString(raw)
+        val chunks = AiChannel.chunkBase64(b64, AiChannel.VIDEO_CHUNK_CHARS)
+        assertTrue(chunks.size > 1)
+        val slots = arrayOfNulls<String>(chunks.size)
+        for ((idx, piece) in chunks.withIndex()) {
+            val ch = AiChannel.decodeHudVideo(AiChannel.encodeHudVideo("vid9", idx, chunks.size, piece))!!
+            assertEquals(chunks.size, ch.total)
+            slots[ch.idx] = ch.piece
+        }
+        assertTrue(slots.none { it == null })
+        val reassembled = java.util.Base64.getDecoder().decode(slots.joinToString(""))
+        assertTrue(raw.contentEquals(reassembled))
+    }
 }

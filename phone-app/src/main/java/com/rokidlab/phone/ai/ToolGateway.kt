@@ -191,9 +191,14 @@ object ToolGateway {
     }
 
     /** 当前页面可调用的工具清单（描述取当前语言，供页面与生成方模型感知） */
-    fun listAllowed(context: Context): List<ToolBrief> =
+    fun listAllowed(
+        context: Context,
+        /** 能力白名单收窄（null = 页面默认全域）；插件路径传它，让"看得见"与"调得动"同源。 */
+        allowlist: Set<String>? = null,
+    ): List<ToolBrief> =
         ToolRegistry.toolList
             .filter { it.group in ALLOWED_DOMAINS && it.name !in DENY_TOOLS }
+            .filter { allowlist == null || it.name in allowlist }
             // hidden/pageOnly 口径与调用准入（PageScope.pageVisibleTools）同一份
             // （ToolRegistry.pageCallableToolNames，2026-10-17 审计修）：
             //  · hidden 且非 pageOnly 的自我认知工具（自诊断/日志/任务清除）页面无资格看见与调用；
@@ -210,11 +215,11 @@ object ToolGateway {
      * `"truncated": true`，绝不截断字符串：截断 + …(truncated) 会把 JSON 变成非法串，
      * 页面 `JSON.parse` 直接失败 —— 宁可少列，也必须保持合法 JSON。
      */
-    fun listAllowedJson(context: Context): String {
+    fun listAllowedJson(context: Context, allowlist: Set<String>? = null): String {
         val arr = org.json.JSONArray()
         var used = "{\"tools\":[]}".length
         var truncated = false
-        for (t in listAllowed(context)) {
+        for (t in listAllowed(context, allowlist)) {
             val obj = JSONObject().put("name", t.name).put("description", t.description)
             val cost = obj.toString().length + 1
             if (used + cost > MAX_LIST_TOOLS_CHARS) {
@@ -290,7 +295,29 @@ object ToolGateway {
      *   （典型来源：页面超时后重试）进行中则挂到同一个 worker 等结果、
      *   已完成则直接回缓存结果，不会第二次执行工具。留空则不做去重（一次性调用场景）。
      */
-    fun call(context: Context, name: String, arguments: String, cbId: String = ""): CallResult {
+    fun call(
+        context: Context,
+        name: String,
+        arguments: String,
+        cbId: String = "",
+        /**
+         * 调用来源（2026-11-25 参数化）：默认 [ToolSource.AIUI_PAGE] 保持既有页面路径不变。
+         * dsh 插件路径传 [ToolSource.DSH_PLUGIN]，审批链会自动多跑一条
+         * `dsh-capability` guard（见 [com.rokidlab.phone.ai.approval.DshCapabilityGuard]）。
+         */
+        source: ToolSource = ToolSource.AIUI_PAGE,
+        /**
+         * dsh 插件声明的能力（只对 [ToolSource.DSH_PLUGIN] 有效）。
+         * 由插件桥从 section 落盘的 capabilities 结算后传入；非插件路径留 null。
+         */
+        dshCapabilities: Set<String>? = null,
+        /**
+         * 能力发现的白名单收窄（null = 用页面默认全域）。
+         * 插件路径传 `DshToolScope.allowedTools(caps)`，让"清单里看得见的"与"调得动的"
+         * **同源**——否则插件会看到一个自己调不动的工具列表，反推能力边界。
+         */
+        capabilityAllowlist: Set<String>? = null,
+    ): CallResult {
         val startedAt = System.currentTimeMillis()
         val toolName = name.trim()
         if (!isEnabled(context)) {
@@ -301,10 +328,19 @@ object ToolGateway {
         // 超长由 listAllowedJson 自己按条截断（保证仍是合法 JSON），**不要**再过 truncateResult ——
         // 那会在 JSON 中间切断并追加 "…(truncated)"，页面解析必然失败。
         if (toolName == LIST_TOOLS) {
-            return CallResult(true, toolName, result = listAllowedJson(context))
+            // 能力发现走同一份收窄清单：插件看到的工具集 = 它调得动的工具集
+            return CallResult(true, toolName, result = listAllowedJson(context, capabilityAllowlist))
         }
 
-        val normalizedArgs: String = when (val pre = precheckToolCall(toolName, arguments)) {
+        val normalizedArgs: String = when (
+            val pre = if (capabilityAllowlist == null) {
+                precheckToolCall(toolName, arguments)
+            } else {
+                // 插件路径：knownTools 收窄到能力白名单，于是"未授权"直接表现为
+                // "unknown tool"级的前置拒绝，不必等到审批链（省一次 dedupe/限流开销）
+                precheckToolCall(toolName, arguments, knownTools = capabilityAllowlist)
+            }
+        ) {
             is Precheck.Reject -> return CallResult(false, toolName, error = pre.error)
             is Precheck.Ok -> pre.normalizedArgs
         }
@@ -365,11 +401,12 @@ object ToolGateway {
         // 是幂等的纯判定（读内存表），保留它是为了"绕过网关直接调闸门"时策略仍然生效。
         val decision = try {
             ApprovalGate.preExecute(
-                ToolSource.AIUI_PAGE,
+                source,
                 toolName,
                 JSONObject(normalizedArgs),
                 // 读工具开关：页面调用的工具同样受设置页开关约束（否则关掉的工具仍能从页面被调起）
                 context = appContext,
+                dshCapabilities = dshCapabilities,
             )
         } catch (e: Throwable) {
             // 审批本身炸了必须撤占位：否则 TTL 内该 cbId 的重试全都挂在一个永不启动的 worker 上

@@ -112,14 +112,18 @@ internal class AsrBridgeCoordinator(
         private const val AI_ASR_POLL_INTERVAL_MS = 5000L
         /** 隧道异常退避上限：轮询连接失败时指数退避，避免推送断开期间持续打隧道导致 5556 报错 */
         private const val AI_ASR_BACKOFF_MAX_MS = 30_000L
-        /** 下行存活探测周期：连接存活期间每 60s 下发一条 ping（AiChannel.TOPIC_PING）。
+        /** 下行存活探测周期：连接存活期间每 5s 下发一条 ping（AiChannel.TOPIC_PING）。
          *  眼镜端 RokidLink 断线重连后 cxr-service 分发路由可能 stale（订阅返回 0 但实际不投递，
          *  ai_config/tts/show_main 全部静默丢失，仅进程重启可恢复）——RokidLink 以「重连后
-         *  150s 内是否收到过任意下行（含本 ping）」判定路由失效并自杀重启。 */
-        private const val DOWNLINK_PING_INTERVAL_MS = 60_000L
+         *  150s 内是否收到过任意下行（含本 ping）」判定路由失效并自杀重启。
+         *  2026-11-26 省电：间隔由 60s 收紧到 5s —— 眼镜端 IdleExitGuard 15s 无下行即判定
+         *  手机已退出并自动停 HUD/退进程，必须保证 Lab 存活期间下行足够密（漏 3 次才误判）。 */
+        private const val DOWNLINK_PING_INTERVAL_MS = 5_000L
 
         /** 远程踢活眼镜推送服务的最小间隔（秒断风暴下防止反复重启眼镜监听） */
         private const val PUSH_RESTART_THROTTLE_MS = 60_000L
+        /** 「WiFi 恢复自动切换」踢断防抖窗（眼镜网络震荡连续上报时不形成踢断风暴） */
+        private const val WIFI_KICK_DEBOUNCE_MS = 60_000L
         /** ASR 文字文件通道：眼镜端把 ASR_TEXT 追加写入该文件，手机端轮询 tail 读取。
          *  logcat 缓冲会被眼镜高频系统日志数秒内冲掉，文件通道保证可靠读到 */
         private const val GLASSES_ASR_FILE = "/sdcard/Android/data/com.rokidlab.rokidlink/files/ai_asr.log"
@@ -206,6 +210,9 @@ internal class AsrBridgeCoordinator(
 
     private var pollJob: Job? = null
     private var pushClient: AsrPushClient? = null
+
+    /** 上次「WiFi 恢复自动切换通道」踢断时刻（防 GLASSES_WIFI 帧风暴：60s 内只踢一次） */
+    @Volatile private var lastWifiKickAt = 0L
 
     /**
      * LabLink 客户端（v3.1 重构旁路）：与旧推送通道并行新建、旧路不删。
@@ -329,6 +336,52 @@ internal class AsrBridgeCoordinator(
      * RFCOMM 通道把通道搞断（实测 21:28:46 两个 push client 争相连接致 read failed）。
      * 注意：cleanup/stop 会把 lastStartAtMs 归零，因此「stop 后重新 start」不受防抖影响。
      */
+    /**
+     * 链路就绪 / 本端刚下发过 AI 序列时调用：推送长连接未连通则立刻重连一次。
+     *
+     * 真机实测（2026-11-26 22:04）：推送通道未连通时眼镜端 `pushControl(__LAB_ASR_READY__)`
+     * 返回 NO_CLIENT、ASR 文字只能走文件兜底 → 表现为「必须在手机发一条消息，语音才通」。
+     * 内部退避最长 30s，链路就绪时应立即重连（复用同一 client，满足单连接约束）。
+     */
+    fun ensurePushUp() {
+        // 下行 ping 存活兜底：探针周期（60s）兜一次，防止 ping job 因 stop/重启竞态丢失后
+        // 眼镜端 IdleExitGuard 误判手机已退出（15s 无下行即退进程）
+        if (pingJob?.isActive != true) {
+            Log.i(TAG, "ensurePushUp: downlink ping job missing, restart")
+            startDownlinkPing()
+        }
+        if (pushClient?.isConnected == true) return
+        if (pushClient == null) {
+            Log.i(TAG, "ensurePushUp: no push client, start bridge")
+            start()
+            return
+        }
+        Log.i(TAG, "ensurePushUp: push channel down, kick reconnect")
+        pushClient?.kickReconnect()
+    }
+
+    /**
+     * 使用中 WiFi 恢复自动切换通道（修复2，2026-11-27 需求）。
+     *
+     * 眼镜端 GlassesWifiReporter 上报「已连上 WiFi」且当前推送通道还挂在蓝牙 RFCOMM 上时，
+     * 踢断当前连接 → 3s 后重连 → openChannel 优先探测 WiFi 直连（7660）自动完成切换。
+     *
+     * 三道护栏：
+     *  - 桥未在跑 / 推送未建链：不踢（退避重连每次都会重探 WiFi，踢了也没增益）；
+     *  - 已在 WiFi 上：不踢（GLASSES_WIFI 帧在 WiFi 通道上也会周期到达）；
+     *  - 60s 防抖：眼镜端网络震荡时连续上报不形成踢断风暴（每次踢断推送闪断 1~2s）。
+     */
+    fun onGlassesWifiLive(connected: Boolean) {
+        if (!connected) return
+        val pc = pushClient ?: return
+        if (!pc.isConnected || pc.isOnWifi) return
+        val now = System.currentTimeMillis()
+        if (now - lastWifiKickAt < WIFI_KICK_DEBOUNCE_MS) return
+        lastWifiKickAt = now
+        Log.i(TAG, "glasses WiFi live, kick push channel switch RFCOMM -> WiFi")
+        pc.kickChannelSwitch()
+    }
+
     fun start() {
         val now = System.currentTimeMillis()
         if (now - lastStartAtMs < START_DEBOUNCE_MS) {
@@ -724,21 +777,27 @@ internal class AsrBridgeCoordinator(
     private fun startDownlinkPing() {
         pingJob?.cancel()
         pingJob = appScope.launch(Dispatchers.IO) {
+            Log.i(TAG, "downlink ping job started (every ${DOWNLINK_PING_INTERVAL_MS}ms)")
+            var tick = 0L
             while (isActive) {
                 try {
                     val link = linkProvider()
-                    if (link != null && linkAlive()) {
+                    // 只要求 link 存在：cxrlConnected 在建链早期/重连后会短暂滞后为 false，
+                    // 用它做门禁会让 ping 长时间一条都不发 → 眼镜端 IdleExitGuard 误判手机退出。
+                    // 未连通时 sendCustomCmd 返回非 0，但无副作用，下一轮（5s）自然补上。
+                    if (link != null) {
                         // 按条加锁与下行主链路（KeyDown/open/ASR/TTS）串行，避免插入指令序列中间
                         val caps = Caps().also { it.write("ping") }
                         val r = synchronized(cmdLock) { link.sendCustomCmd(AiChannel.TOPIC_PING, caps) }
+                        tick++
                         if (r == 0) {
                             // ⚠️ r==0 只代表**本地发送调用成功**，不代表眼镜端收到 —— 2026-09-24 实测：
                             // 眼镜端 cxr-service 分发路由 stale 时，手机这侧照样每分钟"sent"成功，
                             // 而眼镜端 `Received ping` 一条都没有（下行整段静默 27 分钟）。
                             // 判链路是否真通，**必须看眼镜端有没有 `Received ping — downlink route healthy`**，
-                            // 别用这条日志当证据。
-                            Log.d(TAG, "downlink ping sent (${AiChannel.TOPIC_PING}) [write ok, delivery unverified]")
-                        } else {
+                            // 别用这条日志当证据。5s 一发会刷屏，故每 12 次（≈60s）打一条。
+                            if (tick % 12L == 0L) Log.d(TAG, "downlink ping sent (${AiChannel.TOPIC_PING}) [write ok, delivery unverified]")
+                        } else if (tick % 12L == 0L) {
                             Log.w(TAG, "downlink ping sendCustomCmd(${AiChannel.TOPIC_PING}) -> $r")
                         }
                     }

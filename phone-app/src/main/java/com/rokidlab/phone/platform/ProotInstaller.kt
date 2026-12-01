@@ -217,6 +217,7 @@ object ProotInstaller {
         // 常驻预览服务与 MCP stdio 桥都跑在这个 rootfs 上：先全部停掉，
         // 避免服务进程从自己脚下被抽走（rm -rf 之后 tracee 悬空、端口被野进程占着）。
         WebPreviewManager.stopAll(ctx, "rootfs 安装/更新")
+        com.rokidlab.phone.ai.dsh.DshPetHostRuntime.stopAll("rootfs 安装/更新")
         com.rokidlab.phone.ai.mcp.McpStdioBridge.stopAll("rootfs 安装/更新")
         if (!ProotShell.tryLockRootfsExclusive(ROOTFS_LOCK_WAIT_SEC)) {
             runCatching { zip.delete() }
@@ -302,6 +303,7 @@ object ProotInstaller {
         if (!work.exists()) return ExecResult(0, "", "")
         // 卸载会删掉整个 rootfs：常驻预览服务与 MCP stdio 桥先停（同 install 的理由）
         WebPreviewManager.stopAll(ctx, "rootfs 卸载")
+        com.rokidlab.phone.ai.dsh.DshPetHostRuntime.stopAll("rootfs 卸载")
         com.rokidlab.phone.ai.mcp.McpStdioBridge.stopAll("rootfs 卸载")
         if (!ProotShell.tryLockRootfsExclusive(ROOTFS_LOCK_WAIT_SEC)) {
             return ExecResult(
@@ -344,6 +346,7 @@ object ProotInstaller {
             return ExecResult(-1, "", "", "本机执行环境未安装，没有可快照的内容。")
         }
         WebPreviewManager.stopAll(ctx, "容器快照")
+        com.rokidlab.phone.ai.dsh.DshPetHostRuntime.stopAll("容器快照")
         com.rokidlab.phone.ai.mcp.McpStdioBridge.stopAll("容器快照")
         if (!ProotShell.tryLockRootfsExclusive(ROOTFS_LOCK_WAIT_SEC)) {
             return ExecResult(-1, "", "", "有程序正在本机执行环境中运行，无法快照。请等正在跑的任务结束再试。")
@@ -376,6 +379,7 @@ object ProotInstaller {
             return ExecResult(-1, "", "", "没有可用的容器快照。先用 snapshot_container 创建一个。")
         }
         WebPreviewManager.stopAll(ctx, "容器恢复")
+        com.rokidlab.phone.ai.dsh.DshPetHostRuntime.stopAll("容器恢复")
         com.rokidlab.phone.ai.mcp.McpStdioBridge.stopAll("容器恢复")
         if (!ProotShell.tryLockRootfsExclusive(ROOTFS_LOCK_WAIT_SEC)) {
             return ExecResult(-1, "", "", "有程序正在本机执行环境中运行，无法恢复。请等正在跑的任务结束再试。")

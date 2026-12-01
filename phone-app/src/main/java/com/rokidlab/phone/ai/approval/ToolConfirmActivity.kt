@@ -161,9 +161,50 @@ class ToolConfirmActivity : AppCompatActivity() {
      *    （`run_shell` 不出 —— 它的危险在单条命令层面，按工具买断等于拆除阶段保护）。
      */
     private fun showDialog(detail: String, rawDetail: String, allowAlways: Boolean) {
+        val density = resources.displayMetrics.density
+        val pad = (density * 12).toInt()
+
+        // ★ 2026-11-29 审计修：摘要 + 原文统一放进一个**有高度上限**的滚动容器。
+        // 改造前：摘要走 setMessage、完整命令走 setView(ScrollView)，而那个 ScrollView
+        // 没有高度约束 —— run_shell 的长命令把对话框撑过屏幕，底部「允许/取消」按钮
+        // 被挤出可视区，用户既滚不到也点不到，只能等 40s 超时（本次实测踩中）。
+        // 现在正文在块内滚动、高度封顶，按钮永远留在底部可见。
+        val content = android.widget.LinearLayout(this).apply {
+            orientation = android.widget.LinearLayout.VERTICAL
+        }
+        content.addView(android.widget.TextView(this).apply {
+            text = getString(R.string.tool_confirm_message, detail)
+            textSize = 15f
+            setPadding(pad, pad, pad, pad)
+        })
+        if (rawDetail.isNotBlank()) {
+            // 等宽原文块：摘要之外的第二个信息层（完整命令）。颜色用系统语义色
+            // （不进设计系统 —— 这是临时透明 Activity 的兜底界面，BrewDialog 是 Compose 侧组件）。
+            content.addView(android.widget.TextView(this).apply {
+                typeface = android.graphics.Typeface.MONOSPACE
+                textSize = 13f
+                text = rawDetail
+                setTextIsSelectable(true)
+                setPadding(pad, pad, pad, pad)
+                setBackgroundColor(android.graphics.Color.argb(0x14, 0, 0, 0))
+            })
+        }
+
+        // 高度上限 = 屏幕高度的一半；超出的部分在容器内滚动，绝不挤占按钮区。
+        val maxH = (resources.displayMetrics.heightPixels * 0.5f).toInt()
+        val scroll = object : android.widget.ScrollView(this) {
+            override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+                val capped = android.view.View.MeasureSpec.makeMeasureSpec(
+                    kotlin.math.min(android.view.View.MeasureSpec.getSize(heightMeasureSpec), maxH),
+                    android.view.View.MeasureSpec.AT_MOST,
+                )
+                super.onMeasure(widthMeasureSpec, capped)
+            }
+        }.apply { addView(content) }
+
         val builder = AlertDialog.Builder(this)
             .setTitle(getString(R.string.tool_confirm_title))
-            .setMessage(getString(R.string.tool_confirm_message, detail))
+            .setView(scroll)   // 不再用 setMessage，摘要与原文都在 scroll 内
             .setCancelable(false)
             .setPositiveButton(getString(R.string.tool_confirm_allow)) { _, _ ->
                 answer(allowed = true, cancelled = false)
@@ -175,22 +216,6 @@ class ToolConfirmActivity : AppCompatActivity() {
             builder.setNeutralButton(getString(R.string.tool_confirm_always_allow)) { _, _ ->
                 answer(allowed = true, cancelled = false, always = true)
             }
-        }
-        if (rawDetail.isNotBlank()) {
-            // 等宽原文块：摘要之外的第二个信息层。放在自定义 view 里随弹窗滚动，
-            // 长命令不会被 setMessage 的文本框截断。颜色用系统语义色（不进设计系统 ——
-            // 这是临时透明 Activity 的兜底界面，BrewDialog 是 Compose 侧组件，不适用此处）
-            val pad = (resources.displayMetrics.density * 12).toInt()
-            val mono = android.widget.TextView(this).apply {
-                typeface = android.graphics.Typeface.MONOSPACE
-                textSize = 13f
-                text = rawDetail
-                setTextIsSelectable(true)
-                setPadding(pad, pad, pad, pad)
-                setBackgroundColor(android.graphics.Color.argb(0x14, 0, 0, 0))
-            }
-            val scroll = android.widget.ScrollView(this).apply { addView(mono) }
-            builder.setView(scroll)
         }
         builder.show()
     }

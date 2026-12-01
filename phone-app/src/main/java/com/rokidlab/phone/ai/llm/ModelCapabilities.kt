@@ -45,8 +45,8 @@ enum class CapabilitySource {
  *   `null` 是「不知道」—— 不知道时允许尝试（失败自动回退 OCR），
  *   这是与改造前行为兼容的保守选择，不能因为不认识就剥夺用户已有能力。
  * @param supportsStreaming 是否支持 `stream=true` 的 SSE 增量返回
- * @param supportsThinkingDisable 是否接受 `thinking:{"type":"disabled"}` 关思考字段
- *   （DeepSeek 与火山方舟 doubao seed/thinking 系接受；其他端点语义未知，一律不发）
+ * @param supportsThinkingDisable 是否应下发 `thinking:{"type":"disabled"}` 关思考字段
+ *   （2026-11-30 负名单制：默认下发，仅纯推理模型排除；端点拒绝由传输层探测退避兜底）
  * @param source 本结论的来源/可信度，UI 据此决定措辞与是否提供「检测」入口
  */
 data class ModelCapabilities(

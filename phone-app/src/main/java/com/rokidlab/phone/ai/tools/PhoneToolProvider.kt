@@ -78,6 +78,7 @@ internal object PhoneToolProvider : ToolProvider {
             displayNameRes = R.string.ai_tool_search_contacts_name,
             descriptionRes = R.string.ai_tool_search_contacts_desc,
             risk = ToolRisk.READ_ONLY,
+            sideEffect = false,
             statusText = "正在查找联系人…",
             schema = toolSchema(
                 name = "search_contacts",
@@ -166,6 +167,7 @@ internal object PhoneToolProvider : ToolProvider {
             displayNameRes = R.string.ai_tool_read_clipboard_name,
             descriptionRes = R.string.ai_tool_read_clipboard_desc,
             risk = ToolRisk.READ_ONLY,
+            sideEffect = false,
             contentTrust = ToolContentTrust.UNTRUSTED_EXTERNAL,
             statusText = "正在读剪贴板…",
             schema = toolSchema(
@@ -219,17 +221,10 @@ internal object PhoneToolProvider : ToolProvider {
             statusText = "正在截取手机屏幕…",
             schema = toolSchema(
                 name = "capture_screen",
-                description = "截取**用户当前手机屏幕**并看到上面的内容。" +
-                    "当用户说「看看我屏幕上写的什么」「屏幕上这个你看一下」「帮我看看这条消息/这个报错」" +
-                    "「把屏幕上的内容读一下」时调用。" +
-                    "⚠️ 与 look_at_view 的区别：那个是眼镜摄像头看到的**现实世界**，这个是**手机屏幕**；" +
-                    "先按措辞自己判断：「屏幕上/这个页面/界面/这条消息/这个报错」→ 用本工具；" +
-                    "「我面前/我手上/手里拿的/这个实物/这个东西是什么牌子」→ 用 look_at_view；" +
-                    "**真的判不出来时才问一句**（不要一律问，这类请求多数自带端线索）。" +
-                    "⚠️ 取图有三条路，代价从低到高：开过无障碍服务时**直接读、不弹任何框**" +
-                    "（推荐先让用户开一次，之后连截图都变快）；投屏正在跑时复用投屏画面（零弹窗但分辨率低）；" +
-                    "两者都不行才会弹一次系统「开始截屏」授权框，用户点了同意才拿得到画面。" +
-                    "被拒绝或界面不在前台时会明确回报原因，此时要如实告诉用户，**绝对不要**编造屏幕内容。",
+                description = "截取**用户当前手机屏幕**并看到上面的内容。用户说「看看我屏幕上写的什么」「帮我看看这条消息/这个报错」「把屏幕上的内容读一下」时调用。" +
+                    "⚠️ 与 look_at_view 的区别：那是眼镜摄像头看**现实世界**——「屏幕上/界面/这条消息」→本工具，「我面前/我手上/这个实物」→look_at_view，判不出才问一句（多数请求自带端线索）。" +
+                    "取图三条路（代价低到高）：开过无障碍服务**直接读、不弹框**（建议引导用户开一次，之后连截图都变快）；投屏中复用画面（零弹窗、分辨率低）；否则弹一次系统截屏授权框，用户同意才拿得到画面。" +
+                    "被拒或不在前台会如实回报原因，**绝不编造屏幕内容**。",
                 parameters = mapOf("type" to "object", "properties" to emptyMap<String, Any>()),
             ),
         ),
@@ -283,6 +278,7 @@ internal object PhoneToolProvider : ToolProvider {
             displayNameRes = R.string.ai_tool_list_phone_apps_name,
             descriptionRes = R.string.ai_tool_list_phone_apps_desc,
             risk = ToolRisk.READ_ONLY,
+            sideEffect = false,
             statusText = "正在读取应用清单…",
             schema = toolSchema(
                 name = "list_phone_apps",
@@ -305,6 +301,7 @@ internal object PhoneToolProvider : ToolProvider {
             displayNameRes = R.string.ai_tool_get_phone_status_name,
             descriptionRes = R.string.ai_tool_get_phone_status_desc,
             risk = ToolRisk.READ_ONLY,
+            sideEffect = false,
             statusText = "正在查询手机状态…",
             schema = toolSchema(
                 name = "get_phone_status",
@@ -321,6 +318,7 @@ internal object PhoneToolProvider : ToolProvider {
             displayNameRes = R.string.ai_tool_read_notifications_name,
             descriptionRes = R.string.ai_tool_read_notifications_desc,
             risk = ToolRisk.READ_ONLY,
+            sideEffect = false,
             statusText = "正在读取通知…",
             schema = toolSchema(
                 name = "read_notifications",
@@ -542,6 +540,7 @@ internal object PhoneToolProvider : ToolProvider {
             displayNameRes = R.string.ai_tool_get_step_count_name,
             descriptionRes = R.string.ai_tool_get_step_count_desc,
             risk = ToolRisk.READ_ONLY,
+            sideEffect = false,
             statusText = "正在读取计步数据…",
             schema = toolSchema(
                 name = "get_step_count",

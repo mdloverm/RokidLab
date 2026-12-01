@@ -91,6 +91,8 @@ import com.rokidlab.phone.ai.AgentTaskStore
 import com.rokidlab.phone.ai.SkillRegistry
 import com.rokidlab.phone.adb.ui.TimerSchedule
 import com.rokidlab.phone.adb.ui.TimerTask
+import com.rokidlab.phone.ai.dsh.DshSeat
+import com.rokidlab.phone.ai.dsh.DshSlotLedger
 import com.rokidlab.phone.ai.dsh.PetSkin
 import com.rokidlab.phone.ai.dsh.PetSkinStore
 import com.rokidlab.phone.ai.dsh.SidePanelSection
@@ -500,12 +502,21 @@ internal fun ChatSidePanel(
                             .padding(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 10.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Image(
-                            bitmap = markBadge.asImageBitmap(),
-                            contentDescription = null,
-                            modifier = Modifier.size(52.dp),
-                            contentScale = ContentScale.Fit,
-                        )
+                        // B3（2026-11-24）：品牌 mark seat（官方 sidebar.brand.mark，single 型）。
+                        // 插件注册该槽 → 插件渲染面取代 mark 徽章（替换语义，mark 本就是
+                        // 可换的识别物：主题包也能换它）；未占位 → 原样显示主题 mark。
+                        if (DshSlotLedger.isOccupied(DshSeat.BRAND) &&
+                            DshSlotLedger.hasSlot("sidebar.brand.mark")
+                        ) {
+                            SidebarBrandMarkSeat(modifier = Modifier.size(52.dp))
+                        } else {
+                            Image(
+                                bitmap = markBadge.asImageBitmap(),
+                                contentDescription = null,
+                                modifier = Modifier.size(52.dp),
+                                contentScale = ContentScale.Fit,
+                            )
+                        }
                         Spacer(Modifier.width(12.dp))
                         Column(Modifier.weight(1f)) {
                             // 品牌字标：主题定义了 brandTitle（kanji）→ 用主题文案；
@@ -802,6 +813,8 @@ internal fun ChatSidePanel(
                     }
                     DshPluginWebView(
                         clientPath = clientPath,
+                        // 阶段 D：能力声明进沙箱策略（只有 network:egress 才放开出站）
+                        capabilities = sec.capabilities,
                         modifier = Modifier
                             .weight(1f)
                             .fillMaxWidth(),
@@ -1539,7 +1552,8 @@ private fun ThemeThumb(colors: List<Color?>) {
     }
 }
 
-/** 桌宠皮肤缩略图：idle 图降采样解码（与 WallpaperRow 同款 128px 折半），失败回落默认图标。 */
+/** 桌宠皮肤缩略图：idle 图降采样解码（与 WallpaperRow 同款 128px 折半），失败回落默认图标。
+ *  边长 ≤8px 的占位（JS-only 皮肤 1×1 透明 PNG）直接判失败回落 SmartToy。 */
 @Composable
 private fun PetSkinThumb(skin: PetSkin) {
     var thumb by remember(skin.id) { mutableStateOf<android.graphics.Bitmap?>(null) }
@@ -1548,7 +1562,8 @@ private fun PetSkinThumb(skin: PetSkin) {
             runCatching {
                 val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
                 BitmapFactory.decodeFile(skin.idlePath, opts)
-                if (opts.outWidth <= 0) return@runCatching null
+                if (opts.outWidth <= 0 || opts.outHeight <= 0) return@runCatching null
+                if (opts.outWidth <= 8 || opts.outHeight <= 8) return@runCatching null
                 var sample = 1
                 while (opts.outWidth / (sample * 2) >= 128 && opts.outHeight / (sample * 2) >= 128) sample *= 2
                 BitmapFactory.decodeFile(skin.idlePath, BitmapFactory.Options().apply { inSampleSize = sample })
@@ -1884,12 +1899,15 @@ internal object PetTurnSignal {
         last = (++seq) to ok
         // 同步给插件宠物覆盖层（host.js 灌 sessions 快照 → 插件播 failed/得意 动画）
         DshPetOverlayState.labOk = ok
+        // C-M4：一轮完成 → 官方 turn/end durable 事件（completed/error），推给插件 WebView
+        DshEventPush.turnEnd(ok)
     }
 
     /** 等确认信号写入（唯一调用点：LabApplication trace sink），同步插件覆盖层 */
     fun reportWaiting(waiting: Boolean) {
         waitingConfirm = waiting
-        DshPetOverlayState.labWaiting = waiting
+        // C-M6：labWaiting 直写改经 DshEventPush.setWaiting——语义不变 + 刷新 lab/agentState 投影
+        DshEventPush.setWaiting(waiting)
     }
 }
 
@@ -2454,13 +2472,16 @@ private fun petVideoHtml(videoPath: String, loop: Boolean): String {
         "></video></body></html>"
 }
 
-/** 解码皮肤素材：压到 384px 长边（96dp 渲染足够），失败静默回落默认图标。 */
+/** 解码皮肤素材：压到 384px 长边（96dp 渲染足够），失败静默回落默认图标。
+ *  ⚠️ 占位兜底：边长 ≤8px 的图（1×1 透明 PNG 是 JS-only 皮肤的占位）直接判失败——
+ *  UI 上看起来就是"没图标"，回落 SmartToy 比显示一张肉眼不可见的图更友好。 */
 private suspend fun decodeSkinImage(path: String?): android.graphics.Bitmap? = path?.let {
     withContext(Dispatchers.IO) {
         runCatching {
             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             BitmapFactory.decodeFile(it, bounds)
             if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@runCatching null
+            if (bounds.outWidth <= 8 || bounds.outHeight <= 8) return@runCatching null
             var sample = 1
             while (maxOf(bounds.outWidth, bounds.outHeight) / (sample * 2) >= 384) sample *= 2
             BitmapFactory.decodeFile(it, BitmapFactory.Options().apply { inSampleSize = sample })

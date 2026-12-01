@@ -48,6 +48,7 @@ internal object KnowledgeToolProvider : ToolProvider {
             displayNameRes = R.string.ai_tool_search_knowledge_base_name,
             descriptionRes = R.string.ai_tool_search_knowledge_base_desc,
             risk = ToolRisk.READ_ONLY,
+            sideEffect = false,
             // 文档是用户导入的，但原文可能来自外部（说明书 PDF 转出的 txt、网页保存…），
             // 纵深防御：一律按不可信外部内容隔离，成本仅是两个标签
             contentTrust = ToolContentTrust.UNTRUSTED_EXTERNAL,

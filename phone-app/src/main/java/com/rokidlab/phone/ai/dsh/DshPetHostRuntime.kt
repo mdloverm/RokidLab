@@ -1,0 +1,287 @@
+package com.rokidlab.phone.ai.dsh
+
+import android.content.Context
+import android.util.Log
+import com.rokidlab.phone.platform.ProotShell
+import com.rokidlab.phone.platform.WebPreviewManager
+import java.io.File
+import java.net.InetSocketAddress
+import java.net.ServerSocket
+import java.net.Socket
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
+
+/**
+ * dsh 桌宠**宿主端**（host half）运行时（2026-11-25，阶段 B）。
+ *
+ * ## 为什么需要它
+ * dsh-pet 这类插件是「客户端 + 宿主端」两半：web 客户端（client.js）在 WebView 里画宠物，
+ * 宿主端（`lib/standalone.js`，Node）在回环上提供 `/dsh-pet-7340/config` 等 HTTP 路由。
+ * Lab 此前只跑客户端 ⇒ 客户端 fetch 相对路径拿不到配置 ⇒ 宠物画不出来。
+ *
+ * ## 关键事实（源码精读，2026-11-25）
+ * - standalone **不需要 DSH 运行时**：它把宿主 apply 跑在伪 ctx 上，只顶层 import 两个
+ *   Electron 依赖（`@electron/get`、`@electron-internal/extract-zip`），且这两个只在
+ *   「桌面 Electron」路径调用；无 DISPLAY 的 proot 里走不到 ⇒ 用**本地 stub 包**满足 import 即可，
+ *   省掉 npm install 的 3 分钟 + 19MB 下载。
+ * - 路由前缀 `/dsh-pet-7340` 是插件写死的；端口由本类分配并注入 `PREVIEW_PORT`，
+ *   standalone 用 `--port $PREVIEW_PORT` 绑定 127.0.0.1（容器与宿主共享网络栈）。
+ *
+ * ## 生命周期（与 McpStdioBridge 同款）
+ * - [ensureStarted] 懒启动（每 skinId 一把锁 + 双重检查，杜绝并发双拉）；
+ * - [stop] 换肤/关闭时按 id 停；[stopAll] 在 rootfs install/uninstall/snapshot/restore 四处调用；
+ * - [sweepOrphans] 冷启动扫 `/proc` 清上一轮 App 被杀遗留的野进程（独立标记 [SCRIPT_MARKER]）。
+ *
+ * ## 安全边界
+ * - server 只绑 127.0.0.1（standalone 自身行为），端口随机分配；
+ * - 宿主端文件只从**已签名索引来源**下载的 tarball 提取，且只落 `/mnt/lab/dsh-host/<id>/`；
+ * - 启动前校验必备文件在位、Node 已装；任一缺失给可读失败，不伪冒配置数据。
+ */
+internal object DshPetHostRuntime {
+
+    private const val TAG = "DshPetHost"
+
+    /** 独立脚本标记：与 rl-mcp- / rl-preview- 分开，孤儿清扫互不误杀 */
+    internal const val SCRIPT_MARKER = "rl-dshost-"
+
+    /** 宿主端文件在 /mnt/lab 下的根目录（guest 与宿主共享） */
+    internal const val GUEST_ROOT = "/mnt/lab/dsh-host"
+
+    private const val HEALTH_WAIT_MS = 12_000L
+    private const val HEALTH_POLL_MS = 300L
+
+    /** 宿主端必备文件（缺一不可，缺了不启动、不伪冒） */
+    internal val REQUIRED_FILES = listOf(
+        "lib/standalone.js",
+        "package.json",
+        "assets/config.jsonc",
+    )
+
+    private class Session(
+        val skinId: String,
+        val port: Int,
+        val process: java.lang.Process,
+        val scriptFile: File,
+        val log: MutableList<String>,
+    )
+
+    private val sessions = ConcurrentHashMap<String, Session>()
+    private val startLocks = ConcurrentHashMap<String, Any>()
+
+    /** 该皮肤的宿主端是否在跑（诊断/UI 用） */
+    fun isRunning(skinId: String): Boolean = sessions.containsKey(skinId)
+
+    /** 在跑的宿主端口（诊断/UI 用；无 = null） */
+    fun portOf(skinId: String): Int? = sessions[skinId]?.port
+
+    /**
+     * 确保 [skinId] 的宿主端在跑，返回 127.0.0.1 上的端口。**阻塞**（含健康检查），须在 IO 线程调。
+     *
+     * 失败是**可读原因**（NotInstalled / 缺文件 / 端口耗尽 / 启动后立即退出 / 健康检查超时），
+     * 调用方据此在 UI 上如实说明，而不是让 WebView 对着一个死端口假装能跑。
+     */
+    fun ensureStarted(ctx: Context, skinId: String): Result<Int> {
+        sessions[skinId]?.let { return Result.success(it.port) }
+        val lock = startLocks.computeIfAbsent(skinId) { Any() }
+        synchronized(lock) {
+            sessions[skinId]?.let { return Result.success(it.port) }
+            return doEnsureStarted(ctx, skinId)
+        }
+    }
+
+    private fun doEnsureStarted(ctx: Context, skinId: String): Result<Int> {
+        if (!ProotShell.rootfsReady(ctx)) {
+            Log.w(TAG, "ensureStarted FAIL: rootfs 未就绪")
+            return Result.failure(IllegalStateException("本机执行环境（Ubuntu 容器）尚未安装，无法启动桌宠宿主端。"))
+        }
+        if (!com.rokidlab.phone.platform.NodeAddon.isInstalled(ctx)) {
+            Log.w(TAG, "ensureStarted FAIL: Node 未安装（version=${com.rokidlab.phone.platform.NodeAddon.installedVersion(ctx)}）")
+            return Result.failure(IllegalStateException("Node 24 尚未安装，无法启动桌宠宿主端。请到设置页安装 Node。"))
+        }
+        val hostDir = File(ProotShell.shareStatus(ctx).hostPath, "dsh-host/$skinId")
+        Log.i(TAG, "ensureStarted: hostDir=${hostDir.absolutePath} exists=${hostDir.exists()}")
+        val missing = REQUIRED_FILES.filter { !File(hostDir, it).isFile }
+        if (missing.isNotEmpty()) {
+            Log.w(TAG, "ensureStarted FAIL: 缺文件 ${missing.joinToString(",")}")
+            return Result.failure(IllegalStateException(
+                "桌宠宿主端文件缺失（${missing.joinToString("、")}），未启动。" +
+                    "该插件可能是纯素材皮肤或旧版本导入的，请重新导入一次。",
+            ))
+        }
+        val port = allocPort(skinId)
+        if (port == null) {
+            Log.w(TAG, "ensureStarted FAIL: 端口耗尽")
+            return Result.failure(IllegalStateException("分配不到空闲回环端口，本次没有启动。"))
+        }
+
+        // 命令：把皮肤的 lib/assets/package.json **拷贝**到 /tmp/work，再把
+        // /opt/dsh/node_modules/* 软链进 /tmp/work/node_modules。
+        // 为什么是"拷贝 + /tmp"两连：
+        // 1) /sdcard 是 FUSE 虚拟存储，proot 里 ln -s Permission denied → 软链走 rootfs
+        // 2) Node ESM 模块解析用 **canonicalized path**（跟随 symlink 目标）：
+        //    把 lib/ 做成 symlink → Node 看到的还是 /mnt/lab/... → 找 node_modules 找不到。
+        //    必须 lib/standalone.js 是一个真实文件（不是 symlink），Node 才会从 /tmp 往下找 node_modules。
+        val guestDir = "$GUEST_ROOT/$skinId"
+        val workDir = "/tmp/pet-$skinId"
+        val script = buildString {
+            append("rm -rf $workDir && mkdir -p $workDir\n")
+            append("cp -r ${ProotShell.shellQuote(guestDir + "/lib")} $workDir/lib\n")
+            append("cp -r ${ProotShell.shellQuote(guestDir + "/assets")} $workDir/assets\n")
+            append("cp ${ProotShell.shellQuote(guestDir + "/package.json")} $workDir/package.json\n")
+            append("mkdir -p $workDir/node_modules\n")
+            append("# 皮肤自带的 @electron 等 stub 包（glob * 故意不 shellQuote，让 bash 展开）\n")
+            append("if [ -d ${ProotShell.shellQuote(guestDir + "/node_modules")} ]; then\n")
+            append("  cp -rn " + guestDir + "/node_modules/* $workDir/node_modules/ 2>/dev/null || true\n")
+            append("fi\n")
+            append("# 再把 DSH 共享依赖软链进来（皮肤自带同名包优先跳过）\n")
+            append("for pkg in /opt/dsh/node_modules/*; do\n")
+            append("  name=$(basename \"\$pkg\")\n")
+            append("  [ -e \"$workDir/node_modules/\$name\" ] || ln -sf \"\$pkg\" \"$workDir/node_modules/\$name\"\n")
+            append("done\n")
+            append("cd $workDir || exit 90\n")
+            append("exec node lib/standalone.js --port \"\$PREVIEW_PORT\"\n")
+        }
+        val log = mutableListOf<String>()
+        val resident = ProotShell.startResident(ctx, script, port, scriptMarker = SCRIPT_MARKER) { line ->
+            synchronized(log) {
+                log.add(line)
+                while (log.size > 30) log.removeAt(0)
+            }
+            Log.i(TAG, "node[out] $line")
+        }
+        if (resident == null) {
+            Log.w(TAG, "ensureStarted FAIL: startResident 返回 null (port=$port)")
+            return Result.failure(IllegalStateException("桌宠宿主进程没能拉起（proot 环境异常）。"))
+        }
+
+        Thread {
+            runCatching { resident.process.waitFor() }
+            if (sessions.remove(skinId) != null) {
+                Log.i(TAG, "宿主进程自行退出：$skinId")
+                runCatching { resident.scriptFile.delete() }
+            }
+        }.apply { isDaemon = true }.start()
+
+        val deadline = System.currentTimeMillis() + HEALTH_WAIT_MS
+        var reachable = false
+        while (System.currentTimeMillis() < deadline) {
+            if (!resident.process.isAlive) {
+                resident.process.waitFor(2, TimeUnit.SECONDS)
+                runCatching { resident.scriptFile.delete() }
+                val tail = synchronized(log) { log.takeLast(8).joinToString("\n") }
+                Log.w(TAG, "ensureStarted FAIL: 进程立即退出，日志：$tail")
+                return Result.failure(IllegalStateException("宿主进程启动后立即退出。日志：\n$tail"))
+            }
+            if (portReachable(port)) {
+                reachable = true
+                break
+            }
+            Thread.sleep(HEALTH_POLL_MS)
+        }
+        if (!reachable) {
+            Log.w(TAG, "ensureStarted FAIL: 健康检查超时 (port=$port)")
+            stop(ctx, skinId)
+            return Result.failure(IllegalStateException("宿主端口 $port 在 ${HEALTH_WAIT_MS / 1000}s 内未就绪，已停止。"))
+        }
+        sessions[skinId] = Session(skinId, port, resident.process, resident.scriptFile, log)
+        Log.i(TAG, "桌宠宿主已启动：$skinId -> 127.0.0.1:$port")
+        return Result.success(port)
+    }
+
+    /** 停掉某皮肤的宿主端（SIGTERM → 宽限后 SIGKILL） */
+    fun stop(ctx: Context, skinId: String) {
+        sessions.remove(skinId)?.let(::stopSession)
+    }
+
+    /**
+     * 探活 + 必要时重启（2026-11-26）：宿主是 proot 里的 Node，会自行崩溃
+     * （真机实测 `double free or corruption (out)` → signal 6 退出）。崩溃后 sessions
+     * 里可能残留旧条目，不能只看 [isRunning]，要真连一次端口。
+     *
+     * @return 可用端口；重启失败 = null
+     */
+    fun reviveIfDead(ctx: Context, skinId: String): Int? {
+        val port = portOf(skinId)
+        if (port != null && probe(port)) return port
+        Log.w(TAG, "宿主端无响应，重启：$skinId（旧端口 $port）")
+        stop(ctx, skinId)
+        return ensureStarted(ctx, skinId).getOrNull()
+    }
+
+    /** 回环端口探活：能建立连接 = 进程还活着 */
+    private fun probe(port: Int): Boolean = runCatching {
+        java.net.Socket().use { it.connect(java.net.InetSocketAddress("127.0.0.1", port), 300) }
+        true
+    }.getOrDefault(false)
+
+    /** rootfs 安装/重装/卸载前的强制清场 */
+    fun stopAll(reason: String) {
+        if (sessions.isEmpty()) return
+        Log.i(TAG, "stopAll：$reason（${sessions.size} 个宿主）")
+        sessions.keys.toList().forEach { sessions.remove(it)?.let(::stopSession) }
+    }
+
+    private fun stopSession(s: Session) {
+        runCatching {
+            s.process.destroy()
+            if (!s.process.waitFor(2_000L, TimeUnit.MILLISECONDS)) s.process.destroyForcibly()
+        }.onFailure { Log.w(TAG, "停止宿主 ${s.skinId} 出错：${it.message}") }
+        runCatching { s.scriptFile.delete() }
+    }
+
+    /** 冷启动清扫上一轮 App 被杀遗留的野宿主进程（独立 marker，幂等） */
+    fun sweepOrphans() {
+        runCatching {
+            val tracked = sessions.keys.toSet()
+            val ours = File("/proc").listFiles()
+                ?.filter { it.name.matches(Regex("\\d+")) }
+                ?.filter { f ->
+                    runCatching {
+                        val cmd = File(f, "cmdline").readBytes().toString(Charsets.UTF_8)
+                        cmd.contains(SCRIPT_MARKER) && tracked.none { cmd.contains(it) }
+                    }.getOrDefault(false)
+                }
+                ?.mapNotNull { it.name.toIntOrNull() }
+                .orEmpty()
+            if (ours.isEmpty()) return
+            Log.w(TAG, "发现 ${ours.size} 个遗留桌宠宿主进程，清理中：$ours")
+            ours.forEach { WebPreviewManager.killTree(it) }
+        }.onFailure { Log.w(TAG, "sweepOrphans 失败：${it.message}") }
+    }
+
+    /** 该皮肤是否具备启动宿主的完整文件（纯函数化的路径检查，便于诊断） */
+    fun hostFilesReady(hostDir: File): Boolean = REQUIRED_FILES.all { File(hostDir, it).isFile }
+
+    /**
+     * 端口分配：**优先按皮肤取稳定端口**（2026-11-26）。
+     *
+     * 旧版每次随机：宿主崩溃重启后端口变了，WebView 里的 fetch 基址还是旧的 →
+     * 全部 Failed to fetch，用户看到的就是「点动作没反应」。稳定端口下重启后前端
+     * 无需换基址、无需重载页面，点动作立刻恢复。
+     * 稳定段 39000..39499（skinId 散列），被占则顺序试 8 个，再不行回落随机。
+     */
+    private fun allocPort(skinId: String): Int? {
+        val base = 39_000 + (skinId.hashCode() and 0x1FF)
+        for (i in 0 until 8) {
+            val p = base + i
+            val ok = runCatching {
+                ServerSocket().use {
+                    it.reuseAddress = true
+                    it.bind(InetSocketAddress("127.0.0.1", p))
+                    true
+                }
+            }.getOrDefault(false)
+            if (ok) return p
+        }
+        return runCatching {
+            ServerSocket().use { s ->
+                s.bind(InetSocketAddress("127.0.0.1", 0))
+                s.localPort
+            }
+        }.getOrNull()
+    }
+
+    private fun portReachable(port: Int): Boolean = runCatching {
+        Socket().use { s -> s.connect(InetSocketAddress("127.0.0.1", port), 250); true }
+    }.getOrDefault(false)
+}

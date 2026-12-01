@@ -228,6 +228,7 @@
     <string name="guide_install_link_continue_hint">安装成功，自动进入下一步</string>
     <string name="guide_install_link_fail">安装失败</string>
     <string name="guide_install_link_fail_hint">请确保眼镜已通过蓝牙连接，然后重试</string>
+    <string name="guide_skip_link_local_only">已跳过眼镜端安装，已切换到本机模式（点聊天页眼镜图标可切回）</string>
     <string name="guide_retry_btn">重新安装</string>
     <string name="guide_ready_title">全部就绪</string>
     <string name="guide_step1_title_local">第一步：选择 Rokid AI 版本</string>
@@ -337,7 +338,7 @@
     <string name="side_theme_sub_wallpaper">壁纸</string>
     <string name="side_theme_sub_theme">主题</string>
     <string name="side_theme_default_colors">默认主题（冰蓝）</string>
-    <string name="side_theme_empty_theme">还没有第三方主题——去 AI 工具 → 插件中心，找主题/皮肤类插件提取</string>
+    <string name="side_theme_empty_theme">还没有第三方主题——去 AI 工具 → 插件中心，找主题/皮肤类插件提取，或直接对 AI 说「用这张图做个主题」</string>
     <string name="side_theme_sub_pet">桌宠</string>
     <string name="side_theme_empty_wallpaper">还没有壁纸——去 AI 工具 → 插件中心，找壁纸/主题类插件提取</string>
     <string name="side_theme_empty_pet">还没有桌宠皮肤——去 AI 工具 → 插件中心，找桌宠类插件提取</string>
@@ -412,6 +413,98 @@
     <string name="chat_records_detail_show">查看详情</string>
     <string name="chat_records_no_edit">这条记录没有对应的消息（可能是旧记录或未计入历史的轮），只能复制。</string>
     <string name="chat_records_copied">已复制</string>
+    <string name="session_turn_badge">第 %1$d 轮</string>
+    <string name="session_excluded_from_context">已不在上下文</string>
+    <string name="session_link_result_at">↳ 结果在 #%1$d</string>
+    <string name="session_link_called_at">↳ 回应 #%1$d</string>
+    <string name="session_tool_no_result">没有返回（可能崩溃了）</string>
+    <string name="session_turn_short">第 %1$d 轮</string>
+    <string name="ask_user_tts_hint">我有一个问题需要你选择，请拿出手机查看</string>
+    <string name="mcp_auth_ok">授权成功</string>
+    <string name="mcp_auth_error">授权异常：%1$s</string>
+    <string name="log_glass_app_launch_ok">%1$s 启动成功</string>
+    <string name="log_glass_app_launch_fail">%1$s 启动失败</string>
+    <string name="log_key_config_sent">按键配置已发送到眼镜</string>
+    <string name="log_key_config_send_failed">按键配置发送失败</string>
+    <string name="trace_plan_hidden_steps">还有 %1$d 步未显示（计划共 %2$d 步）</string>
+    <string name="mcp_status_connected">已连接 · %1$d 个工具</string>
+    <string name="mcp_status_disconnected">未连接</string>
+    <string name="date_month_day_pattern">M月d日</string>
+    <string name="date_year_month_day_pattern">yyyy年M月d日</string>
+
+    <!-- 会话记录图 / 执行轨迹的文案（SessionGraph / SessionTrace，数据层直接产出用户可见文字） -->
+    <string name="sgraph_turn_start">第 %1$d 轮开始（%2$s）</string>
+    <string name="sgraph_turn_end">第 %1$d 轮结束（%2$s）</string>
+    <string name="sgraph_usage_tokens">输入 %1$s / 输出 %2$s</string>
+    <string name="sgraph_usage_unknown">用量未知（服务端未返回）</string>
+    <string name="sgraph_model_calls">%1$d 次模型调用</string>
+    <string name="sgraph_message_you">你：%1$s</string>
+    <string name="sgraph_message_assistant">乐奇：%1$s</string>
+    <string name="sgraph_attempt_failed">尝试失败（%1$s）</string>
+    <string name="sgraph_tool_call">调用 %1$s</string>
+    <string name="sgraph_tool_result">%1$s 返回%2$s</string>
+    <string name="sgraph_truncated_suffix">（已截断）</string>
+    <string name="sgraph_inject">注入（%1$s）%2$s</string>
+    <string name="sgraph_compaction_start">开始压缩（%1$s）</string>
+    <string name="sgraph_compaction_summary">压缩摘要（覆盖 %1$d 条%2$s）</string>
+    <string name="sgraph_compaction_turns">，%1$d 轮</string>
+    <string name="sgraph_compaction_done">压缩完成</string>
+    <string name="sgraph_compaction_failed">压缩失败</string>
+    <string name="sgraph_cut">作废 %1$d 条（%2$s）</string>
+    <string name="sgraph_cut_digest_cleared">含滚动摘要一起清空</string>
+    <string name="sgraph_cut_digest_kept">滚动摘要保留</string>
+    <string name="sgraph_authorized">已授权 %1$s（%2$s）</string>
+    <string name="sgraph_stage_evidence">分阶段判定：</string>
+    <string name="sgraph_reflect">自我纠偏（%1$s）</string>
+    <string name="sgraph_reflect_marker_leak">未产出（只剩内部标记）</string>
+    <string name="sgraph_reflect_repeated_call">原地打转（同一调用反复）</string>
+    <string name="sgraph_reflect_intent_mismatch">要改却没动手</string>
+    <string name="sgraph_reflect_unverified">假设未验证</string>
+    <string name="sgraph_source_text">文字</string>
+    <string name="sgraph_source_voice">眼镜语音</string>
+    <string name="sgraph_source_image">拍照</string>
+    <string name="sgraph_source_interject">插话</string>
+    <string name="sgraph_source_unknown">未知来源</string>
+    <string name="sgraph_reason_completed">完成</string>
+    <string name="sgraph_reason_interrupted">被打断</string>
+    <string name="sgraph_reason_failed">失败</string>
+    <string name="sgraph_reason_budget">轮次预算用尽</string>
+    <string name="sgraph_cut_expire">长时间无活动，视为新会话</string>
+    <string name="sgraph_cut_drop_turn">重新生成 / 编辑重发</string>
+    <string name="sgraph_cut_manual">手动清空</string>
+    <string name="sgraph_auth_user">用户已点头</string>
+    <string name="sgraph_auth_policy">静态规则放行</string>
+    <string name="sgraph_auth_llm">模型判官放行</string>
+    <string name="sgraph_auth_denied">已拒绝</string>
+    <string name="sgraph_md_default_title">对话记录</string>
+    <string name="sgraph_md_summary">> 导出时间 %1$s · 共 %2$d 轮 · %3$d 次工具调用 · %4$d 条事件</string>
+    <string name="sgraph_md_shadowed">> 其中 %1$d 条已被压缩摘要覆盖（模型看不到，但记录仍在）</string>
+    <string name="sgraph_md_cut">> 其中 %1$d 条已作废（不计入上下文）</string>
+    <string name="sgraph_md_turn_heading">## 第 %1$d 轮</string>
+    <string name="sgraph_md_globals_heading">## 历史裁剪与维护</string>
+    <string name="sgraph_md_orphans_heading">## ⚠️ 未收到结果的工具调用</string>
+    <string name="sgraph_md_you">**你**：</string>
+    <string name="sgraph_md_assistant">**乐奇**：</string>
+    <string name="sgraph_md_tool_call">调用 `%1$s`：</string>
+    <string name="sgraph_md_tool_result">返回%1$s：</string>
+    <string name="trace_partial_suffix">（半截）</string>
+    <string name="trace_tool_result">返回 %1$s%2$s</string>
+    <string name="trace_truncated_suffix">（原文已截断）</string>
+    <string name="trace_inject">注入 %1$s（%2$d 字%3$s）</string>
+    <string name="trace_inject_truncated">，已截断</string>
+    <string name="trace_attempt">第 %1$d 轮有一次失败尝试（%2$s）</string>
+    <string name="trace_turn_start">开始（%1$s）</string>
+    <string name="trace_turn_end">结束（%1$s）</string>
+    <string name="trace_end_reason">原因：%1$s</string>
+    <string name="trace_model_calls">模型调用 %1$d 次</string>
+    <string name="trace_usage_tokens">输入 %1$s / 输出 %2$s token</string>
+    <string name="trace_elapsed">耗时 %1$s 秒</string>
+    <string name="trace_compaction_start">压缩开始（%1$s）</string>
+    <string name="trace_compaction_summary">压缩：把 %1$d 条早期事件折进摘要</string>
+    <string name="trace_compaction_end">压缩结束</string>
+    <string name="trace_compaction_end_failed">（失败）</string>
+    <string name="trace_cut">作废 %1$d 条（%2$s）—— 不再进模型上下文，原文仍在</string>
+    <string name="trace_clip_suffix">…（已截断）</string>
 
     <!-- 本会话提示词 -->
     <string name="chat_prompt_title">本会话提示词</string>
@@ -460,6 +553,12 @@
     <string name="chat_msg_copied">已复制</string>
     <string name="chat_msg_edit">编辑重发</string>
     <string name="chat_msg_regenerate">重新生成</string>
+    <!-- 反馈标记（P1-8 恢复入口）：选中后菜单项高亮 + 文案变「已反馈」即时可见 -->
+    <string name="chat_msg_feedback_helpful">有用</string>
+    <string name="chat_msg_feedback_unhelpful">没用</string>
+    <string name="chat_msg_feedback_helpful_done">已标记「有用」（再点取消）</string>
+    <string name="chat_msg_feedback_unhelpful_done">已标记「没用」（再点取消）</string>
+    <string name="chat_msg_feedback_hint">反馈仅本地记录，不上传</string>
     <string name="chat_msg_delete">删除这条</string>
     <string name="chat_msg_delete_title">删除这条消息？</string>
     <string name="chat_msg_delete_message">删除后无法恢复。</string>
@@ -482,6 +581,12 @@
     <string name="chat_code_stderr">标准错误</string>
     <string name="chat_code_env_missing">本机执行环境未安装：到「设置 → 本机执行环境」安装后才能运行</string>
     <string name="chat_code_web_started">网页应用已启动（%1$s），点聊天页上方的预览条打开</string>
+    <string name="chat_code_web_running">网页应用运行中：%1$s</string>
+    <string name="chat_attachment_file_fallback">文件</string>
+    <string name="chat_save_download_create_failed">无法在下载目录创建文件</string>
+    <string name="chat_save_download_write_failed">无法写入文件内容</string>
+    <string name="chat_save_picture_create_failed">无法在图片目录创建文件</string>
+    <string name="chat_save_picture_write_failed">无法写入图片内容</string>
     <string name="chat_code_gui_unsupported">容器没有显示服务器，tkinter/pygame 这类窗口程序跑不了。让 AI 改用 remi 写（图形界面会显示在预览条），或改成 HTML5 网页</string>
     <string name="chat_file_running">已开始运行，输出见下方运行卡片</string>
     <string name="chat_code_python_missing">容器里还没装 python3：到「设置 → 本机执行环境」安装 Python</string>
@@ -525,10 +630,10 @@
     <string name="chat_think_mode_auto">自动</string>
     <string name="chat_think_mode_deep">深度思考</string>
     <string name="chat_think_mode_off">关闭</string>
-    <string name="chat_think_mode_hint">自动＝跟随模型默认；深度思考放开长输出预算；关闭尽可能不思考</string>
+    <string name="chat_think_mode_hint">自动＝按任务判断；深度思考＝用更高思考档位；关闭＝强制不思考</string>
     <string name="chat_think_desc_auto">跟随模型默认：推理模型照常思考，普通模型直接回答</string>
-    <string name="chat_think_desc_deep">放开长思考与输出预算，适合复杂问题（更慢、更耗 token）</string>
-    <string name="chat_think_desc_off">尽可能关闭思考，回答更快更省</string>
+    <string name="chat_think_desc_deep">用更高思考档位处理复杂问题（更慢、更耗 token；输出预算不变）</string>
+    <string name="chat_think_desc_off">强制关闭思考，回答更快更省</string>
     <!-- 输入栏「发送给大模型」：上拉菜单 + 待发送附件条 -->
     <string name="chat_attach_title">发送给大模型</string>
     <string name="chat_attach_file">上传文件</string>
@@ -596,6 +701,7 @@
     <string name="chat_provider_pick_empty">尚未配置供应商，先到「管理供应商」添加</string>
     <string name="chat_provider_pick_manage">管理供应商</string>
     <string name="chat_provider_pick_more">其余 %1$d 个模型</string>
+    <string name="chat_provider_pick_collapse">收起</string>
     <string name="chat_provider_switched">已切换：%1$s</string>
     <string name="chat_provider_label_local">本地模型 · %1$s</string>
     <string name="chat_key_dialog_cancel">取消</string>
@@ -643,6 +749,42 @@
     <string name="chat_slash_clear_empty">当前没有可清空的消息</string>
     <string name="chat_slash_summary_prompt">请总结一下我们当前的对话要点</string>
     <string name="chat_slash_skill_insert">请使用技能「%1$s」：</string>
+    <!-- C3（2026-11-24）：插件命令只声明未实现 command/execute 处理时的提示。
+         插件注册的命令由插件自己执行，Lab 无 Host 命令执行器，不能假装已执行。 -->
+    <string name="chat_slash_plugin_cmd_decl_only">「%1$s」是插件命令，该插件未实现执行处理，已填入输入框</string>
+    <!-- C3（2026-11-24）：popupSelect 命令插件没给可用选项时的提示（返回空/抛错/超时） -->
+    <string name="chat_slash_plugin_cmd_no_options">「%1$s」没有可用选项</string>
+
+    <!-- 阶段 D（2026-11-24）：插件能力声明（dsh.capabilities）与 Lab 授予结论。
+         dsh 插件在 DSH 里跑在 Node+cordis 进程；Lab 的插件跑在 WebView 沙箱，
+         所以绝大多数能力 Lab 架构性给不了——这不是"还没做"，必须如实区分。 -->
+    <string name="plugin_center_caps_title">能力声明</string>
+    <string name="plugin_center_caps_none">该插件未声明能力</string>
+    <string name="plugin_center_caps_unsupported_title">未探测到能力声明</string>
+    <string name="plugin_center_caps_unsupported_hint">该插件的 manifest 尚未拉取，装前无法核对能力</string>
+    <string name="plugin_center_caps_summary">声明 %1$d 项 · 原生可用 %2$d · 接线可用 %3$d · 部分 %4$d · 未接线 %5$d · 不给 %6$d</string>
+    <!-- 一台纯 UI 插件不声明能力是正常的；声明了却一条都用不上才是警告 -->
+    <string name="plugin_center_caps_blocked">该插件声明的能力在 Lab 里均不可用</string>
+    <string name="plugin_center_caps_unknown">另有未收录能力：%1$s（按不可用处理）</string>
+    <string name="plugin_center_caps_granted">可用</string>
+    <!-- BRIDGED：Lab 有真实承载（proot / files 域 / info 域 / MCP 桥），接线即可用 -->
+    <string name="plugin_center_caps_bridged">接线可用</string>
+    <!-- WIRED：桥已接好，插件 ctx.tools.call() 现在就能调通（实现上成立） -->
+    <string name="plugin_center_caps_wired">已接通</string>
+    <string name="plugin_center_caps_partial">部分（降级替身）</string>
+    <string name="plugin_center_caps_gated">需判定 · 当前未开放</string>
+    <string name="plugin_center_caps_denied">不可用</string>
+
+    <!-- C 诊断 UI（2026-11-24）：当前实验室运行时汇总（全局，不只本插件） -->
+    <string name="plugin_center_runtime_title">实验室运行时</string>
+    <string name="plugin_center_runtime_scope_hint">以下为当前所有插件的运行时汇总，不只是本插件</string>
+    <string name="plugin_center_runtime_idle">当前没有插件在运行</string>
+    <string name="plugin_center_runtime_surfaces">活动表面 %1$d 个</string>
+    <string name="plugin_center_runtime_seats">占用座位 %1$s</string>
+    <string name="plugin_center_runtime_services">宿主服务 %1$d 项</string>
+    <string name="plugin_center_runtime_stubs">降级垫片服务 %1$d 项</string>
+    <string name="plugin_center_runtime_stub_warn">有插件在使用 Lab 未实现的服务替身，其行为不可当作已验证</string>
+    <string name="plugin_center_runtime_commands">已注册插件命令 %1$d 条</string>
     <string name="chat_suggest_translate">帮我翻译一句话</string>
     <string name="chat_suggest_joke">讲个笑话</string>
     <string name="chat_suggest_edit_title">自定义建议词</string>
@@ -751,6 +893,29 @@
     <string name="chat_settings_provider_model_manual">模型名（可直接输入）</string>
     <string name="chat_settings_provider_model_manual_hint">输入模型 ID，如 custom-model</string>
     <string name="chat_settings_provider_models_more">其余 %1$d 个模型未列出</string>
+    <!-- WorkBuddy 原生 provider（浏览器授权登录，不依赖电脑/网关） -->
+    <string name="workbuddy_title">WorkBuddy 账号</string>
+    <string name="workbuddy_subtitle_login">浏览器授权登录 · 用你的 WorkBuddy 额度</string>
+    <string name="workbuddy_subtitle_logged">已登录 · 直接用你的 WorkBuddy 额度</string>
+    <string name="workbuddy_btn_login">浏览器登录</string>
+    <string name="workbuddy_btn_logout">退出登录</string>
+    <string name="workbuddy_btn_save_use">保存并使用 WorkBuddy</string>
+    <string name="workbuddy_status_waiting">已打开浏览器，请在网页完成登录后返回 · %1$d 秒</string>
+    <string name="workbuddy_status_polling">正在确认登录状态…</string>
+    <string name="workbuddy_err_login">登录失败：%1$s</string>
+    <string name="workbuddy_err_timeout">等待授权超时，请重试</string>
+    <string name="workbuddy_hint">非官方接口，WorkBuddy 上游变更可能失效</string>
+    <string name="trae_title">Trae 账号</string>
+    <string name="trae_subtitle_login">浏览器授权登录 · 用你的 Trae 免费积分</string>
+    <string name="trae_subtitle_logged">已登录 · 直接用你的 Trae 额度</string>
+    <string name="trae_btn_login">浏览器登录</string>
+    <string name="trae_btn_logout">退出登录</string>
+    <string name="trae_btn_save_use">保存并使用 Trae</string>
+    <string name="trae_status_waiting">已打开浏览器，授权完成后会自动返回此页…</string>
+    <string name="trae_err_login">登录失败：%1$s</string>
+    <string name="trae_err_timeout">等待授权超时，请重试</string>
+    <string name="trae_login_ok">Trae 登录成功（%1$s）</string>
+    <string name="trae_hint">非官方接口，Trae 上游变更可能失效；仅本机回环接收回调</string>
     <string name="chat_settings_source_custom">自定义服务</string>
     <string name="chat_settings_official_hint">使用官方乐奇作答，无需配置。</string>
     <string name="chat_settings_local_active_hint">当前本地模型：%1$s</string>
@@ -855,6 +1020,14 @@
     <string name="plugin_center_installed_badge">已装 %1$s</string>
     <string name="plugin_center_update_badge">可更新 → %1$s</string>
     <string name="plugin_center_rec_version">推荐版本：%1$s</string>
+    <!-- A0：版本兼容性徽标（证据级别必须可见，未验证不得伪装成兼容） -->
+    <string name="plugin_center_compat_ok">DSH 版本兼容</string>
+    <string name="plugin_center_compat_incompatible">DSH 版本不兼容</string>
+    <string name="plugin_center_compat_unverified">DSH 版本未验证</string>
+    <string name="plugin_center_compat_baseline">判定基线：%1$s（%2$s）</string>
+    <string name="plugin_center_evidence_static">静态契约</string>
+    <string name="plugin_center_evidence_unverified">未验证</string>
+    <string name="plugin_center_evidence_runtime">运行时探查</string>
     <string name="plugin_center_detail_back">返回</string>
     <string name="plugin_center_detail_homepage">主页：%1$s</string>
     <string name="plugin_center_detail_repo">仓库：%1$s</string>
@@ -1352,6 +1525,14 @@
     <string name="ai_tool_hud_display_desc">把短文本实时写到眼镜 HUD 上</string>
     <string name="ai_tool_hud_image_name">HUD 图片登记</string>
     <string name="ai_tool_hud_image_desc">登记图片作为 HUD 主视觉</string>
+    <string name="ai_tool_make_theme_name">自制主题配色</string>
+    <string name="ai_tool_make_theme_desc">对话里给图或几个颜色生成并应用 Lab 全局主题；图片可同时设为聊天背景壁纸</string>
+    <string name="ai_tool_hud_video_name">HUD 视频登记</string>
+    <string name="ai_tool_hud_video_desc">登记透明 webm 视频供 HUD 场景播放</string>
+    <string name="ai_tool_pet_to_glasses_name">桌宠上眼镜</string>
+    <string name="ai_tool_pet_to_glasses_desc">一句话把当前桌宠送到眼镜常驻显示</string>
+    <string name="ai_tool_pet_action_name">桌宠动作</string>
+    <string name="ai_tool_pet_action_desc">让眼镜上的桌宠做指定中文名动作，播完回待机</string>
     <string name="ai_tool_search_web_name">网页搜索</string>
     <string name="ai_tool_search_web_desc">联网搜索网页</string>
     <string name="ai_tool_fetch_webpage_name">读取网页正文</string>
@@ -1518,6 +1699,8 @@
     <string name="ai_tool_screen_mirror_glasses_desc">把眼镜屏幕实时投到手机上，或停止、查看眼镜投屏状态</string>
     <string name="ai_tool_search_past_conversations_name">检索历史对话</string>
     <string name="ai_tool_search_past_conversations_desc">在历史聊天记录里检索</string>
+    <string name="ai_tool_expand_domain_name">展开工具域</string>
+    <string name="ai_tool_expand_domain_desc">按需展开某个工具域的全部工具</string>
     <string name="ai_tool_list_sessions_name">列出历史对话</string>
     <string name="ai_tool_list_sessions_desc">列出已保存的历史会话</string>
     <string name="ai_tool_read_session_name">读取历史对话</string>
@@ -1542,6 +1725,8 @@
     <string name="ai_tool_get_phone_motion_history_desc">查看最近一段时间手机的动作序列，判断晃动、摇动或静止</string>
     <string name="ai_tool_control_phone_motion_name">手机动作订阅</string>
     <string name="ai_tool_control_phone_motion_desc">让 AIUI 页面订阅手机 IMU 数值帧，在页面里识别走路、摇一摇等动作</string>
+    <string name="ai_tool_control_head_motion_name">眼镜姿态订阅</string>
+    <string name="ai_tool_control_head_motion_desc">让 AIUI 页面订阅眼镜 IMU 数值帧，实时读取头姿、加速度与角速度</string>
     <string name="ai_tool_find_phone_name">查找手机</string>
     <string name="ai_tool_find_phone_desc">让手机响铃帮助定位（按聊天页发送键停止）</string>
     <string name="chat_find_phone_stopped">已停止响铃</string>
@@ -1586,6 +1771,7 @@
     <string name="hud_theme_sched_empty">还没有规则。添加后到点或满足条件即自动切换</string>
     <string name="hud_theme_sched_rule_time">每天 %1$s – %2$s</string>
     <string name="hud_theme_sched_rule_state">当 %1$s</string>
+    <string name="hud_theme_sched_cross_day_hint">（开始晚于结束 = 跨零点）</string>
     <string name="hud_theme_sched_edit_title">编辑规则</string>
     <string name="hud_theme_sched_kind_time">定时</string>
     <string name="hud_theme_sched_kind_state">情景</string>
@@ -2078,12 +2264,21 @@
     <string name="key_btn_save_to_glasses">保存配置到眼镜</string>
     <string name="key_btn_sending">正在发送按键配置到眼镜…短按=%1$s，长按=%2$s</string>
     <string name="key_btn_security_note">⚠️ 安全提醒：直接启动第三方应用的 Activity 可能绕过应用的授权/付费验证。请确认你拥有该应用的使用权，或仅启动你自己的应用。RokidLab 不对因不当使用造成的授权问题负责。</string>
+    <string name="key_btn_connecting_glasses">正在连接眼镜...</string>
+    <string name="key_btn_loading_apps">正在获取应用列表...</string>
+    <string name="key_btn_not_connected">（未连接眼镜，请先连接）</string>
+    <string name="key_btn_empty_official_default">（空 / 官方默认）</string>
+    <string name="key_btn_both_empty_warning">两项都为空 → 发送后将清空眼镜端配置，恢复官方默认按键行为</string>
+    <string name="key_btn_no_third_party_app">暂无第三方应用，可手动输入包名</string>
+    <string name="key_btn_select_app">请选择第三方应用</string>
 
     <!-- WiFi 配置 -->
     <string name="wifi_config_timeout">发送 WiFi 配置超时</string>
     <string name="wifi_config_failed">WiFi 配置发送失败</string>
     <string name="wifi_config_sent">WiFi 配置已发送到眼镜：%1$s，结果=%2$d</string>
     <string name="wifi_config_success">WiFi 配置成功，眼镜已连接到 %1$s</string>
+    <string name="wifi_ssid_required">请输入网络名称</string>
+    <string name="wifi_connect_failed">连接失败</string>
 
     <!-- 系统信息 -->
     <string name="section_device_info">设备信息</string>
@@ -2429,6 +2624,9 @@
     <string name="voice_node_file_saved_named">%1$s 生成好了</string>
     <string name="voice_node_research_done">资料查完了</string>
     <string name="voice_node_long_tool_done">这一步完成了</string>
+
+    <!-- 逃生舱限次（P1-3）：模型升级额度用尽仍反复输出内部标记时，给用户的固定收尾提示 -->
+    <string name="ai_marker_upgrade_exhausted">抱歉，这次没能完成：模型连续请求工具授权，为避免重复消耗已停止重试。请换个说法再说一次，或把要求拆小一点。</string>
 
     <!-- 暂停/恢复（长按停止键 = 暂停）：轮边界挂起后输入栏上方的横幅与恢复入口 -->
     <string name="chat_paused_banner">已暂停，进度已保存</string>

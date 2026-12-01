@@ -2,8 +2,10 @@ package com.rokidlab.phone.ai.dsh
 
 import android.content.Context
 import android.util.Log
+import com.rokidlab.phone.platform.ProotShell
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import java.io.File
 import java.io.FilterInputStream
 import java.io.InputStream
 import java.net.HttpURLConnection
@@ -45,7 +47,9 @@ internal object DshPetSkinImporter {
             !"/$lower".contains("/node_modules/") &&
             (IMAGE_EXT.any { base.endsWith(it) } || AUDIO_EXT.any { base.endsWith(it) } ||
                 VIDEO_EXT.any { base.endsWith(it) } ||
-                base.endsWith(".js") || base.endsWith(".json"))
+                base.endsWith(".js") || base.endsWith(".json") ||
+                // 阶段 B：宿主端默认配置源（standalone 的 readAllConfig 必须有它，缺了 500）
+                base.endsWith(".jsonc"))
     }
     private val BUSY_WORDS = listOf("busy", "working", "thinking", "talking", "active", "run")
     private val IDLE_WORDS = listOf("idle", "normal", "stand", "default", "wait", "rest", "calm", "static")
@@ -436,6 +440,159 @@ internal object DshPetSkinImporter {
         "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
     )
 
+    // ── 第十五批（2026-11-25）：包内 package.json 的 dsh.capabilities 抄进皮肤 meta ──
+
+    /**
+     * 提取包内 package.json 的 `dsh.capabilities`（与 [DshSidePanelImporter.extract] 同款
+     * 前缀无关定位：npm tar 顶层是 `package/`，git tar 是 `<repo>-<sha>/`，排除
+     * node_modules 与隐藏目录）。无 package.json / 坏 JSON / 未声明 dsh 键 → **空表**
+     * （与 [DshCapabilities] fail-closed 同源：未声明 = 零授权）。纯函数可测。
+     */
+    fun pickCapabilities(entries: List<TarReader.Entry>): List<String> {
+        val pkgJson = entries.firstOrNull { e ->
+            val lower = e.path.lowercase()
+            lower.substringAfterLast('/') == "package.json" &&
+                !"/$lower".contains("/node_modules/") &&
+                lower.split('/').none { it.startsWith(".") }
+        } ?: return emptyList()
+        val text = runCatching { String(pkgJson.bytes, Charsets.UTF_8) }.getOrNull() ?: return emptyList()
+        return DshCapabilities.parseFromPackageJson(text)
+    }
+
+    /** 包图标字节上限（DSH 官方 icon 规范：≤256 KiB） */
+    private const val MAX_ICON_BYTES = 256 * 1024
+
+    /**
+     * 包图标（2026-11-26）：DSH 插件管理页展示的图标由 package.json 的 `icon` 字段声明
+     * （相对包根的图片路径，只认 png/jpg/jpeg/webp，≤256 KiB）。webm 视频皮肤与 JS-only
+     * 皮肤的 idle 图都是 1×1 占位，侧边栏缩略图因此只能显示默认图标——这里把真图标捞出来
+     * 当作皮肤 idle 图承载（缩略图 / 原生静态兜底都直接可用）。
+     *
+     * 定位规则（前缀无关：npm tar 是 `package/`，git tar 是 `<repo>-<sha>/`）：
+     * 1. 根 package.json（最浅、非 node_modules）的 `icon` 字段 → 同后缀条目；
+     * 2. 字段缺失/路径不存在 → 回退 basename 为 logo.png / icon.png 的条目（取最浅）。
+     * 纯函数可测；无可用图标返回 null（调用方回退 1×1 占位）。
+     */
+    fun pickIconImage(entries: List<TarReader.Entry>): ByteArray? {
+        fun usable(e: TarReader.Entry): Boolean =
+            e.bytes.size in 65..MAX_ICON_BYTES &&
+                sniffImageExt(e.bytes) in setOf(".png", ".webp", ".jpg", ".jpeg")
+        fun shallowest(list: Sequence<TarReader.Entry>): TarReader.Entry? =
+            list.minByOrNull { it.path.count { c -> c == '/' } }
+        val pkg = shallowest(
+            entries.asSequence().filter { e ->
+                val lower = e.path.lowercase()
+                lower.substringAfterLast('/') == "package.json" &&
+                    !"/$lower".contains("/node_modules/") &&
+                    lower.split('/').none { it.startsWith(".") }
+            },
+        )
+        val declared = pkg?.let { p ->
+            runCatching {
+                org.json.JSONObject(String(p.bytes, Charsets.UTF_8)).optString("icon")
+            }.getOrNull()
+        }?.trim()?.removePrefix("./")?.takeIf { it.isNotBlank() }
+        if (declared != null) {
+            shallowest(
+                entries.asSequence().filter { e ->
+                    e.path.lowercase().endsWith("/" + declared.lowercase()) && usable(e)
+                },
+            )?.let { return it.bytes }
+        }
+        return shallowest(
+            entries.asSequence().filter { e ->
+                val base = e.path.substringAfterLast('/').lowercase()
+                (base == "logo.png" || base == "icon.png") && usable(e)
+            },
+        )?.bytes
+    }
+
+    /**
+     * 阶段 B：从 tarball 条目里挑宿主端必备文件（按 tarball 内的相对路径归一化）。
+     *
+     * 判据（防误取）：排除 node_modules / 隐藏目录；只认 [DshPetHostRuntime.REQUIRED_FILES]
+     * 列出的三个精确路径后缀（lib/standalone.js、package.json、assets/config.jsonc）——
+     * 前缀无关（npm 是 package/、git 是 <repo>-<sha>/），取路径最浅的那个（包根语义）。
+     * 纯函数可测。
+     */
+    fun pickHostFiles(entries: List<TarReader.Entry>): Map<String, ByteArray> {
+        val found = LinkedHashMap<String, ByteArray>()
+        for (rel in DshPetHostRuntime.REQUIRED_FILES) {
+            val hit = entries.asSequence()
+                .filter { e ->
+                    val lower = e.path.lowercase()
+                    !"/$lower".contains("/node_modules/") &&
+                        lower.split('/').none { it.startsWith(".") } &&
+                        lower.endsWith("/$rel")
+                }
+                .minByOrNull { it.path.count { c -> c == '/' } }
+                ?: continue
+            found[rel] = hit.bytes
+        }
+        // 三个必备文件缺一即整体作废——半套文件比没有更误导（会启动失败但看起来"装过了"）
+        return if (found.size == DshPetHostRuntime.REQUIRED_FILES.size) found else emptyMap()
+    }
+
+    /** 阶段 B：宿主端动画素材（config 里的中文动画名 ↔ assets/webm/<名>.webm）。
+     *  cap 总量 60MB / 180 个：真包 106 个 ~53MB，留一点余量；超限整体放弃素材
+     *  （客户端仍能出图/播静态，只是动画 404——如实降级，不让共享盘被撑爆）。
+     *  key 用 `assets/webm/<basename>`（与 standalone 的 PACKAGE_ROOT 相对路径一致）。 */
+    internal fun pickHostWebm(entries: List<TarReader.Entry>): Map<String, ByteArray> {
+        val out = LinkedHashMap<String, ByteArray>()
+        var total = 0L
+        for (e in entries) {
+            val lower = e.path.lowercase()
+            val base = e.path.substringAfterLast('/')
+            if (!lower.endsWith("/assets/webm/$base".lowercase()) || !base.endsWith(".webm", ignoreCase = true)) continue
+            if ("/$lower".contains("/node_modules/")) continue
+            if (e.bytes.size !in 65..PetSkinStore.MAX_VIDEO_BYTES) continue
+            if (out.size >= 180 || total + e.bytes.size > 60L * 1024 * 1024) return emptyMap()
+            out["assets/webm/$base"] = e.bytes
+            total += e.bytes.size
+        }
+        return out
+    }
+
+    /**
+     * 阶段 B：把宿主端文件写进 /mnt/lab/dsh-host/<skinId>/（proot 可访问）+ 两个 Electron stub 包。
+     *
+     * stub 的必要性（源码确定）：standalone.js 顶层 `import { downloadArtifact } from "@electron/get"`
+     * 与 `import extract from "@electron-internal/extract-zip"`，但这两个只在「桌面 Electron 下载」
+     * 路径调用；proot 无 DISPLAY 走不到 ⇒ 用最小 stub 满足 ESM import，免去 npm install 3 分钟。
+     * 若真走到桌面路径，stub 抛错即失败——fail-closed，不伪冒。
+     */
+    fun installHostFiles(
+        ctx: Context, skinId: String,
+        files: Map<String, ByteArray>, webm: Map<String, ByteArray> = emptyMap(),
+    ): Boolean = runCatching {
+        if (files.size != DshPetHostRuntime.REQUIRED_FILES.size) return false
+        val root = File(ProotShell.shareStatus(ctx).hostPath, "dsh-host/$skinId")
+        for ((rel, bytes) in (files + webm)) {
+            val target = File(root, rel)
+            target.parentFile?.mkdirs()
+            target.writeBytes(bytes)
+        }
+        // Electron stub：最小 package.json + index.js，只导出签名，调用即抛（桌面路径本不该走到）
+        fun stub(pkg: String, exportLine: String) {
+            val dir = File(root, "node_modules/$pkg")
+            dir.mkdirs()
+            File(dir, "package.json").writeText(
+                "{\"name\":\"$pkg\",\"version\":\"0.0.0-lab-stub\",\"type\":\"module\",\"main\":\"index.js\"}",
+                Charsets.UTF_8,
+            )
+            File(dir, "index.js").writeText(
+                "// RokidLab stub：桌面 Electron 路径在 proot 无 DISPLAY 环境下不可达。\n$exportLine\n",
+                Charsets.UTF_8,
+            )
+        }
+        stub("@electron/get", "export function downloadArtifact() { throw new Error('lab-stub: desktop electron unavailable'); }")
+        stub("@electron-internal/extract-zip", "export default function extract() { throw new Error('lab-stub: desktop electron unavailable'); }")
+        true
+    }.getOrElse { t ->
+        Log.w(TAG, "installHostFiles failed: $skinId → ${t.message}")
+        false
+    }
+
     // ── 网络 + 编排 ────────────────────────────────────────────
 
     /**
@@ -473,6 +630,23 @@ internal object DshPetSkinImporter {
             val clientJs = DshSidePanelImporter.findClientEntries(entries)
                 .minByOrNull { it.path.count { c -> c == '/' } }
                 ?.bytes?.takeIf { it.size in 1..PetSkinStore.MAX_JS_BYTES }
+            // 第十五批：能力声明只对会跑代码的皮肤有意义（clientJs 非空才有运行面）；
+            // 无 JS 皮肤恒空表，与「纯素材皮肤不参与工具授权」的边界一致
+            val capabilities = if (clientJs != null) pickCapabilities(entries) else emptyList()
+            // 阶段 B：宿主端文件（standalone.js + package.json + config.jsonc）；
+            // 只有带 client.js 的插件才有宿主端意义，纯素材皮肤不落。
+            val hostFiles = if (clientJs != null) pickHostFiles(entries) else emptyMap()
+            val hostWebm = if (hostFiles.isNotEmpty()) pickHostWebm(entries) else emptyMap()
+            // 包图标（2026-11-26）：webm / JS-only 皮肤的 idle 是 1×1 占位，侧边栏缩略图
+            // 只能显示默认图标。用包内 icon（DSH 插件管理页同源）承载 idle，缩略图即真图标。
+            val iconBytes = pickIconImage(entries)
+            fun afterInstall(result: PetSkinStore.ImportResult): PetSkinStore.ImportResult {
+                if (result is PetSkinStore.ImportResult.Ok && hostFiles.isNotEmpty()) {
+                    installHostFiles(ctx, result.skin.id, hostFiles, hostWebm)
+                }
+                if (result is PetSkinStore.ImportResult.Ok) PetSkinStore.setActive(ctx, result.skin.id)
+                return result
+            }
             // 优先 1：dsh 官方 Codex 精灵图协议（pet.json + spritesheet）→ 完整逐帧动画
             val codex = pickCodexSpritesheet(entries)
             if (codex != null) {
@@ -487,10 +661,9 @@ internal object DshPetSkinImporter {
                 )
                 val result = PetSkinStore.saveImported(
                     ctx, meta, null, null, sheet.bytes,
-                    ExtraAssets(sounds = sounds, clientJs = clientJs),
+                    ExtraAssets(sounds = sounds, clientJs = clientJs, capabilities = capabilities),
                 )
-                if (result is PetSkinStore.ImportResult.Ok) PetSkinStore.setActive(ctx, result.skin.id)
-                return@runCatching result
+                return@runCatching afterInstall(result)
             }
             // 优先 2：in-frame 帧序列协议（manifest.json 状态→帧序列）→ 多状态逐帧动画
             val inframe = pickInFrame(entries)
@@ -512,13 +685,13 @@ internal object DshPetSkinImporter {
                         framesJson = inframe.framesJson,
                         frameImages = inframe.images.mapValues { (_, e) -> e.bytes },
                         clientJs = clientJs,
+                        capabilities = capabilities,
                     ),
                 )
-                if (result is PetSkinStore.ImportResult.Ok) PetSkinStore.setActive(ctx, result.skin.id)
-                return@runCatching result
+                return@runCatching afterInstall(result)
             }
             // 优先 3：dsh-pet webm 透明视频协议（config.jsonc 池 + VP9 alpha webm）→
-            // Chromium WebView 播放。idle 用 1×1 占位 PNG 承载——真形象是透明视频。
+            // Chromium WebView 播放。idle 用包图标承载（真形象是透明视频；图标给侧边栏缩略图）。
             val webm = pickWebmAnim(entries)
             if (webm != null) {
                 val meta = PetSkin(
@@ -530,18 +703,18 @@ internal object DshPetSkinImporter {
                     importedAt = System.currentTimeMillis(),
                 )
                 val result = PetSkinStore.saveImported(
-                    ctx, meta, PLACEHOLDER_PNG, null, null,
+                    ctx, meta, iconBytes ?: PLACEHOLDER_PNG, null, null,
                     ExtraAssets(
                         sounds = sounds,
                         videos = webm.videos.mapValues { (_, e) -> ".webm" to e.bytes },
                         clientJs = clientJs,
+                        capabilities = capabilities,
                     ),
                 )
-                if (result is PetSkinStore.ImportResult.Ok) PetSkinStore.setActive(ctx, result.skin.id)
-                return@runCatching result
+                return@runCatching afterInstall(result)
             }
             // 回退：静态两态图挑选（旧协议）；JS-only 包（无任何图片素材但带 client.js）
-            // 用 1×1 占位 PNG 承载 JS 皮肤——真形象由 WebView 插件自绘
+            // 用包图标承载 JS 皮肤（真形象由 WebView 插件自绘，图标给侧边栏缩略图）
             val picked = pickSkinAssets(entries)
             val idleBytes: ByteArray
             val busyBytes: ByteArray?
@@ -549,7 +722,7 @@ internal object DshPetSkinImporter {
                 idleBytes = picked.first.bytes
                 busyBytes = picked.second?.bytes
             } else if (clientJs != null) {
-                idleBytes = PLACEHOLDER_PNG
+                idleBytes = iconBytes ?: PLACEHOLDER_PNG
                 busyBytes = null
             } else {
                 return@runCatching PetSkinStore.ImportResult.Fail("no usable image in package")
@@ -564,13 +737,10 @@ internal object DshPetSkinImporter {
             )
             val result = PetSkinStore.saveImported(
                 ctx, meta, idleBytes, busyBytes, null,
-                ExtraAssets(sounds = sounds, clientJs = clientJs),
+                ExtraAssets(sounds = sounds, clientJs = clientJs, capabilities = capabilities),
             )
-            if (result is PetSkinStore.ImportResult.Ok) {
-                // 用户预期：装完即换装（「安装后能不能直接用」的正答）
-                PetSkinStore.setActive(ctx, result.skin.id)
-            }
-            result
+            // afterInstall 内含「装完即换装」+ 宿主端文件落盘
+            afterInstall(result)
         }.getOrElse { t ->
             Log.w(TAG, "import failed: $pkgName@$version → ${t.message}")
             PetSkinStore.ImportResult.Fail(t.message ?: t.javaClass.simpleName)

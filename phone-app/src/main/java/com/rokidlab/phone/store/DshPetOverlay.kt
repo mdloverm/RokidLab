@@ -20,14 +20,62 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.viewinterop.AndroidView
+import com.rokidlab.phone.ai.dsh.DshCommandLedger
+import com.rokidlab.phone.ai.dsh.DshPetHostRuntime
+import com.rokidlab.phone.ai.dsh.DshSandbox
+import com.rokidlab.phone.ai.dsh.DshServiceBus
+import com.rokidlab.phone.ai.dsh.DshSlotLedger
+import com.rokidlab.phone.ai.dsh.DshThemeBridge
+import com.rokidlab.phone.ai.dsh.DshThemeTokens
+import com.rokidlab.phone.BuildConfig
 import com.rokidlab.phone.ai.dsh.PetSkinStore
 import com.rokidlab.phone.ai.dsh.SidePanelSectionStore
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.File
 
 private const val TAG = "DshPetOverlay"
+
+/** 本覆盖层在槽位台账（DshSlotLedger）里的表面身份；摘除时按它整面摘除。 */
+internal const val DSH_SURFACE_OVERLAY = "overlay"
+
+/**
+ * 阶段 B（2026-11-25 时序修复）：overlay 加载 URL 与重载键的纯函数。
+ * 端口为 null 时不带参数（fail-closed）；重载键必须随端口变化，否则宿主端就绪后
+ * AndroidView.update 不会重新 loadClient，宠物永远拿不到宿主端的 config 路由。
+ */
+internal fun overlayHostUrl(proxyPort: Int?): String =
+    "file:///android_asset/dsh_host/host.html?mode=overlay" +
+        (proxyPort?.let { "&proxyPort=$it" }.orEmpty())
+
+internal fun overlayReloadKey(clientPath: String, proxyPort: Int?): String =
+    "$clientPath|${proxyPort ?: "none"}"
+
+/** 触摸分发决策：是否交给 WebView + 新的锁定态。纯函数便于单测锁住拖拽不中断的不变式。 */
+internal data class PetTouchDecision(val toWebView: Boolean, val locked: Boolean)
+
+// MotionEvent action 常量值（JVM 单测不依赖 android.jar 的 stub）。
+private const val ACT_DOWN = 0
+private const val ACT_UP = 1
+private const val ACT_MOVE = 2
+private const val ACT_CANCEL = 3
+
+/**
+ * 触摸目标锁定（2026-11-25 真机「只有点击、拖拽无效」修复）：
+ * - DOWN 命中宠物矩形 → 锁定 WebView，后续 MOVE/UP 不看当前坐标一律续传（拖拽不因
+ *   手指滑出初始矩形而断裂，矩形 300ms 才更新跟不上手指）；
+ * - 矩形外 DOWN → 穿透聊天页，且不锁定；无矩形同理；
+ * - UP/CANCEL 解锁；锁定期间的其他 action（含多指）续传。
+ * 通用机制，不针对具体插件，所有 overlay 桌宠一致生效。
+ */
+internal fun decidePetTouch(action: Int, locked: Boolean, inRect: Boolean): PetTouchDecision =
+    when (action) {
+        ACT_DOWN -> if (inRect) PetTouchDecision(true, true) else PetTouchDecision(false, false)
+        ACT_UP, ACT_CANCEL -> if (locked) PetTouchDecision(true, false) else PetTouchDecision(false, false)
+        else -> if (locked) PetTouchDecision(true, true) else PetTouchDecision(false, false)
+    }
 
 /**
  * 宠物覆盖层（2026-11-22）：全屏透明 WebView 跑"可点击桌宠"插件（dsh-codex-pet /
@@ -68,6 +116,37 @@ object DshPetOverlayState {
     var clientPath by mutableStateOf<String?>(null)
 
     /**
+     * 阶段 B（2026-11-25）：桌宠**宿主端**在 127.0.0.1 上的端口（null = 没在跑/启动失败）。
+     * null 时 host.js 的 fetch 垫片不改写相对路径 → 插件请求照旧失败但**不伪冒数据**；
+     * 换肤时随新皮肤重算（见 [DshPetOverlay] 的 LaunchedEffect），旧宿主同步停掉。
+     */
+    var proxyPort by mutableStateOf<Int?>(null)
+
+    /**
+     * 当前活跃插件声明的能力（阶段 D，2026-11-24）：与 [clientPath] 同源装载
+     * （同一个 section 的 [SidePanelSection.capabilities]），供 seat 沙箱策略使用。
+     *
+     * ⚠️ 这只是**侧栏插件**分支的能力源。皮肤 JS 分支（[PetSkinStore.activeSkin] 带 jsPath）
+     * 的能力**必须在调用时实时读皮肤 meta**（见 [activeCaps]）——换肤入口
+     * （侧栏换装/主题套用/导入完成）都不经过 [sync]，而覆盖层 WebView 却会随
+     * activeSkin 立即换 client；若在 sync 时快照，授权会滞留在错误的运行代码上
+     * （第十五批，2026-11-25）。
+     */
+    var activeCapabilities by mutableStateOf<List<String>>(emptyList())
+        private set
+
+    /**
+     * 覆盖层能力唯一出口（第十五批）：与覆盖层 client 取数顺序严格同源——
+     * 皮肤 JS（jsPath 非空）在跑 → 读皮肤 meta 的 capabilities（snapshot state，调用时
+     * 实时取，换肤即刻生效）；否则 → 侧栏 section 的声明（[activeCapabilities]）。
+     * 两条链路都是 fail-closed：空表 = 未声明 = 零授权。
+     */
+    fun activeCaps(): Set<String> {
+        PetSkinStore.activeSkin?.takeIf { it.jsPath != null }?.let { return it.capabilities.toSet() }
+        return activeCapabilities.toSet()
+    }
+
+    /**
      * 覆盖层里**实际有可见宠物内容**（插件上报过非空交互矩形）。
      * false = 所选插件是 sidebar 型（无 overlay 槽）或还没渲染出来——
      * 此时显示条件回落到原生宠物，屏幕上永远有一只宠物（2026-11-22 装机反馈）。
@@ -80,9 +159,13 @@ object DshPetOverlayState {
             .getBoolean("enabled", true)
         // 皮肤先装载（T2：覆盖层取数依赖 activeSkin.jsPath；ChatPet 也装载但组合有先有后）
         PetSkinStore.loadActive(ctx)
-        clientPath = runCatching {
-            SidePanelSectionStore.list(ctx).firstOrNull { it.clientPath != null }?.clientPath
+        val section = runCatching {
+            SidePanelSectionStore.list(ctx).firstOrNull { it.clientPath != null }
         }.getOrNull()
+        clientPath = section?.clientPath
+        // 阶段 D：能力声明与 clientPath 同源（侧栏分支的沙箱策略输入）。
+        // 皮肤 JS 分支的能力不走这里——见 activeCaps()（调用时实时读皮肤 meta）。
+        activeCapabilities = section?.capabilities.orEmpty()
     }
 
     /** 侧栏开关回调：落 prefs + 立即生效。 */
@@ -110,20 +193,39 @@ private class PetOverlayFrame(context: Context) : ViewGroup(context) {
 
     init {
         webView = buildWebView(context)
+        // 阶段 A：挂进主题令牌推送注册表（换配色/覆盖层变更实时到达）
+        DshThemePush.register(webView)
+        // C3：命令派发表面注册（覆盖层插件注册的命令从 / 菜单派发回本页）
+        DshCommandDispatch.register(DSH_SURFACE_OVERLAY, webView)
         addView(
             webView,
             LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT),
         )
     }
 
+    override fun onDetachedFromWindow() {
+        // 覆盖层摘除即注销（强引用防泄漏）；注册进 DshThemePush 时已折到主线程
+        DshThemePush.unregister(webView)
+        // B2：槽位台账整面摘除（shell.overlay 占位随覆盖层消失）
+        DshSlotLedger.clearSurface(DSH_SURFACE_OVERLAY)
+        DshCommandDispatch.unregister(DSH_SURFACE_OVERLAY, webView)
+        super.onDetachedFromWindow()
+    }
+
     @SuppressLint("ClickableViewAccessibility")
     private fun buildWebView(context: Context): WebView = WebView(context).apply {
+        // 阶段 C/D（2026-11-24）：覆盖层沿用"桌宠取数需出站"的既有豁免（DshSandbox.overlayPolicy
+        // 记录了这个不对称），但**调试只在 Debug 开**、file:// 互读恒关。
+        val policy = DshSandbox.overlayPolicy(BuildConfig.DEBUG)
         settings.javaScriptEnabled = true
         settings.domStorageEnabled = true
-        settings.allowFileAccess = true
+        settings.allowFileAccess = policy.fileAccess
+        settings.allowUniversalAccessFromFileURLs = policy.networkEgress
+        settings.allowFileAccessFromFileURLs = false
+        settings.allowContentAccess = false
         setBackgroundColor(android.graphics.Color.TRANSPARENT)
         addJavascriptInterface(PetOverlayBridge(this@PetOverlayFrame), "LabHost")
-        WebView.setWebContentsDebuggingEnabled(true)
+        if (policy.debuggable) WebView.setWebContentsDebuggingEnabled(true)
         webChromeClient = object : WebChromeClient() {
             override fun onConsoleMessage(m: android.webkit.ConsoleMessage): Boolean {
                 Log.i(TAG, "js[${m.messageLevel()}] ${m.message()} @${m.sourceId()}:${m.lineNumber()}")
@@ -133,24 +235,31 @@ private class PetOverlayFrame(context: Context) : ViewGroup(context) {
     }
 
     /** 注入插件 client（宿主页就绪后 evaluateJavascript，与 DshPluginPanel 同款）。 */
-    fun loadClient(clientJs: String) {
+    fun loadClient(clientJs: String, proxyPort: Int?) {
         webView.webViewClient = object : WebViewClient() {
             override fun onPageFinished(view: WebView, url: String?) {
                 Log.i(TAG, "overlay host ready: $url")
                 view.evaluateJavascript(
-                    DshPluginHostLogic.buildLoaderScript(clientJs),
+                    DshPluginHostLogic.buildLoaderScript(
+                        clientJs,
+                        DshThemeTokens.Default.snapshot(), // 阶段 A：装载前注入当前主题令牌
+                    ),
                     null,
                 )
             }
 
             override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
                 Log.e(TAG, "overlay render process gone")
+                DshThemePush.unregister(view)
                 (view.parent as? ViewGroup)?.removeView(view)
                 view.destroy()
                 return true
             }
         }
-        webView.loadUrl("file:///android_asset/dsh_host/host.html?mode=overlay")
+        // 阶段 B：宿主端端口经 URL 传给 host.js 的 fetch 垫片（把 /dsh-pet-*/ 相对路径
+        // 改写成 http://127.0.0.1:<port>/...）。端口为 null（未装宿主端/启动失败）时不带参数，
+        // 插件照旧走原路径失败——fail-closed，不伪冒配置数据。
+        webView.loadUrl(overlayHostUrl(proxyPort))
     }
 
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
@@ -165,12 +274,15 @@ private class PetOverlayFrame(context: Context) : ViewGroup(context) {
         getChildAt(0)?.layout(0, 0, r - l, b - t)
     }
 
+    /** 触摸目标锁定：DOWN 命中矩形即锁定，MOVE/UP 续传，UP/CANCEL 解锁。 */
+    private var touchingPet = false
+
     override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
-        val rect = petRect ?: return false
-        if (rect.contains(ev.x.toInt(), ev.y.toInt())) {
-            return webView.dispatchTouchEvent(ev)
-        }
-        return false
+        val rect = petRect
+        val inRect = rect != null && rect.contains(ev.x.toInt(), ev.y.toInt())
+        val decision = decidePetTouch(ev.actionMasked, touchingPet, inRect)
+        touchingPet = decision.locked
+        return if (decision.toWebView) webView.dispatchTouchEvent(ev) else false
     }
 }
 
@@ -198,6 +310,125 @@ private class PetOverlayBridge(private val frame: PetOverlayFrame) {
     @JavascriptInterface
     fun getLabAgentState(): String =
         """{"running":${DshPetOverlayState.labBusy},"waiting":${DshPetOverlayState.labWaiting},"failed":${!DshPetOverlayState.labOk}}"""
+
+    /**
+     * B2（2026-11-24）：槽位注册面全量上报（host.js notifySlots）。覆盖层是
+     * shell.overlay seat 的占位信息来源——插件注册 shell.overlay 槽即点亮该 seat。
+     * JavaBridge 线程 → 跳主线程写台账。
+     */
+    @JavascriptInterface
+    fun onSlotsChanged(json: String) {
+        val report = DshSlotLedger.parseReport(json) ?: return
+        android.os.Handler(android.os.Looper.getMainLooper()).post {
+            DshSlotLedger.applyReport(DSH_SURFACE_OVERLAY, report)
+        }
+    }
+
+    // ── C（2026-11-24）：服务面 / 命令台账 / ctx.theme（与面板桥同一套宿主后端）──
+
+    @JavascriptInterface
+    fun onServicesChanged(json: String) {
+        DshServiceBus.parseReport(json)?.let { DshServiceBus.applyReport(DSH_SURFACE_OVERLAY, it) }
+    }
+
+    @JavascriptInterface
+    fun onCommandsChanged(json: String) {
+        DshCommandLedger.parseReport(json)?.let { DshCommandLedger.applyReport(DSH_SURFACE_OVERLAY, it) }
+    }
+
+    // ── 阶段 D 落地（2026-11-25）：覆盖层插件 → 宿主能力桥（与面板同一条网关）──
+
+    /**
+     * 插件调用宿主工具。能力经 [DshPetOverlayState.activeCaps] 调用时实时取
+     * （皮肤 JS 分支读皮肤 meta；侧栏分支读 section 声明——两者必须与
+     * 实际运行的 client 严格同源，否则授权会挂在错误的代码上）。
+     */
+    @JavascriptInterface
+    fun callTool(name: String, argsJson: String): String {
+        val caps = DshPetOverlayState.activeCaps()
+        if (caps.isEmpty()) {
+            return "{\"ok\":false,\"error\":\"plugin declares no dsh.capabilities\"}"
+        }
+        return ToolBridge.callBlocking(frame.context, name, argsJson, caps)
+    }
+
+    /** 能力发现：只列该插件被授权的工具。 */
+    @JavascriptInterface
+    fun listTools(): String {
+        val caps = DshPetOverlayState.activeCaps()
+        if (caps.isEmpty()) return "{\"tools\":[]}"
+        return ToolBridge.listJson(frame.context, caps)
+    }
+
+    /**
+     * 桌宠右键菜单「查余额」接桥（2026-11-25）：host.js 拦截 `/state` 后调本方法，
+     * 用 Lab 在线配置账户的余额覆盖 standalone 的 `sections.balance`。
+     * 返回 client 可直接塞进 `sections.balance.data` 的 JSON（见 [DshPetHostBridge]）。
+     */
+    @JavascriptInterface
+    fun queryBalanceJson(): String = DshPetHostBridge.queryBalanceJson(frame.context)
+
+    /**
+     * 桌宠右键菜单「对话/碎碎念」接桥（2026-11-25）：host.js 拦截 `/chat`/`/whisper`
+     * 后调本方法，用 Lab 的在线模型生成一句话回复。
+     * @param requestJson `{"text":"…","whisper":false}`
+     * @return `{"ok":true,"reply":"…"}` 或 `{"ok":false,"reason":…}`
+     */
+    @JavascriptInterface
+    fun chatJson(requestJson: String): String = DshPetHostBridge.chatJson(frame.context, requestJson)
+
+    // ── dsh ctx 三个 AI 座位（2026-11-25，阶段 C，与面板桥同名同签名）──
+
+    /** `ctx.agentDefaultModel.currentSelection()` → `{provider,model}`。 */
+    @JavascriptInterface
+    fun currentSelectionJson(): String = DshCtxServiceBridge.currentSelectionJson(frame.context)
+
+    /** `ctx.credentials.resolve(ref)` → `{value,source}` 或 `null`。 */
+    @JavascriptInterface
+    fun resolveCredentialJson(refEnv: String): String =
+        DshCtxServiceBridge.resolveCredentialJson(frame.context, refEnv)
+
+    /** `ctx.llm.stream(options)` → 标准 StreamChunk 数组串（收束式）。 */
+    @JavascriptInterface
+    fun llmStreamJson(optionsJson: String): String = DshCtxServiceBridge.llmStreamJson(frame.context, optionsJson)
+
+    /** popupSelect 选项回传（C3）：按 requestId 找回发起方回调。 */
+    @JavascriptInterface
+    fun onCommandOptions(requestId: String, json: String) {
+        DshCommandDispatch.deliverOptions(requestId, json)
+    }
+
+    @JavascriptInterface
+    fun themeGet(): String = DshThemeBridge.getThemeJson()
+
+    @JavascriptInterface
+    fun themeSet(id: String): String = DshThemeBridge.setTheme(id).orEmpty()
+
+    @JavascriptInterface
+    fun themeRegister(definitionJson: String): String =
+        DshThemeBridge.register(ownerPluginId(), definitionJson).fold(
+            onSuccess = { "{\"handle\":${DshPluginHostLogic.jsQuote(it)}}" },
+            onFailure = { "{\"error\":${DshPluginHostLogic.jsQuote(it.message ?: "register failed")}}" },
+        )
+
+    @JavascriptInterface
+    fun themeOverride(source: String, tokensJson: String): String =
+        DshThemeBridge.override(ownerPluginId(), source, tokensJson).fold(
+            onSuccess = { "{\"handle\":${DshPluginHostLogic.jsQuote(it)}}" },
+            onFailure = { "{\"error\":${DshPluginHostLogic.jsQuote(it.message ?: "override failed")}}" },
+        )
+
+    @JavascriptInterface
+    fun themeDispose(handle: String) {
+        DshThemeBridge.dispose(handle)
+    }
+
+    @JavascriptInterface
+    fun themeInspect(): String = DshThemeBridge.inspectJson()
+
+    /** 插件身份：槽位台账里本表面最新报告的 pluginId（运行时可得），查不到用表面名。 */
+    private fun ownerPluginId(): String =
+        DshSlotLedger.pluginIdOf(DSH_SURFACE_OVERLAY) ?: DSH_SURFACE_OVERLAY
 }
 
 /**
@@ -210,21 +441,69 @@ private class PetOverlayBridge(private val frame: PetOverlayFrame) {
 internal fun DshPetOverlay(modifier: Modifier = Modifier) {
     val ctx = LocalContext.current
     LaunchedEffect(Unit) { DshPetOverlayState.sync(ctx) }
-    val clientPath = PetSkinStore.activeSkin?.jsPath ?: DshPetOverlayState.clientPath ?: return
+    val activeSkin = PetSkinStore.activeSkin
+    val clientPath = activeSkin?.jsPath ?: DshPetOverlayState.clientPath
+    // 皮肤切换：旧宿主必须停，新宿主按需起（动态↔静态来回切换的根因修复）
+    // 逻辑：用 remember 记住上一个皮肤 id，LaunchedEffect 重启时先 stop 旧的再 start 新的。
+    // 动态→静态（jsPath 变 null）也要 stop 旧的——否则 host 进程泄漏、占端口、新皮肤拿不到。
+    val skinId = activeSkin?.id
+    var lastSkinId by remember { mutableStateOf<String?>(null) }
+    // ① 清理侧：旧 skin → 新 skin / 无 overlay 都要停掉宿主进程（泄漏 + 端口冲突是切肤之痛）
+    LaunchedEffect(skinId) {
+        val prev = lastSkinId
+        if (prev != null && prev != skinId) {
+            DshPetHostRuntime.stop(ctx, prev)
+            Log.i(TAG, "切肤：停止旧宿主 $prev")
+        }
+        lastSkinId = skinId
+    }
+    if (clientPath == null) return
     var clientJs by remember(clientPath) { mutableStateOf<String?>(null) }
+    var hostProxyPort by remember(clientPath) { mutableStateOf<Int?>(null) }
+    // ② 启动侧：有 jsPath 才起宿主端（纯素材皮肤走 ChatPet 原生渲染，不起 Node）
     LaunchedEffect(clientPath) {
         clientJs = withContext(Dispatchers.IO) {
             runCatching { File(clientPath).readText() }.getOrNull()
         }
+        hostProxyPort = if (skinId != null) withContext(Dispatchers.IO) {
+            DshPetHostRuntime.ensureStarted(ctx, skinId).getOrNull()
+        } else null
+        DshPetOverlayState.proxyPort = hostProxyPort
+        Log.i(TAG, "宿主端代理：skin=$skinId port=$hostProxyPort")
     }
+    // ③ 看门狗（2026-11-26）：宿主 Node 会自行崩溃（proot 里实测 double free →
+    //   signal 6 退出）。崩溃后前端所有 fetch 都失败、且没有任何路径会重启它 ——
+    //   用户看到的就是「点动作没反应」。这里每 3s 探活，死了就重启。
+    //   端口按皮肤稳定（DshPetHostRuntime.allocPort），正常重启后端口不变，
+    //   WebView 无需重载，点动作立刻恢复；只有极端情况端口变了才走 reloadKey 重载。
+    LaunchedEffect(skinId, clientPath) {
+        if (skinId == null) return@LaunchedEffect
+        while (true) {
+            delay(3000)
+            val port = withContext(Dispatchers.IO) { DshPetHostRuntime.reviveIfDead(ctx, skinId) }
+            if (port == null) {
+                delay(4000) // 启动失败（缺文件/端口耗尽）不要打满 CPU 地重试
+                continue
+            }
+            if (port != hostProxyPort) {
+                Log.i(TAG, "宿主端重启后端口变化：$hostProxyPort -> $port")
+                hostProxyPort = port
+                DshPetOverlayState.proxyPort = port
+            }
+        }
+    }
+    // 阶段 B 时序修复（2026-11-25 真机）：clientJs 先就位会触发重组、在端口启动前就
+    // loadClient（URL 无 proxyPort）；随后端口就位但 tag 仍等于 clientPath ⇒ 永不重载。
+    // 把端口纳入 reloadKey，端口从 null→实值时会再触发一次 loadClient 带上 proxyPort。
+    val reloadKey = overlayReloadKey(clientPath, hostProxyPort)
     AndroidView(
         modifier = modifier,
         factory = { appCtx -> PetOverlayFrame(appCtx) },
         update = { frame ->
             val js = clientJs
-            if (js != null && frame.tag != clientPath) {
-                frame.tag = clientPath
-                frame.loadClient(js)
+            if (js != null && frame.tag != reloadKey) {
+                frame.tag = reloadKey
+                frame.loadClient(js, hostProxyPort)
             }
         },
     )

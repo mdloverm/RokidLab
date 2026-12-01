@@ -234,7 +234,17 @@ internal fun ProviderManagePage(
                     .weight(1f)
                     .verticalScroll(rememberScrollState()),
             ) {
-                ProviderCatalog.PRESETS.forEach { preset ->
+                // WorkBuddy 原生 provider：浏览器 OAuth 登录，独立于下面的「填 key」预设列表
+                WorkBuddyLoginCard(app = app, onActivated = {
+                    activeCfg = session?.getOnlineAiConfig()
+                })
+
+                // Trae 原生 provider：同样是浏览器授权（回调走本机回环），也不填 key
+                TraeLoginCard(app = app, onActivated = {
+                    activeCfg = session?.getOnlineAiConfig()
+                })
+
+                ProviderCatalog.PRESETS.filter { it.id != "workbuddy" && it.id != "trae" }.forEach { preset ->
                     val isActive = activeId() == preset.id
                     val isExpanded = expandedId == preset.id
                     val accent = providerAccentOf(preset.id)

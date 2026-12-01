@@ -1,5 +1,7 @@
 package com.rokidlab.phone.ai.session
 
+import com.rokidlab.phone.R
+
 /**
  * 把事件流折叠成**给界面看的结构化轨迹**（方案 §4.3.5 —— 整个方案的"收口"：
  * 事件流到这里才真正对用户可见）。
@@ -80,11 +82,11 @@ internal object SessionTrace {
      * 所以只裁前者。改前是 `records.map{…}` 之后再 `subList`，limit=300 而记录 2000 时
      * 白做 1700 次重量加工。
      */
-    fun items(records: List<SessionRecord>, limit: Int = 300): List<Item> {
+    fun items(text: SessionText, records: List<SessionRecord>, limit: Int = 300): List<Item> {
         if (records.isEmpty()) return emptyList()
         val elapsedByTurn = records.let { SessionProjection(it).turnStats().associateBy({ s -> s.turn }, { s -> s }) }
         val tail = if (records.size <= limit) records else records.subList(records.size - limit, records.size)
-        return tail.map { r -> toItem(r, elapsedByTurn[r.event.turn ?: -1]) }
+        return tail.map { r -> toItem(text, r, elapsedByTurn[r.event.turn ?: -1]) }
     }
 
     /** 规模摘要（一眼看出"这次对话有多重"） */
@@ -107,71 +109,102 @@ internal object SessionTrace {
 
     // ═══════════════════════ 内部 ═══════════════════════
 
-    private fun toItem(r: SessionRecord, stat: TurnStat?): Item = clipDetail(rawItem(r, stat))
+    private fun toItem(text: SessionText, r: SessionRecord, stat: TurnStat?): Item =
+        clipDetail(text, rawItem(text, r, stat))
 
-    private fun rawItem(r: SessionRecord, stat: TurnStat?): Item {
+    private fun rawItem(text: SessionText, r: SessionRecord, stat: TurnStat?): Item {
         val e = r.event
         return when (e) {
-            is TurnStart -> Item(r.seq, e.turn, r.ts, Category.LIFECYCLE, "开始（${e.source.wire}）", null)
+            is TurnStart -> Item(
+                r.seq, e.turn, r.ts, Category.LIFECYCLE,
+                text.get(R.string.trace_turn_start, SessionGraph.sourceLabel(text, e.source)),
+                null,
+            )
 
-            is UserMessage -> Item(r.seq, e.turn, r.ts, Category.MESSAGE, "你：${oneLine(e.text, TITLE_CLIP)}", e.text)
+            is UserMessage -> Item(
+                r.seq, e.turn, r.ts, Category.MESSAGE,
+                text.get(R.string.sgraph_message_you, oneLine(e.text, TITLE_CLIP)),
+                e.text,
+            )
 
             is AssistantMessage -> Item(
                 r.seq, e.turn, r.ts, Category.MESSAGE,
                 // ★ 半截标记（2026-10-13 审计修）：被打断/失败时落的那条 assistant 是半截输出，
                 //   与完整结论同形显示会让排查者误以为"它当时就是这么说的"（"为什么这句话没说完"
                 //   得另外去翻 TurnEnd 的 reason）。
-                "乐奇：${oneLine(e.text, TITLE_CLIP)}${if (e.partial) "（半截）" else ""}",
+                text.get(
+                    R.string.sgraph_message_assistant,
+                    oneLine(e.text, TITLE_CLIP) +
+                        (if (e.partial) text.get(R.string.trace_partial_suffix) else ""),
+                ),
                 e.text,
             )
 
             is ToolCall -> Item(
                 r.seq, e.turn, r.ts, Category.TOOL,
-                "调用 ${e.name}",
+                text.get(R.string.sgraph_tool_call, e.name),
                 e.args.takeIf { it.isNotBlank() && it != "{}" },
             )
 
             is ToolResult -> Item(
                 r.seq, e.turn, r.ts, Category.TOOL,
-                "返回 ${e.name}${if (e.truncated) "（原文已截断）" else ""}",
+                text.get(
+                    R.string.trace_tool_result,
+                    e.name,
+                    if (e.truncated) text.get(R.string.trace_truncated_suffix) else "",
+                ),
                 e.content,
             )
 
             is ContextInject -> Item(
                 r.seq, e.turn, r.ts, Category.INJECT,
-                "注入 ${e.origin}（${e.content.length} 字${if (e.truncated) "，已截断" else ""}）",
+                text.get(
+                    R.string.trace_inject,
+                    e.origin,
+                    e.content.length,
+                    if (e.truncated) text.get(R.string.trace_inject_truncated) else "",
+                ),
                 e.content,
             )
 
             is AssistantAttempt -> Item(
                 r.seq, e.turn, r.ts, Category.LIFECYCLE,
-                "第 ${e.turn} 轮有一次失败尝试（${e.outcome.wire}）",
+                text.get(R.string.trace_attempt, e.turn, e.outcome.wire),
                 e.detail,
             )
 
             is TurnEnd -> Item(
                 r.seq, e.turn, r.ts, Category.LIFECYCLE,
-                "结束（${e.reason.wire}）",
-                endDetail(e, stat),
+                text.get(R.string.trace_turn_end, SessionGraph.reasonLabel(text, e.reason)),
+                endDetail(text, e, stat),
             )
 
-            is CompactionStart -> Item(r.seq, null, r.ts, Category.COMPACTION, "压缩开始（${e.trigger}）", null)
+            is CompactionStart -> Item(
+                r.seq, null, r.ts, Category.COMPACTION,
+                text.get(R.string.trace_compaction_start, e.trigger),
+                null,
+            )
 
             is CompactionSummary -> Item(
                 r.seq, null, r.ts, Category.COMPACTION,
-                "压缩：把 ${e.shadowedSeqs.size} 条早期事件折进摘要",
+                text.get(R.string.trace_compaction_summary, e.shadowedSeqs.size),
                 e.text,
             )
 
             is CompactionEnd -> Item(
                 r.seq, null, r.ts, Category.COMPACTION,
-                "压缩结束" + (e.error?.let { "（失败）" } ?: ""),
+                text.get(R.string.trace_compaction_end) +
+                    (e.error?.let { text.get(R.string.trace_compaction_end_failed) } ?: ""),
                 e.error,
             )
 
             is VisibilityCut -> Item(
                 r.seq, null, r.ts, Category.CUT,
-                "作废 ${e.seqs.size} 条（${e.reason}）—— 不再进模型上下文，原文仍在",
+                text.get(
+                    R.string.trace_cut,
+                    e.seqs.size,
+                    SessionGraph.cutReasonLabel(text, e.reason),
+                ),
                 null,
             )
 
@@ -179,12 +212,13 @@ internal object SessionTrace {
             // 不为了好看而调换 —— 轨迹的顺序本身就是审计的一部分。
             is SideEffectIntent -> Item(
                 r.seq, e.turn, r.ts, Category.TOOL,
-                "已授权 ${e.name}（${authLabel(e.source)}）",
+                text.get(R.string.sgraph_authorized, e.name, SessionGraph.authLabel(text, e.source)),
                 buildString {
                     e.summary?.takeIf { it.isNotBlank() }?.let { append(it) }
                     if (e.stageEvidence.isNotEmpty()) {
                         if (isNotEmpty()) append('\n')
-                        append("分阶段判定：").append(e.stageEvidence.joinToString(" / "))
+                        append(text.get(R.string.sgraph_stage_evidence))
+                            .append(e.stageEvidence.joinToString(" / "))
                     }
                 }.takeIf { it.isNotBlank() },
             )
@@ -194,43 +228,34 @@ internal object SessionTrace {
             // 新增枚举会牵动 UI 的分组渲染（而这里没有新语义需要新分组）。
             is Reflect -> Item(
                 r.seq, e.turn, r.ts, Category.LIFECYCLE,
-                "自我纠偏（${reflectLabel(e.trigger)}）",
+                text.get(R.string.sgraph_reflect, SessionGraph.reflectLabel(text, e.trigger)),
                 "${e.detail}\n→ ${e.action}",
             )
         }
     }
 
-    /** 纠偏原因的中文标签（诊断面板给人看，不甩 wire 串） */
-    private fun reflectLabel(trigger: String): String = when (trigger) {
-        ReflectTrigger.MARKER_LEAK.wire -> "未产出（只剩内部标记）"
-        ReflectTrigger.REPEATED_CALL.wire -> "原地打转（同一调用反复）"
-        ReflectTrigger.INTENT_ACTION_MISMATCH.wire -> "要改却没动手"
-        ReflectTrigger.UNVERIFIED_ASSUMPTION.wire -> "假设未验证"
-        else -> trigger
-    }
-
-    /** 授权来源的中文标签（诊断面板要人看懂，不能把 wire 串直接甩给人） */
-    private fun authLabel(s: AuthorizationSource): String = when (s) {
-        AuthorizationSource.USER_APPROVED -> "用户已点头"
-        AuthorizationSource.POLICY -> "静态规则放行"
-        AuthorizationSource.LLM_JUDGE -> "模型判官放行"
-        AuthorizationSource.DENIED -> "已拒绝"
-    }
-
     /** 结束行的详情：把这一轮的代价摊开（与上下文面板同源，都是事件流的派生量） */
-    private fun endDetail(e: TurnEnd, stat: TurnStat?): String? {
+    private fun endDetail(text: SessionText, e: TurnEnd, stat: TurnStat?): String? {
         val parts = ArrayList<String>(4)
-        e.detail?.takeIf { it.isNotBlank() }?.let { parts.add("原因：$it") }
-        stat?.modelCalls?.let { parts.add("模型调用 $it 次") }
+        e.detail?.takeIf { it.isNotBlank() }?.let {
+            parts.add(text.get(R.string.trace_end_reason, it))
+        }
+        stat?.modelCalls?.let { parts.add(text.get(R.string.trace_model_calls, it)) }
         if (e.promptTokens != null || e.completionTokens != null) {
             // ⚠️ 2026-10-13 审计修：缺的那一半**必须显示为"?"**，不能 `?: 0`。
             //   服务端 usage 只回一半（例如只给 completionTokens）时，`?: 0` 把"不知道"
             //   渲染成"输入 0 token" —— 与本项目「宁可说不知道，别用 0 冒充」的铁律冲突，
             //   也会让排查者误判模型调用形态。聊天气泡侧（ChatBubble.TraceCostLine）
             //   对部分未知用的是「≥」口径，两处现在是同一个意思。
-            parts.add("输入 ${e.promptTokens?.toString() ?: "?"} / 输出 ${e.completionTokens?.toString() ?: "?"} token")
+            parts.add(
+                text.get(
+                    R.string.trace_usage_tokens,
+                    e.promptTokens?.toString() ?: "?",
+                    e.completionTokens?.toString() ?: "?",
+                )
+            )
         }
-        stat?.elapsedMs?.let { parts.add("耗时 ${"%.1f".format(it / 1000.0)} 秒") }
+        stat?.elapsedMs?.let { parts.add(text.get(R.string.trace_elapsed, "%.1f".format(it / 1000.0))) }
         return parts.takeIf { it.isNotEmpty() }?.joinToString("\n")
     }
 
@@ -240,8 +265,12 @@ internal object SessionTrace {
     }
 
     /** 详情统一截断（界面不该被一条超长工具返回卡住） */
-    private fun clipDetail(i: Item): Item {
+    private fun clipDetail(text: SessionText, i: Item): Item {
         val d = i.detail ?: return i
-        return if (d.length <= DETAIL_CLIP) i else i.copy(detail = d.take(DETAIL_CLIP) + "…（已截断）")
+        return if (d.length <= DETAIL_CLIP) {
+            i
+        } else {
+            i.copy(detail = d.take(DETAIL_CLIP) + text.get(R.string.trace_clip_suffix))
+        }
     }
 }

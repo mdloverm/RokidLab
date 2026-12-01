@@ -17,6 +17,8 @@ import org.junit.Test
  */
 class SessionGraphTest {
 
+    private val res: SessionText = TestAppRes.text
+
     private var seq = 0L
     private fun rec(event: SessionEvent, ts: Long = 1_000L * (++seq)): SessionRecord =
         SessionRecord(seq, ts, event)
@@ -42,7 +44,7 @@ class SessionGraphTest {
             rec(AssistantAttempt(1, outcome = AttemptOutcome.FAILED, detail = "400")),
             rec(TurnEnd(1, reason = TurnEndReason.COMPLETED)),
         )
-        val kinds = SessionGraph.build(records).nodes.map { it.kind }
+        val kinds = SessionGraph.build(res, records).nodes.map { it.kind }
         assertEquals(
             listOf(
                 SessionGraph.Kind.LIFECYCLE,
@@ -60,7 +62,7 @@ class SessionGraphTest {
 
     @Test
     fun `主脊把相邻节点依次连起来`() {
-        val g = SessionGraph.build(turn(1, "问", "答"))
+        val g = SessionGraph.build(res, turn(1, "问", "答"))
         val next = g.edges.filter { it.kind == SessionGraph.EdgeKind.NEXT }
         assertEquals("4 个节点应有 3 条主脊边", 3, next.size)
         assertEquals(g.nodes[0].seq, next[0].from)
@@ -79,7 +81,7 @@ class SessionGraphTest {
             rec(ToolResult(1, callId = "b", name = "t_b", content = "B")),
             rec(ToolResult(1, callId = "a", name = "t_a", content = "A")),
         )
-        val g = SessionGraph.build(records)
+        val g = SessionGraph.build(res, records)
         val pairs = g.edges.filter { it.kind == SessionGraph.EdgeKind.TOOL_PAIR }
         assertEquals(2, pairs.size)
         val callA = g.nodes.first { it.kind == SessionGraph.Kind.TOOL_CALL && it.callId == "a" }.seq
@@ -94,7 +96,7 @@ class SessionGraphTest {
             rec(TurnStart(1)),
             rec(ToolCall(1, callId = "x", name = "t_x", args = "{}")),
         )
-        val g = SessionGraph.build(records)
+        val g = SessionGraph.build(res, records)
         assertEquals(1, g.nodes.count { it.kind == SessionGraph.Kind.TOOL_CALL })
         assertEquals("崩溃留下的调用要能被指出", 1, g.orphanCalls.size)
         assertEquals(0, g.toolPairCount)
@@ -111,7 +113,7 @@ class SessionGraphTest {
             rec(CompactionSummary(turn = null, shadowedSeqs = listOf(userSeq, assistantSeq), text = "摘要")),
             rec(VisibilityCut(turn = null, seqs = listOf(assistantSeq), clearDigest = false, reason = "drop_last_turn")),
         )
-        val g = SessionGraph.build(records)
+        val g = SessionGraph.build(res, records)
         assertEquals("压缩/作废都不删行 —— 图里必须还能看到它们", 6, g.nodes.size)
         assertTrue("被压缩覆盖 ⇒ 已排除出上下文，但记录仍在", g.nodes.first { it.seq == userSeq }.excludedFromContext)
         assertTrue("作废同理", g.nodes.first { it.seq == assistantSeq }.excludedFromContext)
@@ -138,7 +140,7 @@ class SessionGraphTest {
             rec(AssistantMessage(1, text = "西安今天晴")),
             rec(TurnEnd(1, reason = TurnEndReason.COMPLETED)),
         )
-        val graph = SessionGraph.build(records)
+        val graph = SessionGraph.build(res, records)
 
         // 中文关键词命中消息正文
         val cn = graph.filter("天气")
@@ -170,7 +172,7 @@ class SessionGraphTest {
             rec(AssistantMessage(1, text = "今天晴，31 度")),
             rec(TurnEnd(1, reason = TurnEndReason.COMPLETED, promptTokens = 1000, completionTokens = 20, modelCalls = 2)),
         ) + turn(2, "那明天呢", "明天多云")
-        val md = SessionGraph.toMarkdown(records, "测试会话", exportedAt = 1_700_000_100_000L)
+        val md = SessionGraph.toMarkdown(res, records, "测试会话", exportedAt = 1_700_000_100_000L)
 
         assertTrue("要有标题\n$md", md.startsWith("# 测试会话"))
         assertTrue("要有轮次小节", md.contains("## 第 1 轮"))
@@ -186,7 +188,7 @@ class SessionGraphTest {
     @Test
     fun `拿不到用量时导出写未知而不是 0`() {
         val records = turn(1, "问", "答")
-        val md = SessionGraph.toMarkdown(records, "t", exportedAt = 1_700_000_000_000L)
+        val md = SessionGraph.toMarkdown(res, records, "t", exportedAt = 1_700_000_000_000L)
         assertTrue("不能出现「输入 0 / 输出 0」这种编造的数字\n$md", !md.contains("输入 0 / 输出 0"))
     }
 
@@ -196,7 +198,7 @@ class SessionGraphTest {
             rec(CompactionSummary(turn = null, shadowedSeqs = listOf(2L), text = "更早对话摘要", turnsCompressed = 1)),
             rec(VisibilityCut(turn = null, seqs = listOf(3L), clearDigest = true, reason = "expire")),
         )
-        val md = SessionGraph.toMarkdown(records, "t", exportedAt = 1_700_000_000_000L)
+        val md = SessionGraph.toMarkdown(res, records, "t", exportedAt = 1_700_000_000_000L)
         assertTrue(md.contains("## 历史裁剪与维护"))
         assertTrue("要写明作废原因（人能读懂的那种）", md.contains("长时间无活动"))
         assertTrue("要写明压缩覆盖了多少条", md.contains("被压缩摘要覆盖"))

@@ -150,6 +150,23 @@ internal fun ChatBubble(
      * 有过程步骤时不为 true —— TraceBlock 的「正在思考」行是更具体的反馈。
      */
     typing: Boolean = false,
+    /**
+     * 本条是**最新一轮且该轮已完成**（第十二批）：插件「回合尾巴」seat 的挂载判据。
+     *
+     * 为什么要外部传：ChatBubble 不知道"哪条在流式"（它只看单条消息）。
+     * 官方 turnTail 每轮都渲染，Lab 只给最新完成的这一轮挂 WebView（限额见
+     * [ChatTurnTailSeat] KDoc）——判据必须由有全局视图的 ChatScreen 给。
+     */
+    isLatestTurn: Boolean = false,
+    /**
+     * 本条回复被中断/截断（事件流 `AssistantMessage.partial=true`）。
+     *
+     * 2026-11-29 P1-8：此前「（半截）」只在诊断弹层显示，用户在对话气泡里看到的半截回答
+     * 与完整回答长得一样，容易误以为是完整回复。这里在气泡底部加一个轻量标记
+     *（复用 `trace_partial_suffix` 文案，10.sp 弱色，不影响排版）。
+     * 由 ChatScreen 按本轮事件流的 partial 状态传入；默认 false = 旧行为不变。
+     */
+    partial: Boolean = false,
 ) {
     val ctx = LocalContext.current
     // HUD 预览卡「关闭」用：收起眼镜端是 Binder 下行（可能含拉活等待），必须离开主线程
@@ -311,6 +328,9 @@ internal fun ChatBubble(
                             )
                         }
                     }
+                    // 第十二批：插件「回合尾巴」seat（官方 conversation.chat.turnTail，
+                    // 语义 = 一轮完成后、标准动作行之前的特性条目）。空座/非最新轮 = 零高。
+                    if (!isUser) ChatTurnTailSeat(isLatestTurn)
                     // ★ Token 成本的**兜底出口**（2026-10-06 审计修）：
                     // [TraceCostLine] 原本只在过程卡 `if (expanded)` 分支里，而**纯闲聊消息
                     // 的 `trace` 为空 ⇒ 过程卡根本不渲染** ⇒ 那条消息的 usage 落盘了却
@@ -330,6 +350,15 @@ internal fun ChatBubble(
                             color = if (isUser && !nerv) BrewBg.copy(alpha = 0.7f) else BrewMuted,
                             fontSize = 10.sp,
                         )
+                        // P1-8：半截标记只出现在 AI 消息的时间旁，弱色轻量，不与过程卡重复
+                        if (partial && !isUser) {
+                            Spacer(Modifier.width(4.dp))
+                            Text(
+                                text = stringResource(R.string.trace_partial_suffix),
+                                color = BrewDim,
+                                fontSize = 10.sp,
+                            )
+                        }
                         if (onActions != null) {
                             Spacer(Modifier.width(2.dp))
                             // 操作入口做成「···」而不是长按：气泡正文包在 SelectionContainer 里，
@@ -434,7 +463,11 @@ private fun TraceBlock(
     //   约束，拆成 hasManual（是否手动动过）+ manualOpen（手动后的开/关）两个可保存标志。
     var hasManual by rememberSaveable(msgId) { mutableStateOf(false) }
     var manualOpen by rememberSaveable(msgId) { mutableStateOf(false) }
-    val expanded = if (hasManual) manualOpen else expandByDefault
+    // 完成后的"自动折叠"曾直接写 hasManual=true —— 它把这张卡永久踢出默认值管辖，
+    // 于是设置页开着「展开过程」也不生效（用户 2026-11-29 实机反馈）。
+    // 改成独立标志：只作为「设置页=收起」时的补充，设置页=展开时绝不压着卡片。
+    var autoCollapsed by rememberSaveable(msgId) { mutableStateOf(false) }
+    val expanded = if (hasManual) manualOpen else if (autoCollapsed) false else expandByDefault
     // 是否已点开"看全部步骤"（默认只显示"最近若干步 + 文件操作"，见 [visibleTraceSteps]）
     var showAll by rememberSaveable(msgId) { mutableStateOf(false) }
     // AWAITING_CONFIRM 也算"进行中" —— 它同样在等一个外部回应（用户点头），
@@ -448,11 +481,15 @@ private fun TraceBlock(
     // 组合销毁重建（滚出屏）后无需补触发，收起状态已落在 hasManual/manualOpen 里。
     var wasRunning by remember(msgId) { mutableStateOf(false) }
     LaunchedEffect(running) {
-        if (wasRunning && !running && !hasManual) {
-            hasManual = true
-            manualOpen = false
+        // 只在设置页明确选择「收起」时才做完成自动折叠；「展开」必须一路展开到底。
+        if (wasRunning && !running && !hasManual && !expandByDefault) {
+            autoCollapsed = true
         }
         wasRunning = running
+    }
+    // 设置页从「收起」改回「展开」时，先前自动折叠的残留不能继续生效。
+    LaunchedEffect(expandByDefault) {
+        if (expandByDefault) autoCollapsed = false
     }
 
     Column(
@@ -478,6 +515,7 @@ private fun TraceBlock(
                 .clickable {
                     hasManual = true
                     manualOpen = !expanded
+                    autoCollapsed = false
                 },
         ) {
             Icon(

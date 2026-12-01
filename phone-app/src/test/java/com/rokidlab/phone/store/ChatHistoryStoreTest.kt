@@ -31,6 +31,8 @@ class ChatHistoryStoreTest {
         isStatus: Boolean = false,
         imageUrl: String? = null,
         trace: List<AgentStep> = emptyList(),
+        feedback: Int? = null,
+        partial: Boolean = false,
     ) = ChatMsg(
         id = id,
         isUser = isUser,
@@ -39,6 +41,8 @@ class ChatHistoryStoreTest {
         isStatus = isStatus,
         imageUrl = imageUrl,
         trace = trace,
+        feedback = feedback,
+        partial = partial,
     )
 
     private fun steps() = listOf(
@@ -465,5 +469,26 @@ class ChatHistoryStoreTest {
         )
         assertFalse("全空不该留下一个空对象", ChatHistoryStore.toLine(empty).contains("usage"))
         assertNull(ChatHistoryStore.parse(ChatHistoryStore.toLine(empty)).single().usage)
+    }
+
+    @Test
+    fun `半截标记与反馈往返保留`() {
+        val partial = msg(7, "写了半截", partial = true, feedback = -1)
+        val line = ChatHistoryStore.toLine(partial)
+        assertTrue("半截为 true 必须落键", line.contains("\"partial\":true"))
+        assertTrue("反馈必须落键", line.contains("\"fb\":-1"))
+        val back = ChatHistoryStore.parse(line).single()
+        assertTrue("半截标记必须能读回", back.partial)
+        assertEquals(-1, back.feedback)
+
+        // 旧历史：无 partial 键 ⇒ 完整回复（不是半截），无 fb 键 ⇒ 未标记
+        val legacy = ChatHistoryStore.parse(ChatHistoryStore.toLine(msg(8, "完整"))).single()
+        assertFalse("老历史默认完整", legacy.partial)
+        assertNull(legacy.feedback)
+    }
+
+    @Test
+    fun `半截为 false 时不落键`() {
+        assertFalse(ChatHistoryStore.toLine(msg(9, "完整")).contains("partial"))
     }
 }

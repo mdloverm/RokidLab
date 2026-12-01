@@ -95,6 +95,7 @@ internal object GoalToolProvider : ToolProvider {
             displayNameRes = R.string.ai_tool_list_goals_name,
             descriptionRes = R.string.ai_tool_list_goals_desc,
             risk = ToolRisk.READ_ONLY,
+            sideEffect = false,
             statusText = "正在查看目标…",
             schema = toolSchema(
                 name = "list_goals",

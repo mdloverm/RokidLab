@@ -53,7 +53,8 @@ internal object TimerToolProvider : ToolProvider {
             statusText = "正在处理定时任务…",
             schema = toolSchema(
                 name = "manage_timer",
-                description = "管理**眼镜端**的定时提醒 / 定时任务，一个工具管三种意图。action=\"create\"：创建（「5分钟后提醒我喝水」「明早8点叫我」「17点打开小智」）。action=\"list\"：列出全部（「我有哪些提醒」「几点有提醒」）。action=\"cancel\"：取消（「取消刚才的提醒」「删掉那个闹钟」；全部取消传 all=true）。⚠️ 让**手机响铃**（手机闹钟/倒计时）请用 set_phone_alarm；用户**没说哪一端时先问一句**「让手机响还是眼镜提醒你？」，不要默认任何一端。注意：到点要我自己查资料再汇报，或到点要**播放某首歌**的需求，请改用 schedule_agent_task —— 本工具到点只会念一句固定内容（或在眼镜上打开指定应用），放不了音乐。",
+                description = "管理**眼镜端**的定时提醒 / 定时任务，一个工具管三种意图。action=\"create\"：创建（「5分钟后提醒我喝水」「明早8点叫我」「17点打开小智」）；\"list\"：列出全部；\"cancel\"：取消（全部取消传 all=true）。\n" +
+                    "⚠️ 让**手机响铃**（手机闹钟/倒计时）请用 set_phone_alarm；没说哪端时先问一句「让手机响还是眼镜提醒你？」，不要默认任何一端。到点要**查资料再汇报**或**播放某首歌**的需求改用 schedule_agent_task——本工具到点只念一句固定内容（或打开指定应用），放不了音乐。",
                 parameters = mapOf(
                     "type" to "object",
                     "properties" to mapOf(
@@ -82,7 +83,7 @@ internal object TimerToolProvider : ToolProvider {
             statusText = "正在创建自主任务…",
             schema = toolSchema(
                 name = "schedule_agent_task",
-                description = "创建一个「自主任务」：到点后由我自己去查资料、再主动播报结果 —— 区别于 manage_timer 的 create 只会念一句固定文案。当用户说「每天早上帮我播报天气和日程」「晚上 10 点提醒我总结今天」「每周一提醒我看待办」，以及「X 点播放某首歌」「半小时后放首歌」这类**到点要真的放音乐**的需求时调用。注意：出于安全，自主任务执行时我只有查询类只读工具，外加一项手机上播放/停止音乐的能力（control_music），不会自动拨号、装机或改任何设置；其他写操作请在任务内容里让我先提醒你确认。",
+                description = "创建「自主任务」：到点由我自己查资料、主动播报结果——区别于 manage_timer 只念一句固定文案。用户说「每天早上播报天气和日程」「晚上10点提醒我总结今天」「X 点播放某首歌」这类到点要真做事/放音乐的需求时调用。⚠️ 安全约束：任务执行时我只有查询类只读工具 + 手机播放/停止音乐（control_music），不会自动拨号、装机或改设置；其他写操作请在任务内容里让我先提醒你确认。",
                 parameters = mapOf(
                     "type" to "object",
                     "properties" to mapOf(

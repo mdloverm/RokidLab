@@ -284,6 +284,33 @@ class LabLinkClientTest {
     }
 
     @Test
+    fun `provision retry stays short so link-ready builds session fast`() {
+        // 2026-11-26 冷启动 bug：provision(discover) 失败曾按连接失败一样指数退避
+        // （1s→2s→4s→…→30s）。冷启动期 CXR 未就绪，provision 连续失败一路退到 30s，
+        // 用户「发一条消息」打通 CXR 后仍要干等最多 30s 才重试 discover ⇒ 语音全丢。
+        // 修后 provision 失败固定 BASE(1s) 间隔：链路一就绪，≤~1.5s 内必建链。
+        fake = FakeGlasses(token)
+        val readyAt = java.util.concurrent.atomic.AtomicLong(0L)
+        var provisionCalls = 0
+        val c = newClient(wifiIp = "127.0.0.1", rfcommPort = fake!!.boundPort, provision = {
+            provisionCalls++
+            // 前 3 轮模拟 CXR 未就绪，第 4 轮起放行
+            if (provisionCalls >= 4) {
+                if (readyAt.get() == 0L) readyAt.set(System.currentTimeMillis())
+                true
+            } else false
+        })
+        client = c
+        c.start()
+        // 旧实现：1+2+4s 退避，第 4 轮约在 7s 才发生；新实现：约 3s 内就绪
+        assertTrue("session must come up promptly after provision turns ready",
+            upLatch.await(5, TimeUnit.SECONDS))
+        val ready = readyAt.get()
+        assertTrue("provision must have failed a few rounds first, actual=$provisionCalls", provisionCalls >= 4)
+        assertTrue("readyAt recorded", ready > 0)
+    }
+
+    @Test
     fun `snapshot stays responsive while a dead session is being closed`() {
         // 真机 2026-11-06 13:01:31：ART `Long monitor contention ... connectLoop()
         // (LabLinkClient.kt:196) ... snapshot() for 2.002s` —— ActiveSession.close()

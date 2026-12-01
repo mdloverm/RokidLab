@@ -54,6 +54,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.rokidlab.phone.R
 import com.rokidlab.phone.ai.llm.LlmRegistry
+import com.rokidlab.phone.ai.workbuddy.WorkBuddyAuth
+import com.rokidlab.phone.ai.trae.TraeAuth
 import com.rokidlab.phone.ai.llm.ProviderCatalog
 import com.rokidlab.phone.ai.llm.ProviderConfig
 import com.rokidlab.phone.ai.llm.ProviderPreset
@@ -87,6 +89,15 @@ import kotlinx.coroutines.launch
 private const val PICK_MODEL_ROWS = 8
 
 /**
+ * 倍率展示串：最多两位小数、去掉无意义的尾随 0（`0.50`→"0.5"、`1.00`→"1"、`0.15`→"0.15"）。
+ *
+ * 为什么不留两位定长：各平台官方写法的精度不同——WorkBuddy 写 `x0.11`/`x0.50`，
+ * Trae 写 `0.8x`。统一丢掉尾随 0 后两边都能原样对上，不会出现"×0.50"这种官方从没写过的样子。
+ */
+internal fun fmtRate(rate: Double): String =
+    "%.2f".format(rate).trimEnd('0').trimEnd('.')
+
+/**
  * 供应商 / 模型选择**上拉层**：列出**配置好的**供应商及其支持的模型，行尾是账户余额。
  * 点某条模型 = 切换对话到「该供应商 + 该模型」（写入在线槽位并下发眼镜端）。
  *
@@ -118,6 +129,17 @@ internal fun ProviderPickPanel(
     var balances by remember { mutableStateOf(mapOf<String, String>()) }
     // id → 模型列表（预置推荐清单已移除：填 key 后实拉 /models，最新优先；拉取失败则只显示在用模型）
     var models by remember { mutableStateOf(mapOf<String, List<String>>()) }
+    // 供应商 id → (模型 id → 积分消耗倍率)。
+    // ⚠️ **两层结构是必须的**（2026-11-29 用户反馈纠正）：倍率是各平台**各自的优惠体系**
+    //   （WorkBuddy 的 ×0.15 / Trae 的 ×0.8 互不相干，语义与数值都不同），而模型 id 不是全局
+    //   唯一键（智谱也有 glm-5.4）。扁平 `Map<modelId, Double>` 会把 A 家的倍率挂到 B 家同名模型上。
+    //   分层后天然隔离，渲染时直接按 `credits[preset.id][modelId]` 取，不需要任何品牌判断。
+    var credits by remember { mutableStateOf(mapOf<String, Map<String, Double>>()) }
+    // 模型 id → 官方显示名（仅 WB 填充：WB 目录 id 是 auto/fast-model 这类路由别名，
+    // 官方界面显示的是 name 字段；列表本身仍存 id，保存/切换用的也是 id）
+    var modelNames by remember { mutableStateOf(mapOf<String, String>()) }
+    // 「其余 N 个模型」已展开的供应商 id 集合（点击展开/收起，2026-11-29 用户要求）
+    var expandedProviders by remember { mutableStateOf(setOf<String>()) }
 
     LaunchedEffect(Unit) {
         activeCfg = session?.getOnlineAiConfig()
@@ -139,7 +161,36 @@ internal fun ProviderPickPanel(
                     balances = balances + (c.id to b)
                 }
             }
-            scope.launch(Dispatchers.IO) {
+            // WorkBuddy 走专属目录（官方选择器子集 + 显示名 + 积分倍率），
+            // 不走下面的通用 /models——那个端点对 WB 返回的是假目录
+            if (LlmRegistry.isWorkBuddyBase(c.baseUrl)) {
+                scope.launch(Dispatchers.IO) {
+                    val entries = runCatching { WorkBuddyAuth.fetchPickerModels() }.getOrNull().orEmpty()
+                    if (entries.isNotEmpty()) {
+                        models = models + (c.id to entries.map { it.id }.take(100))
+                        modelNames = modelNames + entries.mapNotNull { e -> e.name?.let { e.id to it } }.toMap()
+                        // 倍率：目录项自带（v3 的 credits，覆盖大多数模型）打底，
+                        // enterprises 端点拉到的为准（插件 token 常见 401，拉不到就保持目录值）
+                        val fromCatalog = entries.mapNotNull { e -> e.credits?.let { e.id to it } }.toMap()
+                        val upstream = runCatching { WorkBuddyAuth.fetchCredits() }.getOrNull().orEmpty()
+                        val merged = fromCatalog + upstream
+                        if (merged.isNotEmpty()) credits = credits + (c.id to merged)
+                    }
+                }
+            } else if (LlmRegistry.isTraeBase(c.baseUrl)) {
+                // Trae 同款：官方目录 get_detail_param（config_name + display_name + 倍率），
+                // 也不走通用 /models。倍率在每行的 features/display_contact_config（JSON 字符串）里
+                scope.launch(Dispatchers.IO) {
+                    val list = runCatching { TraeAuth.fetchModels() }.getOrNull().orEmpty()
+                    if (list.isNotEmpty()) {
+                        models = models + (c.id to list.map { it.id }.take(100))
+                        modelNames = modelNames + list.mapNotNull { e -> e.name?.let { e.id to it } }.toMap()
+                        // 按上游声明的 rate 登记到**本供应商自己的**倍率表（与 WB 表互不干扰）
+                        val rates = list.mapNotNull { e -> e.rate?.let { e.id to it } }.toMap()
+                        if (rates.isNotEmpty()) credits = credits + (c.id to rates)
+                    }
+                }
+            } else scope.launch(Dispatchers.IO) {
                 val fetched = runCatching {
                     LlmRegistry.listModels(c.baseUrl, c.apiKey, c.model)
                 }.getOrNull()
@@ -217,10 +268,20 @@ internal fun ProviderPickPanel(
                         // ⚠️ 先把**当前配置里的模型**并进列表：手输的模型名（自定义端点常见）可能不在
                         //   /models 返回里，不并进来就会出现"在用但列表里看不到"。
                         //   预置推荐清单已移除，拉取失败时只有手输/在用的那一个模型可选。
-                        val list = (
-                            listOf(cfg.model) + models[cfg.id].orEmpty()
-                            ).filter { it.isNotBlank() }.distinct()
-                        list.take(PICK_MODEL_ROWS).forEach { m ->
+                        // WB / Trae 例外（2026-11-29 用户反馈）：保持**官方目录顺序**（Auto 第一、按官方排序），
+                        // 在用模型已在目录里时不再前置——前置会打乱官方排序；只靠行尾对号标识选中。
+                        // 在用模型不在目录里时补到末尾（"在用的必须可见"仍成立）。
+                        val list = if (
+                            LlmRegistry.isWorkBuddyBase(cfg.baseUrl) || LlmRegistry.isTraeBase(cfg.baseUrl)
+                        ) {
+                            (models[cfg.id].orEmpty() + listOf(cfg.model))
+                                .filter { it.isNotBlank() }.distinct()
+                        } else {
+                            (listOf(cfg.model) + models[cfg.id].orEmpty())
+                                .filter { it.isNotBlank() }.distinct()
+                        }
+                        val shown = if (preset.id in expandedProviders) list else list.take(PICK_MODEL_ROWS)
+                        shown.forEach { m ->
                             val isActive = activeCfg?.let {
                                 it.model == m && ProviderCatalog.matchBaseUrl(it.baseUrl)?.id == preset.id
                             } == true
@@ -256,7 +317,8 @@ internal fun ProviderPickPanel(
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 Text(
-                                    text = m,
+                                    // WB 显示官方 name（如 GLM-5.3），其余品牌/未知名显示原 id
+                                    text = modelNames[m] ?: m,
                                     color = if (isActive) BrewChat else BrewTextBright,
                                     fontSize = 12.sp,
                                     fontWeight = if (isActive) FontWeight.Bold else FontWeight.Normal,
@@ -264,17 +326,43 @@ internal fun ProviderPickPanel(
                                     overflow = TextOverflow.Ellipsis,
                                     modifier = Modifier.weight(1f),
                                 )
+                                // 积分消耗倍率（如 ×0.15 / ×0.8）：**只查本供应商自己的倍率表**。
+                                // 各平台的优惠体系互不相干（WB 有 WB 的折扣、Trae 有 Trae 的），
+                                // 分层存储后天然隔离；拉到才显示，缺失不占位，绝不回填别的品牌的值。
+                                credits[preset.id]?.get(m)?.let { rate ->
+                                    Text(
+                                        text = "×${fmtRate(rate)}",
+                                        color = BrewMuted,
+                                        fontSize = 11.sp,
+                                    )
+                                }
                                 if (isActive) {
                                     Text(text = "✓", color = BrewChat, fontSize = 12.sp, fontWeight = FontWeight.Bold)
                                 }
                             }
                         }
                         if (list.size > PICK_MODEL_ROWS) {
+                            // 点击展开/收起（2026-11-29 用户要求：不能只看到"其余 N 个"没下文）
+                            val expanded = preset.id in expandedProviders
                             Text(
-                                text = stringResource(R.string.chat_provider_pick_more, list.size - PICK_MODEL_ROWS),
-                                color = BrewMuted,
+                                text = if (expanded) {
+                                    stringResource(R.string.chat_provider_pick_collapse)
+                                } else {
+                                    stringResource(R.string.chat_provider_pick_more, list.size - PICK_MODEL_ROWS)
+                                },
+                                color = BrewChat,
                                 fontSize = 10.sp,
-                                modifier = Modifier.padding(start = 34.dp, top = 2.dp),
+                                modifier = Modifier
+                                    .padding(start = 34.dp, top = 2.dp)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .clickable {
+                                        expandedProviders = if (expanded) {
+                                            expandedProviders - preset.id
+                                        } else {
+                                            expandedProviders + preset.id
+                                        }
+                                    }
+                                    .padding(horizontal = 6.dp, vertical = 3.dp),
                             )
                         }
                     }

@@ -73,6 +73,15 @@ object ProotShell {
     private const val GUEST_HOME = "/root"
 
     /**
+     * guest 内 DSH 共享 node_modules 路径（rootfs 内置的全量依赖库：zod/openai/anthropic 等）。
+     * 2026-11-26 引入：桌宠插件 standalone.js 顶层 `import { z } from "zod"` 等依赖必须能解析——
+     * proot 环境用 `/usr/bin/env -i` 清空宿主 env，Node 裸跑时只按 local node_modules 解析，
+     * 而桌宠目录只 stub 了两个 Electron 包（standalone 桌面路径才用到），缺 zod/openai → 启动必挂。
+     * 设 NODE_PATH=/opt/dsh/node_modules 即可让 Node 兜底到这里查 DSH 共享库，不污染 PATH。
+     */
+    private const val GUEST_DSH_NODE_MODULES = "/opt/dsh/node_modules"
+
+    /**
      * guest 内的**共享文件夹**固定挂载点：容器与手机交换文件的唯一口子。
      * - 授予「所有文件访问」后直通公共 **下载/Lab**（文件管理器/USB 可见，双向读写）；
      * - 未授权时降级到 App 私有外部目录（功能不中断，只是用户不方便直接看到）。
@@ -259,6 +268,15 @@ object ProotShell {
             if (nodeReady(ctx)) "$GUEST_EXTRAS/node/bin" else null,
             if (ffmpegReady(ctx)) "$GUEST_EXTRAS/ffmpeg/bin" else null,
         ).joinToString(":")
+
+    /**
+     * NODE_PATH 值（仅当 rootfs 里真的有 DSH 共享 node_modules 时才给；防御性：
+     * 重装 rootfs 但保留 extras 时可能缺，此时返回空串 = 不注入）。
+     * 与 [guestExtraPath] 同一块地放，三个 proot 入口共用。
+     */
+    private fun guestNodePath(ctx: Context): String =
+        if (File(rootfsDir(ctx), GUEST_DSH_NODE_MODULES.trimStart('/')).isDirectory)
+            GUEST_DSH_NODE_MODULES else ""
 
     // ═══════════════════ 共享文件夹（/mnt/lab ↔ 下载/Lab）═══════════════════
 
@@ -708,12 +726,14 @@ object ProotShell {
             ) + extraBinds
             val extraPath = guestExtraPath(ctx)
             val pathValue = if (extraPath.isEmpty()) GUEST_PATH else "$GUEST_PATH:$extraPath"
+            val nodePath = guestNodePath(ctx)
             val args = baseArgs(ctx, binds) + listOf(
                 "/usr/bin/env", "-i",
                 "PATH=$pathValue",
                 "HOME=$GUEST_HOME",
                 "TERM=dumb",
                 "LANG=C.UTF-8",
+            ) + (if (nodePath.isNotEmpty()) listOf("NODE_PATH=$nodePath") else emptyList()) + listOf(
                 "/bin/bash", "--noprofile", "--norc", "/tmp/$name",
             )
             exec(ctx, args, timeoutSec, onStdoutLine, onStderrLine)
@@ -869,12 +889,14 @@ object ProotShell {
                 val binds = listOfNotNull(ensureShareBind(ctx), ensureExtrasBind(ctx), ensureDownloadBind(ctx))
                 val extraPath = guestExtraPath(ctx)
                 val pathValue = if (extraPath.isEmpty()) GUEST_PATH else "$GUEST_PATH:$extraPath"
+                val nodePath = guestNodePath(ctx)
                 val args = baseArgs(ctx, binds) + listOf(
                     "/usr/bin/env", "-i",
                     "PATH=$pathValue",
                     "HOME=$GUEST_HOME",
                     "TERM=dumb",
                     "LANG=C.UTF-8",
+                ) + (if (nodePath.isNotEmpty()) listOf("NODE_PATH=$nodePath") else emptyList()) + listOf(
                     "/bin/bash", "--noprofile", "--norc", "/tmp/$name",
                 )
                 // ⚠️ stdin 不重定向 —— 保留管道就是交互通道本身（与 ProcessRun.run 相反）。
@@ -1311,6 +1333,7 @@ object ProotShell {
             )
             val extraPath = guestExtraPath(ctx)
             val pathValue = if (extraPath.isEmpty()) GUEST_PATH else "$GUEST_PATH:$extraPath"
+            val nodePath = guestNodePath(ctx)
             val args = baseArgs(ctx, binds) + listOf(
                 "/usr/bin/env", "-i",
                 "PATH=$pathValue",
@@ -1318,6 +1341,7 @@ object ProotShell {
                 "TERM=dumb",
                 "LANG=C.UTF-8",
                 "PREVIEW_PORT=$previewPort",
+            ) + (if (nodePath.isNotEmpty()) listOf("NODE_PATH=$nodePath") else emptyList()) + listOf(
                 "/bin/bash", "--noprofile", "--norc", "/tmp/$name",
             )
             // 与「换整个 rootfs」互斥：只在拉起进程这一瞬持有（见 KDoc 第 2 点）

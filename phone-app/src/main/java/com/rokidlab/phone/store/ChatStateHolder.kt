@@ -266,11 +266,35 @@ internal object ChatStateHolder {
      *
      * @param anchorAt 本轮过程消息下标；&lt;0 表示本轮没有过程消息（兜底另起一条）
      */
-    private fun placeReply(reply: String, usage: MsgUsage?, turn: Int?, anchorAt: Int) {
+    /**
+     * 候选 AI 气泡是否「属于本轮」（2026-12-01 修，快路回复并进上一轮气泡事故）。
+     *
+     * 两个收尾落点（[placeReply] 分支① / [finalizeLastAi] 兜底循环）都是"找一条已有的
+     * AI 正文气泡来收尾"，但只看形态（[ChatMsg.isReplyText] / 非用户非状态）不看轮次 ——
+     * 直办/闲聊**快路**（QuickActionRouter）没有过程锚点、没有流式气泡，收尾时
+     * 上一轮的正文气泡就成了唯一候选，新回复被 `preserveOnReplace` 用 `\n\n`
+     * 追加进去（真机：turn2「播放西厢」的「已开始播放…」被并进 turn1 的定位回复，
+     * 且候选的 turn 还被覆盖成本轮号）。校验口径（保守，避免误伤流式收尾）：
+     * 候选 turn 明确存在**且**与本轮不同 ⇒ 不属于本轮；候选 turn == null 视为本轮
+     * （流式气泡创建时通常还没带轮号，收尾才补）；本轮 turn == null 不校验（旧路径）。
+     */
+    private fun belongsToCurrentTurn(candidate: ChatMsg, turn: Int?): Boolean =
+        turn == null || candidate.turn == null || candidate.turn == turn
+
+    private fun placeReply(
+        reply: String,
+        usage: MsgUsage?,
+        turn: Int?,
+        anchorAt: Int,
+        partial: Boolean = false,
+    ) {
         val anchorId = messages.getOrNull(anchorAt)?.id
-        // ① 本轮已有的流式正文气泡（必须在过程消息之后，否则会撞到上一轮的回复）
+        // ① 本轮已有的流式正文气泡（必须在过程消息之后，否则会撞到上一轮的回复；
+        //    "本轮"由轮次归属校验兜住 —— 跨轮候选一律不算，见 [belongsToCurrentTurn]）
         val replyIdx = if (anchorAt >= 0) {
-            messages.indices.lastOrNull { i -> i > anchorAt && messages[i].isReplyText() } ?: -1
+            messages.indices.lastOrNull { i ->
+                i > anchorAt && messages[i].isReplyText() && belongsToCurrentTurn(messages[i], turn)
+            } ?: -1
         } else {
             val li = messages.size - 1
             if (li >= 0 && messages[li].isReplyText()) li else -1
@@ -293,6 +317,7 @@ internal object ChatStateHolder {
                 content = preserveOnReplace(old.content, reply),
                 usage = if (anchorAt >= 0) null else (usage ?: old.usage),
                 turn = turn ?: old.turn,
+                partial = partial,
             )
             messages[replyIdx] = merged
             persist(merged)
@@ -312,7 +337,7 @@ internal object ChatStateHolder {
                 messages[anchorAt] = costed
                 persist(costed)
             }
-            add(false, reply, usage = null, turn = turn)
+            add(false, reply, usage = null, turn = turn, partial = partial)
             return
         }
         // ③ 无文件：正文并进过程气泡（历史形态不变）
@@ -322,13 +347,14 @@ internal object ChatStateHolder {
                 content = preserveOnReplace(old.content, reply),
                 usage = usage ?: old.usage,
                 turn = turn ?: old.turn,
+                partial = partial,
             )
             messages[anchorAt] = merged
             persist(merged)
             touchSession()
             return
         }
-        add(false, reply, usage = usage, turn = turn)
+        add(false, reply, usage = usage, turn = turn, partial = partial)
     }
 
     /**
@@ -1070,10 +1096,14 @@ internal object ChatStateHolder {
         usage: MsgUsage? = null,
         turn: Int? = null,
         failed: Boolean = false,
+        partial: Boolean = false,
     ): ChatMsg {
         val id = msgIdCounter.incrementAndGet()
         val time = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date())
-        val msg = ChatMsg(id, isUser, content, time, isStatus, usage = usage, turn = turn, failed = failed)
+        val msg = ChatMsg(
+            id, isUser, content, time, isStatus,
+            usage = usage, turn = turn, failed = failed, partial = partial,
+        )
         messages.add(msg)
         trimIfNeeded()
         persist(msg)
@@ -1456,10 +1486,14 @@ internal object ChatStateHolder {
      * 过程消息认 [traceAnchorId] 锚点；锚点缺失时退回旧判据
      * （末尾那条非用户、非状态、trace 非空的）。
      */
-    fun finalizeTraceReply(reply: String, usage: MsgUsage? = null, turn: Int? = null) =
-        runOnMain { finalizeTraceReplyOnMain(reply, usage, turn) }
+    fun finalizeTraceReply(
+        reply: String,
+        usage: MsgUsage? = null,
+        turn: Int? = null,
+        partial: Boolean = false,
+    ) = runOnMain { finalizeTraceReplyOnMain(reply, usage, turn, partial) }
 
-    private fun finalizeTraceReplyOnMain(reply: String, usage: MsgUsage?, turn: Int?) {
+    private fun finalizeTraceReplyOnMain(reply: String, usage: MsgUsage?, turn: Int?, partial: Boolean) {
         val anchorAt = traceAnchorIndex()
         val lastIdx = messages.size - 1
         val at = if (anchorAt >= 0) {
@@ -1485,7 +1519,7 @@ internal object ChatStateHolder {
             persist(settled)
         }
         // ② 正文落点（2026-10-10）：见 [placeReply] —— 「过程 → 文件气泡 → 正文」
-        placeReply(reply, usage, turn, at)
+        placeReply(reply, usage, turn, at, partial)
         // ★ H3（2026-10-12 修）：本轮到此结束，锚点必须作废 —— 与 [finishTraceOnMain] 同一口径。
         //   漏清会让下一轮（无锚点时）仍指向这一条，把新过程写进上一轮的回复气泡里。
         traceAnchorId = 0L
@@ -1591,24 +1625,35 @@ internal object ChatStateHolder {
      * ★ 2026-10-17 审计修：内部 [runOnMain]（同 [appendAiDelta]）—— 调用方不再
      *   需要页面级 scope 切主线程，答案投递与页面生命周期解钩。
      */
-    fun finalizeLastAi(fullContent: String, usage: MsgUsage? = null, turn: Int? = null) = runOnMain {
+    fun finalizeLastAi(
+        fullContent: String,
+        usage: MsgUsage? = null,
+        turn: Int? = null,
+        partial: Boolean = false,
+    ) = runOnMain {
         val anchorAt = traceAnchorIndex()
         if (anchorAt >= 0) {
             // 正文落点统一走 placeReply（2026-10-10）：本轮有文件气泡时正文排到它们之后，
             // 否则仍并进过程气泡 —— 这里不再直接写锚点。
-            placeReply(fullContent, usage, turn, anchorAt)
+            placeReply(fullContent, usage, turn, anchorAt, partial)
             return@runOnMain
         }
         for (i in messages.size - 1 downTo 0) {
             val m = messages[i]
             // ⚠️ H4（2026-10-12 修）：必须排除**文件 / 图片气泡** —— 旧判据只有「非用户、非状态」，
             //    末尾那几条正好是文件/图片卡时会把正文写进它们的 caption 里（文件卡凭空多出一段话）。
-            if (!m.isUser && !m.isStatus && m.filePath == null && m.imageUrl == null) {
+            // ⚠️ 2026-12-01 修：还必须排除**上一轮**的正文气泡 —— 快路/直办轮（无锚点无流式）
+            //    走到这里时，末尾最近的 AI 气泡是上一轮的回复，旧判据会把它当收尾目标，
+            //    新回复被 `\n\n` 追加进旧气泡（真机：turn2「已开始播放《西厢》」并进 turn1 定位回复）。
+            if (!m.isUser && !m.isStatus && m.filePath == null && m.imageUrl == null &&
+                belongsToCurrentTurn(m, turn)
+            ) {
                 // 已经有了的就别抹掉：新值缺失只说明"这次没拿到"，不代表之前那条是错的
                 val updated = m.copy(
                     content = preserveOnReplace(m.content, fullContent),
                     usage = usage ?: m.usage,
                     turn = turn ?: m.turn,
+                    partial = partial,
                 )
                 messages[i] = updated
                 persist(updated)
@@ -1616,7 +1661,7 @@ internal object ChatStateHolder {
                 return@runOnMain
             }
         }
-        add(false, fullContent, usage = usage, turn = turn)
+        add(false, fullContent, usage = usage, turn = turn, partial = partial)
     }
 
     /**

@@ -32,6 +32,20 @@ internal data class CxrAppOperation(
     val onReady: (CXRLink) -> Unit,
     val onFailure: () -> Unit,
     val onBindFailure: () -> Unit = onFailure,
+    /**
+     * `onReady` 执行后是否立即结束本次「连接操作」、撤掉超时定时器。
+     *
+     * 默认 false：绝大多数操作在 onReady 里发出 SDK 调用后**还要等回调**
+     * （安装/卸载/启动/停止/查询/拍照），超时是回调不来的必要兜底，必须保留。
+     *
+     * true 只给「onReady 即启动一个与链路无关的本地长任务」的场景 —— 目前仅 AI 文字发送：
+     * onReady 里 launch 的是本地模型生成（多轮工具循环可达几十秒~分钟），
+     * 它不依赖任何眼镜 SDK 回调，连接操作本身在 onReady 那一刻就已完成。
+     * 若保留超时，timeoutJob 会在生成中途触发 onFailure → `session.cleanup()` →
+     * `abortCurrentAi()` 把在途生成 cancel（2026-12-01 真机：连接已成功、
+     * cxrlConnected=true，15s 超时仍误杀第二轮模型请求 → 整条消息无回复）。
+     */
+    val completeOnReady: Boolean = false,
 )
 
 /**
@@ -66,7 +80,10 @@ class ConnectionService(private val session: com.rokidlab.phone.glasses.CxrLHiRo
         lateinit var myOp: CxrAppOperation
         myOp = CxrAppOperation(
             packageName = packageName,
-            timeoutMillis = 90_000,
+            // 180s：APK（RokidLink ≈12.8MB）经蓝牙通道上传，冷启动链路实测远慢于热路径
+            //（2026-12-01 真机：首次上传 90s 内无任何进度回调被杀，重试后 17~22s 即返回）。
+            // 上传期间 SDK 无进度回调，超时只能干等——放宽到 180s 换取冷启动余量。
+            timeoutMillis = 180_000,
             timeoutMessage = session.appContext.getString(R.string.waiting_install_result, targetHostApp.displayName),
             bindMessage = session.appContext.getString(R.string.binding_service, targetHostApp.displayName),
             configureFailureMessage = session.appContext.getString(R.string.cxrl_config_failed),
@@ -77,15 +94,17 @@ class ConnectionService(private val session: com.rokidlab.phone.glasses.CxrLHiRo
                 session.onStatus(session.appContext.getString(R.string.cxrl_ready_installing))
                 link.appUploadAndInstall(apkFile.absolutePath, glassAppCallback(
                     onInstall = { success ->
-                        // 代际检查：session.pendingOperation 已被后一个 connectAndRunCustomAppOperation
-                        // （cleanup 开头就清掉了）替换，本回调是迟到的孤儿回调，绝不能清状态
-                        if (session.pendingOperation !== myOp) {
-                            android.util.Log.w("CxrLInstall", "connectAndUpload: onInstall skipped (orphan, pendingOp replaced)")
-                            return@glassAppCallback
+                        // 身份校验收尾：pendingOperation 被后续操作替换时本回调是迟到孤儿，
+                        // 状态绝不能碰（completeActiveOperation(myOp) 返回 false 跳过）；
+                        // 但结果必须透传 onInstallResult——否则调用方（引导页/设置页）永远
+                        // 等不到回执、updateBusy 不复位，界面卡死转圈（2026-12-01 真机）。
+                        val completed = completeActiveOperation(myOp)
+                        if (!completed) {
+                            android.util.Log.w("CxrLInstall", "connectAndUpload: onInstall orphan (pendingOp replaced), deliver result=$success only")
+                        } else {
+                            session.onStatus(if (success) session.appContext.getString(R.string.glasses_install_success) else session.appContext.getString(R.string.glasses_install_failed))
+                            session.onBusyChanged(false)
                         }
-                        completeActiveOperation()
-                        session.onStatus(if (success) session.appContext.getString(R.string.glasses_install_success) else session.appContext.getString(R.string.glasses_install_failed))
-                        session.onBusyChanged(false)
                         onInstallResult?.invoke(success)
                     },
                 ))
@@ -127,7 +146,7 @@ class ConnectionService(private val session: com.rokidlab.phone.glasses.CxrLHiRo
                             android.util.Log.w("CxrLInstall", "connectAndQuery: onQuery skipped (orphan, pendingOp replaced)")
                             return@glassAppCallback
                         }
-                        completeActiveOperation()
+                        completeActiveOperation(myOp)
                         session.onQueryResult?.invoke(packageName, installed)
                         queryNext(authToken, targetHostApp)
                     },
@@ -171,13 +190,13 @@ class ConnectionService(private val session: com.rokidlab.phone.glasses.CxrLHiRo
                 session.onStatus(session.appContext.getString(R.string.cxrl_ready_uninstalling, packageName))
                 link.appUninstall(glassAppCallback(
                     onUninstall = { success ->
-                        if (session.pendingOperation !== myOp) {
-                            android.util.Log.w("CxrLInstall", "connectAndUninstall: onUninstall skipped (orphan, pendingOp replaced)")
-                            return@glassAppCallback
+                        val completed = completeActiveOperation(myOp)
+                        if (!completed) {
+                            android.util.Log.w("CxrLInstall", "connectAndUninstall: onUninstall orphan (pendingOp replaced), deliver result=$success only")
+                        } else {
+                            session.onStatus(if (success) session.appContext.getString(R.string.glasses_uninstall_success) else session.appContext.getString(R.string.glasses_uninstall_failed))
+                            session.onBusyChanged(false)
                         }
-                        completeActiveOperation()
-                        session.onStatus(if (success) session.appContext.getString(R.string.glasses_uninstall_success) else session.appContext.getString(R.string.glasses_uninstall_failed))
-                        session.onBusyChanged(false)
                         onUninstallResult?.invoke(success)
                     },
                 ))
@@ -220,8 +239,10 @@ class ConnectionService(private val session: com.rokidlab.phone.glasses.CxrLHiRo
                     override fun onInstallAppResult(success: Boolean) = Unit
                     override fun onUnInstallAppResult(success: Boolean) = Unit
                     override fun onOpenAppResult(success: Boolean) {
-                        if (session.pendingOperation !== myOp) {
-                            android.util.Log.w("CxrLInstall", "connectAndLaunch: onOpenAppResult skipped (orphan, pendingOp replaced)")
+                        val completed = completeActiveOperation(myOp)
+                        if (!completed) {
+                            android.util.Log.w("CxrLInstall", "connectAndLaunch: onOpenAppResult orphan (pendingOp replaced), deliver result=$success only")
+                            onLaunchResult?.invoke(success)
                             return
                         }
                         if (success) {
@@ -241,7 +262,6 @@ class ConnectionService(private val session: com.rokidlab.phone.glasses.CxrLHiRo
                                 session.onStatus(session.appContext.getString(R.string.cmd_result, sendCmdAfterLaunch, cmdResult))
                             }
                         }
-                        completeActiveOperation()
                         session.onStatus(if (success) session.appContext.getString(R.string.glasses_launch_success, packageName) else session.appContext.getString(R.string.glasses_launch_failed, packageName))
                         session.onBusyChanged(false)
                         onLaunchResult?.invoke(success)
@@ -286,13 +306,13 @@ class ConnectionService(private val session: com.rokidlab.phone.glasses.CxrLHiRo
                     override fun onUnInstallAppResult(success: Boolean) = Unit
                     override fun onOpenAppResult(success: Boolean) = Unit
                     override fun onStopAppResult(success: Boolean) {
-                        if (session.pendingOperation !== myOp) {
-                            android.util.Log.w("CxrLInstall", "connectAndStop: onStopAppResult skipped (orphan, pendingOp replaced)")
-                            return
+                        val completed = completeActiveOperation(myOp)
+                        if (!completed) {
+                            android.util.Log.w("CxrLInstall", "connectAndStop: onStopAppResult orphan (pendingOp replaced), deliver result=$success only")
+                        } else {
+                            session.onStatus(if (success) session.appContext.getString(R.string.glasses_stop_success, packageName) else session.appContext.getString(R.string.glasses_stop_failed, packageName))
+                            session.onBusyChanged(false)
                         }
-                        completeActiveOperation()
-                        session.onStatus(if (success) session.appContext.getString(R.string.glasses_stop_success, packageName) else session.appContext.getString(R.string.glasses_stop_failed, packageName))
-                        session.onBusyChanged(false)
                         onStopResult?.invoke(success)
                     }
                     override fun onGlassAppResume(resumed: Boolean) = Unit
@@ -338,7 +358,12 @@ class ConnectionService(private val session: com.rokidlab.phone.glasses.CxrLHiRo
                         if (connected) {
                             session.asrBridge.start()
                             // 环境音录入不自动恢复：默认关、由用户显式开启（顶栏耳朵按钮/工具）
-                        } else session.asrBridge.stop()
+                        }
+                        // connected=false 不再停 ASR 桥（2026-11-27）：推送通道独立于 CXR 链路，
+                        // CXR 断开/重连窗口里推送可能仍然健康 —— 停桥会让眼镜端 IdleExitGuard
+                        // 失去判活主信号，15s 后误退进程（Lab 还开着）。桥的启停收敛到
+                        // MainActivity（会话替换 / 真退出），此处只随链路状态启停 ping 由
+                        // start() 内部管理（link 为 null 时 ping 自行跳过，不会误发）。
                         session.notifyConnectionChanged()
                         maybeRunPendingOperation()
                     }
@@ -442,11 +467,32 @@ class ConnectionService(private val session: com.rokidlab.phone.glasses.CxrLHiRo
             // 注册统一指令监听（眼镜按键拍照问AI / WiFi 连接状态等），再执行具体操作
             session.registerGlobalCmdListener(link)
             operation.onReady(link)
+            // 「onReady 即启动本地长任务」的操作（AI 文字发送）：连接操作到这就完成了，
+            // 立刻撤掉超时定时器——否则 timeoutJob 会在生成中途误判连接失败、触发
+            // onFailure → cleanup → abortCurrentAi 把在途生成 cancel（2026-12-01 真机）。
+            // 注意在 operationLock 同步块内调用：completeActiveOperation 会取消 timeoutJob
+            // 并清 pendingOperation，与超时回调同一把锁，避免超时协程刚好并发进入。
+            if (operation.completeOnReady) {
+                android.util.Log.i(TAG, "maybeRunPendingOperation: completeOnReady -> cancel timeout for ${operation.timeoutMessage}")
+                completeActiveOperation(operation)
+            }
         }
     }
 
-    internal fun completeActiveOperation() {
-        android.util.Log.i("CxrLInstall", "completeActiveOperation() called")
+    /**
+     * 结束当前在途操作（清状态 + 取消超时定时器）。
+     *
+     * @param op 操作身份。带身份时在锁内校验 `pendingOperation === op`：
+     *   不匹配说明本回调是迟到孤儿（pendingOperation 已被后续操作替换），
+     *   返回 false 且**绝不清状态**——否则会把新操作的 timeoutJob/pendingOperation
+     *   也清掉，导致新操作永远等不到 onReady/结果（2026-12-01 真机：query 链路
+     *   finishQueries 的收尾与紧接其后的 install 注册竞态，install 的结果回调
+     *   被误判孤儿，引导页永远转圈）。
+     *   返回值语义：true = 本操作被本次调用完成；false = 孤儿跳过（状态属于别的操作）。
+     *   无参调用保持旧语义（完成「当前」操作），供发起方同步收尾场景使用。
+     */
+    internal fun completeActiveOperation(op: CxrAppOperation? = null): Boolean {
+        android.util.Log.i("CxrLInstall", "completeActiveOperation() called${if (op != null) " (with op identity)" else ""}")
         synchronized(session.operationLock) {
             // 代际保护：如果 pendingOperation 已被 cleanup() 清成 null，说明当前操作
             // 已被后一个 connectAndRunCustomAppOperation 淘汰，本回调是迟到的孤儿回调，
@@ -456,13 +502,18 @@ class ConnectionService(private val session: com.rokidlab.phone.glasses.CxrLHiRo
             //  迟到到达 → 调 completeActiveOperation → 把紧接其后的 install 操作的状态清了）
             if (session.pendingOperation == null) {
                 android.util.Log.w("CxrLInstall", "completeActiveOperation: pendingOperation already null (orphan late callback), skip")
-                return
+                return false
+            }
+            if (op != null && session.pendingOperation !== op) {
+                android.util.Log.w("CxrLInstall", "completeActiveOperation: pendingOperation is another op (orphan late callback), skip")
+                return false
             }
             session.operationCompleted = true
             session.timeoutJob?.cancel()
             session.timeoutJob = null
             session.pendingOperation = null
             session.operationStarted = false
+            return true
         }
     }
 
@@ -494,7 +545,12 @@ class ConnectionService(private val session: com.rokidlab.phone.glasses.CxrLHiRo
 
     internal fun finishQueries() {
         val complete = session.onQueryComplete
-        session.cleanup()
+        // 后台安装状态查询收尾（含超时 onFailure → queryNext → finishQueries）：
+        // 眼镜离线时每 15~30s 触发一次，旧实现走默认 cleanup() → abortCurrentAi()
+        // → cancel 生成协程，手机本地的 run_shell 在 ProcessBuilder.start() 当场
+        // InterruptedException（2026-11-29 真机第二次复现，代际 bump 日志实锤）。
+        // 查状态不是用户叫停 AI，查询收尾只拆连接、不 bump 代际。
+        session.cleanup(abortInFlightAi = false)
         session.queryQueue.clear()
         session.onQueryResult = null
         session.onQueryComplete = null

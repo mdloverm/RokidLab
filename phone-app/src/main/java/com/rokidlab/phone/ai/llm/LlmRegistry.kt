@@ -2,11 +2,16 @@ package com.rokidlab.phone.ai.llm
 
 import android.content.Context
 import android.util.Log
+import com.rokidlab.phone.ai.ChatTurn
 import com.rokidlab.phone.ai.LocalOllamaManager
 import com.rokidlab.phone.ai.OpenAiService
 import com.rokidlab.phone.ai.dsh.PluginServiceKeys
 import com.rokidlab.phone.ai.dsh.PluginServiceRegistry
+import com.rokidlab.phone.ai.workbuddy.WorkBuddyAuth
+import com.rokidlab.phone.ai.trae.TraeAuth
+import com.rokidlab.phone.ai.trae.TraeProtocolAdapter
 import com.rokidlab.phone.domain.AiConfig
+import org.json.JSONArray
 import org.json.JSONObject
 
 /**
@@ -139,6 +144,51 @@ internal object LlmRegistry {
         return b.contains("127.0.0.1") || b.contains("localhost") || b.contains("11434")
     }
 
+    /**
+     * 是否 WorkBuddy 原生 provider 端点（2026-11-29）。
+     *
+     * 判据：host 命中 copilot.tencent.com / workbuddy.cn / workbuddy.ai。命中后
+     * newServiceBuiltIn 会注入 WorkBuddy 身份头（X-IDE-* / X-Product / X-User-Id …
+     * 否则上游 11128 拒）+ 用缓存的 OAuth access token 覆盖 apiKey。
+     * 未登录时身份头为空、apiKey 保持槽位原值 → 请求照发，由上游返回 401 提示重新登录。
+     */
+    fun isWorkBuddyBase(baseUrl: String): Boolean {
+        val b = baseUrl.lowercase()
+        return b.contains("copilot.tencent.com") ||
+            b.contains("workbuddy.cn") || b.contains("workbuddy.ai")
+    }
+
+    /** WorkBuddy 端点专属的额外头 + apiKey（未登录时头为空、key 原样返回） */
+    private fun workBuddyExtras(cfg: AiConfig): Pair<String, Map<String, String>> {
+        if (!isWorkBuddyBase(cfg.baseUrl)) return cfg.apiKey to emptyMap()
+        val token = WorkBuddyAuth.cachedAccessToken()
+        val headers = WorkBuddyAuth.cachedChatHeaders()
+        // 有 OAuth token 就覆盖槽位 apiKey（槽位里存的也是 token，但缓存的是刷新后的最新值）
+        return (token?.takeIf { it.isNotBlank() } ?: cfg.apiKey) to headers
+    }
+
+    /**
+     * 是否 Trae（国内版 SOLO）原生 provider 端点（2026-11-29）。
+     *
+     * 判据：host 命中 `trae-api-cn.mchost.guru`（Trae 的 API 网关域名）。
+     * 命中后：
+     *  - 注入 `Cloud-IDE-JWT` 等身份头（见 [TraeAuth.chatHeaders]）；
+     *  - 注入 [TraeProtocolAdapter]（请求体改写 + SSE 翻译，上游不是 OpenAI 协议）；
+     *  - 思考控制：⚠️ 旧注释「上游不认 thinking / reasoning_effort 会 4001」**已被
+     *    2026-11-30 真机原始帧证伪**——改写后请求体带着 thinking 字段透传，未被拒但
+     *    **被忽略**（glm-5.3-flash reasoning 照常输出）。reasoning_effort 未实测，
+     *    由 [ReasoningEffortMatrix] 按 DSH 矩阵尝试下发、被拒由退避机制兜底。
+     */
+    fun isTraeBase(baseUrl: String): Boolean =
+        baseUrl.lowercase().contains("trae-api-cn.mchost.guru")
+
+    /** Trae 端点专属头 + apiKey（未登录时头为空、key 原样返回） */
+    private fun traeExtras(cfg: AiConfig): Pair<String, Map<String, String>> {
+        if (!isTraeBase(cfg.baseUrl)) return cfg.apiKey to emptyMap()
+        val token = TraeAuth.cachedAccessToken()
+        return (token?.takeIf { it.isNotBlank() } ?: cfg.apiKey) to TraeAuth.cachedChatHeaders()
+    }
+
     /** 解析本次请求真正会打到哪个模型、它有哪些能力 */
     fun route(cfg: AiConfig, ctx: Context? = null, options: Options = Options()): ModelRoute {
         val local = isLocalBase(cfg.baseUrl)
@@ -226,6 +276,24 @@ internal object LlmRegistry {
     /** 内置构造实现（原 newService 方法体逐字保留）；仅在无覆盖或插件失败时执行。 */
     private fun newServiceBuiltIn(cfg: AiConfig, profile: Profile, options: Options = Options()): OpenAiService {
         val local = isLocalBase(cfg.baseUrl)
+        // ⚠️ Trae 与 WorkBuddy 互斥（host 判据不重叠），后者优先判断以保持既有顺序
+        val trae = !isWorkBuddyBase(cfg.baseUrl) && isTraeBase(cfg.baseUrl)
+        // conversation_id 前缀缓存指纹：只对已知支持该字段的 WorkBuddy 网关打开。
+        // Trae 走私有协议改写会把该字段丢掉，标准端点/本地 Ollama 则可能整请求 400。
+        val convIdOptIn = !trae && isWorkBuddyBase(cfg.baseUrl)
+        // 输出预算按已知窗口收敛（避免小窗口端点 400 白烧一整轮固定开销）。
+        // ⚠️ 本地 Ollama 不收敛：它对超窗口 max_tokens 通常容忍，且用户可自调 num_ctx；
+        //    贸然砍到窗口一半会让"写大文件"这类输出密集任务凭空失败。
+        val windowTokens = if (local) 0 else capabilities(cfg, null, options).contextWindow
+        // WorkBuddy 原生 provider：注入身份头 + 用最新 OAuth token 覆盖 apiKey
+        val (wbKey, wbHeaders) = workBuddyExtras(cfg)
+        val (traeKey, traeHeaders) = traeExtras(cfg)
+        val effectiveKey = if (trae) traeKey else wbKey
+        val extra = if (trae) traeHeaders else wbHeaders
+        /** 每次构造都 new：适配器带「上一个 event:」的流内状态，不能跨请求共享 */
+        fun adapter() = if (trae) TraeProtocolAdapter() else null
+        // Trae 上游 Go struct 不认 thinking / reasoning_effort（会 4001 param is invalid）
+        val enableThinking = !local && !trae && options.thinkingEnabled
         // 思考轮统一用放宽的读超时（见 CHAT_REMOTE_THINKING_TIMEOUT_MS）；本地端点另有更长超时
         val chatTimeoutMs = when {
             local -> CHAT_LOCAL_TIMEOUT_MS
@@ -234,15 +302,19 @@ internal object LlmRegistry {
         }
         return when (profile) {
             Profile.CHAT -> OpenAiService(
-                apiKey = cfg.apiKey,
+                apiKey = effectiveKey,
                 model = cfg.model,
                 baseUrl = cfg.baseUrl,
                 readTimeoutMs = chatTimeoutMs,
+                extraHeaders = extra,
+                protocolAdapter = adapter(),
+                conversationIdOptIn = convIdOptIn,
+                contextWindowTokens = windowTokens,
                 extraBody = if (local) options.localParams else null,
-                thinkingEnabled = !local && options.thinkingEnabled,
+                thinkingEnabled = enableThinking,
                 // P0-5 思考深度分档：任务轮默认 medium（闲聊/路由轮 thinking 关闭，不附带）；
                 // 调用方可用 options.reasoningEffort 覆盖默认档
-                reasoningEffort = if (!local && options.thinkingEnabled) {
+                reasoningEffort = if (enableThinking) {
                     options.reasoningEffort ?: REASONING_EFFORT_TASK
                 } else {
                     null
@@ -250,16 +322,24 @@ internal object LlmRegistry {
             )
 
             Profile.BACKGROUND -> OpenAiService(
-                apiKey = cfg.apiKey,
+                apiKey = effectiveKey,
                 model = cfg.model,
                 baseUrl = cfg.baseUrl,
                 readTimeoutMs = BACKGROUND_TIMEOUT_MS,
+                extraHeaders = extra,
+                protocolAdapter = adapter(),
+                conversationIdOptIn = convIdOptIn,
+                contextWindowTokens = windowTokens,
             )
 
             Profile.SUBAGENT -> OpenAiService(
-                apiKey = cfg.apiKey,
+                apiKey = effectiveKey,
                 model = cfg.model,
                 baseUrl = cfg.baseUrl,
+                extraHeaders = extra,
+                protocolAdapter = adapter(),
+                conversationIdOptIn = convIdOptIn,
+                contextWindowTokens = windowTokens,
                 // 与主对话同量级的超时：子代理是同步调用（主循环在等结论），
                 // 而且它一轮里可能读一整篇网页 —— 8s 会把正常调研直接判死
                 readTimeoutMs = if (local) CHAT_LOCAL_TIMEOUT_MS else CHAT_REMOTE_THINKING_TIMEOUT_MS,
@@ -268,15 +348,19 @@ internal object LlmRegistry {
                 //   "过程"在走）。改造前它走默认 thinkingEnabled=false → 请求显式关思考，
                 //   等于让最强 agent 档位干着最不需要动脑的活。仍按 !local 收口：本地小模型
                 //   的思考由 localParams 自行调参。
-                thinkingEnabled = !local,
+                thinkingEnabled = enableThinking,
                 // P0-5：子代理思考档位固定 high —— 调研要交叉比对多份资料，值得多想
-                reasoningEffort = if (!local) REASONING_EFFORT_SUBAGENT else null,
+                reasoningEffort = if (enableThinking) REASONING_EFFORT_SUBAGENT else null,
             )
 
             Profile.DIGEST -> OpenAiService(
-                apiKey = cfg.apiKey,
+                apiKey = effectiveKey,
                 model = cfg.model,
                 baseUrl = cfg.baseUrl,
+                extraHeaders = extra,
+                protocolAdapter = adapter(),
+                conversationIdOptIn = convIdOptIn,
+                contextWindowTokens = windowTokens,
                 // 15s：覆盖"几千字符输入 + 几百字符摘要"的正常生成耗时（见 Profile.DIGEST 的说明）
                 readTimeoutMs = DIGEST_TIMEOUT_MS,
                 // 摘要是机械活：不开思考、不带调参 —— 失败可弃（本地摘要兜底）
@@ -284,8 +368,85 @@ internal object LlmRegistry {
         }
     }
 
+    // ═══════════════════ 桌宠 / dsh 契约插件的旁路统一入口 ═══════════════════
+
+    /**
+     * 桌宠旁路 OAuth 凭证保鲜（2026-11-30）。
+     *
+     * 背景：WorkBuddy / Trae 的 token 有有效期，`refreshIfNeeded()` 此前只在**登录卡**
+     * 的 LaunchedEffect 里调；桌宠悬浮在聊天页上时不走那页，token 一过期就拿着旧值
+     * 请求 → 上游 401 → 桌宠「对话没反应」。主对话链路能正常用是因为它另有刷新时机。
+     *
+     * 判据：
+     * - 有 OAuth 凭据且已过期 → 同步刷新；刷新失败返回 false（调用方回 credential-expired，
+     *   不混成 generate-error——后者会掩盖「需要重新登录」这个真实原因）；
+     * - **无 OAuth 凭据**（手填 key 指向同一域名）→ 返回 true，维持原行为由上游判定，
+     *   不把这类用户误杀成 credential-expired。
+     * - 普通 OpenAI 兼容端点没有 OAuth 概念 → 直接 true。
+     *
+     * 阻塞方法（refresh 含网络），须在 IO 线程调用；两个桌宠桥已有 worker + latch 包着。
+     */
+    fun freshPetCredential(ctx: Context, cfg: AiConfig): Boolean = when {
+        isWorkBuddyBase(cfg.baseUrl) -> {
+            if (WorkBuddyAuth.getCredential(ctx) == null) true
+            else WorkBuddyAuth.refreshIfNeeded(ctx)
+        }
+        isTraeBase(cfg.baseUrl) -> {
+            if (TraeAuth.getCredential(ctx) == null) true
+            else TraeAuth.refreshIfNeeded(ctx)
+        }
+        else -> true
+    }
+
+    /**
+     * 桌宠一句话对话的**统一入口**：凭证保鲜 + 流式请求 + CHAT 档超时 + 2 次尝试。
+     *
+     * 为什么收口在这里：右键菜单（[com.rokidlab.phone.store.DshPetHostBridge]）与
+     * dsh ctx.llm.stream（[com.rokidlab.phone.store.DshCtxServiceBridge]）此前各自
+     * `newService(DIGEST) + chatTurn(attempts=1)`，踩四个坑：
+     *  1. 🚨 **非流式 `chatTurn` 会被部分 provider 直接 400 拒绝**（2026-11-30 真机日志：
+     *     `hy4flash-free` 回 `code=11101 Non-stream chat request is currently not supported`，
+     *     同一模型主对话正文走 `chatTurnStream` 正常）。这是「换 WorkBuddy 后桌宠不能对话」
+     *     的真正病根——token 刷新/超时/重试都救不了，必须换成流式端点。
+     *  2. 不走登录卡的 token 刷新 → 过期 401（见 [freshPetCredential]）；
+     *  3. DIGEST 档 15s 读超时对 glm-5.x / kimi 这类带思考模型的首字太短；
+     *  4. attempts=1，一次网络抖动就整轮失败。
+     *
+     * 故这里用 `chatTurnStream`：它把增量累积成完整 content 返回，桌宠只取最终文本，
+     * 不传 onDelta（同主对话的探测轮，照样拿到完整 content）。服务端明确拒绝时由
+     * `chatTurnStream` 自身判据短路重试，不会翻倍等待。
+     * CHAT 档（远程 30s / 本地 180s）而非 DIGEST（15s）：桌宠气泡是用户正在等的交互，
+     * 不是「失败可弃」的后台摘要。不开思考（options 默认），气泡文案不需要 reasoning。
+     *
+     * **所有按 dsh `/dsh-xxx-<数字>/chat` 或 ctx 契约接入的宠物皮肤共用本入口**，
+     * 换皮肤、换模型配置都不需要再改桥。🚨 不要改回 `chatTurn`（非流式），会重新踩坑 1。
+     *
+     * @return 对话结果；`null` = provider 凭证过期且刷新失败（调用方必须回
+     *   `credential-expired`，让 UI 提示重新登录）
+     */
+    fun petChat(ctx: Context, cfg: AiConfig, messages: JSONArray): ChatTurn? {
+        if (!freshPetCredential(ctx, cfg)) {
+            Log.w(TAG, "petChat: provider credential expired and refresh failed")
+            return null
+        }
+        // 流式端点：hy4flash-free 等 provider 不支持非流式 chatTurn（真机 400）。
+        // chatTurnStream 内部已累积完整 content，不传 onDelta 即可当一次性对话用。
+        return newService(cfg, Profile.CHAT).chatTurnStream(
+            messages, tools = null, retryAttempts = 2,
+        )
+    }
+
     /** 列模型（GET /models）：需要在保存前先探服务商，用一个临时配置即可 */
     fun listModels(baseUrl: String, apiKey: String, model: String = ""): List<String> {
+        // WorkBuddy 没有 /v2/models（实测那个端点返回的是别家的模型）：
+        // 走官方目录 /v3/config + /v2/enterprises/personal/models 合并（见 WorkBuddyAuth.fetchCatalog）。
+        if (isWorkBuddyBase(baseUrl)) {
+            return WorkBuddyAuth.fetchCatalog()
+        }
+        // Trae 也没有 OpenAI 的 /models：模型表在 get_detail_param（config_name 列表）
+        if (isTraeBase(baseUrl)) {
+            return TraeAuth.fetchModels().map { it.id }
+        }
         val cfg = AiConfig(
             baseUrl = baseUrl.trim().ifBlank { "https://api.deepseek.com" },
             apiKey = apiKey.trim(),

@@ -129,7 +129,7 @@ class PhoneMotionStreamTest {
         assertTrue(PhoneImuHub.isListeningForTest())
         assertNotNull("必须真的把 sink 挂到 Hub，否则一帧都收不到", PhoneImuHub.frameSinkForTest())
         assertEquals(1, ticker.startCalls)
-        assertEquals(100L, ticker.periodMs)
+        assertEquals(20L, ticker.periodMs)
         assertEquals(setOf(PhoneImuHub.OWNER_PAGE_STREAM), PhoneImuHub.ownersForTest())
 
         PhoneMotionStream.stop("game")

@@ -210,9 +210,11 @@ class LabLinkClient(
         var connectFailures = 0
         while (running.get()) {
             var established = false
+            var provisionBlocked = false
             try {
                 // 令牌引导前置：眼镜端没拿到令牌时 AUTH 必败（还会白吃 3 次拉黑）
                 if (!provisionSession()) {
+                    provisionBlocked = true
                     provisionFailureLog.onFailure(provisionFailureReason() ?: DiscoverReasons.UNKNOWN)
                 } else {
                     provisionFailureLog.onSuccess()
@@ -246,9 +248,14 @@ class LabLinkClient(
                 runCatching { onSessionDown?.invoke("disconnected") }
             }
             if (!running.get()) break
-            if (!established) connectFailures++
-            // 建连后断开 = 短暂掉线，1s 快速重连；建不起来 = 对端不可达，指数退避 + 抖动
-            val base = if (established) RECONNECT_BASE_MS else {
+            // 令牌引导未就绪（本地 CXR 会话还没起来）与「对端不可达」是两回事：
+            // 冷启动期每轮 provision(discover) 都会失败，若按连接失败一样指数退避会一路
+            // 退到 RECONNECT_MAX_MS(30s)。此时用户「发一条消息」打通 CXR 后仍要干等最多
+            // 30s 才重试 discover ⇒ 这段窗口内语音全丢（2026-11-26 真机实测根因）。
+            // ⇒ provision 失败固定用 BASE 间隔快速重试，CXR 一就绪下一轮(≤1s)即下发令牌
+            //   并建链；只有真正建连失败（对端不可达）才走指数退避。
+            if (!established && !provisionBlocked) connectFailures++
+            val base = if (established || provisionBlocked) RECONNECT_BASE_MS else {
                 val step = minOf(connectFailures - 1, 5).coerceAtLeast(0)
                 (RECONNECT_BASE_MS shl step).coerceAtMost(RECONNECT_MAX_MS)
             }

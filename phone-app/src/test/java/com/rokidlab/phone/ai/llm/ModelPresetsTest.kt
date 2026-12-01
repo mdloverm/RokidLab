@@ -53,29 +53,34 @@ class ModelPresetsTest {
     }
 
     @Test
-    fun `A3 关思考字段规则与迁移前的实现逐字一致`() {
-        // 历史坑（2026-09-14 真机）：曾只认名字里带 v4 / v3.2 的模型，deepseek-flash 不匹配，
-        // 用户关了「长思考」但请求没带关思考字段 → reasoning 吃光输出预算 → 连续空轮
+    fun `A3 关思考字段默认全模型下发，仅纯推理模型负名单排除`() {
+        // ★ 2026-11-30 反转默认：白名单 → 负名单。
+        //   原规则「点名才发」导致每接新模型都要改代码，且漏点的模型思考开关直接失效 ——
+        //   glm-5.3-flash 事故（真机）：不带关思考字段 → 智谱默认开思考 → 带工具请求
+        //   「只思考不干活」（reasoning 烧 2000 字后 finish=stop、零 tool_calls）→
+        //   逃生舱升全量连空三轮 → 兜底话术；deepseek-flash（思考被关）同样子集直接 tool_calls=2。
+        //   新语义：字段是 DeepSeek/火山/智谱通用的 OpenAI 兼容扩展，默认下发；
+        //   端点不认由传输层 4xx 归因探测退避兜底（撤字段重试并记住）。
         assertTrue("deepseek-flash 必须能关思考", ModelPresets.supportsThinkingDisabled("deepseek-flash"))
         assertTrue(ModelPresets.supportsThinkingDisabled("DeepSeek-V4"))
-        // 推理专用模型设计上不支持关闭 → 宁可少关也不能把请求打挂
+        assertTrue(ModelPresets.supportsThinkingDisabled("doubao-seed-1.6-250615"))
+        assertTrue(ModelPresets.supportsThinkingDisabled("doubao-1.5-thinking-pro"))
+        assertTrue(ModelPresets.supportsThinkingDisabled("glm-5.3-flash"))
+        assertTrue(ModelPresets.supportsThinkingDisabled("GLM-5-Flash"))
+        assertTrue(ModelPresets.supportsThinkingDisabled("glm-4.5-flash"))
+        // 未知模型/任意端点也默认尝试（被拒会自动退避并记住，不因不认识而剥夺能力）
+        assertTrue(ModelPresets.supportsThinkingDisabled("gpt-4o"))
+        assertTrue(ModelPresets.supportsThinkingDisabled("qwen2.5:7b"))
+        assertTrue(ModelPresets.supportsThinkingDisabled("chatglm3-6b"))
+        assertTrue(ModelPresets.supportsThinkingDisabled("glm-4-flash"))
+        assertTrue(ModelPresets.supportsThinkingDisabled("doubao-pro-32k"))
+        // 负名单：纯推理模型设计上不支持关闭思考，发了必被拒（错误正文未必能归因到
+        // thinking，探测退避可能接不住）→ 宁可不发
         assertFalse(ModelPresets.supportsThinkingDisabled("deepseek-reasoner"))
         assertFalse(ModelPresets.supportsThinkingDisabled("deepseek-r1"))
         assertFalse(ModelPresets.supportsThinkingDisabled("r1-0528"))
-        // 非 DeepSeek/方舟系端点收到该字段会 400 → 一律不发
-        assertFalse(ModelPresets.supportsThinkingDisabled("gpt-4o"))
-        assertFalse(ModelPresets.supportsThinkingDisabled("qwen2.5:7b"))
-        // ★ 2026-09-29 扩展：火山方舟 doubao seed/thinking 系是默认开思考的深度思考模型，
-        //   与 DeepSeek 共用 thinking:{"type":"disabled"} 语法 —— 不发的话思考开关两个方向
-        //   都是安慰剂（关不掉、每轮 reasoning 烧上万输出 token）
-        assertTrue(ModelPresets.supportsThinkingDisabled("doubao-seed-1.6-250615"))
-        assertTrue(ModelPresets.supportsThinkingDisabled("doubao-seed-2-1-pro-260915"))
-        assertTrue(ModelPresets.supportsThinkingDisabled("doubao-1.5-thinking-pro"))
-        assertTrue(ModelPresets.supportsThinkingDisabled("Doubao-Seed-1.6-Flash"))
-        // 老 doubao（pro/lite 纯文本模型）无思考能力 → 字段语义未知时不发，避免整请求 400
-        assertFalse(ModelPresets.supportsThinkingDisabled("doubao-pro-32k"))
-        assertFalse(ModelPresets.supportsThinkingDisabled("doubao-lite-4k"))
-        // 内置能力表与请求路径同口径（设置页展示用）
+        assertFalse(ModelPresets.supportsThinkingDisabled("glm-z1"))
+        // 内置能力表（UI 展示）与请求路径同口径的既有断言保持不变
         assertTrue(ModelPresets.lookup("doubao-seed-1.6-250615")!!.supportsThinkingDisable)
         assertFalse(ModelPresets.lookup("doubao-pro-32k")!!.supportsThinkingDisable)
     }

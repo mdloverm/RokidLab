@@ -28,6 +28,7 @@ import android.view.WindowManager
 import com.rokid.cxr.Caps
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
 
 /**
  * 生成式 HUD 悬浮层控制器（v2：宏实例参数 / 属性表达式 / fall 位移动画 / text 纵排，2026-10-21）。
@@ -253,6 +254,13 @@ internal class HudOverlayController(    private val service: KeyButtonService,
         var frameMs = 250f
         /** 属性表达式 AST（attr → 编译结果；空 = 无表达式。运行时每帧求值覆盖静态值） */
         var exprs: Map<String, HudExpr.Node> = emptyMap()
+        // ── video（2026-11-25）：透明视频元素（hud_video 登记的资源引用；与手机端 HudDsl.El 同步）──
+        /** video 专属：已登记的视频资源 id */
+        var videoId: String? = null
+        /** video 专属：是否循环（缺省 true） */
+        var videoLoop = true
+        /** video 专属：播放倍速（钳 [0.25,4]） */
+        var videoSpeed = 1f
     }
 
     private class Scene(
@@ -292,6 +300,8 @@ internal class HudOverlayController(    private val service: KeyButtonService,
         private val KNOWN_TYPES = setOf(
             "circle", "arc", "line", "rect", "dot", "polygon", "path",
             "use", "brackets", "ruler", "ping", "text", "image", "repeat",
+            // video（2026-11-25；与手机端 HudDsl.KNOWN_TYPES 同步）
+            "video",
         )
         private val KNOWN_ANIMS = setOf("spin", "orbit", "pulse", "fade", "scale", "glow", "dashFlow", "fall", "marquee")
         /** anim.ease 合法值（2026-10-30；与手机端 HudDsl.KNOWN_EASE 同步） */
@@ -310,7 +320,7 @@ internal class HudOverlayController(    private val service: KeyButtonService,
         const val FONT_CUSTOM_PREFIX = "font:"
         // scale 适用元素 / dashFlow 不适用元素（与手机端 HudDsl 同步）
         private val SCALE_TYPES = setOf("circle", "rect", "dot", "polygon")
-        private val NO_DASHFLOW_TYPES = setOf("dot", "text", "ping", "image")
+        private val NO_DASHFLOW_TYPES = setOf("dot", "text", "ping", "image", "video")
         /** path 支持的指令集（v2.1 加 A=SVG 椭圆弧端点式；小写相对指令不支持。与手机端 HudDsl 同步） */
         private val ALLOWED_PATH_CMDS = "MLHVQCZA"
         /** polygon.pts 顶点上限（2026-10-30 v2.1；与手机端 HudDsl.MAX_PTS 同步） */
@@ -426,6 +436,17 @@ internal class HudOverlayController(    private val service: KeyButtonService,
             if (distinctIds.size > MAX_IMAGES) {
                 throw IllegalArgumentException(
                     "image 引用的不同资源 id 过多（${distinctIds.size} > $MAX_IMAGES）：帧序列与多图共享缓存，请减少帧数或复用图片",
+                )
+            }
+            // video 护栏（2026-11-25；与手机端 HudDsl.MAX_VIDEOS 同步）
+            val videoCount = out.count { it.type == "video" }
+            if (videoCount > MAX_VIDEOS) {
+                throw IllegalArgumentException("video 元素过多（$videoCount > $MAX_VIDEOS）：每个 video 一个浮层，请减少或复用")
+            }
+            val distinctVideos = out.mapNotNull { it.videoId }.distinct()
+            if (distinctVideos.size > MAX_VIDEOS) {
+                throw IllegalArgumentException(
+                    "video 引用的不同资源 id 过多（${distinctVideos.size} > $MAX_VIDEOS）：视频浮层不共享，请减少",
                 )
             }
             return Scene(scanline, grid, gridOpacity, out)
@@ -887,6 +908,38 @@ internal class HudOverlayController(    private val service: KeyButtonService,
                         el.blend = b
                     }
                 }
+                "video" -> {
+                    // 视频元素（2026-11-25；与手机端 HudDsl.parseEl 同步）：
+                    // id = hud_video 登记的视频资源。渲染走 DSL 画布内绘制（2026-11-26 改造）：
+                    // MediaCodec 解 webm → 灰度帧 → drawEl 当位图画，不再用独立 WebView 浮层。
+                    val vid = o.optString("id").trim()
+                    if (vid.isEmpty()) {
+                        throw IllegalArgumentException("video 需要 id（先调 hud_video 登记视频，用返回的 id）")
+                    }
+                    el.videoId = vid
+                    el.w = optF(o, "w", 0f)
+                    el.h = optF(o, "h", 0f)
+                    if ((el.w <= 0f && !exprs.containsKey("w")) || (el.h <= 0f && !exprs.containsKey("h"))) {
+                        throw IllegalArgumentException("video 需要 w/h（显示尺寸 px）")
+                    }
+                    el.w = el.w.coerceIn(8f, SCREEN_W.toFloat())
+                    el.h = el.h.coerceIn(8f, SCREEN_H.toFloat())
+                    el.videoLoop = if (o.has("loop")) o.optBoolean("loop", true) else true
+                    el.videoSpeed = optF(o, "speed", 1f).coerceIn(0.25f, 4f)
+                    o.optString("mask").trim().takeIf { it.isNotEmpty() }?.let { m ->
+                        if (m != "circle" && m != "round") {
+                            throw IllegalArgumentException("mask 仅支持 circle/round（圆角矩形；给了 $m）")
+                        }
+                        el.mask = m
+                    }
+                    o.optString("blend").trim().takeIf { it.isNotEmpty() }?.let { b ->
+                        if (b != "screen" && b != "add" && b != "multiply") {
+                            throw IllegalArgumentException("blend 仅支持 screen/add/multiply（给了 $b）")
+                        }
+                        el.blend = b
+                    }
+                    el.imgRot = optF(o, "rot", 0f).coerceIn(-360f, 360f)
+                }
                 "brackets" -> {
                     // 四角角标框：x,y = 框中心，w/h = 框大小（缺省 = 所在 zone 大小），
                     // r（或速查表字段名 len）= 臂长 px，inset = 框整体内缩 px。
@@ -908,9 +961,9 @@ internal class HudOverlayController(    private val service: KeyButtonService,
             if (anchor != "topleft" && anchor != "center") {
                 throw IllegalArgumentException("anchor 只支持 topleft/center（默认 center）")
             }
-            if (type != "image" && type != "rect" && type != "brackets" && type != "ruler") {
+            if (type != "image" && type != "video" && type != "rect" && type != "brackets" && type != "ruler") {
                 if (o.has("anchor")) {
-                    throw IllegalArgumentException("anchor 仅 image/rect/brackets/ruler 支持（$type 的 x,y 语义固定，见速查表）")
+                    throw IllegalArgumentException("anchor 仅 image/video/rect/brackets/ruler 支持（$type 的 x,y 语义固定，见速查表）")
                 }
             } else if (anchor == "topleft") {
                 val badExpr = listOf("x", "y", "w", "h").filter { it in exprs }
@@ -935,10 +988,10 @@ internal class HudOverlayController(    private val service: KeyButtonService,
             if (type != "rect" && o.has("radius")) {
                 throw IllegalArgumentException("radius 仅 rect 元素支持")
             }
-            if (type != "image" && o.has("id")) {
+            if (type != "image" && type != "video" && o.has("id")) {
                 throw IllegalArgumentException("id 仅 image 元素支持（hud_image 登记的资源引用）")
             }
-            if (type != "image" && (o.has("mask") || o.has("blend"))) {
+            if (type != "image" && type != "video" && (o.has("mask") || o.has("blend"))) {
                 throw IllegalArgumentException("mask/blend 仅 image 元素支持（蒙版与混合只对位图有意义）")
             }
             if (type == "image" && (o.has("stroke") || o.has("fillInk") || o.has("width") || o.has("dash"))) {
@@ -1598,14 +1651,16 @@ internal class HudOverlayController(    private val service: KeyButtonService,
         // 灭屏暂停 ticker / 亮屏恢复（2026-10-24 省电实测）：动画场景的帧循环灭屏后没人看，
         // 空转纯耗电。恢复时 tMs 由 elapsedRealtime 重算、相位连续；走秒绑定取 nowMs，不受影响。
         // addListener 立即回放当前屏幕态：灭屏中创建的控制器不会误启 ticker。
-        ScreenStateHub.addListener { on ->
+        // 内容活跃态（屏幕亮 && 手机在场）：Lab 划掉后动画/视差没有观众且场景不再更新，
+        // 同样暂停 ticker + head tracker 省电；手机回来由 content listener 恢复。
+        ScreenStateHub.addContentListener { on ->
             core.mainHandler.post {
                 if (on) {
                     if (screenPausedTicker) {
                         screenPausedTicker = false
                         val v = hudView
                         if (v != null && (v.scene.hasAnim || v.scene.hasTickingBind)) {
-                            Log.i(TAG, "ticker resumed: screen on")
+                            Log.i(TAG, "ticker resumed: content active")
                             startTicker(v)
                         }
                     }
@@ -1615,7 +1670,7 @@ internal class HudOverlayController(    private val service: KeyButtonService,
                         screenPausedHead = false
                         val v = hudView
                         if (v != null && v.scene.needsHead) {
-                            Log.i(TAG, "head tracker resumed: screen on")
+                            Log.i(TAG, "head tracker resumed: content active")
                             startHeadTracker()
                         }
                     }
@@ -1624,7 +1679,7 @@ internal class HudOverlayController(    private val service: KeyButtonService,
                         screenPausedTicker = true
                         ticker?.cancel()
                         ticker = null
-                        Log.i(TAG, "ticker paused: screen off")
+                        Log.i(TAG, "ticker paused: content inactive")
                     }
                     // 灭屏停 IMU：没人看视差，传感器与字符串格式化都是纯浪费。
                     // 保留 dataMap 里的最后角度（不回中），亮屏时相位连续、不突跳。
@@ -1868,6 +1923,102 @@ internal class HudOverlayController(    private val service: KeyButtonService,
         core.mainHandler.post { hudView?.invalidate() }
     }
 
+    // ── HUD 视频资源（2026-11-25）：分片接收 → 落盘 → DSL 画布内绘制（2026-11-26 改造）──
+    // 旧方案用独立 WebView 浮层播 VP9 alpha，带来「绿色边框 + 播放器界面」：浮层是另一个
+    // TYPE_APPLICATION_OVERLAY 窗口（自带边界），HTML video 在部分内核渲染出控件/海报。
+    // 新方案：MediaCodec 解 webm → 灰度帧 → 交回 HudView 画布，与 image/text/dot 同一套
+    // 坐标/缩放/mask/blend/expr。绿屏按亮度映射，黑底＝不发光＝视觉透明，无需 alpha。
+    /** id → 落盘路径（视频文件在 filesDir/hud_videos/ 下） */
+    private val videoPaths = LinkedHashMap<String, String>()
+    /** id → 分片数组（攒齐 total 片才落盘；不足即返回，等后续片） */
+    private val videoParts = HashMap<String, Array<String?>>()
+
+    /**
+     * CXR 视频资源下行（binder 线程）：按 id 累积分片，齐了落盘并重建浮层。
+     *
+     * 分片必要性：单视频 400–600KB，base64 后 ~800KB，远超单次 CXR 载荷。
+     * 与 [AiuiFrontendController] 的 sourceStream 同思路（小片多次）。
+     */
+    fun handleVideo(args: Caps?) {
+        val ch = AiChannel.decodeHudVideo(capsToStrings(args)) ?: run {
+            Log.w(TAG, "hud_video: rejected invalid payload (size=${args?.size()})")
+            return
+        }
+        var ready: Pair<String, ByteArray>? = null
+        synchronized(videoParts) {
+            var arr = videoParts[ch.id]
+            if (arr == null || arr.size != ch.total) {
+                arr = arrayOfNulls(ch.total)
+                videoParts[ch.id] = arr
+            }
+            arr[ch.idx] = ch.piece
+            if (arr.none { it == null }) {
+                val b64 = arr.joinToString("") { it ?: "" }
+                videoParts.remove(ch.id)
+                val bytes = runCatching {
+                    Base64.decode(b64, Base64.NO_WRAP or Base64.NO_CLOSE)
+                }.getOrNull()
+                if (bytes != null) ready = ch.id to bytes
+            }
+        }
+        val (id, bytes) = ready ?: return
+        val file = File(File(service.filesDir, "hud_videos").apply { mkdirs() }, "$id.webm")
+        val ok = runCatching { file.writeBytes(bytes) }.isSuccess
+        if (!ok) {
+            Log.e(TAG, "hud_video: write failed id=$id")
+            return
+        }
+        synchronized(videoPaths) {
+            videoPaths.remove(id)
+            videoPaths[id] = file.absolutePath
+            while (videoPaths.size > MAX_VIDEOS) {
+                val oldest = videoPaths.keys.first()
+                videoPaths.remove(oldest)
+                runCatching { File(File(service.filesDir, "hud_videos"), "$oldest.webm").delete() }
+            }
+        }
+        Log.i(TAG, "hud_video: ready id=$id ${bytes.size} bytes")
+        // 资源可能先于场景到达（本场景还没 apply）；也可能后到（换场景时资源已在）。
+        // 两条路都调 syncVideoDecoders：只对「当前场景引用了、且资源已就绪」的 id 起解码器。
+        core.mainHandler.post { hudView?.scene?.let { syncVideoDecoders(it) } }
+    }
+
+    /**
+     * 按场景里的 video 元素启停解码器（DSL 画布内绘制，不再有独立浮层窗口）。
+     * 解码器存 companion 静态表，drawEl 静态函数按 id 取当前帧。
+     *  - 场景移除的 id → release（停线程，省电）
+     *  - 新引用的 id 且资源已就绪 → 建 [VideoFrameDecoder]，出帧回调 invalidate HudView
+     *  - 资源未就绪的 id → 跳过，等 [handleVideo] 落盘后再同步
+     */
+    private fun syncVideoDecoders(scene: Scene) {
+        val wanted = scene.elements
+            .filter { it.type == "video" && it.videoId != null }
+            .associateBy { it.videoId!! }
+        synchronized(decoders) {
+            // 停掉场景不再引用的
+            val stale = decoders.keys - wanted.keys
+            for (id in stale) {
+                decoders.remove(id)?.release()
+                Log.i(TAG, "video decoder released: id=$id")
+            }
+            // 起新引用的（资源就绪才起）
+            for ((id, el) in wanted) {
+                if (decoders.containsKey(id)) continue
+                val path = synchronized(videoPaths) { videoPaths[id] }
+                if (path == null) {
+                    Log.i(TAG, "video decoder skipped: id=$id 资源未送达")
+                    continue
+                }
+                val d = VideoFrameDecoder(path, el.videoLoop, TAG) {
+                    core.mainHandler.post { hudView?.invalidate() }
+                }
+                decoders[id] = d
+                Log.i(TAG, "video decoder attached: id=$id loop=${el.videoLoop}")
+            }
+        }
+        hudView?.invalidate()
+    }
+
     /** 悬浮层可用性自检（与 GlassesOverlayController 同款高声告警，授权由手机端 ADB appops 下发） */
     private fun canShowOverlay(): Boolean {
         val ok = runCatching { Settings.canDrawOverlays(service) }.getOrDefault(false)
@@ -1898,8 +2049,8 @@ internal class HudOverlayController(    private val service: KeyButtonService,
         if (added.isFailure) return
         hudView = view
         // 主题切换转场（2026-10-30）：新场景 250ms 淡入，硬切→柔和过渡（单槽位顶掉旧场景后
-        // 新 view 从透明升到全亮；灭屏中 apply 没人看，直接全亮不浪费动画）
-        if (ScreenStateHub.isScreenOn) {
+        // 新 view 从透明升到全亮；灭屏/手机不在场时 apply 没人看，直接全亮不浪费动画）
+        if (ScreenStateHub.isContentActive) {
             view.alpha = 0f
             view.animate().alpha(1f).setDuration(250L).start()
         } else {
@@ -1912,21 +2063,23 @@ internal class HudOverlayController(    private val service: KeyButtonService,
         if (!scene.needsHead) {
             stopHeadTracker()
             screenPausedHead = false
-        } else if (ScreenStateHub.isScreenOn) {
+        } else if (ScreenStateHub.isContentActive) {
             startHeadTracker()
             screenPausedHead = false
         } else {
             screenPausedHead = true
-            Log.i(TAG, "head tracker deferred: screen off (will start on screen on)")
+            Log.i(TAG, "head tracker deferred: content inactive (will start when active)")
         }
         // ⚠️ 2026-10-20 修：startTicker 此前从未被调用 ⇒ tMs 恒 0、画面静止（用户实测反馈）。
         //   有动画场景必须启动 ticker 驱动 [HudView.tMs]；无动画场景保持单帧零开销。
         //   灭屏中 apply 的场景不启 ticker（没人看），置 screenPausedTicker 等亮屏重启。
         if (scene.hasAnim || scene.hasTickingBind) {
-            if (ScreenStateHub.isScreenOn) startTicker(view) else screenPausedTicker = true
+            if (ScreenStateHub.isContentActive) startTicker(view) else screenPausedTicker = true
         }
         core.mainHandler.removeCallbacks(hideRunnable)
         if (!persist) core.mainHandler.postDelayed(hideRunnable, TRY_ON_MS)
+        // video（2026-11-26）：场景里有的 video 元素才起解码器，帧画进画布（无独立浮层）
+        syncVideoDecoders(scene)
         Log.i(
             TAG,
             "hud overlay shown: elements=${scene.elements.size} persist=$persist anim=${scene.hasAnim}",
@@ -1934,6 +2087,22 @@ internal class HudOverlayController(    private val service: KeyButtonService,
     }
 
     /** 收起（hide 指令 / 试戴超时 / release 共用） */
+    /**
+     * 当前 HUD 是否在展示「持续展示型内容」（歌词 / 视频 / 桌宠），供播完息屏决策抑制用
+     * （2026-11-26）。放歌时无场景 → false → 照常息屏（用户确认合理）；看歌词/视频时
+     * → true → 不熄屏，否则 Lab 回一句「好的」TTS 播完 2.4s 就强制灭屏，正是用户报告的
+     * 「看着看着就黑屏」。判定取当前场景（含被图片层挂起的场景 suspendScene）：
+     * - 歌词：任一元素 bindKey 为 ext.lc*（系统 250ms 推字，播放停止自动清空）；
+     * - 视频/桌宠：任一元素是 video（videoId 非空）。
+     * 静帧/表盘/一次性提示不算（瞄一眼就走，熄屏合理）。
+     */
+    internal fun hasPersistentContent(): Boolean {
+        val s = hudView?.scene ?: suspendScene ?: return false
+        return s.elements.any { el ->
+            el.videoId != null || el.bindKey?.startsWith("ext.lc") == true
+        }
+    }
+
     fun hide() {
         core.mainHandler.removeCallbacks(hideRunnable)
         // 显式收起：连挂起场景一起清 —— 用户说 hide 了，图片层收起后 HUD 不应复活
@@ -1947,6 +2116,7 @@ internal class HudOverlayController(    private val service: KeyButtonService,
         stopHeadTracker() // HUD 收起即停 IMU（head 数据一并清，防串场）
         screenPausedTicker = false // 场景没了，亮屏恢复逻辑失去目标
         screenPausedHead = false
+        releaseVideoDecoders() // video 解码线程随场景一并停（省电；否则后台持续解码）
         hudView?.let { v ->
             runCatching { wm?.removeView(v) }
             hudView = null
@@ -2167,6 +2337,8 @@ internal class HudOverlayController(    private val service: KeyButtonService,
         // image 上限（2026-10-26：2→4，与手机端 HudDsl.MAX_IMAGES 同步 —— 2 槽太紧，
         // 主视觉+底图即满；240×240×4 ≈ 230KB/张，4 槽双端 ~1.8MB 付得起）
         private const val MAX_IMAGES = 4
+        /** video 元素上限（2026-11-25；与手机端 HudDsl.MAX_VIDEOS 同步）：每个 video 一个画布内解码器 */
+        private const val MAX_VIDEOS = 2
         private const val SCREEN_W = 480
         private const val SCREEN_H = 640
 
@@ -2178,6 +2350,42 @@ internal class HudOverlayController(    private val service: KeyButtonService,
 
         private val imageCache = LinkedHashMap<String, Bitmap>()
         private const val IMAGE_CACHE_SIZE = 4
+
+        // ── HUD 视频解码器（2026-11-26 画布内绘制）：id → 解码器，drawEl 静态取帧 ──
+        // 与 videoPaths 分离：videoPaths 存落盘路径（先于场景到），decoders 存活跃解码器
+        // （场景引用才建）。hide/场景切换时 release，避免后台线程持续解码耗电。
+        private val decoders = LinkedHashMap<String, VideoFrameDecoder>()
+
+        /**
+         * 最近一帧「有效」视频画面（2026-11-26）。
+         *
+         * 为什么需要：切动作 = 场景换成另一个 videoId → 旧解码器 release、新解码器刚
+         * create 还没出帧，这一两百毫秒里 bitmap 为 null，画布就会画**占位虚线框**，
+         * 用户看到「黑屏 + 一圈虚线」。桌宠切换动作时角色本身没变，只是换了片段，
+         * 保留上一帧顶上，视觉上就是一次自然的过渡（最坏是短暂定格），远好过闪黑+虚线。
+         * 只由 UI 线程的 draw 读写，无需加锁。
+         */
+        private var lastVideoFrame: Bitmap? = null
+
+        /** drawEl 取当前帧；无解码器/未出帧时回落到上一帧（见 [lastVideoFrame]） */
+        private fun frameOf(id: String): Bitmap? {
+            val bmp = synchronized(decoders) { decoders[id]?.bitmap }
+            if (bmp != null) {
+                lastVideoFrame = bmp
+                return bmp
+            }
+            return lastVideoFrame
+        }
+
+        /** 释放全部解码器（hide / release 调用；companion 静态，外部类经 Companion 访问） */
+        fun releaseVideoDecoders() {
+            synchronized(decoders) {
+                for (d in decoders.values) runCatching { d.release() }
+                decoders.clear()
+            }
+            // HUD 收起：过渡帧一并丢掉，下次显示重新出帧（避免拿上一位宠物的残帧）
+            lastVideoFrame = null
+        }
 
         private fun cacheImage(id: String, bmp: Bitmap) {
             synchronized(imageCache) {
@@ -2783,9 +2991,12 @@ internal class HudOverlayController(    private val service: KeyButtonService,
                     "fade" -> if (!enumOff) alphaMul = 0.2f + 0.8f * animWave(tMs, a)
                 }
             }
-            // image：hud_image 登记的主视觉图（contain 适配 w×h 框居中；spin/scale/glow/
-            // 组变换经 canvas/geoScale/glowMul 天然生效；缓存 miss 画占位虚线框）
-            if (el.type == "image") {
+            // image / video：统一走「位图 contain 适配 w×h 框居中」管线（spin/scale/glow/
+            // 组变换经 canvas/geoScale/glowMul 天然生效；资源 miss 画占位虚线框）。
+            // image 位图来自 imageCache（hud_image 登记）；video 位图来自帧解码器
+            // （hud_video 落盘 → VideoFrameDecoder 出帧）——2026-11-26 起 video 不再用
+            // 独立 WebView 浮层，彻底消除窗口边框与播放器控件。
+            if (el.type == "image" || el.type == "video") {
                 // rot 自转（2026-10-30；与手机端同步）：绕框中心旋转，mask/blend 随转；
                 // 占位框（miss）同样旋转，与真图行为一致
                 if (el.imgRot != 0f) canvas.rotate(el.imgRot, el.x, el.y)
@@ -2794,18 +3005,24 @@ internal class HudOverlayController(    private val service: KeyButtonService,
                     val n = ((tMs / el.frameMs).toInt().mod(fs.size) + fs.size) % fs.size
                     fs[n]
                 } ?: el.imageId
-                val bmp = imageOf(frameId ?: "")
+                // video 取解码器当前帧；image 取登记图缓存（两者 miss 都画占位框）
+                val bmp = if (el.type == "video") frameOf(el.videoId ?: "") else imageOf(frameId ?: "")
                 paint.color = INK[2]
                 paint.style = Paint.Style.STROKE
                 paint.strokeWidth = 1f
                 paint.pathEffect = null
                 if (bmp == null) {
-                    paint.pathEffect = DashPathEffect(floatArrayOf(6f, 4f), 0f)
-                    paint.alpha = (255 * el.opacity * dim).toInt().coerceIn(0, 255)
-                    // x,y = 框中心（2026-10-21 中心原点；占位框同语义，与手机端同步）
-                    canvas.drawRect(
-                        el.x - el.w / 2f, el.y - el.h / 2f, el.x + el.w / 2f, el.y + el.h / 2f, paint,
-                    )
+                    // video 绝不出虚线占位框（2026-11-26）：切动作时新解码器有几百毫秒
+                    // 没出帧，画虚线框就是用户看到的「背后一圈虚线」。没帧就宁可什么都不画
+                    // （配合 frameOf 的上一帧回落，通常这分支根本不会进）。
+                    if (el.type != "video") {
+                        paint.pathEffect = DashPathEffect(floatArrayOf(6f, 4f), 0f)
+                        paint.alpha = (255 * el.opacity * dim).toInt().coerceIn(0, 255)
+                        // x,y = 框中心（2026-10-21 中心原点；占位框同语义，与手机端同步）
+                        canvas.drawRect(
+                            el.x - el.w / 2f, el.y - el.h / 2f, el.x + el.w / 2f, el.y + el.h / 2f, paint,
+                        )
+                    }
                     canvas.restore()
                     return
                 }

@@ -76,6 +76,13 @@ internal companion object {
         /** 单条注入上下文的落盘上限（比 [SessionLog.MAX_FIELD_CHARS] 更紧：注入是每轮都可能写的） */
         const val CONTEXT_INJECT_MAX_CHARS = 2000
 
+        /** 思考全文落盘上限（与 UI 过程卡片 fullText 同量级；防止事件流被 reasoning 撑爆） */
+        internal const val MAX_REASONING_CHARS = 8000
+
+        /** 空白视为没有思考；超长截断（事件流是审计材料，但不能让它无限膨胀） */
+        private fun cappedReasoning(raw: String?): String? =
+            raw?.takeIf { it.isNotBlank() }?.take(MAX_REASONING_CHARS)
+
         /**
          * 送精炼器的输入上限（字符）。
          *
@@ -274,8 +281,8 @@ internal companion object {
     fun usageTotals(): UsageTotals? = projection().usageTotals()
 
     /** 结构化轨迹（方案 §4.3.5，界面用；与 [SessionDump] 同源不同形状） */
-    fun traceItems(limit: Int = 300): List<SessionTrace.Item> =
-        SessionTrace.items(allRecords(), limit)
+    fun traceItems(text: SessionText, limit: Int = 300): List<SessionTrace.Item> =
+        SessionTrace.items(text, allRecords(), limit)
 
     /** 轨迹规模摘要（轨迹视图顶部一行） */
     fun traceSummary(): SessionTrace.Summary = SessionTrace.summary(allRecords())
@@ -466,6 +473,8 @@ internal companion object {
         promptCacheHitTokens: Int? = null,
         modelCalls: Int? = null,
         partialReply: String? = null,
+        /** 本轮思考全文；按模型能力是否回灌由调用方决定，事件流只负责如实记录 */
+        reasoning: String? = null,
     ): CompactionResult? {
         val end = TurnEnd(
             turn = turn,
@@ -479,7 +488,9 @@ internal companion object {
         )
         return when (reason) {
             TurnEndReason.COMPLETED, TurnEndReason.BUDGET_EXHAUSTED -> {
-                if (!reply.isNullOrEmpty()) append(AssistantMessage(turn, text = reply))
+                if (!reply.isNullOrEmpty()) {
+                    append(AssistantMessage(turn, text = reply, reasoning = cappedReasoning(reasoning)))
+                }
                 append(end)
                 trimIfNeeded()
             }
@@ -489,7 +500,7 @@ internal companion object {
                 // 半截正文先落：它模型可见，是"我刚才说到哪"的唯一载体
                 val partial = partialReply?.takeIf { it.isNotEmpty() }
                 if (partial != null) {
-                    append(AssistantMessage(turn, text = partial, partial = true))
+                    append(AssistantMessage(turn, text = partial, partial = true, reasoning = cappedReasoning(reasoning)))
                 } else if (!hasAssistantMessage(turn)) {
                     // 一字未出也不能留半轮：补占位，保证 user/assistant 仍然成对
                     append(AssistantMessage(turn, text = INTERRUPTED_PLACEHOLDER, partial = true))

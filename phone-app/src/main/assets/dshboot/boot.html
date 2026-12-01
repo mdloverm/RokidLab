@@ -5,9 +5,21 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
 <title>EVA cinema</title>
 <style>
-  html,body{margin:0;padding:0;width:100%;height:100%;background:#000;overflow:hidden;
+  /* 🚨 背景走 DSH 主题令牌（2026-11-24 阶段 A）：壳在 onPageFinished 注入
+     --dsw-alias-*（documentElement inline style）；未注入/主题无该 token 时回落
+     #000（token 缺失可降级，§7.5），既有黑底视觉零变化。 */
+  html,body{margin:0;padding:0;width:100%;height:100%;background:var(--dsw-alias-bg-base,#000);overflow:hidden;
     -webkit-tap-highlight-color:transparent;touch-action:none;overscroll-behavior:none}
-  #host{position:absolute;inset:0}
+  /* 🚨 2026-11-24 13:19 真机日志定案：这台 WebView 里 100vh 被算成 0px、
+     100vw 正常算成 369px（host=369x0 client=0x369 bitmap=2x738），
+     所以 CSS 单位 vh/vw 一律不能用。改由 JS 读 window.innerWidth/innerHeight
+     写死 px（见 applyStage），CSS 只保留定位与旋转。 */
+  #host{position:absolute;top:50%;left:50%;
+    transform:translate(-50%,-50%) rotate(90deg);
+    transform-origin:center center;overflow:hidden;background:var(--dsw-alias-bg-base,#000)}
+  /* 兜底：原版 .evc-root 用 inset:0，显式拉满旋转后的横屏舞台。 */
+  .evc-root{position:absolute!important;top:0!important;left:0!important;
+    width:100%!important;height:100%!important;inset:auto!important}
 </style>
 </head>
 <body>
@@ -33,6 +45,53 @@
   function step(msg) { try { window.DshBoot && window.DshBoot.log(msg); } catch (e) { /* ignore */ } }
   function bridge() { return window.DshBoot; }
 
+  // 13:15 黑屏追问：把「mount 成功」和「真的能看见」分开取证。
+  // 记录 transformed 外接框、client 尺寸、可见性、canvas 位图尺寸。
+  function rectInfo(el, name) {
+    if (!el) { step(name + "=null"); return; }
+    var r = el.getBoundingClientRect();
+    var cs = window.getComputedStyle ? window.getComputedStyle(el) : null;
+    var s = name + "=" + Math.round(r.width) + "x" + Math.round(r.height) +
+      " client=" + (el.clientWidth || 0) + "x" + (el.clientHeight || 0) +
+      " at=" + Math.round(r.left) + "," + Math.round(r.top) +
+      " style=" + (cs ? (cs.visibility + "/" + cs.display + "/" + cs.opacity) : "?");
+    if (el.tagName === "CANVAS") s += " bitmap=" + el.width + "x" + el.height;
+    step(s);
+  }
+  function dumpGeometry(host, root, tag) {
+    step("geometry" + (tag || "") + " viewport=" + window.innerWidth + "x" + window.innerHeight +
+      " doc=" + document.documentElement.clientWidth + "x" + document.documentElement.clientHeight +
+      " body=" + document.body.clientWidth + "x" + document.body.clientHeight);
+    rectInfo(host, "host");
+    rectInfo(root, "root");
+    rectInfo(root && root.querySelector(".evc-gate"), "gate");
+    rectInfo(root && root.querySelector(".evc-canvas"), "canvas");
+    var gate = root && root.querySelector(".evc-gate");
+    if (gate) step("gateText=" + String(gate.textContent || "").replace(/\s+/g, " ").slice(0, 160));
+  }
+
+  // 🚨 13:19 根因：Android WebView 里 100vh 解析成 0，100vw 解析成 369，
+  // 且 top/left 百分比也解析成 0（at=0,-389）。所以 CSS 单位一律不信，
+  // 用 JS 量一次 viewport写成 px。
+  // 🔒 14:03 用户拍板「竖屏那套锁死、手机旋转不旋转动画」：
+  //   舞台只按 mount 时的 viewport 算一次，固定 host=vh×vw + rotate(90deg) 铺满竖屏；
+  //   不再监听 orientationchange/resize，手机物理旋转时动画保持这套渲染不变。
+  function applyStage(host) {
+    var vw = window.innerWidth || document.documentElement.clientWidth || screen.width || 360;
+    var vh = window.innerHeight || document.documentElement.clientHeight || screen.height || 640;
+    document.documentElement.style.width = vw + "px";
+    document.documentElement.style.height = vh + "px";
+    document.body.style.width = vw + "px";
+    document.body.style.height = vh + "px";
+    host.style.width = vh + "px";
+    host.style.height = vw + "px";
+    host.style.left = (vw / 2) + "px";
+    host.style.top = (vh / 2) + "px";
+    host.style.transform = "translate(-50%,-50%) rotate(90deg)";
+    step("stage viewport=" + vw + "x" + vh + " host=" + vh + "x" + vw +
+      " left=" + host.style.left + " top=" + host.style.top + " (locked portrait)");
+  }
+
   // ── 宿主 ModuleLoader 垫片：主题 bundle 以 __ModuleLoader__.load({chunk,factory}) 注册 ──
   var mods = {};
   function req(name) {
@@ -43,7 +102,34 @@
   window.__ModuleLoader__ = {
     load: function (def) {
       try {
-        var out = def.factory(req);
+        var factory = def.factory;
+        // 🚨 14:19「真正学 DSH」：unit 数据在 bundle 的 factory 闭包里是局部变量
+        // （实测 `Ah={id:"02"...}`,`Ch={id:"01"...}`, `Object.freeze({"01":Ch,"02":Ah})`）。
+        // DSH 原版靠 client.js 在宿主里 e.effect() 挂 globalThis.dshThemeEva.units 暴露它；
+        // 我们没有 DSH 宿主，改为在 factory 源码的 `return module.exports;` 前注入一行，
+        // 把闭包内的单位表挂到导出上——由 JS 引擎自己解析 bundle 字面量（\uXXXX /
+        // Object.freeze / 变量引用全交还原版），不再靠 Kotlin 正则猜字段名。
+        // 注入失败/结构不符时静默回退原 factory，后续仍可用 unit.json。
+        if (def.chunk === "client.cinema.js" && typeof factory === "function") {
+          try {
+            var src = factory.toString();
+            // 找 unit 表的组装点 `Object.freeze({"01":Ch,"02":Ah})`，据此拿到单位表表达式。
+            var um = src.match(/Object\.freeze\(\{"\d+":[A-Za-z_$][\w$]*(?:,"\d+":[A-Za-z_$][\w$]*)*\}\)/);
+            if (um && src.indexOf("return module.exports") >= 0) {
+              var inject = "try{module.exports.__dshUnits=" + um[0] + ";}catch(e){}\nreturn module.exports";
+              var patchedSrc = src.replace("return module.exports", inject);
+              // factory.toString() 是 `(require)=>{...body...}`；new Function 要的是
+              // 纯函数体，必须剥掉箭头外壳 `{...}`（含尾部 `}`），否则得到的是
+              // 「返回函数」而非执行结果（真机/Node 双向验证过这个坑）。
+              var arrow = patchedSrc.indexOf("=>");
+              var brace = patchedSrc.indexOf("{", arrow);
+              var body = patchedSrc.slice(brace + 1, patchedSrc.lastIndexOf("}"));
+              factory = new Function("require", body);
+              step("cinema factory injected: " + um[0]);
+            }
+          } catch (e) { step("cinema factory inject skipped: " + e); factory = def.factory; }
+        }
+        var out = factory(req);
         mods[def.chunk] = out;
         step("chunk loaded: " + def.chunk);
       } catch (e) { failBoot("chunk " + def.chunk + ": " + e); }
@@ -88,17 +174,27 @@
   document.head.appendChild(voiceScript);
 
   function start() {
-    step("start: fetching unit.json");
+    step("start: resolving units");
+    // unit.json 可能不存在（新思路：unit 直接从 bundle 自吐），取不到就当空对象。
     fetch(base + "unit.json")
-      .then(function (r) { if (!r.ok) throw new Error("unit.json " + r.status); return r.json(); })
+      .then(function (r) { return r.ok ? r.json() : {}; })
+      .catch(function () { return {}; })
       .then(function (data) {
-        var unit = pickUnit(data.units || [], qs.get("unit"));
-        if (!unit) throw new Error("no unit");
-        step("unit " + unit.id + " ok, strings keys=" + Object.keys(data.strings || {}).join(","));
         var cinema = mods["client.cinema.js"] || {};
         if (typeof cinema.mount !== "function") throw new Error("mount export missing");
+        // 🔒 优先用 bundle 闭包自吐的单位表（真正按 DSH 数据走，零字段猜测）；
+        // 没有则用导入器静态提取的 unit.json 兜底。
+        var source = "bundle";
+        var units = cinema.__dshUnits;
+        if (!units || !Object.keys(units).length) { units = data.units || []; source = "unit.json"; }
+        var unit = Array.isArray(units)
+          ? pickUnit(units, qs.get("unit"))
+          : (units[qs.get("unit")] || units[Object.keys(units)[0]]);
+        if (!unit) throw new Error("no unit");
+        step("unit " + unit.id + " from " + source + ", strings keys=" + Object.keys(data.strings || {}).join(","));
         var strings = pickStrings(data.strings, navigator.language);
         var host = document.getElementById("host");
+        applyStage(host);
         step("calling mount...");
         cinema.mount(host, {
           unit: unit,
@@ -110,11 +206,39 @@
           strings: strings,
           onDone: function () { try { bridge().done(); } catch (e) { /* ignore */ } },
         });
-        step("mount returned → ready");
-        try { bridge().ready(); } catch (e) { /* ignore */ }
+        // mount() 同步返回 → 检查 cinema 的根容器是否已插入 DOM。
+        // 原版 cinema.js 在 mount 里同步 s.appendChild(.evc-root) 后才返回，
+        // 故「元素存在」即证明挂载成功；不再卡尺寸阈值（小米 WebView 上
+        // position:absolute;inset:0 的 getBoundingClientRect 可能为 0，误判成黑屏）。
+        // 真正的运行期黑屏由 Kotlin 侧 watchdog（ready 后无 done）继续兜底。
+        step("mount returned → verifying frame");
+        verifyFrame(host, function (ok, detail) {
+          if (!ok) { failBoot(detail); return; }
+          step(detail + " → ready");
+          try { bridge().ready(); } catch (e) { /* ignore */ }
+        });
       })
       .catch(function (e) { failBoot("boot: " + (e && e.stack ? e.stack : e)); });
-  }
+    }
+
+    // 挂载确认：轮询 cinema 是否已把根容器插入 host（原版 mount 同步插入）。
+    // 只判元素存在——不用尺寸阈值：竖屏宿主下 position:absolute;inset:0 的
+    // getBoundingClientRect 在部分 WebView 返回 0，尺寸判据会误杀正常挂载。
+    function verifyFrame(host, done) {
+      var deadline = Date.now() + 6000;
+      function check() {
+        var root = host.querySelector(".evc-root");
+        if (root) {
+          dumpGeometry(host, root, " mounted");
+          // 原版 gate 由用户点击/按键启动，不再自动点击（用户 14:03 要求）。
+          done(true, "cinema mounted");
+          return;
+        }
+        if (Date.now() < deadline) setTimeout(check, 120);
+        else done(false, "cinema root not mounted after 6s");
+      }
+      check();
+    }
 
   // 皮肤 key（"01"/"02"）→ 包内 unit；无匹配回落第一个。
   function pickUnit(units, key) {

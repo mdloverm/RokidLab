@@ -4,11 +4,13 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.speech.tts.TextToSpeech
 import android.util.Log
+import android.view.WindowManager
 import android.webkit.JavascriptInterface
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -17,11 +19,15 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.DialogWindowProvider
 import com.rokidlab.phone.BuildConfig
+import com.rokidlab.phone.ai.dsh.DshThemeTokens
 import com.rokidlab.phone.ai.dsh.ThemeProfile
 import kotlinx.coroutines.delay
 import java.io.File
@@ -50,8 +56,11 @@ internal fun DshCinemaBootHost(
 ) {
     val ctx = LocalContext.current
     var ready by remember { mutableStateOf(false) }
-    // ready 前全程允许返回键跳过（体验兜底；gate 之后动画自带长按跳过）
-    androidx.activity.compose.BackHandler(enabled = !ready) { onDone() }
+    // 返回键全程可用（2026-11-24 黑屏自救）：原版 gate 依赖 three.js 内部长按/点击
+    // 跳过，一旦 WebView 卡在黑屏（WebGL 首帧未出 / rAF 被暂停），动画自带跳过就
+    // 失效；此时若 ready 已发还会把返回键一并禁用 → 用户彻底困死。始终留系统返回
+    // 作为最后出口，正常播放时用户不主动按就不会触发。
+    androidx.activity.compose.BackHandler(enabled = true) { onDone() }
 
     LaunchedEffect(ready) {
         if (ready) return@LaunchedEffect
@@ -66,18 +75,30 @@ internal fun DshCinemaBootHost(
         onDismissRequest = onDone,
         properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false),
     ) {
+        // 🚨 13:15 黑屏追问修复：Dialog 默认高度是 WRAP_CONTENT，AndroidView 直接
+        // fillMaxSize 时会量到 0 高（真机 CSS 侧曾量到 host=369x0）。强制把 dialog
+        // window 设成 MATCH_PARENT/MATCH_PARENT，并垫一层 Box 给 WebView 明确边界。
+        val dialogWindow = (LocalView.current.parent as? DialogWindowProvider)?.window
+        LaunchedEffect(dialogWindow) {
+            dialogWindow?.setLayout(
+                WindowManager.LayoutParams.MATCH_PARENT,
+                WindowManager.LayoutParams.MATCH_PARENT,
+            )
+        }
         val themesRoot = remember { File(ctx.filesDir, "dsh_themes") }
         var webView by remember { mutableStateOf<WebView?>(null) }
-        AndroidView(
-            modifier = androidx.compose.ui.Modifier.fillMaxSize(),
-            factory = { appCtx ->
-                createBootWebView(appCtx, profile, themesRoot,
-                    onReady = { ready = true },
-                    onDone = onDone,
-                    onFail = onFallback,
-                ).also { webView = it }
-            },
-        )
+        Box(Modifier.fillMaxSize()) {
+            AndroidView(
+                modifier = Modifier.fillMaxSize(),
+                factory = { appCtx ->
+                    createBootWebView(appCtx, profile, themesRoot,
+                        onReady = { ready = true },
+                        onDone = onDone,
+                        onFail = onFallback,
+                    ).also { webView = it }
+                },
+            )
+        }
         DisposableEffect(Unit) {
             onDispose {
                 webView?.stopLoading()
@@ -142,6 +163,22 @@ private fun createBootWebView(
 
             override fun onPageFinished(view: WebView, url: String) {
                 Log.d(TAG, "onPageFinished: $url")
+                // 阶段 A：注入当前主题令牌（boot.html 的背景走 var(--dsw-alias-bg-base,#000)，
+                // 主题带 token 则底色跟随主题；缺失回落 #000）。注册表在激活自定义主题时
+                // 已注册该主题——快照即正在开机的这份主题。
+                runCatching {
+                    view.evaluateJavascript(
+                        DshPluginHostLogic.buildThemeScript(DshThemeTokens.Default.snapshot()),
+                        null,
+                    )
+                }.onFailure { Log.w(TAG, "theme token inject failed: ${it.message}") }
+                view.post {
+                    val lp = view.layoutParams
+                    Log.d(TAG,
+                        "webview size=${view.width}x${view.height} " +
+                            "lp=${lp?.width}x${lp?.height} " +
+                            "root=${view.rootView.width}x${view.rootView.height}")
+                }
             }
 
             override fun onReceivedError(view: WebView, request: WebResourceRequest, error: android.webkit.WebResourceError) {

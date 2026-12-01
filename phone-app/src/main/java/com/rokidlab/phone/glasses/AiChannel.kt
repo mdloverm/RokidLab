@@ -548,6 +548,55 @@ object AiChannel {
         return HudImagePayload(id, b64)
     }
 
+    // ── HUD 视频资源（手机端 → 眼镜端，2026-11-25）──
+    // hud_video 登记的透明视频（webm/VP9 alpha）：**先推资源、后推引用它的场景 DSL**。
+    // 视频单文件 400–600KB（base64 后 ~800KB），远超单次 CXR 载荷，必须分片：
+    // 每片 [cmd, version, id, idx, total, piece]（piece ≤ VIDEO_CHUNK_CHARS 字符），
+    // 眼镜端按 id 累积齐 total 片再落盘（与 AiuiFrontendController 的 sourceStream 同思路）。
+    const val TOPIC_HUD_VIDEO = "rokidlab_hud_video"
+    const val CMD_HUD_VIDEO = "hud_video"
+
+    /** 单片 base64 字符数（6000 与 AIUI sourceStream 同量级：远低于 Binder 上限，重传代价可控） */
+    const val VIDEO_CHUNK_CHARS = 6_000
+
+    /** 编码 hud_video 单片：[cmd, version, id, idx, total, piece] */
+    fun encodeHudVideo(id: String, idx: Int, total: Int, piece: String): List<String> =
+        listOf(CMD_HUD_VIDEO, SCHEMA_VERSION.toString(), id, idx.toString(), total.toString(), piece)
+
+    /** hud_video 单片载荷 */
+    data class HudVideoChunk(val id: String, val idx: Int, val total: Int, val piece: String)
+
+    /**
+     * 解析 hud_video 单片。
+     * @return [HudVideoChunk]；null = cmd 不符 / 版本不支持 / 索引非法（整体丢弃）
+     */
+    fun decodeHudVideo(fields: List<String?>): HudVideoChunk? {
+        if (fields.size < 6 || fields[0] != CMD_HUD_VIDEO) return null
+        if (fields[1]?.toIntOrNull() != SCHEMA_VERSION) return null
+        val id = fields[2]?.takeIf { it.isNotBlank() } ?: return null
+        val idx = fields[3]?.toIntOrNull() ?: return null
+        val total = fields[4]?.toIntOrNull() ?: return null
+        val piece = fields[5] ?: return null
+        if (total <= 0 || idx < 0 || idx >= total) return null
+        return HudVideoChunk(id, idx, total, piece)
+    }
+
+    /**
+     * 按 [chunkChars] 字符切段（NO_WRAP base64 无换行，切段即安全拼接）。
+     * 空串返回空列表（无内容即无分片）；末段允许短于 chunkChars。
+     */
+    fun chunkBase64(b64: String, chunkChars: Int): List<String> {
+        if (b64.isEmpty()) return emptyList()
+        require(chunkChars > 0) { "chunkChars 必须为正（实际 $chunkChars）" }
+        val out = ArrayList<String>((b64.length + chunkChars - 1) / chunkChars)
+        var i = 0
+        while (i < b64.length) {
+            out.add(b64.substring(i, minOf(i + chunkChars, b64.length)))
+            i += chunkChars
+        }
+        return out
+    }
+
     // ── 图表全屏查看器（手机端 → 眼镜端，与 show_image 小悬浮层不同：全屏 + 常驻 + 可交互）──
     // 手机端把 ECharts 图表离屏渲染成图片下发，眼镜端进入全屏查看器：
     // 触摸板滑动切换多张图表、单击请求重发、双击退出（按键语义见 KeyRouteCoordinator）。
@@ -617,7 +666,7 @@ object AiChannel {
 
     // ── IMU 头动数据通道（v1 查询层，双端同源）──
     // 眼镜端按手机指令启停（默认关）：~20Hz 采样加速度计 + 陀螺仪 + 游戏旋转向量，
-    // 500ms 批量打包上行；手机端写入 MotionBuffer 环形缓冲（60s 窗口），
+    // 50ms 批量打包上行；手机端写入 MotionBuffer 环形缓冲（60s 窗口），
     // 供 get_head_pose / get_motion_history 工具与 v2 规则引擎消费。
     // 样本字段：t(毫秒 epoch) + 加速度 ax/ay/az(m/s²，含重力) + 角速度 gx/gy/gz(rad/s)
     // + 姿态四元数 qw/qx/qy/qz（游戏旋转向量，不含地磁 → 无绝对朝向，只有相对变化）。

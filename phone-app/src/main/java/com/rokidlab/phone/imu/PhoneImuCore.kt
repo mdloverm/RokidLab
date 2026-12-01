@@ -13,7 +13,7 @@ import kotlin.math.sqrt
  * 这里只放数据形状与确定性计算，Android 注册那层在 [PhoneImuHub]。
  *
  * 与眼镜侧 `MotionBuffer` 的区别（别照抄那边的假设）：
- *  - 眼镜端是固定固件 20Hz、500ms 批量上行，所以那边可以写死「step=4 约等于 5Hz」；
+ *  - 眼镜端是固定固件 20Hz、50ms 批量上行，所以那边可以写死「step=4 约等于 5Hz」；
  *  - 手机端受省电模式 / sensorhub 批处理 / 多传感器频率差异影响，**采样间隔不固定**，
  *    一切时间口径必须来自 [PhoneImuFrame.t] 的真实差值，不允许按点数反推秒数。
  */

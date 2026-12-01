@@ -78,6 +78,9 @@ internal object ToolIntentRouter {
         "list_files",
         "read_text_file",
         "save_code_file",
+        // P1-2（2026-11-30）：按需展开工具域的元工具 —— 冻结轮/探测轮常驻，
+        // 清单外能力先开域再动手，把 [NEED_TOOLS] 全量兜底变成窄兜底
+        "expand_domain",
     )
 
     /**
@@ -115,6 +118,15 @@ internal object ToolIntentRouter {
          * 会连search 一起失效。
          */
         val priority: Int = 0,
+        /**
+         * 豁免全局任务形状排除（[TASK_SHAPED_CONFLICTS] 的 ALL 词表）。
+         *
+         * 用途：某些领域任务**天然包含** ALL 里的高置信造物词——例如「把宠物弄到眼镜」
+         * 含「眼镜」「做个」等词，但这些句子是明确的任务意图而非造物。
+         * 仅在命中本规则关键词时才豁免；未命中时全局排除照常生效（「写个眼镜 app」仍不路由）。
+         * 默认 false，只有少数高置信领域规则（桌宠上眼镜）才开。
+         */
+        val ignoreGlobalShape: Boolean = false,
     )
 
     /** 优先级 0 = 领域规则（音乐/天气/闹钟…），命中即压过通用动作规则。 */
@@ -173,6 +185,22 @@ internal object ToolIntentRouter {
             // （不会出现在无关闲聊里），收进路由后与 music 等规则取并集即可带上 HUD 工具。
             keywords = setOf("hud", "贾维斯"),
             tools = setOf("glass_hud", "hud_display", "hud_image"),
+        ),
+        Rule(
+            "pet_to_glasses",
+            // 2026-11-26：桌宠一键上眼镜 + 指定动作。高置信说法逐条列——
+            // 「把宠物弄到眼镜」「桌宠去眼镜」「让宠物跳个舞」这类任务轮若只带 hud 三件套，
+            // 模型看不到高层工具会手拼 hud_video+glass_hud 或直接答"做不到"（同 hud 规则旧坑）。
+            // 裸「宠物/桌宠」不收（闲聊里会提到），只收"上眼镜/做动作"的任务形状。
+            keywords = setOf(
+                "宠物去眼镜", "桌宠去眼镜", "宠物上眼镜", "桌宠上眼镜", "弄到眼镜",
+                "送到眼镜", "显示到眼镜", "眼镜上显示宠物",
+                "让宠物跳", "让桌宠跳", "让宠物做", "让桌宠做",
+                "宠物跳个", "桌宠跳个", "宠物做个", "桌宠做个",
+            ),
+            tools = setOf("pet_to_glasses", "pet_action"),
+            // 「眼镜」「做个」是 ALL 造物排除词，但这里正是高置信领域任务 ⇒ 命中本规则关键词时豁免
+            ignoreGlobalShape = true,
         ),
         Rule(
             "timer",
@@ -290,14 +318,16 @@ internal object ToolIntentRouter {
         // 多行：粘贴的任务描述，不路由
         if (t.contains('\n') || t.contains('\r')) return null
         val lower = t.lowercase()
-        // 全局任务形状：一眼就是「要造个东西出来」，任何意图都不路由
-        if (hasGlobalTaskShape(lower)) return null
         val matched = RULES.filter { rule ->
             val hit = rule.keywords.any { lower.contains(it) } ||
                 rule.patterns.any { it.containsMatchIn(t) }
             hit && !hasRuleLevelConflict(lower, rule.name)
         }
         if (matched.isEmpty()) return null
+        // 全局任务形状：一眼就是「要造个东西出来」，任何意图都不路由。
+        // 但高置信领域规则（桌宠上眼镜）声明 ignoreGlobalShape——它天然含「眼镜/做个」等造物词，
+        // 且已命中自己的关键词，属明确任务意图；此时豁免，避免再次踩「模型答做不到」的坑。
+        if (hasGlobalTaskShape(lower) && matched.none { it.ignoreGlobalShape }) return null
         // 通用动作规则让位给领域规则（「打开音乐」走 music，不捎带 open_phone_app）
         val specific = matched.filter { it.priority == SPECIFIC_PRIORITY }
         val effective = if (specific.isNotEmpty()) specific else matched
@@ -356,7 +386,9 @@ internal object ToolIntentRouter {
      * 与 [ChatFastPath.needsUpgrade] 共用同一个标记 —— 升级判定只有一份。
      */
     fun escapeNote(names: Set<String>): String =
-        "【工具子集提示】本轮只下发了与用户这条请求直接相关的少量工具（${names.sorted().joinToString("、")}）。" +
+        // 2026-11-30 P1-1 措辞对齐：装配面从"与请求直接相关的路由子集"变为"会话冻结面
+        // （Tier0 ∪ 会话累计）"，"与这条请求直接相关"的说法不再成立。
+        "【工具子集提示】本轮只下发了会话常驻工具面（${names.sorted().joinToString("、")}）。" +
             "如果你判断必须使用其他工具才能正确完成请求，请只回复一行 " + ChatFastPath.NEED_TOOLS_MARKER +
             "（不要输出任何其他内容），系统会挂载全量工具让你重新作答。"
 

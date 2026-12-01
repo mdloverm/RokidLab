@@ -265,37 +265,48 @@ internal object ModelPresets {
     }
 
     /**
-     * 该模型是否支持用 `thinking: {"type":"disabled"}` 关闭思考。
+     * 是否给该模型下发 `thinking: {"type":"disabled"}` 关思考字段。
      *
-     * 只能对 DeepSeek 系发送（该字段是 DeepSeek 专有，发给 OpenAI 兼容端点会 400），
-     * 且必须排除推理专用模型 —— `deepseek-reasoner` / `deepseek-r1` 设计上不支持关闭思考，
-     * 发了会被服务端拒绝（宁可少关也不要把请求打挂）。
+     * ★ 2026-11-30 **反转默认**：白名单 → 负名单。原来「点名才发」（deepseek/doubao/glm 各写
+     *   一条规则），每接一个新模型都要改代码，且漏点的模型思考开关直接失效 —— glm-5.3-flash
+     *   事故（2026-11-30 真机）：不带关思考字段时，带工具请求「只思考不干活」，reasoning 烧
+     *   2000 字符后 finish=stop、零 tool_calls，逃生舱升全量后连空三轮 → 兜底话术。
      *
-     * 历史坑：曾只认名字里带 `v4` / `v3.2` 的模型，`deepseek-flash` 不匹配 ——
+     *   反转的依据：该字段是 DeepSeek/火山方舟/智谱通用的 **OpenAI 兼容扩展**（三家官方文档
+     *   同款 `thinking:{"type":"disabled"}` 语法），不是某一家专有；对不认识该字段的端点，
+     *   要么忽略（无害），要么 4xx 严格拒绝 —— 后者由传输层的探测退避兜底（见
+     *   `OpenAiService.isThinkingRejection`：撤字段重试同一轮并按「模型@端点」记住）。
+     *   所以新模型**零配置**：默认发，被拒自动退避。
+     *
+     *   负名单只保留「设计上不支持关闭思考的纯推理模型」—— 发了必被拒，且这类端点的错误
+     *   正文未必能归因到 thinking（探测退避可能接不住），宁可不发。
+     *
+     * 历史坑（保留作教训）：曾只认名字里带 `v4` / `v3.2` 的模型，`deepseek-flash` 不匹配 ——
      * 用户在聊天设置里关掉「长思考」后，请求其实没带关思考字段，服务端照样开思考，
      * 表现为「开关关了却仍被 reasoning 吃光预算」（2026-09-14 真机日志复现）。
-     *
-     * ★ 2026-09-29 扩到火山方舟 doubao：seed / thinking 系是**默认开启深度思考**的模型，
-     *   且用的就是与 DeepSeek 同款 `thinking:{"type":"disabled"}` 语法（火山官方文档：
-     *   Chat API 传 thinking.type=disabled 关深度思考）。改造前只认 "deepseek"，
-     *   doubao 模型上思考开关**两个方向都是安慰剂** —— 关不掉（每轮 reasoning 烧上万
-     *   输出 token，简单对话也巨贵）、开也不变化（本来就一直开着）。这是
-     *   「思考开关没用」与「简单对话费 token」的共同根因。
-     *   非 seed/thinking 的老 doubao（pro/lite 纯文本模型）没有思考能力，字段语义未知
-     *   时不发 —— 宁可少关也不能把请求打挂（与 deepseek 系的排除规则同一取舍）。
      *
      * ⚠️ 这条规则**原来长在 `OpenAiService` 里**（传输层按模型名硬编码），2026-09-19 迁到这里，
      * 由 [ModelCapabilities.supportsThinkingDisable] 与传输层共用同一份判断。
      */
     fun supportsThinkingDisabled(model: String): Boolean {
         val m = model.lowercase()
-        if (m.contains("deepseek")) {
-            return !m.contains("reasoner") && !m.contains("-r1") && !m.contains("r1-")
-        }
-        if (m.contains("doubao")) {
-            return m.contains("seed") || m.contains("thinking")
-        }
-        return false
+        // ── 负名单：纯推理模型，发了必被拒 ──
+        if (m.contains("reasoner")) return false
+        if (m.contains("-r1") || m.contains("r1-")) return false
+        if (m.contains("z1")) return false
+        // 其余模型默认尝试下发；端点不认由探测退避兜底（新模型零配置）
+        return true
+    }
+
+    /**
+     * 设计上**不支持思考档位参数**的纯推理模型（与 [supportsThinkingDisabled] 同判据）。
+     *
+     * 抽成独立函数的理由：档位下发的判据必须与关思考字段的判据同一份，
+     * 否则会出现「关思考字段不发、却给同一模型发 reasoning_effort」的自相矛盾请求。
+     */
+    fun isPureReasoningModel(model: String): Boolean {
+        val m = model.lowercase().trim()
+        return m.contains("reasoner") || m.contains("-r1") || m.contains("r1-") || m.contains("z1")
     }
 
     /**

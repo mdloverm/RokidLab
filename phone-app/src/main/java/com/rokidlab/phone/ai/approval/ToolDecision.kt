@@ -24,6 +24,20 @@ enum class ToolSource(
      * 策略面向它没有任何特判 —— 外部副作用工具照旧弹眼镜端确认（[RiskApprovalGuard] 不限来源）。
      */
     MOTION_RULE("motion-rule"),
+
+    /**
+     * dsh 插件路径（2026-11-25）：WebView 里的插件 client 经 `LabHost.callTool` 调宿主工具。
+     *
+     * ## 与 [AIUI_PAGE] 的区别只有一条：授权面由**能力声明**决定
+     * 两者都是"第三方制品在 WebView 里要求宿主做事"，所以页面那套域边界、黑名单、
+     * 副作用确认**全部照旧生效**（[com.rokidlab.phone.ai.approval.PageScopeGuard] 的
+     * sources 同时包含两者）。多出来的一层是
+     * [com.rokidlab.phone.ai.dsh.DshToolScope]：插件未声明的能力，对应工具连接口都看不到。
+     *
+     * ⇒ 净效果：**dsh 插件能做的事 ⊆ AIUI 页面能做的事 ⊆ AI 能做事的全集**。
+     * 这条包含关系是刻意设计的——放开能力不能顺手把边界放大。
+     */
+    DSH_PLUGIN("dsh-plugin"),
 }
 
 /**

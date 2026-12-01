@@ -138,6 +138,8 @@ internal class AgentTurn internal constructor(
         reply: String? = null,
         detail: String? = null,
         partialReply: String? = null,
+        /** 本轮思考全文（思考开启时由调用方从流式增量累计）；落 [AssistantMessage.reasoning] */
+        reasoning: String? = null,
     ): CompactionResult? =
         store.finishTurn(
             turn = turn,
@@ -150,5 +152,6 @@ internal class AgentTurn internal constructor(
             // 调用次数是**我们自己的事实**（不依赖服务端），所以哪怕拿不到 usage 也报
             modelCalls = if (modelCalls > 0) modelCalls else null,
             partialReply = partialReply,
+            reasoning = reasoning,
         )
 }

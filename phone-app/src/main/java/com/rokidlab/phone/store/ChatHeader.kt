@@ -4,6 +4,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -122,6 +123,10 @@ internal fun ChatHeader(
                 overflow = TextOverflow.Ellipsis,
             )
         }
+        // B3（2026-11-24）：会话顶栏 utilities seat（官方 conversation.session.header.utilities，
+        // single 型）。插件注册该槽后在此渲染自己的顶栏控件（EVA 驾驶员开关即此类）；
+        // 空座零宽，四个原生图标按钮不受影响（"让位但不夺权"，见 DshSeatHost KDoc 的已知差异）。
+        ChatHeaderUtilitiesSeat()
         // 本机模式：图标本身就是状态（眼镜=走眼镜播报 / 手机=只在本机跑，不连眼镜也能聊）
         IconButton(onClick = onToggleLocalOnly, modifier = Modifier.size(ICON_BUTTON_SIZE)) {
             if (localOnly) {

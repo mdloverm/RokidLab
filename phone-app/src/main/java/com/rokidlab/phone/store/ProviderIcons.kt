@@ -1,10 +1,12 @@
 package com.rokidlab.phone.store
 
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -57,7 +59,24 @@ internal object ProviderIcons {
         "gemini" -> R.drawable.provider_icon_gemini
         "xai" -> R.drawable.provider_icon_xai
         "openrouter" -> R.drawable.provider_icon_openrouter
+        // WorkBuddy（CodeBuddy 同源品牌标，lobehub codebuddy.svg 转换）
+        "workbuddy" -> R.drawable.provider_icon_workbuddy
+        // Trae（lobehub trae.svg 转换，单色矢量随主题着色）
+        "trae" -> R.drawable.provider_icon_trae
         // custom（自定义 OpenAI 兼容端点）没有品牌，走首字母
+        else -> 0
+    }
+
+    /**
+     * 品牌 id → **官方全彩 logo**（PNG 位图，0 = 没有全彩 logo）。
+     *
+     * 与 [resOf] 的区别：resOf 是单色矢量（随主题 accent 着色，适合小尺寸行内图标）；
+     * logoOf 是品牌官方彩色 logo（如 WorkBuddy 的猫头机器人，着色反而失真）。
+     * 两个都有时调用方**优先用 logoOf**。
+     */
+    fun logoOf(id: String): Int = when (id) {
+        // WorkBuddy 官方应用图标（桌面端 Assets 里的 256px PNG，绿渐变猫头）
+        "workbuddy" -> R.drawable.provider_logo_workbuddy
         else -> 0
     }
 }
@@ -90,6 +109,18 @@ internal fun ProviderAvatar(
     modifier: Modifier = Modifier,
 ) {
     val res = ProviderIcons.resOf(id)
+    val logo = ProviderIcons.logoOf(id)
+    // 有官方全彩 logo（如 WorkBuddy）：直接原色渲染，不套 accent 圆底（logo 自带底色，套色反而脏）
+    if (logo != 0) {
+        Image(
+            painter = painterResource(logo),
+            contentDescription = name,
+            modifier = modifier
+                .size(circleSize)
+                .clip(RoundedCornerShape(circleSize / 4f)),
+        )
+        return
+    }
     Box(
         modifier = modifier
             .size(circleSize)

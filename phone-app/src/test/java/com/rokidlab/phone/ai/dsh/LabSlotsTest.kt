@@ -104,6 +104,40 @@ class LabSlotsTest {
         assertTrue(without.videos.isEmpty())
     }
 
+    // ═══════════════ 第十五批（2026-11-25）：capabilities（仅 JS 皮肤）═══════════════
+
+    @Test
+    fun `meta capabilities 字段可解析且非字符串被丢弃`() {
+        val skin = PetSkinStore.parseMeta(
+            """{"id":"x","name":"n","source":"s","idle":"/files/idle.png",
+                "js":"/files/dsh_pet_skins/x/client.js",
+                "capabilities":["network:egress","fs:write",42,"",null]}""",
+        )!!
+        assertEquals(listOf("network:egress", "fs:write"), skin.capabilities)
+        val without = PetSkinStore.parseMeta("""{"id":"x","name":"n","source":"s","idle":"/files/idle.png"}""")!!
+        assertTrue(without.capabilities.isEmpty())
+    }
+
+    @Test
+    fun `meta capabilities 往返保留（落盘→JSON→读回）`() {
+        val skin = PetSkin(
+            id = "dsh-pet-x", name = "n", source = "pkg@1.0", idlePath = "/files/idle.png",
+            busyPath = null, importedAt = 0L,
+            jsPath = "/files/dsh_pet_skins/dsh-pet-x/client.js",
+            capabilities = listOf("subprocess", "sessions:read"),
+        )
+        val roundTrip = PetSkinStore.parseMeta(PetSkinStore.toMetaJsonForTest(skin))!!
+        assertEquals(skin.capabilities, roundTrip.capabilities)
+        assertEquals(skin.jsPath, roundTrip.jsPath)
+        // 无 JS 皮肤：capabilities 恒空（纯素材皮肤不参与工具授权）
+        val noJs = PetSkin(
+            id = "dsh-pet-y", name = "n", source = "pkg@1.0", idlePath = "/files/idle.png",
+            busyPath = null, importedAt = 0L,
+        )
+        val roundTripNoJs = PetSkinStore.parseMeta(PetSkinStore.toMetaJsonForTest(noJs))!!
+        assertTrue(roundTripNoJs.capabilities.isEmpty())
+    }
+
     @Test
     fun `sniffImageExt 魔数判据`() {
         assertEquals(".png", sniffImageExt(byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0, 0, 0, 0, 0)))

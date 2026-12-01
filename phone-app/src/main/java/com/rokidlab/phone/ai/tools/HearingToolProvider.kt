@@ -50,6 +50,7 @@ internal object HearingToolProvider : ToolProvider {
             // LOCAL_SIDE_EFFECT 而不是 READ_ONLY：它会**物理打开远场麦克风**，不应出现在
             // 无人值守的定时自主任务里（那里只装配 READ_ONLY 工具）。
             risk = ToolRisk.LOCAL_SIDE_EFFECT,
+            sideEffect = false,
             // 环境里别人说的话可能被故意写上注入话术；与拍照 OCR 同口径标记
             contentTrust = ToolContentTrust.UNTRUSTED_EXTERNAL,
             // 没有眼镜就做不成 → 乐奇聊天「本机模式」下整条摘除

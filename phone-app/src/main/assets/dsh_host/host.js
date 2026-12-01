@@ -17,6 +17,8 @@
  *   - settingsScope：经 window.LabHost（Android JS Bridge）持久化到 SharedPreferences；
  *   - 其余 @deepseek-ai/* 宿主模块：可调用 stub（链式 + 注册簿捕获），吃下插件对
  *     桌面宿主专有服务（sidebarRight / conversation / modules …）的探测而不崩。
+ *     ⚠️ stub 只是防崩垫片：每个都带 __dshEvidence=UNVERIFIED，并经 __dshDebug().stubEvidence
+ *     上报（A0 证据纪律），不能当作 DSH 服务行为已验证。
  */
 (function () {
 	"use strict";
@@ -27,6 +29,159 @@
 	// 插件往页面挂 position:fixed 的宠物 div 自绘 + 自处理点击/拖拽，宿主只需提供
 	// 透明全屏画布 + 触摸矩形上报（Android 侧按矩形决定事件给插件还是穿透到聊天页）。
 	var OVERLAY_MODE = /(^|[?&])mode=overlay(&|$)/.test(location.search);
+	// B2（2026-11-24）：seat 模式——?seat=<槽名> 时只渲染槽名精确命中的注册条目。
+	// 这是 Compose seat 桥的渲染半边：Compose 侧按占位信息把 WebView 挂进具名 seat
+	// （conversation.input.dock 等），本页只画那一个洞的内容，其余槽不渲染。
+	var SEAT_NAME = (function () {
+		try {
+			var m = location.search.match(/(^|[?&])seat=([^&]+)/);
+			return m ? decodeURIComponent(m[2]) : null;
+		} catch (e) { /*lab*/ return null; }
+	})();
+	/**
+	 * 阶段 B（2026-11-25）：桌宠宿主端 fetch 垫片。
+	 *
+	 * 背景：dsh-pet 客户端 `fetch("/dsh-pet-7340/config")` 是**根相对路径**，在 file:// 页面
+	 * 会解析成 `file:///dsh-pet-7340/config` 直接失败。宿主端跑在 127.0.0.1:<port>（proot
+	 * 与宿主共享网络栈），Kotlin 把端口拼进 URL 传进来；这里把匹配 `/<插件>-<id>/` 的
+	 * 相对请求改写成 `http://127.0.0.1:<port>/...`。
+	 *
+	 * 边界：① 端口缺失（宿主未装/启动失败）→ **不改写**，插件照旧失败可诊断，绝不伪冒数据；
+	 * ② 幂等：window 全局 flag 守卫（host.js 顶层只跑一次，但 reload/复用以防重复包装）；
+	 * ③ 只拦 `^/dsh-<name>-<digits>/` 形态（dsh 插件路由前缀），其他请求原样透传——
+	 *    不做「所有相对路径都改写」这种会误伤插件自身资源加载的宽规则。
+	 */
+	var PROXY_PORT = (function () {
+		try {
+			var m = location.search.match(/(^|[?&])proxyPort=(\d{2,5})/);
+			return m ? parseInt(m[2], 10) : null;
+		} catch (e) { return null; }
+	})();
+	if (PROXY_PORT != null && !window.__dshHostProxyInstalled) {
+		window.__dshHostProxyInstalled = true;
+		var nativeFetch = window.fetch ? window.fetch.bind(window) : null;
+		var hostProxyBase = "http://127.0.0.1:" + PROXY_PORT;
+
+		// ── 桌宠右键菜单接桥（2026-11-25）：/state.balance + /chat + /whisper ──
+		// 独立宿主端 standalone.js 的 ctx 是空壳（llm.stream 抛「独立模式未接入模型」、
+		// credentials.resolve 空），菜单三个功能天然不可用。这里在 fetch 垫片里把它们
+		// 接管到 Lab bridge（queryBalanceJson/chatJson），key 与模型留在 Kotlin 主进程。
+		// 🚨 不伪冒其余叶子：/state 仍先请求原生响应，只在它之上「归并覆盖」balance
+		//    与 say；原生失败时降级为只含 Lab 数据的 state（workStatus/anim 等缺席，诚实）。
+		var BALANCE_TTL_MS = 30000; // client 每秒轮询 /state，绝不每秒打余额 API
+		if (!window.__labDshBalance) window.__labDshBalance = { counter: 0, data: null, at: 0 };
+		if (!window.__labDshSay) window.__labDshSay = {};
+		if (typeof window.__labDshCounter !== "number") window.__labDshCounter = 0;
+		function labNextCounter() { return ++window.__labDshCounter; }
+		function labPetId(url) {
+			try {
+				var m = String(url).match(/[?&]pet=([^&]+)/);
+				return m ? decodeURIComponent(m[1]) : "lab";
+			} catch (e) { return "lab"; }
+		}
+		function labFailBalance(reason) {
+			return { ok: false, provider: "lab", reason: reason || "fetch-error" };
+		}
+		function labResp(json) {
+			return { ok: true, json: function () { return Promise.resolve(json); } };
+		}
+		function labCallChat(reqJson) {
+			if (!bridge || typeof bridge.chatJson !== "function") {
+				return { ok: false, reason: "config-error" };
+			}
+			try {
+				var o = JSON.parse(String(bridge.chatJson(reqJson)));
+				return o && typeof o === "object" ? o : { ok: false, reason: "generate-error" };
+			} catch (e) { return { ok: false, reason: "generate-error" }; }
+		}
+		function labQueueSay(petId, reply) {
+			window.__labDshSay[petId || "lab"] = {
+				counter: labNextCounter(),
+				data: { text: String(reply) }
+			};
+		}
+		function labHandleState(rewritten, init) {
+			var cache = window.__labDshBalance;
+			var now = Date.now();
+			var needRefresh = !cache.data || (now - cache.at) > BALANCE_TTL_MS;
+			var balancePromise;
+			if (needRefresh && bridge && typeof bridge.queryBalanceJson === "function") {
+				try {
+					balancePromise = Promise.resolve(JSON.parse(String(bridge.queryBalanceJson())));
+				} catch (e) { balancePromise = Promise.resolve(labFailBalance("fetch-error")); }
+			} else {
+				balancePromise = Promise.resolve(cache.data || labFailBalance("unsupported"));
+			}
+			return balancePromise.then(function (balanceData) {
+				if (needRefresh) {
+					cache.data = balanceData;
+					cache.counter = labNextCounter();
+					cache.at = Date.now();
+				}
+				function merge(nativeJson) {
+					var json = nativeJson && typeof nativeJson === "object" ? nativeJson : {};
+					json.sections = json.sections && typeof json.sections === "object" ? json.sections : {};
+					json.pets = json.pets && typeof json.pets === "object" ? json.pets : {};
+					json.sections.balance = { counter: cache.counter, data: balanceData };
+					var says = window.__labDshSay;
+					for (var pid in says) {
+						if (!Object.prototype.hasOwnProperty.call(says, pid)) continue;
+						if (!json.pets[pid] || typeof json.pets[pid] !== "object") json.pets[pid] = {};
+						json.pets[pid].say = says[pid];
+					}
+					return json;
+				}
+				if (!nativeFetch) return labResp(merge(null));
+				return nativeFetch(rewritten, init).then(function (res) {
+					if (!res || !res.json) return labResp(merge(null));
+					return res.json().then(
+						function (j) { return labResp(merge(j)); },
+						function () { return labResp(merge(null)); }
+					);
+				}, function () { return labResp(merge(null)); });
+			});
+		}
+		function labHandleChat(rewritten, input, init, whisper) {
+			var petId = labPetId(typeof input === "string" ? input : (input && input.url) || "");
+			var text = "";
+			if (!whisper && init && init.body) {
+				try { text = String(JSON.parse(init.body).text || ""); } catch (e) { }
+			}
+			var r = labCallChat(JSON.stringify({ text: text, whisper: whisper === true }));
+			if (!r || r.ok !== true) {
+				return Promise.resolve(labResp({ ok: false, reason: (r && r.reason) || "generate-error" }));
+			}
+			labQueueSay(petId, r.reply || "");
+			return Promise.resolve(labResp({ ok: true }));
+		}
+
+		window.fetch = function (input, init) {
+			var raw = typeof input === "string" ? input : (input && input.url) || "";
+			var isDsh = /^\/dsh-[^/]+-[0-9]+\//.test(raw);
+			// 三个接桥端点只在有 bridge 时拦截；无 bridge 一律透传原生（fail-closed，不伪冒）。
+			if (isDsh && bridge && typeof bridge.chatJson === "function") {
+				if (/^\/dsh-[^/]+-[0-9]+\/state(?:[?&#]|$)/.test(raw)) {
+					return labHandleState(hostProxyBase + raw, init);
+				}
+				if (/^\/dsh-[^/]+-[0-9]+\/chat(?:[?&#]|$)/.test(raw)) {
+					return labHandleChat(hostProxyBase + raw, input, init, false);
+				}
+				if (/^\/dsh-[^/]+-[0-9]+\/whisper(?:[?&#]|$)/.test(raw)) {
+					return labHandleChat(hostProxyBase + raw, input, init, true);
+				}
+			}
+			var rewritten = isDsh ? hostProxyBase + raw : raw;
+			if (rewritten === raw) {
+				return nativeFetch
+					? nativeFetch(input, init)
+					: Promise.reject(new Error("[dsh-host] no native fetch"));
+			}
+			var next = typeof input === "string" ? rewritten : new Request(rewritten, input);
+			return nativeFetch
+				? nativeFetch(next, init)
+				: Promise.reject(new Error("[dsh-host] no native fetch"));
+		};
+	}
 	var LANG = "zh";
 	var FALLBACK_TEXT = "This plugin registered no renderable panel.";
 	var BACK_LABEL = "Back";
@@ -45,36 +200,50 @@
 	function notifyLocale() {
 		localeListeners.slice().forEach(function (l) { try { l(); } catch (e) { } });
 	}
-	var locale = {
-		register: function (ns, dict) {
-			dictionaries[ns] = dict || {};
-			notifyLocale();
-			return Promise.resolve();
-		},
-		/** 快照 store 形状（dsh-better-sidebar attachLocale(ctx.locale) 后探测 getSnapshot().active）。 */
-		getSnapshot: function () { return localeSnapshot; },
-		/** 字典变更订阅（返回退订函数）；插件常用它做懒重译。 */
-		subscribe: function (cb) {
-			if (typeof cb !== "function") return function () { };
-			localeListeners.push(cb);
-			return function () {
-				var i = localeListeners.indexOf(cb);
-				if (i >= 0) localeListeners.splice(i, 1);
-			};
-		},
-		/** 插件 t()：先查指定 ns（槽位 def.locale），再全局扫（插件常把公共键并进自己 ns）。 */
-		t: function (key, ns) {
-			var order = [];
-			if (ns && dictionaries[ns]) order.push(dictionaries[ns]);
-			for (var n in dictionaries) if (dictionaries[n] !== order[0]) order.push(dictionaries[n]);
-			for (var i = 0; i < order.length; i++) {
-				var d = order[i];
-				var v = (d[LANG] && d[LANG][key] !== undefined) ? d[LANG][key]
-					: (d[LANG === "zh" ? "en" : "zh"] || {})[key];
-				if (v !== undefined) return v;
-			}
-			return key;
+	/**
+	 * 可调用 locale（2026-11-25 真机兼容性修正）：dsh-pet 系插件期望
+	 * `ctx.locale.bind(NS)` 得到 t(key)——即 locale 本体是 (ns, key) 函数。
+	 * 函数体保持 (ns, key) 签名；对象 API（register/t/subscribe/getSnapshot）
+	 * 全部挂在函数属性上，老插件（对象用法）与内部引用不受影响。
+	 */
+	var locale = function (ns, key) { return locale.t(key, ns); };
+	/**
+	 * ⚠️ 必须自定义 bind（2026-11-25 真机修正）：locale 是函数后，`locale.bind(NS)`
+	 * 会命中 Function.prototype.bind（它绑 this、不绑首参），dsh-pet 系插件写的是
+	 * `const t = ctx.locale.bind(NS)`，真 dsh 的 bind 是柯里化——返回 (key)=>译文。
+	 * 不覆盖则 t(key) 变成 locale(key, undefined) → 返回 undefined → 调用方 .replace 崩。
+	 */
+	locale.bind = function (ns) {
+		return function (key) { return locale.t(key, ns); };
+	};
+	locale.register = function (ns, dict) {
+		dictionaries[ns] = dict || {};
+		notifyLocale();
+		return Promise.resolve();
+	};
+	/** 快照 store 形状（dsh-better-sidebar attachLocale(ctx.locale) 后探测 getSnapshot().active）。 */
+	locale.getSnapshot = function () { return localeSnapshot; };
+	/** 字典变更订阅（返回退订函数）；插件常用它做懒重译。 */
+	locale.subscribe = function (cb) {
+		if (typeof cb !== "function") return function () { };
+		localeListeners.push(cb);
+		return function () {
+			var i = localeListeners.indexOf(cb);
+			if (i >= 0) localeListeners.splice(i, 1);
+		};
+	};
+	/** 插件 t()：先查指定 ns（槽位 def.locale），再全局扫（插件常把公共键并进自己 ns）。 */
+	locale.t = function (key, ns) {
+		var order = [];
+		if (ns && dictionaries[ns]) order.push(dictionaries[ns]);
+		for (var n in dictionaries) if (dictionaries[n] !== order[0]) order.push(dictionaries[n]);
+		for (var i = 0; i < order.length; i++) {
+			var d = order[i];
+			var v = (d[LANG] && d[LANG][key] !== undefined) ? d[LANG][key]
+				: (d[LANG === "zh" ? "en" : "zh"] || {})[key];
+			if (v !== undefined) return v;
 		}
+		return key;
 	};
 
 	// ── settingsScope（经 Android Bridge 持久化）────────────────
@@ -143,6 +312,43 @@
 
 	// ── 槽位注册表 ────────────────────────────────────────────
 	var registry = []; // { def, Component }
+	var activePluginId = null; // 当前插件 id（load 时设，槽位上报带出去）
+	var lastSlotsJson = ""; // 上报去重：内容没变不重复跨桥
+	/** B2：槽位注册面全量上报（report-all）。scheduleRender 是所有注册表变更
+	 *  （register / dispose / 重载回收 / load 失败）的唯一汇聚点，挂在这里保证
+	 *  任何变更路径都会触发一次上报；内容去重防跨桥刷屏。 */
+	// whileServed 的观察者表（C：settings 槽驱动的 served 判定，见 configFormsService）
+	var servedWatchers = []; // { namespaces: [], register, off }
+	function notifySlots() {
+		if (!bridge || typeof bridge.onSlotsChanged !== "function") return;
+		var names = [];
+		var meta = {};
+		for (var i = 0; i < registry.length; i++) {
+			var r = registry[i];
+			var n = slotName(r);
+			names.push(n);
+			// 第十二批（2026-11-24）：带参声明的槽要上报声明元信息。
+			// 目前只有 conversation.chat.markdown.fence 需要（它声明"接管哪种语言的代码块"）——
+			// Lab 无法执行插件的判断函数，只能读静态声明；没声明语言就一个块都不接管（fail-closed）。
+			if (n === "conversation.chat.markdown.fence" && r.def) {
+				var langs = [];
+				var one = r.def.language || r.def.lang;
+				if (typeof one === "string" && one.trim()) langs.push(one.trim());
+				if (Array.isArray(r.def.languages)) {
+					r.def.languages.forEach(function (v) {
+						if (typeof v === "string" && v.trim()) langs.push(v.trim());
+					});
+				}
+				if (langs.length) meta[n] = { languages: langs };
+			}
+		}
+		var json = JSON.stringify({ pluginId: activePluginId || "", slots: names, slotMeta: meta });
+		if (json === lastSlotsJson) return;
+		lastSlotsJson = json;
+		try { bridge.onSlotsChanged(json); } catch (e) { /*lab*/ }
+		// 槽位变了 ⇒ settings 槽的有无可能变了 ⇒ whileServed 重新求值
+		syncServedWatchers();
+	}
 	var slots = {
 		register: function (def, Component) {
 			registry.push({ def: def || {}, Component: Component });
@@ -156,13 +362,31 @@
 				}
 			};
 		},
-		/** dsh 语义：factory 在槽位可用时调用完成注册——Lab 里槽位恒可用 → 立即调用。 */
+		/**
+		 * dsh 语义：factory 在槽位可用时调用完成注册。
+		 * 两种形态都兼容（2026-11-25 真机修正）：
+		 * ① 普通函数 `() => ctx.slots.register(def, C)` —— 返回句柄；
+		 * ② generator `function* () { yield ctx.slots.register(...) }`（dsh-pet 系）
+		 *    —— 调用 generator 只产对象不执行 body，必须迭代驱动，yield 出的
+		 *    注册句柄全部收集为 disposer，卸载时统一回收。
+		 */
 		inject: function (name, factory) {
-			var disposer = null;
-			try { disposer = factory(); } catch (e) { hostError("slots.inject(" + name + ")", e); }
+			var disposers = [];
+			try {
+				var result = factory();
+				if (result && typeof result.next === "function") {
+					var step;
+					while (!(step = result.next()).done) {
+						var v = step.value;
+						if (v && typeof v.dispose === "function") disposers.push(v);
+					}
+				} else if (result && typeof result.dispose === "function") {
+					disposers.push(result);
+				}
+			} catch (e) { hostError("slots.inject(" + name + ")", e); }
 			return {
 				dispose: function () {
-					try { if (disposer && disposer.dispose) disposer.dispose(); } catch (e) { }
+					disposers.slice().forEach(function (d) { try { d.dispose(); } catch (e) { } });
 				}
 			};
 		}
@@ -170,6 +394,41 @@
 
 	// ── 宿主服务 stub（桌面专有服务的替身）──────────────────────
 	var stubs = {}; // name → stub
+	// C1（2026-11-24）：服务面台账——本 WebView 里插件「提供了什么 / 取用了什么 / 哪些落到了
+	// stub」。report-all 上报给 Kotlin（DshServiceBus 与 PluginServiceRegistry 合并成同一
+	// 诊断视图）。此前两套服务面互不知情，诊断口只能看到半边。
+	var providedServiceNames = {};  // name → true（ctx.provide 成功发布）
+	var consumedServiceNames = {};  // name → true（ctx.get / ctx.inject 真实命中）
+	var stubServiceNames = {};      // name → true（未知服务 → 防崩垫片）
+	var lastServicesJson = "";
+	function notifyServices() {
+		if (!bridge || typeof bridge.onServicesChanged !== "function") return;
+		var json = JSON.stringify({
+			pluginId: activePluginId || "",
+			provided: Object.keys(providedServiceNames),
+			consumed: Object.keys(consumedServiceNames),
+			stubs: Object.keys(stubServiceNames)
+		});
+		if (json === lastServicesJson) return;
+		lastServicesJson = json;
+		try { bridge.onServicesChanged(json); } catch (e) { /*lab*/ }
+	}
+	var stubEvidence = []; // [{ name, level, source, note }]
+	function recordStubEvidence(name, note) {
+		var rec = {
+			name: String(name),
+			level: "UNVERIFIED",
+			source: "lab-host-stub",
+			note: note || "No DSH runtime probe; Lab placeholder only, behaviour unverified."
+		};
+		stubEvidence.push(rec);
+		stubServiceNames[String(name)] = true;
+		notifyServices();
+		try {
+			console.warn("[dsh-host][UNVERIFIED] service " + rec.name + ": " + rec.note);
+		} catch (e) { /* console 缺席不影响插件 */ }
+		return rec;
+	}
 	function hasComponentish(o) {
 		return ["component", "Component", "render", "view", "content", "body"].some(function (k) {
 			return typeof o[k] === "function";
@@ -184,9 +443,14 @@
 		var shortName = String(name);
 		if (shortName === "sessions" || /(^|\.)sessions$/.test(shortName)) {
 			if (!stubs["sessions"]) {
+				// 这个 stub 有 Lab 侧状态灌入，但字段形状只是从插件反推的静态契约——
+				// 仍然不是 DSH runtime 探查，证据级别不能上调。
+				var sessionsEvidence = recordStubEvidence("sessions",
+					"Lab bridge fills running/pendingInteraction only; DSH sessions API unverified.");
 				stubs["sessions"] = new Proxy(function () {}, {
 					get: function (t, prop) {
 						if (typeof prop === "symbol") return undefined;
+						if (prop === "__dshEvidence") return sessionsEvidence;
 						if (prop === "list") return window.__dshSessionsStore;
 						return undefined;
 					}
@@ -195,6 +459,7 @@
 			return stubs["sessions"];
 		}
 		if (stubs[name]) return stubs[name];
+		var evidence = recordStubEvidence(name);
 		var captured = [];
 		var fn = function () {
 			for (var i = 0; i < arguments.length; i++) {
@@ -222,6 +487,7 @@
 			get: function (t, prop) {
 				if (typeof prop === "symbol" || prop === "then") return undefined;
 				if (prop === "__dshCaptured") return captured;
+				if (prop === "__dshEvidence") return evidence;
 				if (t[prop] === undefined) t[prop] = fn; // 其余方法/属性都是同一个可捕获 stub
 				return t[prop];
 			}
@@ -229,6 +495,343 @@
 		stubs[name] = proxy;
 		return proxy;
 	}
+
+	// ── 真服务：ctx.theme（C2，2026-11-24）──────────────────────
+	// 官方契约（ui-theme/src/client/index.ts）：getTheme / setTheme / register /
+	// overrideTokens / exportInspectTokens，disposer 语义由返回函数承担。
+	// 🚨 真相源只在 Kotlin（DshThemeTokens.Registry）：本处**只转发**，不做内存版——
+	// 否则插件读到的主题会与用户看到的主题各说各话（双真相）。无 bridge = 服务缺席
+	// （返回 undefined 由调用方判定），绝不伪造空注册表。
+	var themeService = (function () {
+		function hasBridge() {
+			return !!bridge && typeof bridge.themeGet === "function";
+		}
+		function fail(where, msg) {
+			hostError("theme." + where, new Error(String(msg)));
+			throw new Error(String(msg));
+		}
+		return {
+			getTheme: function () {
+				if (!hasBridge()) return undefined;
+				try {
+					var raw = bridge.themeGet();
+					return raw ? JSON.parse(String(raw)) : undefined;
+				} catch (e) { /*lab*/ return undefined; }
+			},
+			setTheme: function (id) {
+				if (!hasBridge()) fail("setTheme", "theme service unavailable");
+				var err = null;
+				try { err = bridge.themeSet(String(id)); } catch (e) { err = (e && e.message) || String(e); }
+				if (err) fail("setTheme", err);
+			},
+			register: function (definition) {
+				if (!hasBridge()) fail("register", "theme service unavailable");
+				var handle = null, err = null;
+				try {
+					var r = String(bridge.themeRegister(JSON.stringify(definition || {})));
+					var parsed = JSON.parse(r);
+					handle = parsed && parsed.handle;
+					err = parsed && parsed.error;
+				} catch (e) { err = (e && e.message) || String(e); }
+				if (err || !handle) fail("register", err || "register rejected");
+				return function () { try { bridge.themeDispose(handle); } catch (e) { /*lab*/ } };
+			},
+			overrideTokens: function (source, tokens) {
+				if (!hasBridge()) fail("overrideTokens", "theme service unavailable");
+				var handle = null, err = null;
+				try {
+					var r = String(bridge.themeOverride(String(source), JSON.stringify(tokens || {})));
+					var parsed = JSON.parse(r);
+					handle = parsed && parsed.handle;
+					err = parsed && parsed.error;
+				} catch (e) { err = (e && e.message) || String(e); }
+				if (err || !handle) fail("overrideTokens", err || "override rejected");
+				return function () { try { bridge.themeDispose(handle); } catch (e) { /*lab*/ } };
+			},
+			exportInspectTokens: function () {
+				if (!hasBridge()) return [];
+				try {
+					var raw = bridge.themeInspect();
+					return raw ? JSON.parse(String(raw)) : [];
+				} catch (e) { /*lab*/ return []; }
+			}
+		};
+	})();
+
+	// ── 真服务：ctx.configForms（C2，2026-11-24）────────────────
+	// 官方契约（ui-settings/src/client/config-form.ts）：get(entryId) → ConfigForm
+	// （getSnapshot / subscribe / set / unset），whileServed(namespaces, register) 在
+	// 某 namespace 被 Host 服务时才注册、不再被服务就回收，describe() 是镜像读面。
+	// Lab 的持久化真相源是 SharedPreferences（经 settingsScope），所以 get 直接复用
+	// settingsScope.bind 的同一份实现——不另写一套。
+	// ⚠️ Lab 没有"Host 服务哪些 namespace"的清单（官方靠 describe 镜像的 namespaces 列表）。
+	// Lab 的可判定替代判据：**本页注册了 settings.* 槽 ⇔ 这些设置页有地方展示** ——
+	// 官方 whileServed 的动机正是"没有 owner 组合进来就别显示这个页面"，
+	// 而 Lab 里"有 owner"就等于"有个设置槽在渲染它"。槽位台账（registry）是现成真值。
+	// 因此本实现会在槽位变更时**重新求值**：插件先注册槽再 whileServed、或重载后槽位变了，
+	// 都能正确进入/退出（不再需要"恒被服务"这个弱化）。
+	function settingsSlotsPresent() {
+		for (var i = 0; i < registry.length; i++) {
+			if (slotName(registry[i]).indexOf("settings.") === 0) return true;
+		}
+		return false;
+	}
+	function syncServedWatchers() {
+		var served = settingsSlotsPresent();
+		servedWatchers.slice().forEach(function (w) {
+			if (served && w.off === null) {
+				var map = {};
+				w.namespaces.forEach(function (n) { map[n] = true; });
+				try { w.off = w.register(map) || function () { }; }
+				catch (e) { hostError("configForms.whileServed", e); w.off = function () { }; }
+			} else if (!served && w.off !== null) {
+				var off = w.off;
+				w.off = null;
+				try { if (typeof off === "function") off(); else if (off && off.dispose) off.dispose(); }
+				catch (e2) { /*lab*/ }
+			}
+		});
+	}
+	var configFormsService = {
+		get: function (entryId) {
+			return settingsScope.bind({ namespace: String(entryId) });
+		},
+		whileServed: function (namespaces, register) {
+			var w = {
+				namespaces: (namespaces || []).map(String),
+				register: register,
+				off: null
+			};
+			servedWatchers.push(w);
+			// 立即求值一次（此刻 settings 槽可能已经注册过了——多数插件先注册槽再 whileServed）
+			syncServedWatchers();
+			return function () {
+				var i = servedWatchers.indexOf(w);
+				if (i >= 0) servedWatchers.splice(i, 1);
+				if (w.off !== null) {
+					var off = w.off;
+					w.off = null;
+					try { if (typeof off === "function") off(); else if (off && off.dispose) off.dispose(); }
+					catch (e) { /*lab*/ }
+				}
+			};
+		},
+		/** 镜像读面：Lab 无 describe 镜像，返回空目录（插件探测到空即不展示设置卡片）。 */
+		describe: function () {
+			return {
+				getSnapshot: function () { return { status: "ready", view: { namespaces: [] } }; },
+				subscribe: function () { return function () { }; },
+				ensure: function () { return Promise.resolve(); }
+			};
+		},
+		/** 共享开发者工具偏好：Lab 无此设置项 ⇒ 稳定快照 enabled=false（不假装开启）。 */
+		developerTools: {
+			enabled: createSnapshotStore(false)
+		}
+	};
+
+	// ── 真服务：ctx.commands（C3，2026-11-24）──────────────────
+	// 官方契约（ui-commands contract.ts）：register(contribution) → disposer，
+	// contribution = { name（无前导斜杠，跨贡献唯一）, label(), description(), available(session), ui }。
+	// Lab 落地范围：注册面 + 台账上报（Kotlin DshCommandLedger），**不消费 ui: CommandUiSpec**
+	// （Lab 没有官方那套 popup/argued-enter 规格，伪造空 spec = 假装能渲染）。
+	var commandsService = (function () {
+		// C3（2026-11-24）：条目带 ui 字段（官方 CommandUiSpec）。
+		// 官方两种 kind（ui-commands/src/client/contract.ts:87）：
+		//   action      { kind:'action', run(session) }        —— 裸调用跑客户端回调（纯客户端执行）
+		//   popupSelect { kind:'popupSelect', options(session, signal), onSelect(option, session) }
+		// 这是**官方真实执行通路**，比 Lab 的 command/execute 约定更权威 —— 优先走它。
+		var registered = []; // { name, label, description, uiKind }
+		var lastCommandsJson = "";
+		function notifyCommands() {
+			if (!bridge || typeof bridge.onCommandsChanged !== "function") return;
+			var json = JSON.stringify({ pluginId: activePluginId || "", commands: registered });
+			if (json === lastCommandsJson) return;
+			lastCommandsJson = json;
+			try { bridge.onCommandsChanged(json); } catch (e) { /*lab*/ }
+		}
+		function safeCall(fn, fallback) {
+			if (typeof fn !== "function") return fallback;
+			try { return String(fn()); } catch (e) { /*lab*/ return fallback; }
+		}
+		function findEntry(name) {
+			for (var i = 0; i < registered.length; i++) {
+				if (registered[i].name === name) return registered[i];
+			}
+			return null;
+		}
+		return {
+			register: function (contribution) {
+				var c = contribution || {};
+				var name = String(c.name || "").replace(/^\/+/, "").trim();
+				if (!name) {
+					hostError("commands.register", new Error("command name is required"));
+					return function () { };
+				}
+				var ui = c.ui || {};
+				var entry = {
+					name: name,
+					label: safeCall(c.label, name),
+					description: safeCall(c.description, ""),
+					// 上报给 Kotlin 只带 kind（函数不可序列化）：菜单据此决定
+					// 「点了直接执行」还是「先拉选项再弹选择」
+					uiKind: (ui.kind === "action" || ui.kind === "popupSelect") ? ui.kind : "",
+					_ui: ui
+				};
+				registered.push(entry);
+				notifyCommands();
+				return function () {
+					var i = registered.indexOf(entry);
+					if (i >= 0) registered.splice(i, 1);
+					notifyCommands();
+				};
+			},
+			/** 官方 decorate/dismiss/popupFor 是 Host 命令的 UI 装饰面——Lab 无此层，明确缺席。 */
+			decorate: function () { return function () { }; },
+			dismiss: function () { },
+			list: function () { return registered.slice(); },
+			/** 内部：派发时按 name 取条目（含 _ui 函数，不外泄到上报 JSON）。 */
+			__find: findEntry
+		};
+	})();
+
+	/**
+	 * 预取插件命令的 UI 规格（官方 CommandUiSpec.kind）。
+	 * 返回 `{"kind":"action"|"popupSelect"|""}`：
+	 * - action → Kotlin 直接 `__dshRunCommand(name, "")`；
+	 * - popupSelect → Kotlin 先 `__dshRequestOptions` 拉选项，弹出选择器；
+	 * - "" → 插件没给 ui spec，走 Lab 的 command/execute 约定。
+	 */
+	window.__dshPrepareCommand = function (name) {
+		var entry = commandsService.__find(String(name));
+		var ui = entry && entry._ui;
+		if (!ui) return JSON.stringify({ kind: "" });
+		if (ui.kind === "action") return JSON.stringify({ kind: "action" });
+		if (ui.kind === "popupSelect") return JSON.stringify({ kind: "popupSelect" });
+		return JSON.stringify({ kind: "" });
+	};
+
+	/**
+	 * popupSelect 的选项（官方 `options(session, signal): Promise<SelectOption[]>`）。
+	 *
+	 * ⚠️ 跨桥不能传回调函数，所以结果**经 bridge 回传**：
+	 * `__dshRequestOptions(name, requestId)` → 异步 → `bridge.onCommandOptions(requestId, json)`。
+	 * Kotlin 侧 DshCommandDispatch 持 pending 表，按 requestId 找回 UI 回调。
+	 * 插件抛错 / Promise reject / 非 Promise → 一律回空列表（UI 显示"无可用选项"，不挂起）。
+	 */
+	window.__dshRequestOptions = function (name, requestId) {
+		var entry = commandsService.__find(String(name));
+		var ui = entry && entry._ui;
+		var settled = false;
+		function finish(list) {
+			if (settled) return;
+			settled = true;
+			var out = [];
+			(list || []).forEach(function (o) {
+				if (!o) return;
+				out.push({
+					id: String(o.id === undefined ? o.value : o.id),
+					label: String(o.label === undefined ? o.id : o.label),
+					description: String(o.description || o.hint || "")
+				});
+			});
+			var json = JSON.stringify({ options: out });
+			try {
+				if (bridge && typeof bridge.onCommandOptions === "function") {
+					bridge.onCommandOptions(String(requestId), json);
+				}
+			} catch (e) { /*lab*/ }
+		}
+		if (!ui || typeof ui.options !== "function") { finish([]); return; }
+		try {
+			var p = ui.options({ sessionId: "lab" }, { aborted: false });
+			if (p && typeof p.then === "function") {
+				p.then(finish)["catch"](function () { finish([]); });
+			} else {
+				finish([]);
+			}
+		} catch (e) { /*lab*/ finish([]); }
+	};
+
+	/**
+	 * 执行插件命令（官方 CommandUiSpec 优先，Lab 约定回落）。
+	 * @param name 命令名（无前导斜杠）
+	 * @param optionId popupSelect 选中项 id（action / 无选项时传空串）
+	 * @returns 处理者数量：>0 = 已执行；0 = 无处理者（Kotlin 回落填输入框）
+	 *
+	 * 顺序很重要：ui spec 是官方契约 ⇒ 先试；没有 ui spec 的插件才走
+	 * Lab 的 `command/execute` 事件约定（两个都真做了事才算执行成功）。
+	 */
+	window.__dshRunCommand = function (name, optionId) {
+		var entry = commandsService.__find(String(name));
+		var ui = entry && entry._ui;
+		if (ui && ui.kind === "action" && typeof ui.run === "function") {
+			try { ui.run({ sessionId: "lab" }); return 1; } catch (e) {
+				hostError("command.action:" + name, e);
+				return 0;
+			}
+		}
+		// 🚨 popupSelect 但没选中项：**不回落**事件约定。插件已明确声明 ui kind，
+		// 用错参数调它只会得到"看起来执行了其实没执行"；调用方应先拉 options 再带 id 进来。
+		if (ui && ui.kind === "popupSelect") {
+			if (!optionId) return 0;
+			if (typeof ui.onSelect !== "function") return 0;
+			try {
+				ui.onSelect({ id: optionId, value: optionId, label: optionId }, { sessionId: "lab" });
+				return 1;
+			} catch (e2) {
+				hostError("command.select:" + name, e2);
+				return 0;
+			}
+		}
+		// 回落：只对**没有 ui spec** 的插件生效（Lab 命名空间事件约定，见 DshCommandDispatch KDoc）
+		return window.__dshEmitEvent("command/execute", { name: String(name), source: "lab-slash-menu" });
+	};
+
+	// ── 真服务：宿主工具桥（阶段 D 落地，2026-11-25）──────────────
+	// 官方对应物：DSH 里插件跑在 Host 进程内，直接 import 工具即可。Lab 的插件在
+	// WebView 沙箱，所以给一个**同步**门面（桥实现见 ToolBridge KDoc：worker + 25s 预算）。
+	//
+	// 🚨 能力由包声明决定，不由调用方决定：插件没在 package.json 写
+	// `dsh.capabilities`，这里返回的工具集为空、调用一律失败。Lab 侧两道闸门
+	// （PageScope + DshCapabilityGuard）照旧，桥只是入口。
+	//
+	// 返回值：解析好的对象 {ok, result?, error?, timeout?}——插件不必自己 JSON.parse。
+	// 失败**不抛异常**（WebView 里抛异常会打断插件渲染），而是 ok:false，调用方自己判。
+	var toolsService = {
+		/** 列出本插件被授权的工具：[{name, description}]。空数组 = 未声明能力。 */
+		list: function () {
+			if (!bridge || typeof bridge.listTools !== "function") return [];
+			try {
+				var raw = bridge.listTools();
+				var parsed = JSON.parse(String(raw || "{\"tools\":[]}"));
+				return (parsed && parsed.tools) || [];
+			} catch (e) { return []; }
+		},
+		/**
+		 * 调用宿主工具。args 传对象（不必先 stringify）。
+		 * @returns {{ok: boolean, result?: string, error?: string, timeout?: boolean}}
+		 */
+		call: function (name, args) {
+			if (!bridge || typeof bridge.callTool !== "function") {
+				return { ok: false, error: "tool bridge unavailable" };
+			}
+			var payload;
+			try { payload = JSON.stringify(args || {}); }
+			catch (e) { return { ok: false, error: "args is not JSON-serializable" }; }
+			try {
+				var raw = bridge.callTool(String(name), payload);
+				var parsed = JSON.parse(String(raw || "{\"ok\":false,\"error\":\"empty response\"}"));
+				return parsed && typeof parsed === "object" ? parsed : { ok: false, error: "bad bridge response" };
+			} catch (e2) {
+				return { ok: false, error: "bridge error: " + (e2 && e2.message ? e2.message : e2) };
+			}
+		},
+		/** 本插件是否拿到了任何工具（未声明能力 = false，插件可据此降级而不是硬调）。 */
+		available: function () {
+			return toolsService.list().length > 0;
+		}
+	};
 
 	// ── require 垫片 ──────────────────────────────────────────
 	var REACT = window.React;
@@ -345,8 +948,106 @@
 			t: function (key, ns) { return locale.t(key, ns); }
 		}
 	};
+	// ── dsh ctx 三个 AI 座位（阶段 C，2026-11-25）────────────────────
+	// 官方契约：agentDefaultModel.currentSelection() 同步；credentials.resolve(ref) → Promise；
+	// llm.stream(options) → AsyncIterable<StreamChunk>。三者都转发到 LabHost bridge（Kotlin 侧
+	// [DshCtxServiceBridge]），key/配置留在主进程。无 bridge / 方法缺失 → fail-closed：
+	// currentSelection 给 unknown、resolve 给 undefined、stream 给 error finish，绝不伪冒模型输出。
+	var labAiServices = (function () {
+		function can(name) { return !!(bridge && typeof bridge[name] === "function"); }
+		function selection() {
+			if (!can("currentSelectionJson")) return { provider: "lab", model: "unknown" };
+			try { return JSON.parse(bridge.currentSelectionJson()); }
+			catch (e) { return { provider: "lab", model: "unknown" }; }
+		}
+		function resolve(ref) {
+			return Promise.resolve().then(function () {
+				if (!can("resolveCredentialJson")) return undefined;
+				try { return JSON.parse(bridge.resolveCredentialJson(String(ref))) || undefined; }
+				catch (e) { return undefined; }
+			});
+		}
+		function errorChunks(code, message) {
+			return [{
+				type: "finish",
+				reason: { kind: "error", failure: { code: code, message: message } }
+			}];
+		}
+		function stream(options) {
+			// 收束式：bridge 一次拿到完整 chunk 数组，包装成 async iterator 逐条 yield。
+			// 不在调用时抓、在首次 next() 才抓——避免插件只构造不消费时白跑一次模型。
+			var chunks = null, index = 0;
+			function ensure() {
+				if (chunks !== null) return;
+				if (!can("llmStreamJson")) {
+					chunks = errorChunks("bridge-unavailable", "llm bridge not injected");
+					return;
+				}
+				try {
+					var parsed = JSON.parse(bridge.llmStreamJson(JSON.stringify(options || {})));
+					chunks = Array.isArray(parsed) ? parsed : errorChunks("bad-response", "llm bridge returned non-array");
+				} catch (e) {
+					chunks = errorChunks("bridge-error", String((e && e.message) || e));
+				}
+			}
+			return {
+				next: function () {
+					ensure();
+					if (index < chunks.length) return Promise.resolve({ value: chunks[index++], done: false });
+					return Promise.resolve({ value: undefined, done: true });
+				},
+				[Symbol.iterator]: function () { return this; },
+				[Symbol.asyncIterator]: function () { return this; }
+			};
+		}
+		var llm = {
+			stream: stream,
+			/** 官方辅助面：只暴露当前配置的 provider/model，不伪造整份目录。 */
+			listProviders: function () {
+				var s = selection();
+				return [{ id: s.provider, name: s.provider }];
+			},
+			listModels: function () {
+				var s = selection();
+				return Promise.resolve([{ provider: s.provider, id: s.model, name: s.model }]);
+			},
+			resolveModelInfo: function (provider, model) {
+				return Promise.resolve({ provider: provider, id: model, name: model });
+			}
+		};
+		var services = {
+			agentDefaultModel: {
+				currentSelection: selection,
+				/** 选择权在 Lab 的 AI 设置页；插件调用不生效但也不炸。 */
+				saveSelection: function () { return Promise.resolve(); }
+			},
+			credentials: {
+				resolve: resolve,
+				/** 描述不含明文（官方 describe 契约）——只回 source 标签。 */
+				describe: function () { return Promise.resolve({ source: "lab" }); }
+			},
+			llm: llm
+		};
+		/** ctx.get("llm") / ctx.inject(["credentials"]) 的解析：短名 + 官方命名空间名。 */
+		services.resolveName = function (name) {
+			var n = String(name);
+			if (services[n] !== undefined && n !== "resolveName") return services[n];
+			if (n === "@deepseek-ai/dsh-llm") return services.llm;
+			if (n === "@deepseek-ai/dsh-credentials") return services.credentials;
+			if (n === "@deepseek-ai/dsh-agent-default-model") return services.agentDefaultModel;
+			return undefined;
+		};
+		return services;
+	})();
+
 	function requireShim(name) {
 		if (MODULES[name] !== undefined) return MODULES[name];
+		// 官方 AI 服务模块名 → Lab 真门面（插件 require 而非 ctx 取用时同样生效）
+		if (name === "@deepseek-ai/dsh-llm" || name === "llm") return labAiServices.llm;
+		if (name === "@deepseek-ai/dsh-credentials" || name === "credentials") return labAiServices.credentials;
+		if (name === "@deepseek-ai/dsh-agent-default-model" || name === "agentDefaultModel") {
+			return labAiServices.agentDefaultModel;
+		}
 		// 未知 @deepseek-ai/* / dsh-client-* / 其它宿主模块 → 服务 stub
 		return serviceStubFor("module:" + name);
 	}
@@ -354,38 +1055,239 @@
 	// ── 插件上下文 ────────────────────────────────────────────
 	/** 插件经 ctx.provide 发布的服务（跨插件共享，如 better-sidebar 的 betterLocale）。 */
 	var providedServices = {};
+
+	// ── 宿主事件总线（C-M3：durable 事件订阅的机制面）──────────
+	// 插件 ctx.on(event, handler) 订阅；Kotlin/测试经 __dshEmitEvent 投递。
+	// 官方事件源（turn/end 等）接线属阶段 C 服务总线后续工作——本处只保证
+	// 「订阅/退订/投递」机制真实，不伪造事件源（UNVERIFIED 语义见 stubEvidence）。
+	var eventHandlers = {}; // event → [handler]
+	window.__dshEmitEvent = function (name, payload) {
+		var hs = eventHandlers[String(name)];
+		if (!hs) return 0;
+		var n = 0;
+		hs.slice().forEach(function (h) {
+			try { h(payload); n += 1; } catch (e) { hostError("event:" + name, e); }
+		});
+		return n;
+	};
+
+	/** cleanup 两种合法形态：cleanup 函数 或 {dispose}（cordis 都认）；其余 = 无资源。 */
+	function asCleanup(raw) {
+		if (typeof raw === "function") return raw;
+		if (raw && typeof raw.dispose === "function") return function () { raw.dispose(); };
+		return null;
+	}
+
+	// ── 宿主投影值仓（C-M6：官方 ProjectionValueStore 的 Lab 版）────────
+	// Host（Kotlin）是唯一计算点：Client 只持有「已算好的整值」，不自己 fold 事件
+	// （practices.md:27 wire.view 契约）。行两类（官方 projection-store.ts:68）：
+	//   sequenced { value, seq } —— Host 连接代内推送，seq 可比，**高 seq 胜出**
+	//     （重放帧不能回退值、陈旧基线盖不掉新帧）；
+	//   cached    { value }      —— 持久化 checkpoint 视图，seq 不可比，让位于一切 sequenced。
+	// 基线（连接打开时）先清全部 cached 行再播种——「连上的 Session 才是真值」。
+	var projRows = {}; // key → Row
+	var projSubs = {}; // key → [handler]
+	function projNotify(key, value) {
+		var hs = projSubs[key];
+		if (hs) for (var i = 0; i < hs.length; i++) {
+			try { hs[i](value); } catch (e) { hostError("proj notify:" + key, e); }
+		}
+	}
+	/** Kotlin 经 pushProjection 投递；seq 为数字 = sequenced 行，null/undefined = cached 行。 */
+	window.__dshApplyProjection = function (key, valueJson, seq) {
+		try {
+			var k = String(key);
+			var value = typeof valueJson === "string" ? JSON.parse(valueJson) : valueJson;
+			var row = projRows[k];
+			if (typeof seq === "number") {
+				// sequenced：低或等 seq 的帧直接丢弃（重放帧/陈旧值不能回退）
+				if (row && row.kind === "sequenced" && seq <= row.seq) return false;
+				projRows[k] = { kind: "sequenced", value: value, seq: seq };
+			} else {
+				// cached：只填没有 sequenced 行的键（官方：cached 让位于一切 sequenced 写）
+				if (row && row.kind === "sequenced") return false;
+				projRows[k] = { kind: "cached", value: value };
+			}
+			projNotify(k, value);
+			return true;
+		} catch (e) { hostError("applyProjection", e); return false; }
+	};
+	/** 连接打开时的投影基线：清 cached、按 asOfSeq 播种（陈旧基线不盖新帧）。 */
+	window.__dshProjectionBaseline = function (valuesJson, asOfSeq) {
+		try {
+			for (var k in projRows) if (projRows[k].kind === "cached") delete projRows[k];
+			var values = typeof valuesJson === "string" ? JSON.parse(valuesJson) : valuesJson;
+			var n = 0;
+			for (var key in values) {
+				var row = projRows[key];
+				if (row && row.kind === "sequenced" && row.seq >= asOfSeq) continue;
+				projRows[key] = { kind: "sequenced", value: values[key], seq: asOfSeq };
+				n += 1;
+			}
+			for (var k2 in values) projNotify(k2, values[k2]);
+			return n;
+		} catch (e) { hostError("projectionBaseline", e); return 0; }
+	};
+
 	function makeCtx(pluginId) {
+		// C-M3（2026-11-24）：本插件实例的资源注销表。官方 host-plugin.md:67——
+		// apply 内注册的一切资源都经 ctx.effect/ctx.on 返回 cleanup，卸载必须回收。
+		// 回收顺序 LIFO（cordis 语义）。此前 effect 的返回值被丢弃、重载不回收，
+		// slots 条目只增不减——重载一次就重复一份，本表一并修复。
+		var disposers = []; // { run }，run 幂等
+		var disposedTotal = 0;
+		function registerCleanup(label, raw) {
+			var fn = asCleanup(raw);
+			if (!fn) return null;
+			var rec = { done: false };
+			rec.run = function () {
+				if (rec.done) return;
+				rec.done = true;
+				disposedTotal += 1;
+				try { fn(); } catch (e) { hostError("dispose:" + label, e); }
+			};
+			disposers.push(rec);
+			return rec;
+		}
+		function disposeAll() {
+			for (var i = disposers.length - 1; i >= 0; i--) disposers[i].run();
+			disposers.length = 0;
+			return disposedTotal;
+		}
 		var base = {
 			pluginId: pluginId,
+			/** 注册带清理的资源：fn 返回 cleanup 函数或 {dispose}；返回 {dispose} 句柄。 */
 			effect: function (fn, name) {
-				try { return fn(); } catch (e) { hostError("effect:" + (name || "?"), e); }
+				var label = name || "effect";
+				var raw = null;
+				try { raw = fn(); } catch (e) { hostError("effect:" + label, e); }
+				var rec = registerCleanup(label, raw);
+				return { dispose: function () { if (rec) rec.run(); } };
+			},
+			/** durable 事件订阅（practices.md:28 的机制面）；退订函数自动入注销表。 */
+			on: function (event, handler) {
+				var key = String(event);
+				var noop = { dispose: function () { } };
+				if (typeof handler !== "function") return noop;
+				if (!eventHandlers[key]) eventHandlers[key] = [];
+				eventHandlers[key].push(handler);
+				var rec = registerCleanup("on:" + key, function () {
+					var hs = eventHandlers[key];
+					var i = hs ? hs.indexOf(handler) : -1;
+					if (i >= 0) hs.splice(i, 1);
+					// 空订阅面不留键：诊断口 events 反映真实订阅面
+					if (hs && hs.length === 0) delete eventHandlers[key];
+				});
+				return { dispose: function () { if (rec) rec.run(); } };
 			},
 			locale: locale,
-			slots: slots,
+			/** wire.view 读面（C-M6）：get 取当前整值（无值 = undefined，能力缺席）； */
+			projection: {
+				get: function (key) {
+					var row = projRows[String(key)];
+					return row ? row.value : undefined;
+				},
+				/** subscribe(key, fn)：值变更通知（退订自动入注销表，重载即回收）。 */
+				subscribe: function (key, fn) {
+					var k = String(key);
+					if (typeof fn !== "function") return { dispose: function () { } };
+					if (!projSubs[k]) projSubs[k] = [];
+					projSubs[k].push(fn);
+					var rec = registerCleanup("projection:" + k, function () {
+						var hs = projSubs[k];
+						var i = hs ? hs.indexOf(fn) : -1;
+						if (i >= 0) hs.splice(i, 1);
+						if (hs && hs.length === 0) delete projSubs[k];
+					});
+					return { dispose: function () { if (rec) rec.run(); } };
+				}
+			},
+			/** 槽位入口：包装全局 slots，注册的资源自动入注销表（重载即摘除）。 */
+			slots: {
+				register: function (def, Component) {
+					var handle = slots.register(def, Component);
+					registerCleanup("slot:" + slotName({ def: def || {} }), handle);
+					return handle;
+				},
+				inject: function (name, factory) {
+					var handle = slots.inject(name, factory);
+					registerCleanup("slotInject:" + String(name), handle);
+					return handle;
+				}
+			},
 			settingsScope: settingsScope,
+			// C（2026-11-24）：三个真服务门面。theme 真值在 Kotlin（只转发），
+			// configForms 复用 settingsScope 的持久化，commands 落 Kotlin 台账。
+			theme: themeService,
+			// 阶段 C：三个 AI 座位接 Lab 真能力（替代通用 stub），按 dsh 官方契约形状暴露。
+			agentDefaultModel: labAiServices.agentDefaultModel,
+			credentials: labAiServices.credentials,
+			llm: labAiServices.llm,
+			// 🚨 whileServed 的观察者也是**本插件的资源**：重载时若不摘除，旧 watcher 会
+			// 残留并在下一次槽位变更时被误判为"被服务"，把已卸载插件的设置页注册回来
+			// （实测复现：called 应为 1 实为 2）。这里包一层入注销表（LIFO 回收）。
+			configForms: {
+				get: function (entryId) { return configFormsService.get(entryId); },
+				describe: function () { return configFormsService.describe(); },
+				developerTools: configFormsService.developerTools,
+				whileServed: function (namespaces, register) {
+					var off = configFormsService.whileServed(namespaces, register);
+					registerCleanup("configForms.whileServed", off);
+					return off;
+				}
+			},
+			commands: commandsService,
+			// 阶段 D：宿主工具桥（能力由包声明决定，见 toolsService KDoc）
+			tools: toolsService,
 			/** 发布自有服务给其它插件（dsh-better-sidebar 的服务分发协议）。 */
 			provide: function (name, api) {
 				providedServices[String(name)] = api;
-				return {
-					dispose: function () { delete providedServices[String(name)]; }
+				providedServiceNames[String(name)] = true;
+				notifyServices();
+				var handle = {
+					dispose: function () {
+						delete providedServices[String(name)];
+						delete providedServiceNames[String(name)];
+						notifyServices();
+					}
 				};
+				// 发布的服务也是资源：插件丢了句柄也不泄漏（卸载必然回收）
+				registerCleanup("provide:" + String(name), handle);
+				return handle;
 			},
-			/** 取宿主/其它插件服务：先查插件发布的，再落 stub。 */
+			/** 取宿主/其它插件服务：插件发布 > Lab AI 真门面 > stub。 */
 			get: function (name) {
 				var n = String(name);
-				return providedServices[n] !== undefined ? providedServices[n] : serviceStubFor(n);
+				if (providedServices[n] !== undefined) {
+					consumedServiceNames[n] = true;
+					notifyServices();
+					return providedServices[n];
+				}
+				var ai = labAiServices.resolveName(n);
+				if (ai !== undefined) return ai;
+				return serviceStubFor(n);
 			},
 			inject: function (names, cb) {
 				var injected = {
 					get: function (n) {
 						var k = String(n);
-						return providedServices[k] !== undefined ? providedServices[k] : serviceStubFor(k);
+						if (providedServices[k] !== undefined) {
+							consumedServiceNames[k] = true;
+							notifyServices();
+							return providedServices[k];
+						}
+						var aiService = labAiServices.resolveName(k);
+						if (aiService !== undefined) return aiService;
+						return serviceStubFor(k);
 					}
 				};
 				try { return cb ? cb(injected) : undefined; } catch (e) { hostError("ctx.inject", e); }
 			},
 			openUrl: function (url) { try { if (bridge) bridge.openUrl(String(url)); } catch (e) { } }
 		};
+		// 宿主内部用：卸载/重载时回收本实例全部资源（LIFO），返回执行条数
+		base.__dshDispose = function () { return disposeAll(); };
+		base.__dshPendingDisposers = function () { return disposers.length; };
 		// ctx 本体也是服务探测面：ctx.sessions / ctx.registry 等直接属性访问 → 服务 stub
 		// （dsh-better-sidebar 大量 ctx.sessions.list.getSnapshot()，不能让它读 undefined）
 		return new Proxy(base, {
@@ -397,12 +1299,23 @@
 	}
 
 	// ── 模块装载器 ────────────────────────────────────────────
+	var activeCtx = null; // 当前插件实例的 ctx（单 client：新 load 替换旧的）
+	var lastUnloadDisposed = 0;
 	window.__ModuleLoader__ = {
 		load: function (spec) {
 			try {
+				// C-M3：重载/换插件前先回收上一实例（LIFO cleanup）。官方 HMR 语义：
+				// 新 bundle 激活即替换，旧槽位/订阅/发布服务必须先撤——否则槽位
+				// 条目重复累积、旧订阅继续收事件。
+				if (activeCtx) {
+					lastUnloadDisposed = activeCtx.__dshDispose();
+					activeCtx = null;
+				}
+				activePluginId = String((spec && spec.id) || "");
 				var exports = spec.factory(requireShim);
 				window.__dshPluginExports = exports || {};
-				if (typeof exports.apply === "function") exports.apply(makeCtx(spec.id));
+				activeCtx = makeCtx(spec.id);
+				if (typeof exports.apply === "function") exports.apply(activeCtx);
 				scheduleRender();
 			} catch (e) {
 				hostError("plugin load", e);
@@ -440,11 +1353,28 @@
 	var forceUpdate = null;
 	var renderPending = false;
 	function scheduleRender() {
+		notifySlots();
 		if (renderPending) return;
 		renderPending = true;
 		setTimeout(function () { renderPending = false; renderNow(); }, 0);
 	}
 	function slotName(r) { return String((r.def && r.def.name) || ""); }
+	/**
+	 * 该槽能否画在 overlay 画布上（2026-11-25 真机修正）。
+	 *
+	 * 原判据「非 sidebar 且非 main」太宽：dsh-pet 同时注册 `shell.overlay`（宠物本体）
+	 * 和 `settings.section`（设置页的「桌宠配置」整块面板），后者被一起画到画布上 ⇒
+	 * 真机看到的是铺满屏幕的配置表单，宠物反而不见。
+	 *
+	 * 判据：已知属于「设置页 / 侧栏 / 命令 / 弹层」家族的槽名一律排除；
+	 * 其余（含各家不一的 overlay 槽名）保持既有兜底放行。
+	 */
+	var NON_CANVAS_SLOT = /sidebar|settings|config-?form|section|panellist|panel-list|command|dialog|modal|toast|notice/i;
+	function isOverlaySlot(name) {
+		var n = String(name || "");
+		if (n === "" || n.toLowerCase() === "main") return false;
+		return !NON_CANVAS_SLOT.test(n);
+	}
 	/** 槽位组件 props：inject() face + hooks→useXxx（useSyncExternalStore）+ t。 */
 	function propsFor(entry) {
 		var face = {};
@@ -484,8 +1414,21 @@
 			this.state = { err: null };
 		}
 		static getDerivedStateFromError(e) { return { err: e }; }
+		componentDidCatch(e) {
+			// 诊断留痕：__dshDebug().overlayErrors（overlay 的报错不上屏，见 2026-11-22 装机反馈）
+			try {
+				window.__dshOverlayErrors = (window.__dshOverlayErrors || []).concat([{
+					slot: String((this.props && this.props.slotName) || ""),
+					message: (e && e.message) || String(e),
+					stack: (e && e.stack) || ""
+				}]);
+			} catch (e2) { /*lab*/ }
+			hostError("render-slot", e);
+		}
 		render() {
 			if (this.state.err) {
+				// overlay 模式静默：桌宠画布上浮一行英文报错是 2026-11-22 明确定的不可接受行为
+				if (this.props.silent) return null;
 				var msg = (this.state.err && this.state.err.message) || String(this.state.err);
 				return jsx("div", { style: { padding: "12px 16px", color: "var(--dsw-alias-label-error)", fontSize: "12px", lineHeight: 1.5 }, children: "⚠ " + msg });
 			}
@@ -500,16 +1443,30 @@
 		var activeKey = _a[0];
 		var setActiveKey = _a[1];
 
-		// overlay 模式：只渲染非 sidebar/main 槽（宠物插件把宠物画在这些槽里）+
+		// B2：seat 模式分支（见文件头 SEAT_NAME 注释）。只渲染槽名精确命中的条目；
+		// 不做 stub 捕获兜底、不显示 fallback 文案——空座就是空座（占位信息由
+		// notifySlots 全量上报决定 Compose 挂不挂本页），渲染面必须诚实。
+		if (SEAT_NAME) {
+			var seatChildren = [];
+			for (var si = 0; si < registry.length; si++) {
+				if (slotName(registry[si]) !== SEAT_NAME) continue;
+				seatChildren.push(jsx(ErrorBoundary, {
+					key: "seat-" + si + "-" + slotName(registry[si]),
+					children: jsx(registry[si].Component, propsFor(registry[si]))
+				}));
+			}
+			return REACT.createElement(REACT.Fragment, null, seatChildren);
+		}
+
+		// overlay 模式：只渲染画布类槽（宠物插件把宠物画在这些槽里）+
 		// 兜底注册簿捕获（不受槽名限制——overlay 类槽名各家不一：shell.overlay / overlay / …）
 		if (OVERLAY_MODE) {
-			var overlayCards = registry.filter(function (r) {
-				var n = slotName(r).toLowerCase();
-				return n.indexOf("sidebar") < 0 && n !== "main";
-			});
+			var overlayCards = registry.filter(function (r) { return isOverlaySlot(slotName(r)); });
 			var oChildren = overlayCards.map(function (r, i) {
 				return jsx(ErrorBoundary, {
 					key: "ov-" + i + "-" + ((r.def && r.def.id) || slotName(r)),
+					silent: OVERLAY_MODE,
+					slotName: slotName(r),
 					children: jsx(r.Component, propsFor(r))
 				});
 			});
@@ -521,7 +1478,7 @@
 						.map(function (k) { return def[k]; })
 						.find(function (v) { return typeof v === "function"; });
 					if (!ocomp) return;
-					oChildren.push(jsx(ErrorBoundary, { key: "ocap-" + oname + "-" + j, children: jsx(ocomp, propsFor({ def: def })) }));
+					oChildren.push(jsx(ErrorBoundary, { key: "ocap-" + oname + "-" + j, silent: OVERLAY_MODE, slotName: oname, children: jsx(ocomp, propsFor({ def: def })) }));
 				});
 			}
 			if (oChildren.length === 0 && window.__dshFallbackShown !== true) {
@@ -653,14 +1610,114 @@
 		if (rootEl) rootEl.style.pointerEvents = "none";
 		var ofbEl = document.getElementById("fallback");
 		if (ofbEl) ofbEl.style.display = "none";
-		// 2) 宠物矩形上报：扫描 #root 内可见渲染元素，取并集（跳过占满视口的透明容器），
+		// 移动端拖拽修复（2026-11-25 真机）：默认 touch-action:auto 时，浏览器把手指滑动
+		// 识别成页面滚动 → 发 pointercancel 掐断插件的 setPointerCapture → 桌宠只响应点击、
+		// 拖拽无效。注入 touch-action:none 让浏览器不抢手势，插件自身的 pointer 拖拽 handler
+		// 完整执行（真机实测 hit.x 拖拽 +45px）。通用规则匹配所有插件动态渲染的元素，
+		// !important 覆盖插件内联样式；不针对具体插件，正式版同样生效。
+		var touchStyle = document.createElement("style");
+		if (touchStyle) {
+			touchStyle.id = "__lab_overlay_touch_action";
+			// 🚨 两条选择器缺一不可（2026-11-25 真机分级菜单取证）：
+			// ① body/#root 子树 → 宠物本体拖拽（touch-action:auto 会被判成滚动 → pointercancel
+			//    掐断 setPointerCapture，拖拽失效）；
+			// ② `.dsh-pet-menu` → 右键菜单是 React **portal，挂 body 下、不在 #root 内**，第①条
+			//    盖不到它（真机实测菜单项 touch-action=auto）。菜单只放开纵向平移（长子菜单还要能
+			//    滚动），横向/双指手势不参与判定，轻点才能稳定合成 hover + click——否则轻点被手势
+			//    判走，表现为「二级要长按才展开、三级点了没反应」。
+			touchStyle.textContent =
+				"body,#root,#root *{touch-action:none !important;-webkit-user-select:none !important;}" +
+				".dsh-pet-menu,.dsh-pet-menu *{touch-action:pan-y !important;-webkit-user-select:none !important;}";
+			(document.head || document.documentElement).appendChild(touchStyle);
+		}
+		// 桌面右键模拟（2026-11-25 真机）：手机无右键键，而桌宠的菜单靠 contextmenu 事件
+		// 触发（#root 委托 onContextMenu，真机右键实测弹出「碎碎念/对话/回到初始位置/动作」菜单）。
+		// 浏览器在触摸双击时会派发可信 dblclick（实测 touch×2 → click×2 → dblclick），
+		// 这里把 dblclick 翻译成合成 contextmenu 派发到目标元素 —— 与拖拽不同，contextmenu
+		// 不依赖 setPointerCapture 的真实指针，合成事件（isTrusted=false）即可让 React 委托响应。
+		// 通用：不针对具体插件，任何用 contextmenu 做右键菜单的插件桌面宠都能用。
+		// 排除输入框/按钮/可编辑区/有选中文本的场景，避免干扰原生双击语义（选词等）。
+		document.addEventListener("dblclick", function (ev) {
+			try {
+				var t = ev.target;
+				if (!t || t.nodeType !== 1) return;
+				var tag = t.tagName;
+				if (tag === "INPUT" || tag === "TEXTAREA" || tag === "BUTTON" || t.isContentEditable) return;
+				// 菜单内部的双击不翻译成右键：否则会把当前菜单 close 掉再重开一遍（菜单项看起来"闪一下没了"）
+				if (t.closest && t.closest(".dsh-pet-menu")) return;
+				var sel = window.getSelection && window.getSelection();
+				if (sel && String(sel.toString()).length > 0) return;
+				var cme = new MouseEvent("contextmenu", {
+					bubbles: true, cancelable: true, view: window,
+					clientX: ev.clientX, clientY: ev.clientY, button: 2, buttons: 2
+				});
+				t.dispatchEvent(cme);
+			} catch (e) { /* 翻译失败静默：不影响原生双击行为 */ }
+		}, false);
+		// 分级菜单触摸语义修复（2026-11-25 真机取证）：插件菜单的子级靠 `mouseenter` 打开、
+		// 叶子靠 `click` 执行——是纯鼠标语义。窄视口（369px）下子菜单无处向右展开，插件把它
+		// **翻转到左侧**，正好压在手指下方：同一次按压既打开子菜单，又把合成 click 落进新面板。
+		// 真机日志实测：轻点二级「玩耍▸」→ 三级面板在指尖弹出 → 该次按压的 click 落到三级叶子
+		// 「优雅女仆舞」上（用户看到的是"乱动一下"或"点了没反应"，因为菜单随即被关闭）。
+		// 三条通用规则（不针对具体插件，任何 hover 型多级菜单都适用）：
+		if (typeof document.addEventListener === "function") (function () {
+			var press = null;
+			function inMenu(el) { return !!(el && el.closest && el.closest(".dsh-pet-menu")); }
+			function isBranch(el) {
+				return !!(el && el.classList && el.classList.contains("dsh-pet-menu-branch"));
+			}
+			document.addEventListener("pointerdown", function (ev) {
+				if (!inMenu(ev.target)) { press = null; return; }
+				press = { target: ev.target, branch: isBranch(ev.target) ? ev.target : null,
+					opened: false, moved: false, x: ev.clientX, y: ev.clientY };
+			}, true);
+			document.addEventListener("pointermove", function (ev) {
+				if (press && (Math.abs(ev.clientX - press.x) + Math.abs(ev.clientY - press.y) > 14)) press.moved = true;
+			}, true);
+			// ① 按压期间 hover 到 branch（mouseover 会冒泡；mouseenter 不冒泡，捕不到）
+			document.addEventListener("mouseover", function (ev) {
+				if (!press) return;
+				var b = ev.target && ev.target.closest ? ev.target.closest(".dsh-pet-menu-branch") : null;
+				if (b) press.opened = true;
+			}, true);
+			// ② 轻点 branch：若本次按压压根没合成 hover（部分机型手势被判走），补发 mouseenter 打开子菜单
+			document.addEventListener("pointerup", function () {
+				var p = press;
+				if (!p || !p.branch || p.opened || p.moved) return;
+				try {
+					p.branch.dispatchEvent(new MouseEvent("mouseenter", {
+						bubbles: false, cancelable: false, view: window
+					}));
+					p.opened = true;
+				} catch (e) { }
+			}, true);
+			// ③ 因打开子菜单而「换到」别的元素上的合成 click → 吞掉（防误触）
+			document.addEventListener("click", function (ev) {
+				var p = press;
+				if (!p || !p.opened) return;
+				if (ev.target === p.branch) return;
+				ev.preventDefault();
+				ev.stopPropagation();
+				if (ev.stopImmediatePropagation) ev.stopImmediatePropagation();
+				press = null;
+			}, true);
+			document.addEventListener("pointercancel", function () { press = null; }, true);
+		})();
+		// 2) 宠物矩形上报：扫描 body 下可见渲染元素，取并集（跳过占满视口的透明容器），
 		//    ×devicePixelRatio 换算 Android px → bridge.setPetRect（Android onTouch 按此分发/穿透）
+		//    🚨 必须扫 body 而非 #root（2026-11-25 真机右键菜单点击穿透修复）：
+		//    右键菜单是 React portal，挂 body 下、**不在 #root 内**（.dsh-pet-menu position:fixed
+		//    z≈2³¹，实际内容在 absolute 的 menu-column）。只扫 #root 时菜单不进分发矩形，菜单项
+		//    落在矩形外 → Android decidePetTouch DOWN 判 false → 事件穿透到背后聊天页，表现为
+		//    「有几率点不动 / 点到菜单背后功能」（宠物动画让矩形底边持续抖动，故时好时坏）。
+		//    overlay WebView 里 body 下只有宠物插件自身与其 portal，没有「背后功能」（聊天页是
+		//    原生下层，靠矩形外返回 false 穿透过去），把浮层纳入并集是安全且通用的。
 		var lastRectJson = "";
 		setInterval(function () {
 			try {
 				var vp = { w: window.innerWidth, h: window.innerHeight };
 				var union = null;
-				var els = document.querySelectorAll("#root *");
+				var els = document.querySelectorAll("body *");
 				for (var i = 0; i < els.length; i++) {
 					var el = els[i];
 					var st = window.getComputedStyle(el);
@@ -715,9 +1772,41 @@
 	/** 诊断口（Kotlin/冒烟测试读取）：槽位注册数、stub 服务名、错误、设置卡片 face。 */
 	window.__dshDebug = function () {
 		return {
+			// B2：seat 模式诊断——当前过滤槽名与上报的插件 id
+			seatMode: SEAT_NAME,
+			pluginId: activePluginId,
 			registry: registry.map(function (r) { return slotName(r); }),
+			// 已注册但**不进 overlay 画布**的槽（设置页/侧栏/命令家族）：诊断用，
+			// 避免「明明注册了却看不到」变成无据可查的玄学（2026-11-25 dsh-pet 面板误渲染）
+			canvasExcludedSlots: registry.map(function (r) { return slotName(r); })
+				.filter(function (n) { return !isOverlaySlot(n); }),
 			stubs: Object.keys(stubs),
+			// A0：每条 stub 都带证据级别，诊断时能区分「服务确实不存在」与「只是没验证」。
+			stubEvidence: stubEvidence.map(function (e) {
+				return { name: e.name, level: e.level, source: e.source, note: e.note };
+			}),
 			lastError: window.__dshLastError || null,
+			// 槽位组件渲染异常（overlay 静默时的唯一取证口）：slot / message / stack
+			overlayErrors: (window.__dshOverlayErrors || []).slice(-10),
+			// C-M3：生命周期诊断——挂着的资源数、上次重载回收的资源数、事件订阅面
+			lifecycle: {
+				active: !!activeCtx,
+				pendingDisposers: activeCtx ? activeCtx.__dshPendingDisposers() : 0,
+				lastUnloadDisposed: lastUnloadDisposed,
+				events: Object.keys(eventHandlers)
+			},
+			// C-M6：投影诊断——键、行类别（cached/sequenced）与 seq
+			projections: Object.keys(projRows).map(function (k) {
+				return { key: k, kind: projRows[k].kind, seq: projRows[k].seq };
+			}),
+			// C（2026-11-24）：三个真服务门面的诊断面——theme 服务可用性、
+			// configForms 的作用域数、commands 注册表（台账在 Kotlin，这里只是本页视图）
+			services: {
+				theme: !!bridge && typeof bridge.themeGet === "function",
+				commands: commandsService.list().length,
+				provided: Object.keys(providedServiceNames),
+				consumed: Object.keys(consumedServiceNames)
+			},
 			// 设置卡片槽的可触发 face（importFromFolder 等）：冒烟测试与真机 console 诊断用
 			cardFaces: registry.filter(function (r) {
 				var n = slotName(r).toLowerCase();

@@ -128,7 +128,7 @@ internal fun CodeBlockCard(langRaw: String, code: String) {
                     // 运行卡片定格：把最终输出写进消息（Run 已从管理器移除，UI 读不到流了）
                     rid?.let { id ->
                         val body = finishedRun?.output?.value ?: ""
-                        val tail = r.failure ?: "退出码 ${r.code}"
+                        val tail = r.failure ?: ctx.getString(R.string.chat_code_exit, r.code)
                         ChatStateHolder.finishRunCard(id, body, tail)
                     }
                 }
@@ -629,7 +629,7 @@ internal fun startAsWebPreview(
                         Toast.LENGTH_LONG,
                     ).show()
                 }
-                ExecResult(0, "网页应用运行中：$url" + (r.note?.let { "\n$it" } ?: ""), "")
+                ExecResult(0, ctx.getString(R.string.chat_code_web_running, url) + (r.note?.let { "\n$it" } ?: ""), "")
             }
             is com.rokidlab.phone.platform.WebPreviewManager.StartResult.Failed ->
                 ExecResult(-1, "", r.message)

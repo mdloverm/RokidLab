@@ -60,6 +60,17 @@ object AsrPushServer {
     /** 协议帧上限（与手机端 AsrPushClient.MAX_FRAME 一致） */
     private const val MAX_FRAME = 65536
 
+    /**
+     * 心跳帧间隔：周期向当前客户端写一个 0 长度帧（4 字节 0x00000000）。
+     *
+     * 为什么必须有（2026-11-27 真机实测）：裸 TCP 半开连接没有应用层心跳时，
+     * 手机端只能靠默认 2 小时的 TCP keepalive 发现链路死亡 —— 关掉眼镜 WiFi 后
+     * 眼镜端秒级检测到断开，手机端读循环却阻塞在 readInt() 上 40s+ 无感知：
+     * 不重连、isConnected 仍为 true（文件兜底轮询被跳过），该窗口内的 ASR 全部静默丢失。
+     * 手机端配合读超时（AsrPushClient.HEARTBEAT_READ_TIMEOUT_MS）：心跳缺失即重连。
+     */
+    private const val HEARTBEAT_INTERVAL_MS = 15_000L
+
     /** 拍照答题控制指令：经本通道上行到手机端（独立于 AI App 网关，可区分按键意图） */
     const val CTRL_PHOTO_ASK = LinkProtocol.MARKER_PHOTO_ASK
 
@@ -129,6 +140,9 @@ object AsrPushServer {
         Thread(r, "asr-push-writer").apply { isDaemon = true }
     }
 
+    /** 心跳线程引用：stopInternal 里 interrupt，避免 restart 时旧线程空转残留 */
+    private var heartbeatThread: Thread? = null
+
     /** 排队中未写完的帧数：写线程被卡死时防止无限堆积 */
     @Volatile
     private var pendingFrames = 0
@@ -160,7 +174,40 @@ object AsrPushServer {
             running = false
             return false
         }
+        startHeartbeat()
         return true
+    }
+
+    /**
+     * 心跳线程：周期向当前客户端提交 0 长度帧（经写线程保证与数据帧原子交错）。
+     * start() 与 restart()（stopInternal→start）各起一个，stopInternal 里 interrupt 掉旧线程。
+     */
+    private fun startHeartbeat() {
+        heartbeatThread = Thread {
+            while (running) {
+                try {
+                    Thread.sleep(HEARTBEAT_INTERVAL_MS)
+                } catch (_: InterruptedException) {
+                    break
+                }
+                if (!running) break
+                val out = clientOut ?: continue
+                // 写线程卡死（半开 socket）时不再压心跳：等读循环检出断开走清理
+                if (pendingFrames >= MAX_PENDING_FRAMES) continue
+                writerExecutor.execute {
+                    try {
+                        synchronized(pushLock) {
+                            // 提交后客户端可能已被替换/断开：写前复查，绝不写给新连接之外的对象
+                            if (clientOut !== out) return@execute
+                            out.write(ByteArray(4)) // 0 长度帧 = 心跳，手机端读到后直接跳过
+                            out.flush()
+                        }
+                    } catch (e: Exception) {
+                        Log.e(TAG, "ASR push heartbeat write failed: ${e.message}")
+                    }
+                }
+            }
+        }.apply { name = "asr-push-heartbeat"; isDaemon = true; start() }
     }
 
     /**
@@ -310,6 +357,8 @@ object AsrPushServer {
             clientOut = output
         }
         onLinkStateChanged?.invoke(true)
+        // 空闲退出看门狗（省电）：推送长连接是最可靠的手机存活信号
+        IdleExitGuard.onPushConnected()
         // 连接读循环放独立线程，accept 循环立即回到 accept，不被死连接阻塞。
         // WiFi 连接的握手令牌已在 verifyHandshake 中消费；此后本通道只下行，
         // 手机端不应再写数据，读到即丢弃（读返回 -1 即对端断开）。
@@ -329,6 +378,8 @@ object AsrPushServer {
                     // 只有"当前客户端真的断开"才算下线：旧连接被新连接替换时
                     // clientConn !== conn，此时链路仍是通的，发 false 会误报离线。
                     onLinkStateChanged?.invoke(false)
+                    // 手机进程已不在（或链路断了）：交给 IdleExitGuard 倒计时退出
+                    IdleExitGuard.onPushDisconnected()
                 }
             }
             try { conn.close() } catch (_: Exception) {} // catch-ok: 关闭失败无补救
@@ -475,6 +526,8 @@ object AsrPushServer {
         rfcommAcceptThread = null
         tcpAcceptThread?.interrupt()
         tcpAcceptThread = null
+        heartbeatThread?.interrupt()
+        heartbeatThread = null
         Log.i(TAG, "ASR push server stopped")
     }
 }

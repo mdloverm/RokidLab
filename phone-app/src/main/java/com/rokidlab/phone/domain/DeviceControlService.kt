@@ -893,7 +893,11 @@ class DeviceControlService(private val session: com.rokidlab.phone.glasses.CxrLH
             return
         }
 
-        session.cleanup()
+        // 只读查询绝不能 bump AI 代际：眼镜离线时后台安装检测每 15s 轮询一次，
+        // 旧实现走默认 cleanup() → abortCurrentAi() → cancel 生成协程，手机本地
+        // run_shell 在 ProcessBuilder.start() 当场 InterruptedException（2026-11-29 真机）。
+        // 与 connectAndRunCustomAppOperation 首行同理由：查状态不是用户叫停 AI。
+        session.cleanup(abortInFlightAi = false)
         session.queryQueue = java.util.ArrayDeque(packageNames.distinct())
         session.onQueryResult = onResult
         session.onQueryComplete = onComplete

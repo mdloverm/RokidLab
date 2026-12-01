@@ -21,17 +21,25 @@ class ScreenStateHubTest {
     private val received = mutableListOf<Boolean>()
     private val listener: (Boolean) -> Unit = { received.add(it) }
 
+    private val contentReceived = mutableListOf<Boolean>()
+    private val contentListener: (Boolean) -> Unit = { contentReceived.add(it) }
+
     @Before
     fun setUp() {
         ScreenStateHub.initState(true)
+        ScreenStateHub.dispatchPhonePresence(true) // 重置复合态（单例跨测试累积）
         received.clear()
+        contentReceived.clear()
         ScreenStateHub.removeListener(listener)
+        ScreenStateHub.removeContentListener(contentListener)
     }
 
     @After
     fun tearDown() {
         ScreenStateHub.removeListener(listener)
+        ScreenStateHub.removeContentListener(contentListener)
         ScreenStateHub.initState(true)
+        ScreenStateHub.dispatchPhonePresence(true)
     }
 
     @Test
@@ -81,5 +89,41 @@ class ScreenStateHubTest {
         received.clear()
         ScreenStateHub.dispatch(false)
         assertTrue(received.isEmpty())
+    }
+
+    @Test
+    fun contentActive_requiresScreenOnAndPhonePresent() {
+        // 内容型负载只有当「屏幕亮且手机在场」时才全速；任一不满足即降频。
+        assertTrue(ScreenStateHub.isContentActive)
+        ScreenStateHub.dispatchPhonePresence(false) // 手机划掉
+        assertFalse("phone away must deactivate content even with screen on", ScreenStateHub.isContentActive)
+        ScreenStateHub.dispatch(false) // 再灭屏
+        assertFalse(ScreenStateHub.isContentActive)
+        ScreenStateHub.dispatchPhonePresence(true) // 手机回来但屏幕仍灭
+        assertFalse("screen off must keep content inactive", ScreenStateHub.isContentActive)
+        ScreenStateHub.dispatch(true) // 屏幕亮
+        assertTrue(ScreenStateHub.isContentActive)
+    }
+
+    @Test
+    fun phonePresenceChange_notifiesContentListenersButNotScreenListeners() {
+        ScreenStateHub.addListener(listener)
+        ScreenStateHub.addContentListener(contentListener)
+        received.clear()
+        contentReceived.clear()
+        ScreenStateHub.dispatchPhonePresence(false)
+        assertTrue("content listener must see phone away", contentReceived.contains(false))
+        assertTrue("screen listeners must not be disturbed by phone presence", received.isEmpty())
+        // 同态重复不分发
+        val n = contentReceived.size
+        ScreenStateHub.dispatchPhonePresence(false)
+        assertEquals(n, contentReceived.size)
+    }
+
+    @Test
+    fun addContentListener_replaysCurrentCompositeState() {
+        ScreenStateHub.dispatchPhonePresence(false)
+        ScreenStateHub.addContentListener(contentListener)
+        assertEquals(listOf(false), contentReceived)
     }
 }

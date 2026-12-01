@@ -5,6 +5,7 @@ import android.content.Context
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
+import com.rokidlab.phone.R
 import java.io.File
 import java.io.IOException
 
@@ -30,9 +31,9 @@ internal object ChatMediaSaver {
                 put(MediaStore.MediaColumns.IS_PENDING, 1)
             }
             val uri = ctx.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
-                ?: throw IOException("无法在下载目录创建文件")
+                ?: throw IOException(ctx.getString(R.string.chat_save_download_create_failed))
             ctx.contentResolver.openOutputStream(uri)?.use { it.write(content.toByteArray(Charsets.UTF_8)) }
-                ?: throw IOException("无法写入文件内容")
+                ?: throw IOException(ctx.getString(R.string.chat_save_download_write_failed))
             ctx.contentResolver.update(
                 uri,
                 ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) },
@@ -63,9 +64,9 @@ internal object ChatMediaSaver {
                 put(MediaStore.MediaColumns.IS_PENDING, 1)
             }
             val uri = ctx.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
-                ?: throw IOException("无法在图片目录创建文件")
+                ?: throw IOException(ctx.getString(R.string.chat_save_picture_create_failed))
             ctx.contentResolver.openOutputStream(uri)?.use { it.write(bytes) }
-                ?: throw IOException("无法写入图片内容")
+                ?: throw IOException(ctx.getString(R.string.chat_save_picture_write_failed))
             ctx.contentResolver.update(
                 uri,
                 ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) },

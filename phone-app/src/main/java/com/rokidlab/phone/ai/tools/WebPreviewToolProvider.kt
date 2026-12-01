@@ -1,7 +1,11 @@
 package com.rokidlab.phone.ai.tools
 
 import com.rokidlab.phone.R
+import com.rokidlab.phone.ai.CallStyle
+import com.rokidlab.phone.ai.OutputStyle
+import com.rokidlab.phone.ai.ResultStyle
 import com.rokidlab.phone.ai.ToolContentTrust
+import com.rokidlab.phone.ai.ToolPresentation
 import com.rokidlab.phone.ai.ToolRisk
 
 import android.content.Context
@@ -49,6 +53,12 @@ internal object WebPreviewToolProvider : ToolProvider {
             sideEffect = true,
             contentTrust = ToolContentTrust.UNTRUSTED_EXTERNAL,
             statusText = "正在启动网页预览…",
+            presentation = ToolPresentation(
+                presentArgKeys = listOf("command"),
+                callStyle = CallStyle.COMMAND,
+                resultStyle = ResultStyle.FIRST_LINE,
+                outputStyle = OutputStyle.STATUS_LINE,
+            ),
             schema = toolSchema(
                 name = TOOL_START,
                 description = "在本机 Linux 环境（Ubuntu 容器）里启动一个**持续运行**的网页服务，" +

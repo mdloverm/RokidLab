@@ -111,6 +111,28 @@ internal object ProviderCatalog {
             name = "OpenRouter",
             baseUrl = "https://openrouter.ai/api/v1",
         ),
+        // WorkBuddy 原生 provider（2026-11-29）：走浏览器 OAuth，不在此页填 key。
+        // 登录入口是 ProviderManagePage 顶部的 WorkBuddyLoginCard；此预设用于 host 匹配
+        // （activeId 判定「使用中」徽标 + chat 面板品牌展示）。baseUrl 用 copilot.tencent.com，
+        // 与 WorkBuddyAuth.CHAT_BASE_URL（/v2）同 host。
+        // supportsBalance=true：行尾显示的是**积分**（不是钱），由 WorkBuddyAuth.queryQuota 查，
+        // 展示串自带「积分」后缀，不会和别家的 ¥ 金额混淆。
+        ProviderPreset(
+            id = "workbuddy",
+            name = "WorkBuddy 账号",
+            baseUrl = "https://copilot.tencent.com/v2",
+            supportsBalance = true,
+        ),
+        // Trae 原生 provider（2026-11-29）：浏览器 OAuth 回调登录，不在此页填 key。
+        // 登录入口是 ProviderManagePage 顶部的 TraeLoginCard；baseUrl 用 Trae 的 agent host
+        // （TraeProtocolAdapter 再拼 /llm_utils_chat）。supportsBalance 同 WorkBuddy：
+        // 行尾显示**积分**（Trae 只有 ide_credits，没有钱），由 TraeAuth.queryCredits 查。
+        ProviderPreset(
+            id = "trae",
+            name = "Trae 账号",
+            baseUrl = "https://trae-api-cn.mchost.guru/api/agent/v3",
+            supportsBalance = true,
+        ),
         // 兜底项：任何 OpenAI 兼容端点 / 聚合站 / 自建代理
         ProviderPreset(id = "custom", name = "自定义（OpenAI 兼容）", baseUrl = ""),
     )
@@ -130,10 +152,12 @@ internal object ProviderCatalog {
     /**
      * 查询账户余额（阻塞方法，须在 IO 线程调用）。
      *
-     * 只对实现了专属余额端点的品牌生效（DeepSeek / SiliconFlow），其余返回 null ——
+     * 只对实现了专属余额端点的品牌生效：DeepSeek / SiliconFlow 返回**钱**（¥），
+     * WorkBuddy 返回**积分**（"715 积分"，走 OAuth 凭据）。其余返回 null ——
      * OpenAI 协议本身没有余额端点，猜不出结论就如实显示「--」，不要编数字。
      *
-     * @return 形如 "¥110.00" 的展示串；不支持 / 查询失败 / 解析失败一律 null
+     * @return 形如 "¥110.00" / "715 积分" 的展示串（自带单位后缀，不会混淆）；
+     *   不支持 / 查询失败 / 解析失败一律 null
      */
     fun queryBalance(baseUrl: String, apiKey: String): String? {
         if (apiKey.isBlank()) return null
@@ -166,6 +190,19 @@ internal object ProviderCatalog {
                     )
                     val data = json.optJSONObject("data") ?: return null
                     formatBalance("CNY", data.optString("balance"))
+                }
+                // WorkBuddy：查的是**积分**（不是钱）。走 OAuth 凭据（内存缓存），
+                // 不依赖传入的 apiKey（那是 provider_store 里的旧 token，可能已过期）。
+                "workbuddy" -> {
+                    val quota = com.rokidlab.phone.ai.workbuddy.WorkBuddyAuth.queryQuota()
+                        ?: return null
+                    "$quota 积分"
+                }
+                // Trae：同样是**积分**（ide_credits，无「钱」概念），走 OAuth 凭据。
+                "trae" -> {
+                    val credits = com.rokidlab.phone.ai.trae.TraeAuth.queryCredits()
+                        ?: return null
+                    "$credits 积分"
                 }
                 else -> null
             }

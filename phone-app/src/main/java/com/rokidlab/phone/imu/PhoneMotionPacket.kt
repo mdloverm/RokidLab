@@ -109,7 +109,7 @@ object PhoneMotionRequestParser {
         ) {
             return PhoneMotionRequest(
                 action, owner, rateHzRaw,
-                "参数错误：rateHz 只支持 1~5（本版上限 5Hz；快速挥击需要后续 20Hz 帧流）。",
+                "参数错误：rateHz 只支持 1~20（默认 5Hz；实时波形 / 快速动作请用 20Hz）。",
             )
         }
         return PhoneMotionRequest(action, owner, rateHzRaw)
@@ -134,7 +134,9 @@ class PhoneMotionControl(
 ) {
     companion object {
         const val MIN_RATE_HZ = 1
-        const val MAX_RATE_HZ = 5
+        const val MAX_RATE_HZ = 20
+        /** 未显式指定 rateHz 时用旧默认：步频 / 静止类页面不需要 20Hz 的跨端流量 */
+        const val DEFAULT_RATE_HZ = 5
         const val LEASE_MS = 60_000L
         const val DEFAULT_OWNER = "page"
     }
@@ -154,7 +156,7 @@ class PhoneMotionControl(
     private var latest: PhoneImuFrame? = null
     private var seq = 0L
     private var lastFlushMs: Long? = null
-    private var rateHz = MAX_RATE_HZ
+    private var rateHz = DEFAULT_RATE_HZ
     private var framesIn = 0L
     private var packetsOut = 0L
     private var packetsDropped = 0L
@@ -162,8 +164,9 @@ class PhoneMotionControl(
     fun start(owner: String, requestedRateHz: Int, nowMs: Long): State {
         expireLocked(nowMs)
         val first = subscribers.isEmpty()
+        val req = requestedRateHz.coerceIn(MIN_RATE_HZ, MAX_RATE_HZ)
         // 多订阅者取最高频，保证谁都不被悄悄降频；上限仍钉在 MAX_RATE_HZ。
-        rateHz = if (first) requestedRateHz else maxOf(rateHz, requestedRateHz)
+        rateHz = if (first) req else maxOf(rateHz, req)
         subscribers[owner] = nowMs + leaseMs
         return State(true, rateHz, subscribers.size, first)
     }

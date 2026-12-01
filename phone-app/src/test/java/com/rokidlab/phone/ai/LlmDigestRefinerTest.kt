@@ -14,7 +14,7 @@ import org.junit.Test
 class LlmDigestRefinerTest {
 
     @Test
-    fun `prompt 覆盖七段式全部侧面`() {
+    fun `prompt 覆盖八段式全部侧面`() {
         val prompt = LlmDigestRefiner.buildDigestPrompt(
             listOf("user" to "帮我把首页改成深色", "assistant" to "已经改了 index.ink"),
             budget = 800,
@@ -27,8 +27,9 @@ class LlmDigestRefinerTest {
             "正在做什么",
             "下一步做什么",
             "关键上下文",
+            "已确认的结论与验证状态",
         ).forEach { facet ->
-            assertTrue("prompt 缺七段侧面: $facet", prompt.contains(facet))
+            assertTrue("prompt 缺八段侧面: $facet", prompt.contains(facet))
         }
     }
 
@@ -89,5 +90,47 @@ class LlmDigestRefinerTest {
         val prompt = LlmDigestRefiner.buildDigestPrompt(emptyList(), budget = 100)
         assertTrue(prompt.contains("对话记录："))
         assertEquals('\n', prompt.last())
+    }
+
+    // ── P1-7：摘要请求复用原会话前缀（KV cache） ──────────────
+
+    @Test
+    fun `turns 原样作为消息前缀指令作为最后一条 user`() {
+        val turns = listOf(
+            "system" to "· 旧结论：接口用 v2",
+            "user" to "帮我把首页改成深色",
+            "assistant" to "已经改了 index.ink",
+        )
+        val messages = LlmDigestRefiner.buildDigestMessages(turns, budget = 500)
+        assertEquals("前缀 3 条 + 指令 1 条", 4, messages.length())
+        assertEquals("system", messages.getJSONObject(0).getString("role"))
+        assertEquals("· 旧结论：接口用 v2", messages.getJSONObject(0).getString("content"))
+        assertEquals("user", messages.getJSONObject(1).getString("role"))
+        assertEquals("帮我把首页改成深色", messages.getJSONObject(1).getString("content"))
+        assertEquals("assistant", messages.getJSONObject(2).getString("role"))
+        val tail = messages.getJSONObject(3)
+        assertEquals("user", tail.getString("role"))
+        assertTrue("最后一条必须是八段指令", tail.getString("content").contains("已确认的结论与验证状态"))
+    }
+
+    @Test
+    fun `前缀逐字节稳定只有尾部指令随预算变化`() {
+        val turns = listOf("user" to "继续", "assistant" to "好的")
+        val a = LlmDigestRefiner.buildDigestMessages(turns, 500)
+        val b = LlmDigestRefiner.buildDigestMessages(turns, 800)
+        // 前缀（除最后一条指令外）必须逐字节相同 —— 这是 KV cache 命中的前提
+        for (i in 0 until a.length() - 1) {
+            assertEquals("前缀第 $i 条必须稳定", a.getJSONObject(i).toString(), b.getJSONObject(i).toString())
+        }
+        assertTrue("只有尾部指令随预算变化",
+            a.getJSONObject(a.length() - 1).getString("content") !=
+                b.getJSONObject(b.length() - 1).getString("content"))
+    }
+
+    @Test
+    fun `无 turns 时退化为单条 user`() {
+        val messages = LlmDigestRefiner.buildDigestMessages(emptyList(), 300)
+        assertEquals(1, messages.length())
+        assertEquals("user", messages.getJSONObject(0).getString("role"))
     }
 }

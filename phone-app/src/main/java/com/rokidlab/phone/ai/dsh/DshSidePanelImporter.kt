@@ -62,6 +62,8 @@ internal object DshSidePanelImporter {
         /** client.js 里检测到的侧栏插槽指纹（如 sidebar.panellist） */
         val slots: List<String>,
         val homepage: String?,
+        /** 阶段 D（2026-11-24）：package.json 的 dsh.capabilities（沙箱策略输入） */
+        val capabilities: List<String> = emptyList(),
     )
 
     internal sealed interface ExtractResult {
@@ -160,6 +162,8 @@ internal object DshSidePanelImporter {
                 readmeIntro = intro?.takeIf { it != description },
                 slots = slots,
                 homepage = homepage,
+                // 阶段 D：能力声明进 Extract → 落盘进 section.json（WebView 沙箱策略的输入）
+                capabilities = DshCapabilities.parseFromPackageJson(pkg.toString()),
             ),
         )
     }
@@ -234,6 +238,7 @@ internal object DshSidePanelImporter {
                 homepage = extract.homepage,
                 installedAt = System.currentTimeMillis(),
                 clientPath = clientPath,
+                capabilities = extract.capabilities,
             )
             if (SidePanelSectionStore.save(ctx, section)) {
                 SidePanelSectionStore.ImportResult.Ok(section)

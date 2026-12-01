@@ -73,6 +73,16 @@ class AsrPushClient(
         private const val RAPID_FAILURE_MS = 2_500L
         /** 连续秒断多少次判定监听死亡，触发上层远程踢活 */
         private const val RAPID_FAILURE_THRESHOLD = 3
+
+        /**
+         * WiFi 读超时（soTimeout）：眼镜端每 15s 推一个 0 长度心跳帧（AsrPushServer.
+         * HEARTBEAT_INTERVAL_MS），正常链路永远到不了超时；半开连接（WiFi 断开且未收到
+         * RST，TCP keepalive 默认 2 小时才探测）在此窗口内被检出 → SocketTimeoutException
+         * → 走重连。2026-11-27 真机实测：无此超时 + 无心跳时，关眼镜 WiFi 后手机端
+         * 读循环阻塞 40s+ 无感知，isConnected 恒 true 连文件兜底轮询都被跳过。
+         * 取 30s = 容忍丢 1 个心跳，最坏 30s 检出。
+         */
+        private const val HEARTBEAT_READ_TIMEOUT_MS = 30_000
     }
 
     @Volatile
@@ -91,6 +101,9 @@ class AsrPushClient(
 
     /** 推送通道是否已连接（用于决定是否跳过 ADB 文件轮询兜底，减少蓝牙隧道占用） */
     val isConnected: Boolean get() = conn != null
+
+    /** 当前通道是否走 WiFi 直连（「使用中 WiFi 恢复自动切换」的判定依据，防重复踢断） */
+    val isOnWifi: Boolean get() = routeDesc.startsWith("WiFi")
 
     private var thread: Thread? = null
     private var lastErrorLogAt = 0L
@@ -119,7 +132,12 @@ class AsrPushClient(
                     val din = DataInputStream(input)
                     while (running) {
                         val len = din.readInt()
-                        if (len <= 0 || len > MAX_FRAME) {
+                        if (len == 0) {
+                            // 0 长度帧 = 眼镜端心跳（AsrPushServer.HEARTBEAT_INTERVAL_MS），
+                            // 仅证明链路活着并复位 soTimeout 窗口，不是数据
+                            continue
+                        }
+                        if (len < 0 || len > MAX_FRAME) {
                             // 长度头非法 = 流已失步，无法恢复同步；断开走重连
                             throw Exception("invalid frame length: $len")
                         }
@@ -165,7 +183,8 @@ class AsrPushClient(
                 try {
                     Thread.sleep(delay)
                 } catch (_: InterruptedException) {
-                    break
+                    // 主动 stop 才退出；否则视为外部 kick（链路就绪/下行成功），立刻重连
+                    if (!running) break
                 }
             }
         }.apply { name = "asr-push-client"; start() }
@@ -184,6 +203,8 @@ class AsrPushClient(
                 s.connect(InetSocketAddress(wifiIp, WIFI_PORT), WIFI_CONNECT_TIMEOUT_MS)
                 s.tcpNoDelay = true
                 s.keepAlive = true
+                // 半开连接检出（详见 HEARTBEAT_READ_TIMEOUT_MS）：依赖眼镜端 15s 心跳喂活
+                s.soTimeout = HEARTBEAT_READ_TIMEOUT_MS
                 // 握手令牌：眼镜端 7660 绑 0.0.0.0，未携带令牌的连接会被立即关闭
                 // （防同网段主机连上后挤掉本机推送连接）。RFCOMM 通道无需握手。
                 s.getOutputStream().apply {
@@ -232,6 +253,34 @@ class AsrPushClient(
         thread?.interrupt()
         thread?.join(2000)
         thread = null
+    }
+
+    /**
+     * 立即打断当前退避等待并重连（链路就绪 / 下行成功后调用）。
+     *
+     * 真机实测（2026-11-26 22:04）：推送通道未连通时眼镜端 `pushControl` 返回 NO_CLIENT，
+     * ASR 文字只能走文件兜底，表现为「必须在手机发一条消息，语音才通」。退避最长 30s，
+     * 而链路一旦就绪应当立刻重连 —— 由外部 kick 提前结束 sleep，不新建实例（单连接约束）。
+     */
+    fun kickReconnect() {
+        if (!running) return
+        thread?.interrupt()
+    }
+
+    /**
+     * 主动断开当前连接以触发重连重选通道（「使用中 WiFi 恢复自动切换」专用）。
+     *
+     * openChannel 每次都优先探测 WiFi，因此只要踢断当前 RFCOMM 连接，3s 后的重连
+     * 即自动切到 WiFi。仅对已建链且当前在 RFCOMM 上的连接有意义（防抖由调用方做，
+     * 见 AsrBridgeCoordinator.onGlassesWifiLive）；未建链时退避重连本来就会重探 WiFi。
+     *
+     * 关闭 conn 使读循环 readInt/readFully 抛 IOException → established=true 且存活
+     * 远超秒断阈值 ⇒ 不触发监听假死指纹；眼镜端 IdleExitGuard 的闪断窗口（<15s）内
+     * 推送即恢复，不会误判手机退出。
+     */
+    fun kickChannelSwitch() {
+        if (!running) return
+        try { conn?.close() } catch (_: Exception) {} // catch-ok: 关闭失败无补救，重连兜底
     }
 
     private fun logError(e: Exception) {

@@ -89,6 +89,7 @@ internal object MediaToolProvider : ToolProvider {
             descriptionRes = R.string.ai_tool_stop_tts_desc,
             risk = ToolRisk.LOCAL_SIDE_EFFECT,
             // 幂等（停两次结果一样），失败可以放心重试 → sideEffect = false
+            sideEffect = false,
             requiresGlasses = true,
             statusText = "正在停止播报…",
             schema = toolSchema(
@@ -125,10 +126,11 @@ internal object MediaToolProvider : ToolProvider {
             displayNameRes = R.string.ai_tool_get_now_playing_name,
             descriptionRes = R.string.ai_tool_get_now_playing_desc,
             risk = ToolRisk.READ_ONLY,
+            sideEffect = false,
             statusText = "正在读取播放信息…",
             schema = toolSchema(
                 name = "get_now_playing",
-                description = "读取当前播放歌曲的完整信息，返回 JSON 文本：歌名 title、歌手 artist、专辑 album、时长 durationMs、当前进度 positionMs、是否仍在准备 preparing、当前歌词行号 lineIndex、封面图地址 cover、逐行歌词 lyrics（每行含 timeMs 与 text）。play_song 之后**立刻**调它就能拿到 cover 与 lyrics（正在准备中 playing 也为 true，无需等待、无需轮询）；AIUI 播放器页面用它取封面与歌词来渲染；语音场景下用户问“现在放的是什么歌”时也可调用。没有正在播放的音乐时返回 playing=false。不要把本工具放进定时器反复调用——AIUI 页面每分钟上限 30 次，轮询会把额度耗尽导致此后每次调用都被拒。",
+                description = "读取当前播放歌曲的完整信息，返回 JSON：歌名 title、歌手 artist、专辑 album、时长 durationMs、进度 positionMs、是否仍在准备 preparing、歌词行号 lineIndex、封面地址 cover、逐行歌词 lyrics（每行含 timeMs 与 text）。play_song 之后**立刻**调它就能拿到 cover 与 lyrics（准备中也返回，无需等待、无需轮询）；AIUI 播放器页面用它取封面与歌词渲染；用户问「现在放的什么歌」也可调用。没有播放时返回 playing=false。⚠️ 不要放进定时器反复调——AIUI 页面每分钟上限 30 次，轮询会耗尽额度导致后续调用被拒。",
                 parameters = mapOf(
                     "type" to "object",
                     "properties" to mapOf<String, Any>(),
@@ -148,10 +150,11 @@ internal object MediaToolProvider : ToolProvider {
             // 的正路是 show_image（不传 imageUrl 自动用当前歌曲封面）。
             pageOnly = true,
             risk = ToolRisk.READ_ONLY,
+            sideEffect = false,
             statusText = "正在获取歌曲封面…",
             schema = toolSchema(
                 name = "get_cover_image",
-                description = "取当前播放歌曲的封面图，返回可直接放进页面显示的 data URL（image/jpeg + base64 纯文本）。⚠️ 本工具只返回数据，不会在手机或眼镜上显示任何图片——主对话里不要用它来「给用户看封面」。为什么必须有这个工具：眼镜端整机没有网络，AIUI 页面里直接写远程图片地址（https://…）一定加载失败，封面只能由手机侧取好再下发；所以只有 AIUI 播放器页面取封面数据时才调用本工具。用户想「看/显示封面」时必须用 show_image（不传 imageUrl 会自动显示当前歌曲封面，手机气泡与眼镜悬浮层都会显示）。没有在播歌曲或该曲无封面时返回一句中文说明。",
+                description = "取当前播放歌曲的封面图，返回可直接放进页面显示的 data URL（image/jpeg + base64）。⚠️ 只返回数据，不在手机或眼镜上显示——主对话不要用它「给用户看封面」。存在原因：眼镜端无网络，AIUI 页面直接写 https 图片地址必加载失败，封面只能手机侧取好再下发；故仅 AIUI 播放器页面取封面数据时调用。用户想「看封面」必须用 show_image（不传 imageUrl 会自动显示当前歌曲封面）。无在播歌曲或无封面时返回一句说明。",
                 parameters = mapOf(
                     "type" to "object",
                     "properties" to mapOf<String, Any>(),

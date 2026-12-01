@@ -355,6 +355,9 @@ internal data class AssistantMessage(
     val text: String,
     /** true = 被打断/失败时的半截输出，非完整结论（见类注释） */
     val partial: Boolean = false,
+    /** 本轮模型思考全文（仅思考开启时有值）。默认 null = 没有思考或未采集。
+     *  落事件流是为了跨用户轮按模型能力回灌；UI 过程卡片仍走 AgentStep，两者不混用。 */
+    val reasoning: String? = null,
 ) : SessionEvent {
     override val kind: SessionEventKind get() = SessionEventKind.ASSISTANT_MESSAGE
     override val modelVisible: Boolean get() = true

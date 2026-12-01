@@ -314,6 +314,8 @@ data class AgentStep(
          * @param durationMs 实际耗时毫秒（仅终态由主循环传入；RUNNING 保持 null）
          * @param artifacts 产物覆盖（特殊工具如 `save_code_file` 的产物形态不在通用参数表里，
          *   由调用方算好传入；null = 按 [artifactOf] 自行提取）
+         * @param presentation 工具自声明的过程卡展示契约（P1-5）；由调用方传
+         *   `ToolRegistry.presentationOf(name)`。不传时按工具名走兼容兜底，行为与改造前一致。
          */
         fun tool(
             callId: String,
@@ -324,12 +326,14 @@ data class AgentStep(
             durationMs: Long? = null,
             artifactBaseDir: String? = null,
             artifacts: List<Artifact>? = null,
+            presentation: ToolPresentation? = null,
         ): AgentStep {
+            val p = presentation ?: ToolPresentation.resolve(name, null)
             val arts = artifacts ?: artifactOf(name, argsRaw, artifactBaseDir)
-            val args = argsDisplay(name, argsRaw)
+            val args = argsDisplay(argsRaw, p.presentArgKeys)
             // ★ 命令类工具走**专用命令卡**（2026-10-10 用户选「方案 B」）：
             //   命令与输出各自成字段，detail 留空 —— 再拼一句"命令 → 退出码"就是重复。
-            val isCommand = name in COMMAND_TOOLS
+            val isCommand = p.callStyle == CallStyle.COMMAND
             // ★ apply_patch 的展示 diff（2026-10-12）：RUNNING 与终态都带 ——
             //   用户在执行中就能点开看改了什么，不必等到完成。
             val diff = diffOf(name, argsRaw)
@@ -342,12 +346,12 @@ data class AgentStep(
                 arts.isNotEmpty() -> compact(result.orEmpty(), MAX_DETAIL_CHARS)
                 result != null -> buildString {
                     if (args.isNotEmpty()) append(args).append(' ')
-                    append("→ ").append(compact(resultFor(name, result), MAX_DETAIL_CHARS))
+                    append("→ ").append(compact(resultFor(result, p.resultStyle), MAX_DETAIL_CHARS))
                 }
-                // save_code_file 执行中（结果还没有）：参数摘要后补一句「正在写入 N KB」——
+                // 写文件类工具执行中（结果还没有）：参数摘要后补一句「正在写入 N KB」——
                 // ★ 不替代参数摘要（用户仍要知道在写哪个文件），只在后面追加大小。
                 args.isNotEmpty() -> {
-                    val size = if (name == "save_code_file") contentSizeOf(argsRaw) else ""
+                    val size = p.sizeNoteKey?.let { contentSizeOf(argsRaw, it) }.orEmpty()
                     if (size.isEmpty()) args else "$args · 正在写入 $size"
                 }
                 else -> ""
@@ -362,7 +366,7 @@ data class AgentStep(
                 command = if (isCommand) args.ifBlank { null } else null,
                 // 还在跑（result == null）时没有输出；终态才带展示副本。
                 output = if (isCommand && result != null) {
-                    if (name in SHELL_OUTPUT_TOOLS) {
+                    if (p.outputStyle == OutputStyle.SHELL_OUTPUT) {
                         // run_shell / run_script：结果是命令输出（退出码 / [标准输出] / [标准错误]）⇒
                         // 整段留作可展开副本，但必须先摘掉给模型的提示段（见 [displayOutput]）。
                         clipKeepLines(displayOutput(result), MAX_OUTPUT_CHARS).takeIf { it.isNotBlank() }
@@ -407,8 +411,8 @@ data class AgentStep(
          * save_code_file 参数 content 的人类可读大小（`680 B` / `3.2 KB`）。
          * 解析不出（非法 JSON / 无 content）→ 空串，detail 就不含大小，不编数字。
          */
-        private fun contentSizeOf(argsRaw: String): String {
-            val content = runCatching { JSONObject(argsRaw).optString("content") }.getOrNull()
+        private fun contentSizeOf(argsRaw: String, key: String): String {
+            val content = runCatching { JSONObject(argsRaw).optString(key) }.getOrNull()
             if (content.isNullOrEmpty()) return ""
             return if (content.length < 1024) "${content.length} B"
             else String.format(java.util.Locale.ROOT, "%.1f KB", content.length / 1024.0)
@@ -424,13 +428,12 @@ data class AgentStep(
          * 2. **不搬内容**：多行值（脚本 / diff / 源码）只留首行；内容键（[CONTENT_ARG_KEYS]）
          *    整个跳过 —— 宁可少显示，也不把源码开头漏进过程卡片。
          *
-         * 白名单 [CONTENT_ARG_TARGET_KEYS] 命中时只认登记键；未登记的工具走通用**标量**提取，
+         * 白名单 [ToolPresentation.presentArgKeys] 命中时只认登记键；未登记的工具走通用**标量**提取，
          * 而不是退回 `compact(argsRaw)` 把 JSON 原文贴上来（真机就是这么乱起来的）。
          */
-        private fun argsDisplay(name: String, argsRaw: String): String {
+        private fun argsDisplay(argsRaw: String, whitelist: List<String>?): String {
             if (argsRaw.isBlank()) return ""
             val obj = runCatching { JSONObject(argsRaw) }.getOrNull() ?: return ""
-            val whitelist = CONTENT_ARG_TARGET_KEYS[name]
             val keys = whitelist ?: obj.keys().asSequence().toList()
             val kept = keys
                 .filter { it !in CONTENT_ARG_KEYS }
@@ -466,8 +469,8 @@ data class AgentStep(
          * 卡片既刷屏又是内容泄漏（输出里往往就是文件清单 / 脚本回显）。只留首行
          * （"退出码 0"这种）就够表达成功与否，其余要看的去 App 内日志面板。
          */
-        private fun resultFor(name: String, result: String): String =
-            if (name in BULK_RESULT_TOOLS) firstLine(result) else result
+        private fun resultFor(result: String, style: ResultStyle): String =
+            if (style == ResultStyle.FIRST_LINE) firstLine(result) else result
 
         /** 取首个非空行（命令脚本 / 命令回显这类多行文本只留第一行） */
         private fun firstLine(raw: String): String =
@@ -607,44 +610,11 @@ data class AgentStep(
         /** 动作强度（读 < 触碰 < 移动 < 改 < 建/删）；未登记的动作按最弱处理 */
         private fun actionRank(a: Action): Int = ARTIFACT_RANK[a] ?: 0
 
-        /**
-         * **参数里带源码/diff 全文**的工具 ⇒ 原始参数绝不进过程卡片，
-         * 只按白名单提取目标键展示（见 [argsDisplay]）。
-         * ⚠️ 新增内容类工具必须在这里登记，否则它的正文会漏进「过程」行
-         *（2026-10-10 用户反馈：对话里出现了生成结果的内容）。
-         */
-        private val CONTENT_ARG_TARGET_KEYS: Map<String, List<String>> = mapOf(
-            "save_code_file" to listOf("project", "file"),
-            "edit_text_file" to listOf("path", "file"),
-            "apply_patch" to listOf("path", "file"),
-            "restore_file" to listOf("path", "file"),
-            // 命令参数可能是整段 heredoc 脚本（python3 - <<'EOF' …）——
-            // 只取 `command` 且只留首行，脚本体绝不进过程卡片（2026-10-10 用户反馈）。
-            "run_shell" to listOf("command"),
-            // 同一套「拿命令起东西」的参数：预览服务也是 `command` + `cwd`
-            // （真机症状：不登记就落到兜底，整段 `{"command": …}` 原样进过程卡片）。
-            "start_web_preview" to listOf("command"),
-            // 脚本库「按名字跑」：命令卡里该显示脚本名本身（`demo.sh`），
-            // 不登记会退化成泛化提取的 `name: demo.sh · timeoutSec: 60`。
-            "run_script" to listOf("name"),
-        )
-
-        /**
-         * **命令类工具** ⇒ 走专用「命令卡」渲染（shell 图标 + monospace 命令 + 状态徽标 + 可展开输出）。
-         *
-         * ⚠️ 新增"跑一条命令/脚本"的工具**必须在这里登记**，否则它只会渲染成普通工具行
-         * （不报错、不崩 —— 只是没有那张卡，且 [AgentStep.command] 恒为 null）。
-         */
-        private val COMMAND_TOOLS: Set<String> = setOf("run_shell", "start_web_preview", "run_script")
-
-        /**
-         * 命令类工具里**结果真的是命令输出**的那些（`退出码` / `[标准输出]` / `[标准错误]`）
-         * ⇒ 才给可展开的输出副本（见 [AgentStep.output] 的分支）。
-         *
-         * `start_web_preview` 刻意不在其中：它的返回是"服务已启动 + [工作目录] + [服务日志] +
-         * 给模型的操作提示"，没有可给用户看的命令输出 —— 只留状态首行，展开即外泄。
-         */
-        private val SHELL_OUTPUT_TOOLS: Set<String> = setOf("run_shell", "run_script")
+        // ★ P1-5：原 CONTENT_ARG_TARGET_KEYS / COMMAND_TOOLS / SHELL_OUTPUT_TOOLS /
+        // BULK_RESULT_TOOLS 四张按工具名硬编码的表，已收敛到
+        // [ToolPresentation.LEGACY_FALLBACKS]（兼容兜底）+ 各工具的 `ToolEntry.presentation`（显式声明）。
+        // 新增内容类/命令类工具只需在 provider 的 ToolEntry 里声明，不再改本文件。
+        // 这些都是**用户可见文本**的展示策略，与 token 成本无关。
 
         /**
          * shell 类工具在结果尾部追加的**给模型看的**段落头（[displayOutput] 的截断界标）。
@@ -653,21 +623,6 @@ data class AgentStep(
          * `[服务日志（最近几行）]` 一一对应；那三处改了这里必须同步，否则提示会漏进用户可见区。
          */
         private val HINT_HEADERS: List<String> = listOf("[工作目录]", "[共享目录]", "[服务日志")
-
-        /**
-         * 结果是**批量文本**（命令回显 / 日志）的工具 ⇒ 结果只留首行（见 [resultFor]）。
-         *
-         * 单独一张表而不是"所有工具都取首行"：多数工具的结果本来就是一句话，取首行是恒等；
-         * 但 `list_files` 这类的结果是"首行 + 条目列表"，一概取首行会把有用信息丢掉。
-         */
-        private val BULK_RESULT_TOOLS: Set<String> = setOf(
-            // 返回体形如 `退出码 0\n\n[标准输出]\n…`
-            "run_shell",
-            // 返回体形如 `网页预览已启动：http://… \n\n[工作目录] …\n[服务日志（最近几行）] …`
-            // —— 后两段是**给模型看的**提示（连"请把地址告诉用户"都在里面），
-            // 原样搬进过程卡片就是刷屏 + 把内部提示漏给用户（2026-10-10 真机截屏发现）。
-            "start_web_preview",
-        )
 
         private val ARTIFACT_SPECS: Map<String, ArtifactSpec> = mapOf(
             // —— 读：键名按各工具 schema 实际声明的来（file/path/dir/target 混用）——
@@ -710,14 +665,17 @@ data class AgentStep(
             name: String,
             argsRaw: String = "",
             reason: String = "",
+            presentation: ToolPresentation? = null,
         ): AgentStep = AgentStep(
             key = "tool:$callId",
             kind = Kind.TOOL,
             title = name,
             // ★ 与 tool() 同规矩：内容类工具只展示目标键，原始参数（含源码/diff）绝不进过程卡片
             detail = compact(
-                listOf(argsDisplay(name, argsRaw), reason).filter { it.isNotBlank() }
-                    .joinToString(" "),
+                listOf(
+                    argsDisplay(argsRaw, (presentation ?: ToolPresentation.resolve(name, null)).presentArgKeys),
+                    reason,
+                ).filter { it.isNotBlank() }.joinToString(" "),
                 MAX_ARGS_CHARS,
             ),
             state = State.AWAITING_CONFIRM,
@@ -803,8 +761,11 @@ data class AgentStep(
          * 同 `plan:auto` 键：模型每更新一版计划就整体覆盖上一版，UI 只渲染最新清单。
          * [detail] 同步压一行进度摘要（如「2/5 · 正在查询天气」），保证不支持新 Kind 的
          * 旧渲染路径/眼镜单行通道也有可读文本。
+         *
+         * @param hiddenStepsLabel 截断占位标题的**双语模板**（含两个 %1$d/%2$d 占位），
+         *   由调用方从 strings.xml 取（本类无 Context，2026-11-27 硬编码文案迁语言包）。
          */
-        fun plan(steps: List<AgentPlan.PlanStep>): AgentStep {
+        fun plan(steps: List<AgentPlan.PlanStep>, hiddenStepsLabel: String): AgentStep {
             val done = steps.count { it.status == "done" }
             val current = steps.firstOrNull { it.status == "in_progress" }
                 ?: steps.firstOrNull { it.status == "pending" }
@@ -819,7 +780,7 @@ data class AgentStep(
             val hidden = steps.size - visible.size
             val shown = if (hidden > 0) {
                 visible + AgentPlan.PlanStep(
-                    title = "还有 $hidden 步未显示（计划共 ${steps.size} 步）",
+                    title = String.format(hiddenStepsLabel, hidden, steps.size),
                     status = "pending",
                 )
             } else {

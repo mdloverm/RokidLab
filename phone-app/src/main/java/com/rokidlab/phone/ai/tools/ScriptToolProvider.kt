@@ -6,7 +6,10 @@ import android.util.Log
 import com.rokidlab.phone.R
 import com.rokidlab.phone.ai.LabMediaScan
 import com.rokidlab.phone.ai.ScriptStore
+import com.rokidlab.phone.ai.CallStyle
+import com.rokidlab.phone.ai.OutputStyle
 import com.rokidlab.phone.ai.ToolContentTrust
+import com.rokidlab.phone.ai.ToolPresentation
 import com.rokidlab.phone.ai.ToolRegistry
 import com.rokidlab.phone.ai.ToolConfirmPolicy
 import com.rokidlab.phone.ai.ToolRisk
@@ -114,6 +117,7 @@ internal object ScriptToolProvider : ToolProvider {
             displayNameRes = R.string.ai_tool_list_scripts_name,
             descriptionRes = R.string.ai_tool_list_scripts_desc,
             risk = ToolRisk.READ_ONLY,
+            sideEffect = false,
             statusText = "正在查看脚本库…",
             schema = toolSchema(
                 name = TOOL_LIST,
@@ -136,6 +140,11 @@ internal object ScriptToolProvider : ToolProvider {
             // 脚本正文可能是我们自己写的、也可能夹带外部内容（curl 结果等），取保守档统一隔离
             contentTrust = ToolContentTrust.UNTRUSTED_EXTERNAL,
             statusText = "正在运行脚本…",
+            presentation = ToolPresentation(
+                presentArgKeys = listOf("name"),
+                callStyle = CallStyle.COMMAND,
+                outputStyle = OutputStyle.SHELL_OUTPUT,
+            ),
             schema = toolSchema(
                 name = TOOL_RUN,
                 description = "按名字运行脚本库里已保存的脚本，返回退出码、标准输出与标准错误。" +

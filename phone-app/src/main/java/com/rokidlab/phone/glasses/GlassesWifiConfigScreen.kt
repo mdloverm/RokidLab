@@ -475,7 +475,7 @@ private fun WifiConfigContent(
                                 // 连接成功才记住密码，下次自动回填
                                 saveWifiPassword(targetSsid, password)
                             } else {
-                                errorMessage = errMsg ?: "连接失败"
+                                errorMessage = errMsg ?: ctx.getString(R.string.wifi_connect_failed)
                             }
                         }
                     }
@@ -545,7 +545,7 @@ private fun WifiConfigContent(
                                 Modifier.clickable {
                                     val targetSsid = if (ssid.isNotEmpty()) ssid else manualSsid
                                     if (targetSsid.isBlank()) {
-                                        errorMessage = "请输入网络名称"
+                                        errorMessage = ctx.getString(R.string.wifi_ssid_required)
                                         return@clickable
                                     }
                                     errorMessage = null
@@ -557,7 +557,7 @@ private fun WifiConfigContent(
                                             // 连接成功才记住密码，下次自动回填
                                             saveWifiPassword(targetSsid, password)
                                         } else {
-                                            errorMessage = errMsg ?: "连接失败"
+                                            errorMessage = errMsg ?: ctx.getString(R.string.wifi_connect_failed)
                                         }
                                     }
                                 }

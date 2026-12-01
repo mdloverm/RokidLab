@@ -37,6 +37,8 @@ import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.rokidlab.phone.ai.dsh.DshSeat
+import com.rokidlab.phone.ai.dsh.DshSlotLedger
 import com.rokidlab.phone.design.BrewBg
 import com.rokidlab.phone.design.BrewBorder
 import com.rokidlab.phone.design.BrewChat
@@ -137,6 +139,29 @@ private val ECHARTS_FENCE_REGEX =
     Regex("""(?m)^[ \t]*(```|~~~)[ \t]*echarts[^\n]*\n([\s\S]*?)^[ \t]*\1""", RegexOption.IGNORE_CASE)
 
 /** 提取正文中全部**闭合** echarts 块的 option 源码（按出现顺序；未闭合不算，与图表卡分流同口径） */
+/**
+ * 第十二批（2026-11-24）：哪**一个**代码块交给插件接管（返回块索引，-1 = 都不接管）。
+ *
+ * 纯函数（可单测）。判据两条，缺一不可：
+ * 1. [declared] 非空——插件必须声明它接管的语言（`DshSeatMeta`，fail-closed）；
+ * 2. 该块的语言（小写）在 [declared] 里。
+ *
+ * 只返回**第一个**匹配块：WebView 是重量单位，一条回答里多个代码块各起一个会卡；
+ * 其余块回落原生 [CodeBlockCard]。这是 Lab 限额，官方（React 组件）没有。
+ *
+ * @param langs 按块序排列的语言标签（非代码块给 null，占位以保持索引对齐）
+ */
+internal fun claimedFenceIndex(langs: List<String?>, declared: Set<String>): Int {
+    if (declared.isEmpty()) return -1
+    // 两端口径必须一致：块语言与声明语言**都**归一化后比较。
+    // 只归一化一侧会让调用方传大写集合时静默失效（曾经踩过：declared=setOf("MERMAID") 恒 -1）。
+    val normalized = declared.mapTo(HashSet(declared.size)) { it.trim().lowercase() }
+    langs.forEachIndexed { index, lang ->
+        if (lang != null && lang.trim().lowercase() in normalized) return index
+    }
+    return -1
+}
+
 internal fun extractEChartsSources(markdown: String): List<String> =
     ECHARTS_FENCE_REGEX.findAll(markdown).mapNotNull { m ->
         m.groupValues[2].trim().takeIf { it.isNotBlank() }
@@ -549,8 +574,17 @@ internal const val URL_TAG = "url"
  *
  * 📌 尾随标点要剥离：中文句子里常写成 `见 https://x.com。`，
  * 直接把 `。` 吃进 URL 会导致打开失败。
+ *
+ * 🚨 左括号家族必须一并排除（2026-11-29 真机修）：原先只排了右括号 `）`，
+ * 于是 AI 回复 `http://127.0.0.1:8792（返回 HTTP 200）` 被整体识别成链接，
+ * 点开的是带中文的坏地址。判据：**成对的标点要么都当边界、要么都不当**，
+ * 只排一半必然把「左括号 + 后文」吞进 URL。
  */
-private val BARE_URL_REGEX = Regex("https?://[^\\s，。！？；、）】」』]+")
+private val BARE_URL_REGEX = Regex("https?://[^\\s，。！？；、（）()【】「」『』《》〈〉“”‘’]+")
+
+/** 裸 URL → markdown 链接语法。抽成纯函数以便单测锁住尾随标点行为。 */
+internal fun linkifyBareUrls(raw: String): String =
+    BARE_URL_REGEX.replace(raw) { m -> "[${m.value}](${m.value})" }
 
 /**
  * 带点击能力的富文本渲染：URL 挂标注 ⇒ 可点。
@@ -566,7 +600,7 @@ internal fun ClickableMarkdown(
 ) {
     val annotated = remember(text, textColor) {
         // ① 裸 URL 先包成 markdown 链接语法（顺序不能反：反过来 markdown 语法会被 URL 正则吃掉）
-        val linked = BARE_URL_REGEX.replace(text) { m -> "[${m.value}](${m.value})" }
+        val linked = linkifyBareUrls(text)
         // ② 再走行内标记解析（此时裸 URL 已变成标准链接，会被正确挂上标注）
         inlineAnnotated(linked, textColor)
     }
@@ -610,6 +644,15 @@ internal fun ChatMarkdownBody(
     nerv: Boolean = false,
 ) {
     val blocks = remember(text) { parseChatMarkdown(text) }
+    // 第十二批（2026-11-24）：插件代码块接管位（官方 conversation.chat.markdown.fence）。
+    // 限额两条：①语言必须被插件声明（fail-closed）；②单条消息只接管**第一个**匹配块
+    // （WebView 是重量单位，一条长回答里多个代码块各起一个必然卡）。
+    // isOccupied 是 Compose 状态读取点 —— 插件装上/卸掉这里会自动重组。
+    val fenceOccupied = DshSlotLedger.isOccupied(DshSeat.MARKDOWN_FENCE)
+    val fenceLangs = if (fenceOccupied) DshSlotLedger.fenceLanguages() else emptySet()
+    val claimedFence = remember(blocks, fenceLangs) {
+        claimedFenceIndex(blocks.map { (it as? MdBlock.Code)?.lang }, fenceLangs)
+    }
     SelectionContainer {
         Column(modifier = modifier.fillMaxWidth()) {
             blocks.forEachIndexed { index, block ->
@@ -672,7 +715,12 @@ internal fun ChatMarkdownBody(
                     )
 
                     is MdBlock.Bullet -> BulletLine(block, textColor)
-                    is MdBlock.Code -> CodeBlockCard(langRaw = block.lang, code = block.code)
+                    is MdBlock.Code -> ChatMarkdownFenceSeat(
+                        language = block.lang,
+                        claim = index == claimedFence,
+                    ) {
+                        CodeBlockCard(langRaw = block.lang, code = block.code)
+                    }
                     is MdBlock.Table -> MarkdownTableCard(block)
                     is MdBlock.Formula -> WebRenderCard(
                         kind = WebRenderKind.FORMULA,

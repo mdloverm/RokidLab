@@ -3,6 +3,7 @@ package com.rokidlab.phone.ai.tools
 import android.content.Context
 import com.rokidlab.phone.ai.ToolConfirmPolicy
 import com.rokidlab.phone.ai.ToolContentTrust
+import com.rokidlab.phone.ai.ToolPresentation
 import com.rokidlab.phone.ai.ToolRegistry
 import com.rokidlab.phone.ai.ToolRegistry.ToolCategory
 import com.rokidlab.phone.ai.ToolRisk
@@ -42,6 +43,9 @@ import org.json.JSONObject
  * @param requiresGlasses true = 没有眼镜就做不成，乐奇聊天「本机模式」下整条摘除
  * @param statusText     过程时间线文案（眼镜端显示 + 手机端状态栏共用）
  * @param summarize      副作用工具的眼镜端确认摘要；null = 用兜底文案「执行操作 <name>」
+ * @param presentation   ★ 过程卡展示契约（P1-5）：告知 UI 本工具的参数白名单 / 是否命令卡 /
+ *   结果是否批量文本 / 输出副本形态。null = 走 [ToolPresentation.LEGACY_FALLBACKS] 兼容兜底
+ *   （新增内容类或命令类工具必须在这里声明，否则正文会漏进过程行或退化成普通工具行）。
  * @param schema         直接传给 OpenAI 兼容协议 `tools` 参数的声明（`{"type":"function",…}`）
  */
 internal data class ToolEntry(
@@ -90,7 +94,10 @@ internal data class ToolEntry(
      * 这几个我们在 [com.rokidlab.phone.ai.ToolRisk] 里逐个声明了，理由都写在各自的 provider 里。
      */
     val confirmPolicy: ToolConfirmPolicy = ToolConfirmPolicy.defaultFor(risk),
-    val sideEffect: Boolean = false,
+    // ★ fail-closed（2026-11-30 对齐 DSH isConcurrencySafe 纪律）：只有显式声明 false 的
+    //   工具才进并行泳道且失败可重试；漏声明的默认按"有副作用"处理（串行 + 失败不重试）。
+    //   反例教训：默认 false 时新工具漏声明 = 静默获得并行资格，副作用工具可能并发重放。
+    val sideEffect: Boolean = true,
     val requiresGlasses: Boolean = false,
     /**
      * 结果内容的信任级别（**防提示词注入**）。
@@ -105,6 +112,7 @@ internal data class ToolEntry(
     val contentTrust: ToolContentTrust = ToolContentTrust.TRUSTED,
     val statusText: String? = null,
     val summarize: ((JSONObject) -> String)? = null,
+    val presentation: ToolPresentation? = null,
     val schema: JSONObject,
 ) {
     /**

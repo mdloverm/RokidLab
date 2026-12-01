@@ -29,6 +29,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -74,12 +75,13 @@ internal fun SessionTraceDialog(onDismiss: () -> Unit) {
     var filter by remember { mutableStateOf<SessionTrace.Category?>(null) }
     /** 已展开的条目 seq；null = 都收起 */
     var expanded by remember { mutableStateOf<Long?>(null) }
+    val ctx = LocalContext.current
 
     LaunchedEffect(Unit) {
         loading = true
         // 事件流读盘是阻塞 IO，不能挂在组合里（会卡住首帧）
         trace = withContext(Dispatchers.IO) {
-            runCatching { AgentSessionManager.trajectory() }.getOrDefault(emptyList())
+            runCatching { AgentSessionManager.trajectory(ctx) }.getOrDefault(emptyList())
         }
         summary = withContext(Dispatchers.IO) {
             runCatching { AgentSessionManager.trajectorySummary() }.getOrNull()
@@ -205,7 +207,7 @@ private fun TraceRow(
             )
             item.turn?.let {
                 Spacer(Modifier.width(6.dp))
-                Text(text = "轮$it", color = BrewMuted, fontSize = 10.sp)
+                Text(text = stringResource(R.string.session_turn_short, it), color = BrewMuted, fontSize = 10.sp)
             }
             Spacer(Modifier.width(6.dp))
             Text(

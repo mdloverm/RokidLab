@@ -182,6 +182,9 @@ internal class CxrBridgeCoordinator(
                 override fun onConnected(name: String, address: String, type: Int) {
                     Log.i(TAG, "CXR connected: name=$name, address=$address, type=$type")
                     core.bridgeConnected = true
+                    // 手机回到场：即时恢复内容型负载（IMU/HUD/watcher），不必等 60s 轮询；
+                    // 完整的「Lab 是否真活着」仍由 checkDownlinkHealth 用 hasClient 复核。
+                    ScreenStateHub.dispatchPhonePresence(true)
                     // 常驻观测幂等兜底：init() 已无条件武装，正常路径此处直接 return；
                     // 仅防「断线重连先于 reconnect 任务的 init() 完成回调」的极窄窗口
                     armDownlinkWatch()
@@ -198,6 +201,10 @@ internal class CxrBridgeCoordinator(
                 }
                 override fun onDisconnected() {
                     core.bridgeConnected = false
+                    // 手机离场：即时让内容型负载（IMU/HUD/watcher）降频/停，省电；
+                    // 本地能力（抬头唤醒）不受影响。路由 stale 时本回调不触发，由
+                    // checkDownlinkHealth 的 hasClient 轮询兜底。
+                    ScreenStateHub.dispatchPhonePresence(false)
                     // IMU 数据流随链路一起停：手机不在时上行必失败，继续采样纯属耗电
                     runCatching { service.headImu.stop() }
                     // 🔴 清掉所有 overlay UI —— 手机端强制停止时不会发 process_done / close 指令，
@@ -370,6 +377,10 @@ internal class CxrBridgeCoordinator(
             // ping 一旦到达即证明路由健康；观察窗口到期仍收不到则 Alarm 重启进程自愈。
             val pingResult = subscribeTopic(AiChannel.TOPIC_PING, CXRServiceBridge.MsgCallback { _, _, _ ->
                 core.markDownlink()
+                // 空闲退出看门狗（2026-11-26 省电）：以「5s 一条的 ping」作为手机存活的唯一判据。
+                // 不能用任意下行 —— app_start/hello 在冷启动阶段就会到达，而那时 ping 还没起来，
+                // 会把眼镜端骗进 15s 倒计时（真机实测：开 Lab 后眼镜端 20s 就自杀了）。
+                IdleExitGuard.onPhoneAlive()
                 // 空闲常开保活：聆听中时刷新 15min 失联看门狗（手机崩溃/失联后 ping 停止，自然到期关麦）
                 ambient.onPhoneAlive()
                 // 录像中时刷新 3min 失联看门狗（摄像头隐私兜底比麦克风更严）
@@ -519,6 +530,18 @@ internal class CxrBridgeCoordinator(
                 }
             )
             Log.i(TAG, "subscribe(${AiChannel.TOPIC_HUD_IMAGE}) -> $hudImageResult")
+
+            // 生成式 HUD 视频资源（Cap.HUD，2026-11-25）：hud_video 登记的透明视频（webm/VP9 alpha），
+            // 分片下发（单视频 ~800KB base64 远超单次载荷），眼镜端攒齐落盘后由视频浮层播放。
+            val hudVideoResult = subscribeTopic(
+                AiChannel.TOPIC_HUD_VIDEO,
+                CXRServiceBridge.MsgCallback { _, args, _ ->
+                    core.markDownlink()
+                    // ⚠️ 不 wake：视频资源同样是场景 ctrl 的前置预载
+                    hud.handleVideo(args)
+                }
+            )
+            Log.i(TAG, "subscribe(${AiChannel.TOPIC_HUD_VIDEO}) -> $hudVideoResult")
 
             // 图表全屏查看器：手机端把 ECharts 图表渲染成图片下发（Cap.CHART_VIEW），
             // 查看器全屏常驻显示，滑动切换/单击重发/双击退出，见 ChartViewerController。
@@ -730,13 +753,17 @@ internal class CxrBridgeCoordinator(
         val now = System.currentTimeMillis()
         val since = maxOf(core.lastDownlinkMs, downlinkBaseMs)
         val silentMs = now - since
-        // 手机不在场（本地没有客户端连着）：不动手，否则手机关机/在远处时会反复自杀重启
+        // 手机不在场（本地没有客户端连着）：不动手自愈，否则手机关机/在远处时会反复自杀重启；
+        // 但要让内容型负载降频省电（2026-11-26：Lab 划掉后 IMU/HUD/watcher 空转）。
         if (!AsrPushServer.hasClient) {
             downlinkBaseMs = now
-            Log.i(TAG, "downlink watch: no RFCOMM client (phone away), reset " +
-                "(last downlink ${silentMs / 1000}s ago)")
+            ScreenStateHub.dispatchPhonePresence(false)
+            Log.i(TAG, "downlink watch: no client (phone away), content paused; " +
+                "reset (last downlink ${silentMs / 1000}s ago)")
             return
         }
+        // 手机在场：即时恢复内容型负载（onConnected 可能没覆盖到 LabLink-only 会话）。
+        ScreenStateHub.dispatchPhonePresence(true)
         if (silentMs < DOWNLINK_SILENT_LIMIT_MS) {
             Log.d(TAG, "downlink watch: healthy, last downlink ${silentMs / 1000}s ago")
             return

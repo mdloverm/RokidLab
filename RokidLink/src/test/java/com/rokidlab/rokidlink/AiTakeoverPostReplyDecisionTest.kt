@@ -26,4 +26,44 @@ class AiTakeoverPostReplyDecisionTest {
     fun `两种决策取值不冲突`() {
         assertEquals(true, AiTakeoverCoordinator.DECISION_CONTINUE != AiTakeoverCoordinator.DECISION_IDLE_EXIT)
     }
+
+    // ── 2026-11-26：持续展示内容抑制播完息屏（真凶＝路径 B Lab 主动熄屏）──
+
+    @Test
+    fun `连续对话关 无内容 照常息屏`() {
+        assertEquals(
+            AiTakeoverCoordinator.DECISION_IDLE_EXIT,
+            AiTakeoverCoordinator.fullReplyDecision(false, false),
+        )
+    }
+
+    @Test
+    fun `连续对话关 有歌词或视频场景 不熄屏`() {
+        assertEquals(
+            AiTakeoverCoordinator.DECISION_KEEP,
+            AiTakeoverCoordinator.fullReplyDecision(false, true),
+        )
+    }
+
+    @Test
+    fun `连续对话开 优先续听 内容门控不干扰`() {
+        assertEquals(
+            AiTakeoverCoordinator.DECISION_CONTINUE,
+            AiTakeoverCoordinator.fullReplyDecision(true, true),
+        )
+        assertEquals(
+            AiTakeoverCoordinator.DECISION_CONTINUE,
+            AiTakeoverCoordinator.fullReplyDecision(true, false),
+        )
+    }
+
+    @Test
+    fun `三态决策取值互不冲突`() {
+        val set = setOf(
+            AiTakeoverCoordinator.DECISION_CONTINUE,
+            AiTakeoverCoordinator.DECISION_IDLE_EXIT,
+            AiTakeoverCoordinator.DECISION_KEEP,
+        )
+        assertEquals(3, set.size)
+    }
 }

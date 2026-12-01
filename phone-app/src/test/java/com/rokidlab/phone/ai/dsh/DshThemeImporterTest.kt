@@ -117,6 +117,7 @@ class DshThemeImporterTest {
             name = "Holo",
             source = "Holo@1.0.0",
             colors = mapOf("bg" to "#111111", "panel" to "#222222", "chat" to "#333333"),
+            tokens = mapOf("xp-face" to "#c0c0c0", "xp-blue" to "#0055ea"),
             importedAt = 42L,
             wallpaperId = "dsh-wall-x",
             petSkinId = "dsh-pet-x",
@@ -124,14 +125,16 @@ class DshThemeImporterTest {
         val round = ThemeStore.parseMeta(
             """{"id":"dsh-theme-x","name":"Holo","source":"Holo@1.0.0","importedAt":42,
                 "wallpaperId":"dsh-wall-x","petSkinId":"dsh-pet-x",
+                "tokens":{"xp-face":"#c0c0c0","xp-blue":"#0055ea"},
                 "colors":{"bg":"#111111","panel":"#222222","chat":"#333333"}}""".trimIndent(),
         )
         assertEquals(meta, round)
-        // 旧版 meta（无附带资产）兼容
+        // 旧版 meta（无附带资产/无 tokens 字段）兼容：tokens 落空表，不判坏
         val legacy = ThemeStore.parseMeta(
             """{"id":"dsh-theme-y","name":"T","source":"T@1","importedAt":1,
                 "colors":{"bg":"#111111","panel":"#222222","chat":"#333333"}}""".trimIndent(),
         )
         assertTrue(legacy?.wallpaperId == null && legacy?.petSkinId == null)
+        assertTrue(legacy?.tokens?.isEmpty() == true)
     }
 }

@@ -364,4 +364,128 @@ class DshPetSkinImporterTest {
         val entries = listOf(TarReader.Entry("anim/idle.webm", ByteArray(200)))
         assertNull(DshPetSkinImporter.pickWebmAnim(entries))
     }
+
+    // ── 第十五批（2026-11-25）：package.json 的 dsh.capabilities 抄进皮肤 meta ──
+
+    @Test
+    fun `caps_标准 dsh 嵌套键命中`() {
+        val pkg = TarReader.Entry(
+            "package/package.json",
+            """{"name":"x","dsh":{"capabilities":["network:egress","fs:read"]}}""".toByteArray(),
+        )
+        assertEquals(listOf("network:egress", "fs:read"), DshPetSkinImporter.pickCapabilities(listOf(pkg)))
+    }
+
+    @Test
+    fun `caps_扁平键兼容`() {
+        val pkg = TarReader.Entry(
+            "pkg-sha123/package.json",
+            """{"dsh.capabilities":["subprocess"]}""".toByteArray(),
+        )
+        assertEquals(listOf("subprocess"), DshPetSkinImporter.pickCapabilities(listOf(pkg)))
+    }
+
+    @Test
+    fun `caps_无 package_json 返回空表`() {
+        assertEquals(emptyList<String>(), DshPetSkinImporter.pickCapabilities(listOf(entry("package/assets/a.png"))))
+    }
+
+    @Test
+    fun `caps_未声明 dsh 键返回空表`() {
+        val pkg = TarReader.Entry("package/package.json", """{"name":"x","version":"1.0"}""".toByteArray())
+        assertEquals(emptyList<String>(), DshPetSkinImporter.pickCapabilities(listOf(pkg)))
+    }
+
+    @Test
+    fun `caps_坏 JSON 返回空表不抛`() {
+        val pkg = TarReader.Entry("package/package.json", "not json".toByteArray())
+        assertEquals(emptyList<String>(), DshPetSkinImporter.pickCapabilities(listOf(pkg)))
+    }
+
+    @Test
+    fun `caps_node_modules 与隐藏目录里的 package_json 被排除`() {
+        val dep = TarReader.Entry(
+            "package/node_modules/lib/package.json",
+            """{"dsh":{"capabilities":["subprocess"]}}""".toByteArray(),
+        )
+        val hidden = TarReader.Entry(
+            "package/.git/package.json",
+            """{"dsh":{"capabilities":["credentials:read"]}}""".toByteArray(),
+        )
+        assertEquals(emptyList<String>(), DshPetSkinImporter.pickCapabilities(listOf(dep, hidden)))
+    }
+
+    @Test
+    fun `caps_非字符串元素与空串被丢弃`() {
+        val pkg = TarReader.Entry(
+            "package/package.json",
+            """{"dsh":{"capabilities":["network:egress", 42, "", {"bad":1}, "fs:write"]}}""".toByteArray(),
+        )
+        assertEquals(listOf("network:egress", "fs:write"), DshPetSkinImporter.pickCapabilities(listOf(pkg)))
+    }
+
+    // ── 阶段 B：宿主端文件提取 ────────────────────────────────
+
+    private fun hostEntries(prefix: String = "package/") = listOf(
+        TarReader.Entry("${prefix}lib/standalone.js", "node-code".toByteArray()),
+        TarReader.Entry("${prefix}package.json", """{"name":"dsh-pet"}""".toByteArray()),
+        TarReader.Entry("${prefix}assets/config.jsonc", """{"main":{"pets":[]}}""".toByteArray()),
+    )
+
+    @Test
+    fun `host_三件齐全时按相对路径归一化返回`() {
+        val got = DshPetSkinImporter.pickHostFiles(hostEntries())
+        assertEquals(3, got.size)
+        assertEquals("node-code", String(got.getValue("lib/standalone.js")))
+        assertTrue(got.containsKey("package.json"))
+        assertTrue(got.containsKey("assets/config.jsonc"))
+    }
+
+    @Test
+    fun `host_git前缀与嵌套包根同样命中`() {
+        val got = DshPetSkinImporter.pickHostFiles(hostEntries("repo-abc123/"))
+        assertEquals(3, got.size)
+    }
+
+    @Test
+    fun `host_缺任一文件整体作废_fail_closed`() {
+        val partial = hostEntries().dropLast(1) // 没有 config.jsonc
+        assertTrue(DshPetSkinImporter.pickHostFiles(partial).isEmpty())
+    }
+
+    @Test
+    fun `host_node_modules与隐藏目录不算宿主文件`() {
+        val bad = listOf(
+            TarReader.Entry("package/node_modules/x/lib/standalone.js", "evil".toByteArray()),
+            TarReader.Entry("package/.git/package.json", "evil".toByteArray()),
+            TarReader.Entry("package/.hidden/assets/config.jsonc", "evil".toByteArray()),
+        )
+        assertTrue(DshPetSkinImporter.pickHostFiles(bad).isEmpty())
+    }
+
+    @Test
+    fun `host_多个同名取路径最浅的包根那个`() {
+        val got = DshPetSkinImporter.pickHostFiles(
+            hostEntries() + TarReader.Entry("package/test/fixtures/lib/standalone.js", "fixture".toByteArray()),
+        )
+        assertEquals("node-code", String(got.getValue("lib/standalone.js")))
+    }
+
+    @Test
+    fun `host_webm素材按assets webm目录提取且排除node_modules`() {
+        val good = TarReader.Entry("package/assets/webm/待机呼吸休闲.webm", ByteArray(200) { 1 })
+        val bad = TarReader.Entry("package/node_modules/x/assets/webm/evil.webm", ByteArray(200) { 2 })
+        val other = TarReader.Entry("package/assets/pic/x.webm", ByteArray(200) { 3 })
+        val got = DshPetSkinImporter.pickHostWebm(listOf(good, bad, other))
+        assertEquals(1, got.size)
+        assertTrue(got.containsKey("assets/webm/待机呼吸休闲.webm"))
+    }
+
+    @Test
+    fun `host_必备清单恰为三项`() {
+        assertEquals(
+            listOf("lib/standalone.js", "package.json", "assets/config.jsonc"),
+            DshPetHostRuntime.REQUIRED_FILES,
+        )
+    }
 }

@@ -3,6 +3,7 @@ package com.rokidlab.phone.feature
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.lifecycleScope
+import com.rokidlab.phone.R
 import com.rokidlab.phone.app.LabApplication
 import com.rokidlab.phone.app.MainActivity
 import com.rokidlab.phone.model.BrewIndex
@@ -102,8 +103,7 @@ internal fun MainActivity.buildStoreActions(): StoreActions = StoreActions(
                     activityClass = activity,
                     onLaunchResult = { success ->
                         runOnUiThread {
-                            val msg = if (success) "$pkg 启动成功" else "$pkg 启动失败"
-                            log(msg)
+                            log(getString(if (success) R.string.log_glass_app_launch_ok else R.string.log_glass_app_launch_fail, pkg))
                         }
                     }
                 )
@@ -119,8 +119,7 @@ internal fun MainActivity.buildStoreActions(): StoreActions = StoreActions(
                     longActivity = longActivity,
                     onResult = { success ->
                         runOnUiThread {
-                            val msg = if (success) "按键配置已发送到眼镜" else "按键配置发送失败"
-                            log(msg)
+                            log(getString(if (success) R.string.log_key_config_sent else R.string.log_key_config_send_failed))
                             onDone(success)
                         }
                     },
@@ -200,7 +199,10 @@ internal fun MainActivity.buildStoreActions(): StoreActions = StoreActions(
                     prerequisitesState = prerequisitesState.copy(permissionsReady = true)
                 }
                 GuideStep.INSTALL_LINK -> {
-                    markRokidLinkInstalled()
+                    // 2026-11-27 需求4：跳过 = 本会话不再拦截 + 自动切本机模式
+                    // （旧实现只 markRokidLinkInstalled，运行时缓存未写，
+                    //   眼镜一连上就被探测翻回 INSTALL_LINK，跳过多少次都会再弹）
+                    skipRokidLinkInstallStep()
                 }
                 else -> {
                     // 其他步骤不支持跳过（CONFIGURE_WIFI 已于 2026-10-24 redesign 退役出启动链路）

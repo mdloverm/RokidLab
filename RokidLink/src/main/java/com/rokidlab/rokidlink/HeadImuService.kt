@@ -52,8 +52,13 @@ internal class HeadImuService(
          *   等效采样率 62.5% × 5Hz ≈ 3.1Hz，仍满足 2s 新鲜度要求。
          */
         private const val SAMPLE_PERIOD_OFF_US = 200_000
-        /** 批量上行间隔 */
-        private const val BATCH_INTERVAL_MS = 500L
+        /**
+         * 批量上行间隔（2026-11-27：500ms → 50ms，为 AIUI 实时帧流）。
+         * 亮屏 20Hz 采样 + 50ms 批量 ⇒ 每批约 1~2 帧、端到端延迟 ≤ ~60ms；
+         * 只有流被武装（imu_start / 头动规则 / 页面订阅 `control_head_motion`）时才有流量，
+         * 未武装时定时器根本不存在，不影响待机功耗。
+         */
+        private const val BATCH_INTERVAL_MS = 50L
         /** 传感器事件降频下限：两次入样至少间隔 45ms（防 GAME 档实际频率高于预期） */
         private const val MIN_SAMPLE_INTERVAL_MS = 45L
         /**
@@ -87,7 +92,9 @@ internal class HeadImuService(
         //  - 手机端 imu_start 会经 start()→refreshAutoStop 重摆宽限 —— 灭屏期间的按需
         //    查询/审批因此能拿到一段宽限数据，不会一查就被停。
         // addListener 立即回放当前屏幕态：灭屏中被创建时直接进入宽限逻辑，不会先漏采一轮。
-        ScreenStateHub.addListener { on ->
+        // 内容活跃态（屏幕亮 && 手机在场）：Lab 被划掉后 IMU 没有上行消费者，
+        // 与息屏同款降频/停流，避免手机进程消失后传感器空转耗电（最大单项 5.55mAh）。
+        ScreenStateHub.addContentListener { on ->
             if (on) {
                 cancelAutoStop()
                 if (userEnabled && !running) {
@@ -204,7 +211,7 @@ internal class HeadImuService(
         synchronized(sampleLock) {
             if (!hasQuat) { lastQuat[0] = 1f }
         }
-        val startPeriod = if (ScreenStateHub.isScreenOn) SAMPLE_PERIOD_ON_US else SAMPLE_PERIOD_OFF_US
+        val startPeriod = if (ScreenStateHub.isContentActive) SAMPLE_PERIOD_ON_US else SAMPLE_PERIOD_OFF_US
         try {
             registerAll(startPeriod)
         } catch (e: Exception) {
@@ -246,12 +253,12 @@ internal class HeadImuService(
      */
     private fun applyRate() {
         if (!running) return
-        val want = if (ScreenStateHub.isScreenOn) SAMPLE_PERIOD_ON_US else SAMPLE_PERIOD_OFF_US
+        val want = if (ScreenStateHub.isContentActive) SAMPLE_PERIOD_ON_US else SAMPLE_PERIOD_OFF_US
         if (want == currentPeriodUs) return
         runCatching { registerAll(want) }
             .onFailure { Log.w(TAG, "imu rate switch to ${want}us failed: ${it.message}") }
             .onSuccess {
-                Log.i(TAG, "imu rate -> ${if (ScreenStateHub.isScreenOn) "20Hz" else "5Hz"} (screen ${if (ScreenStateHub.isScreenOn) "on" else "off"})")
+                Log.i(TAG, "imu rate -> ${if (ScreenStateHub.isContentActive) "20Hz" else "5Hz"} (screen ${if (ScreenStateHub.isContentActive) "on" else "off"})")
             }
     }
 
@@ -293,10 +300,10 @@ internal class HeadImuService(
      */
     private fun refreshAutoStop() {
         cancelAutoStop()
-        if (!running || ScreenStateHub.isScreenOn) return
+        if (!running || ScreenStateHub.isContentActive) return
         val task = Runnable {
             autoStopTask = null
-            if (!running || ScreenStateHub.isScreenOn) return@Runnable
+            if (!running || ScreenStateHub.isContentActive) return@Runnable
             Log.i(TAG, "imu auto-stop: screen off > ${SCREEN_OFF_STOP_GRACE_MS}ms, releasing sensors")
             stop()
         }

@@ -62,6 +62,7 @@ internal object BrowserToolProvider : ToolProvider {
             displayNameRes = R.string.ai_tool_browser_open_name,
             descriptionRes = R.string.ai_tool_browser_open_desc,
             risk = ToolRisk.LOCAL_SIDE_EFFECT,
+            sideEffect = false,
             statusText = "正在打开网页…",
             schema = toolSchema(
                 name = TOOL_OPEN,
@@ -89,6 +90,7 @@ internal object BrowserToolProvider : ToolProvider {
             displayNameRes = R.string.ai_tool_browser_snapshot_name,
             descriptionRes = R.string.ai_tool_browser_snapshot_desc,
             risk = ToolRisk.READ_ONLY,
+            sideEffect = false,
             // 网页正文是典型的不可信外部内容（间接提示词注入的首要攻击面）
             contentTrust = ToolContentTrust.UNTRUSTED_EXTERNAL,
             statusText = "正在读取页面…",
@@ -187,6 +189,7 @@ internal object BrowserToolProvider : ToolProvider {
             displayNameRes = R.string.ai_tool_browser_scroll_name,
             descriptionRes = R.string.ai_tool_browser_scroll_desc,
             risk = ToolRisk.LOCAL_SIDE_EFFECT,
+            sideEffect = false,
             statusText = "正在滚动网页…",
             schema = toolSchema(
                 name = TOOL_SCROLL,
@@ -212,6 +215,7 @@ internal object BrowserToolProvider : ToolProvider {
             displayNameRes = R.string.ai_tool_browser_back_name,
             descriptionRes = R.string.ai_tool_browser_back_desc,
             risk = ToolRisk.LOCAL_SIDE_EFFECT,
+            sideEffect = false,
             statusText = "正在返回上一页…",
             schema = toolSchema(
                 name = TOOL_BACK,
@@ -233,6 +237,7 @@ internal object BrowserToolProvider : ToolProvider {
             // 关页面 = 本机 UI 状态变更（与 open/back/scroll 同档），不碰浏览器外的任何东西；
             // 重放无重复可见效果（第二次调用只会收到"还没打开"），故不标 sideEffect。
             risk = ToolRisk.LOCAL_SIDE_EFFECT,
+            sideEffect = false,
             statusText = "正在关闭浏览器…",
             schema = toolSchema(
                 name = TOOL_CLOSE,

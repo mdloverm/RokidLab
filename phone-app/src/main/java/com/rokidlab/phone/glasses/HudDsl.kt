@@ -95,7 +95,17 @@ internal object HudDsl {
     private val KNOWN_TYPES = setOf(
         "circle", "arc", "line", "rect", "dot", "polygon", "path",
         "use", "brackets", "ruler", "ping", "text", "image", "repeat",
+        // video（2026-11-25）：透明视频元素。眼镜端用独立 WebView 浮层播放 webm
+        // （VP9 alpha 由 Chromium 原生支持，MediaPlayer/SurfaceView 路径会丢 alpha），
+        // 手机端预览画占位框（与 image 未送达同语义）。
+        "video",
     )
+
+    /**
+     * video 元素上限（单场景）：每个 video 一个 WebView 浮层，内存与合成开销远高于位图，
+     * 桌宠只需「站立 + 当前动作」两路交替，2 个够用。
+     */
+    const val MAX_VIDEOS = 2
     private val KNOWN_ANIMS = setOf("spin", "orbit", "pulse", "fade", "scale", "glow", "dashFlow", "fall", "marquee")
     /** anim.ease 合法值（2026-10-30；与眼镜端同步；错误消息是模型的说明书，改文案两端一起改） */
     val KNOWN_EASE = setOf("linear", "in", "out", "inout", "back")
@@ -103,12 +113,12 @@ internal object HudDsl {
     private val FLOW_ANIMS = setOf("marquee", "fall", "dashFlow")
     /** scale 动画适用元素（尺寸呼吸需要 r/w/h 语义） */
     private val SCALE_TYPES = setOf("circle", "rect", "dot", "polygon")
-    /** dashFlow 不适用元素（非描边：dot 恒填充、text/ping 有独立分支、image 是位图） */
-    private val NO_DASHFLOW_TYPES = setOf("dot", "text", "ping", "image")
+    /** dashFlow 不适用元素（非描边：dot 恒填充、text/ping 有独立分支、image/video 是位图/视频） */
+    private val NO_DASHFLOW_TYPES = setOf("dot", "text", "ping", "image", "video")
     /** grad 渐变适用元素（2026-10-30 线性渐变：可填充类型；首版只做填充渐变不做描边渐变，其余解析期拒绝） */
     private val GRAD_TYPES = setOf("rect", "circle", "dot", "polygon", "path")
     /** box 元素：x,y = 框中心（可加 anchor:"topleft" opt-out 回左上角；见坐标空间说明） */
-    private val BOX_TYPES = setOf("image", "rect", "brackets", "ruler")
+    private val BOX_TYPES = setOf("image", "video", "rect", "brackets", "ruler")
 
     /**
      * 单场景 image 元素上限（hud_image 登记的主视觉图）。
@@ -353,6 +363,13 @@ internal object HudDsl {
         var frameMs = 250f
         /** 属性表达式 AST（attr → 编译结果；空 = 无表达式。运行时每帧求值覆盖静态值） */
         var exprs: Map<String, HudExpr.Node> = emptyMap()
+        // ── video（2026-11-25）：透明视频元素（hud_video 登记的资源引用）──
+        /** video 专属：已登记的视频资源 id（hud_video 返回） */
+        var videoId: String? = null
+        /** video 专属：是否循环（缺省 true；桌宠 idle/busy 循环、click/done/failed 播一轮） */
+        var videoLoop = true
+        /** video 专属：播放倍速（钳 [0.25,4]，1=原速） */
+        var videoSpeed = 1f
     }
 
     class Scene(
@@ -687,6 +704,18 @@ internal object HudDsl {
         val imgCount = out.count { it.type == "image" }
         if (imgCount > MAX_IMAGES) {
             throw IllegalArgumentException("image 元素过多（$imgCount > $MAX_IMAGES）")
+        }
+        // video 元素护栏（2026-11-25）：每个 video 一个 WebView 浮层（内存/合成开销远大于位图），
+        // 桌宠只需「站立 + 当前动作」两路交替。
+        val videoCount = out.count { it.type == "video" }
+        if (videoCount > MAX_VIDEOS) {
+            throw IllegalArgumentException("video 元素过多（$videoCount > $MAX_VIDEOS）：每个 video 一个浮层，请减少或复用")
+        }
+        val distinctVideos = out.mapNotNull { it.videoId }.distinct()
+        if (distinctVideos.size > MAX_VIDEOS) {
+            throw IllegalArgumentException(
+                "video 引用的不同资源 id 过多（${distinctVideos.size} > $MAX_VIDEOS）：视频浮层不共享，请减少",
+            )
         }
         // 不同资源 id 数上限（2026-10-30 帧序列配套）：眼镜端 imageCache 仅 4 槽（LRU），
         // 引用超 4 个不同 id 会反复换入换出（每帧 miss = 重新解码）。元素数 guard 管"画几次"，
@@ -1336,6 +1365,41 @@ internal object HudDsl {
                     throw IllegalArgumentException("frameMs 仅 frames 帧序列支持（静态图无换帧）")
                 }
             }
+            "video" -> {
+                // 透明视频元素（2026-11-25）：id = hud_video 登记的视频资源。
+                // 眼镜端用独立 WebView 浮层播放（Chromium 原生支持 VP9 alpha；
+                // MediaPlayer/SurfaceView 会丢 alpha 变黑底方块）。
+                // x,y = 框中心相对区域中心的偏移（与 image 同语义，anchor 默认 center）。
+                val vid = o.optString("id").trim()
+                if (vid.isEmpty()) {
+                    throw IllegalArgumentException("video 需要 id（先调 hud_video 登记视频，用返回的 id）")
+                }
+                el.videoId = vid
+                el.w = optF(o, "w", 0f)
+                el.h = optF(o, "h", 0f)
+                if ((el.w <= 0f && !exprs.containsKey("w")) || (el.h <= 0f && !exprs.containsKey("h"))) {
+                    throw IllegalArgumentException("video 需要 w/h（显示尺寸 px）")
+                }
+                el.w = el.w.coerceIn(8f, SCREEN_W.toFloat())
+                el.h = el.h.coerceIn(8f, SCREEN_H.toFloat())
+                // loop 缺省 true：桌宠 idle/busy 要循环；click/done/failed 显式写 false 播一轮
+                el.videoLoop = if (o.has("loop")) o.optBoolean("loop", true) else true
+                el.videoSpeed = optF(o, "speed", 1f).coerceIn(0.25f, 4f)
+                // mask/blend 与 image 同语义（圆角裁剪、屏幕叠印）
+                o.optString("mask").trim().takeIf { it.isNotEmpty() }?.let { m ->
+                    if (m != "circle" && m != "round") {
+                        throw IllegalArgumentException("mask 仅支持 circle/round（圆角矩形；给了 $m）")
+                    }
+                    el.mask = m
+                }
+                o.optString("blend").trim().takeIf { it.isNotEmpty() }?.let { b ->
+                    if (b != "screen" && b != "add" && b != "multiply") {
+                        throw IllegalArgumentException("blend 仅支持 screen/add/multiply（给了 $b）")
+                    }
+                    el.blend = b
+                }
+                el.imgRot = optF(o, "rot", 0f).coerceIn(-360f, 360f)
+            }
             "brackets" -> {
                 // 四角角标框：x,y = 框中心，w/h = 框大小（缺省 = 所在 zone 大小），
                 // r（或速查表字段名 len）= 臂长 px，inset = 框整体内缩 px。
@@ -1385,10 +1449,10 @@ internal object HudDsl {
         if (type != "rect" && o.has("radius")) {
             throw IllegalArgumentException("radius 仅 rect 元素支持（圆角；$type 没有）")
         }
-        if (type != "image" && o.has("id")) {
-            throw IllegalArgumentException("id 仅 image 元素支持（hud_image 登记的资源引用；$type 没有）")
+        if (type != "image" && type != "video" && o.has("id")) {
+            throw IllegalArgumentException("id 仅 image/video 元素支持（hud_image/hud_video 登记的资源引用；$type 没有）")
         }
-        if (type != "image" && (o.has("mask") || o.has("blend"))) {
+        if (type != "image" && type != "video" && (o.has("mask") || o.has("blend"))) {
             throw IllegalArgumentException("mask/blend 仅 image 元素支持（蒙版与混合只对位图有意义；$type 没有）")
         }
         if (type == "image" && (o.has("stroke") || o.has("fillInk") || o.has("width") || o.has("dash"))) {

@@ -307,6 +307,11 @@ internal object ApprovalGate {
         unattended: Boolean = false,
         context: android.content.Context? = null,
         onAwaitConfirm: ((String) -> Unit)? = null,
+        /**
+         * dsh 插件声明的能力（只对 [ToolSource.DSH_PLUGIN] 有意义）。
+         * null = 非插件路径；空集 = 声明为空 ⇒ 一个工具都不给（fail-closed）。
+         */
+        dshCapabilities: Set<String>? = null,
     ): ToolDecision {
         val ctx = ToolCallContext(
             source = source,
@@ -323,6 +328,8 @@ internal object ApprovalGate {
             groupDisabled = context?.let {
                 com.rokidlab.phone.store.ChatStateHolder.currentGroupToolScope()?.excludes(name)
             },
+            // dsh 插件能力授权面（纯数据，由插件桥结算后带进来）
+            dshCapabilities = dshCapabilities,
         )
         val composed = compose(ctx)
         val resolved = if (composed is ToolDecision.Ask) {

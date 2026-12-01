@@ -226,28 +226,47 @@ object SkillRegistry {
             if (suppressed) {
                 Log.i(TAG, "seedBundledSkills: $name suppressed by official sync (local companion files still seeded)")
             }
-            val files = runCatching { context.assets.list("skills/$name")?.toList().orEmpty() }
-                .getOrDefault(emptyList())
-            for (file in files.filter { it.endsWith(".md", ignoreCase = true) }) {
-                if (suppressed && !isLocalCompanionSkillFile(file)) continue
-                try {
-                    val text = context.assets
-                        .open("skills/$name/$file")
-                        .reader(Charsets.UTF_8)
-                        .use { it.readText() }
-                    if (file.equals("SKILL.md", ignoreCase = true) && SkillMarkdown.parse(text) == null) {
-                        Log.w(TAG, "seedBundledSkills: invalid SKILL.md for $name")
+            // 🚨 2026-11-24：原来只 `assets.list("skills/$name")` 取顶层 .md，子目录参考手册
+            // 永远装不进 filesDir —— 而读取侧 listSkillFileNames/readSkillFileText 本来就支持
+            // 相对路径子目录。搬入 dsh-doc（SKILL.md + references/ + templates/）时暴露：只装
+            // 主文件会让模型按 SKILL.md 表格读 references/xxx.md 全部落空。改为递归 walk，
+            // 且与 zip 安装口径一致走 isSkillAssetFile 白名单（.md + 脚本/数据附件）。
+            fun walk(rel: String) {
+                val entries = runCatching { context.assets.list("skills/$name/$rel")?.toList().orEmpty() }
+                    .getOrDefault(emptyList())
+                for (entry in entries) {
+                    val path = if (rel.isEmpty()) entry else "$rel/$entry"
+                    // assets.list 无法区分文件/目录：能 list 出子项即目录，递归进去。
+                    val children = runCatching { context.assets.list("skills/$name/$path") }
+                        .getOrDefault(null)
+                    if (children != null && children.isNotEmpty()) {
+                        walk(path)
                         continue
                     }
-                    val target = File(skillsDir(context), name).resolve(file)
-                    if (target.isFile && target.readText(Charsets.UTF_8) == text) continue
-                    target.parentFile?.mkdirs()
-                    target.writeText(text, Charsets.UTF_8)
-                    Log.i(TAG, "seeded/updated bundled skill file: $name/$file")
-                } catch (e: Exception) {
-                    Log.w(TAG, "seedBundledSkills($name/$file) failed: ${e.message}")
+                    if (!isSkillAssetFile(entry)) continue
+                    // 官方同步抑制只作用于官方清单内的文件；抑制判断按文件名（含相对路径
+                    // 前缀时视为本地配套），与既有 aiui-dev 语义保持一致。
+                    if (suppressed && !isLocalCompanionSkillFile(entry)) continue
+                    try {
+                        val text = context.assets
+                            .open("skills/$name/$path")
+                            .reader(Charsets.UTF_8)
+                            .use { it.readText() }
+                        if (entry.equals("SKILL.md", ignoreCase = true) && SkillMarkdown.parse(text) == null) {
+                            Log.w(TAG, "seedBundledSkills: invalid SKILL.md for $name")
+                            continue
+                        }
+                        val target = File(skillsDir(context), name).resolve(path)
+                        if (target.isFile && target.readText(Charsets.UTF_8) == text) continue
+                        target.parentFile?.mkdirs()
+                        target.writeText(text, Charsets.UTF_8)
+                        Log.i(TAG, "seeded/updated bundled skill file: $name/$path")
+                    } catch (e: Exception) {
+                        Log.w(TAG, "seedBundledSkills($name/$path) failed: ${e.message}")
+                    }
                 }
             }
+            walk("")
         }
         // 无条件 bump：seed 大多落在"内容相同跳过"上，但清单内容是否变化由缓存消费者
         // 判断不了 —— 多算一次渲染的代价可忽略，"漏 bump 导致静默陈旧"不可接受。

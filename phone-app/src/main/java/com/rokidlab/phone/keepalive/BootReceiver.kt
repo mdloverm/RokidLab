@@ -36,7 +36,7 @@ class BootReceiver : BroadcastReceiver() {
             Log.w(TAG, "applicationContext is not LabApplication, skip")
             return
         }
-        if (!app.keepAliveEnabled) return
+        if (!app.keepAliveEnabled || app.chatLocalOnlyEnabled) return
         try {
             ContextCompat.startForegroundService(
                 app,

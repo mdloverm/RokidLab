@@ -51,6 +51,8 @@ internal object ChatHistoryStore {
         msg.turn?.let { put("t", it) }
         // 失败标记：只在 true 时落键（老历史无此字段 = 正常消息）
         if (msg.failed) put("failed", true)
+        // 半截标记：只在 true 时落键（老历史无此字段 = 完整回复，P1-8）
+        if (msg.partial) put("partial", true)
         // 用户反馈：1=有用 -1=没用；null 不落键 = 未标记
         msg.feedback?.let { put("fb", it) }
     }.toString()
@@ -368,6 +370,7 @@ internal object ChatHistoryStore {
             fileName = o.optString("fileName", "").ifBlank { null },
             fileChars = if (o.has("fileChars")) o.optInt("fileChars") else null,
             failed = o.optBoolean("failed", false),
+            partial = o.optBoolean("partial", false),
             feedback = if (o.has("fb")) o.optInt("fb") else null,
         )
     }

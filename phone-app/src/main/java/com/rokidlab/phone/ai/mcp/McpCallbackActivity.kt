@@ -4,6 +4,7 @@ import android.os.Bundle
 import android.util.Log
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
+import com.rokidlab.phone.R
 import kotlin.concurrent.thread
 
 /**
@@ -41,11 +42,11 @@ internal class McpCallbackActivity : AppCompatActivity() {
                 McpOAuth.handleCallback(ctx, callbackUrl)
             } catch (e: Exception) {
                 Log.w(TAG, "oauth callback failed: ${e.message}")
-                "授权异常：${e.message}"
+                getString(R.string.mcp_auth_error, e.message ?: "")
             }
             runOnUiThread {
                 if (error == null) {
-                    Toast.makeText(this, "授权成功", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(this, getString(R.string.mcp_auth_ok), Toast.LENGTH_SHORT).show()
                     reconnectAuthorizedServer()
                 } else {
                     Toast.makeText(this, error, Toast.LENGTH_LONG).show()

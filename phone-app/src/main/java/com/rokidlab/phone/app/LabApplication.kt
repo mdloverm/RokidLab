@@ -216,6 +216,13 @@ class LabApplication : Application() {
         // 且**不报错** —— 模型只会看到"等待超时"，排查时很难想到是忘了接线。
         com.rokidlab.phone.ai.AskUserChannel.init(this)
 
+        // WorkBuddy 原生 provider（2026-11-29）：把已登录凭据载入内存缓存。
+        // LlmRegistry.newService 无 Context 参数，身份头从这份缓存读；不 init 则
+        // WorkBuddy 端点请求缺 X-IDE-*/X-User-Id → 上游 11128 静默拒，很难排查。
+        com.rokidlab.phone.ai.workbuddy.WorkBuddyAuth.init(this)
+        // Trae 同款：凭据缓存供 LlmRegistry 注入 Cloud-IDE-JWT 头，不 init 则请求无身份
+        com.rokidlab.phone.ai.trae.TraeAuth.init(this)
+
         // 音色与播报三态（VoicePrefs）：ChatBubble / AiConversationService 首次读取前必须就绪
         com.rokidlab.phone.store.VoicePrefs.ensure(this)
 
@@ -302,6 +309,10 @@ class LabApplication : Application() {
             // 先清上一轮 App 被杀遗留的 stdio 桥野进程（rl-mcp- 标记），再按配置重连
             runCatching { com.rokidlab.phone.ai.mcp.McpStdioBridge.sweepOrphans() }
                 .onFailure { Log.w(TAG, "MCP bridge sweep failed: ${it.message}") }
+            // 阶段 B：桌宠宿主端野进程（rl-dshost- 标记）同样冷启动清扫一次，
+            // 与 MCP 桥并行在同一后台线程里做，不拖冷启动。
+            runCatching { com.rokidlab.phone.ai.dsh.DshPetHostRuntime.sweepOrphans() }
+                .onFailure { Log.w(TAG, "dsh pet host sweep failed: ${it.message}") }
             runCatching { com.rokidlab.phone.ai.mcp.McpRegistry.syncAll(this) }
                 .onFailure { Log.w(TAG, "MCP auto-sync failed: ${it.message}") }
         }
@@ -411,7 +422,8 @@ class LabApplication : Application() {
                     LogCollector.i(TAG, "WiFi 已接入，已清除线路缓存（下次操作优先走 WiFi）")
                     // 共享 ADB 会话可能正挂在蓝牙隧道上，且可能已跑了很多轮轮询而不会被重新 resolve：
                     // 立刻重探一次首选线路，探通后下一次取用即切换到 WiFi。
-                    if (::cxrL.isInitialized) cxrL.onWifiMaybeAvailable()
+                    // 本机模式（2026-11-27 需求5）下链路已整体断开，不重探（会把会话重新拉起来）
+                    if (::cxrL.isInitialized && !chatLocalOnlyEnabled) cxrL.onWifiMaybeAvailable()
                 }
             })
         }.onFailure {
@@ -476,13 +488,46 @@ class LabApplication : Application() {
     /**
      * 切换乐奇聊天「本机模式」（见 [chatLocalOnlyEnabled]）。
      *
-     * 只落盘 + 更新内存标志：该开关在**每次发送时**读取，因此下一个消息立即生效，
-     * 不需要重连/重启任何东西，也不会打断正在进行的对话。
+     * 开启（2026-11-27 需求5）：聊天不再读眼镜标志之外，**完全断开眼镜端链路** ——
+     * 停后台保活服务（防其自愈路径重建会话）→ 停 ASR 桥（推送长连接 + 文件轮询 +
+     * LabLink）→ cleanup()（断 CXR 链路、解绑宿主服务、拆共享 ADB 会话）。
+     * 眼镜端 IdleExitGuard 因推送断流按 15s 空闲自行退出省电。
+     *
+     * 关闭：切回眼镜模式 —— 先停保活服务（保持语义单一）→ 重新拉起眼镜端 RokidLink
+     * 并重启 ASR 桥（launchApp 内部先 cleanup 再重建链路，与「点回眼镜模式才会再
+     * 启动并连上眼镜端」预期一致）→ 保活开关仍开着则重启保活服务。
+     *
+     * 放后台线程：asrBridge.stop() join 线程、cleanup() 全是阻塞 IO，主线程调用会卡顿。
      */
     fun setChatLocalOnlyEnabled(enabled: Boolean) {
         chatLocalOnlyEnabled = enabled
         prefs.edit().putBoolean(PREFS_CHAT_LOCAL_ONLY, enabled).apply()
         Log.i(TAG, "chat local-only mode -> $enabled")
+        com.rokidlab.phone.util.namedThread("local-only-toggle", daemon = true, start = true) {
+            if (enabled) {
+                runCatching {
+                    stopKeepAliveService()
+                    if (::cxrL.isInitialized) {
+                        cxrL.asrBridge.stop()
+                        cxrL.cleanup()
+                    }
+                }.onFailure { Log.w(TAG, "local-only disconnect failed: ${it.message}") }
+            } else {
+                runCatching {
+                    if (keepAliveEnabled) stopKeepAliveService()
+                    if (::cxrL.isInitialized && cxrL.hasAuthorization()) {
+                        cxrL.launchApp(
+                            packageName = "com.rokidlab.rokidlink",
+                            onLaunchResult = { launched ->
+                                Log.i(TAG, "local-only off: RokidLink relaunch -> $launched")
+                            },
+                        )
+                        cxrL.asrBridge.start()
+                    }
+                    if (keepAliveEnabled) startKeepAliveService()
+                }.onFailure { Log.w(TAG, "local-only reconnect failed: ${it.message}") }
+            }
+        }
     }
 
     /**
@@ -510,7 +555,8 @@ class LabApplication : Application() {
 
     /** 启动后台保活前台服务（App 打开时调用；保活开启时后台能力常驻） */
     fun startKeepAliveService() {
-        if (!keepAliveEnabled) return
+        // 本机模式（2026-11-27 需求5）：不驻留保活服务，避免后台自愈重建眼镜会话
+        if (!keepAliveEnabled || chatLocalOnlyEnabled) return
         try {
             val intent = Intent(this, com.rokidlab.phone.keepalive.LabKeepAliveService::class.java)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -654,7 +700,8 @@ class LabApplication : Application() {
      *  - 会话已存在（同进程内服务重启）时仅幂等确保 ASR 桥运行。
      */
     fun ensureHeadlessSession() {
-        if (!keepAliveEnabled) return
+        // 本机模式（2026-11-27 需求5）：链路已整体断开，保活服务自愈路径不得重建会话
+        if (!keepAliveEnabled || chatLocalOnlyEnabled) return
         try {
             if (::cxrL.isInitialized) {
                 runCatching { cxrL.asrBridge.start() }

@@ -52,6 +52,71 @@ class DshPluginHostLogicTest {
         assertTrue(script.contains("\\n"))
     }
 
+    // ── 阶段 A：主题令牌注入（2026-11-24）─────────────────────
+
+    private fun themeSnapshot(
+        tokens: Map<String, String>,
+        colorScheme: com.rokidlab.phone.ai.dsh.DshThemeTokens.ColorScheme =
+            com.rokidlab.phone.ai.dsh.DshThemeTokens.ColorScheme.DARK,
+    ) = com.rokidlab.phone.ai.dsh.DshThemeTokens.Snapshot(
+        preference = "system",
+        themeId = "eva",
+        colorScheme = colorScheme,
+        themes = listOf("light", "dark", "eva"),
+        tokens = tokens,
+        revision = 7L,
+    )
+
+    @Test
+    fun `buildThemeScript 产出确定的 JSON 快照与变量覆盖`() {
+        val script = DshPluginHostLogic.buildThemeScript(
+            themeSnapshot(mapOf("--dsw-alias-bg-base" to "#0a0a0f")),
+        )
+        assertEquals(
+            "(function(){var t={preference:\"system\",themeId:\"eva\",colorScheme:\"dark\"," +
+                "revision:7,tokens:{\"--dsw-alias-bg-base\":\"#0a0a0f\"}};" +
+                "window.__dshTheme=t;" +
+                "try{var s=document.documentElement.style;for(var k in t.tokens){s.setProperty(k,t.tokens[k]);}}catch(e){/*lab*/}" +
+                "try{document.dispatchEvent(new CustomEvent(\"theme/change\",{detail:t}));}catch(e){/*lab*/}" +
+                "})();",
+            script,
+        )
+    }
+
+    @Test
+    fun `buildThemeScript 转义特殊值且不含裸换行`() {
+        val script = DshPluginHostLogic.buildThemeScript(
+            themeSnapshot(mapOf("--x" to "a\"b\nc")),
+        )
+        assertFalse(script.contains('\n'))
+        assertTrue(script.contains("\"--x\":\"a\\\"b\\nc\""))
+    }
+
+    @Test
+    fun `buildThemeScript colorScheme 小写且空 token 表也合法`() {
+        val script = DshPluginHostLogic.buildThemeScript(
+            themeSnapshot(emptyMap(), com.rokidlab.phone.ai.dsh.DshThemeTokens.ColorScheme.LIGHT),
+        )
+        assertTrue(script.contains("colorScheme:\"light\""))
+        assertTrue(script.contains("tokens:{}"))
+    }
+
+    @Test
+    fun `buildLoaderScript 先注主题脚本再喂 client（顺序与向后兼容）`() {
+        val script = DshPluginHostLogic.buildLoaderScript(
+            "x",
+            themeSnapshot(mapOf("--dsw-alias-bg-base" to "#0a0a0f")),
+        )
+        val themeEnd = script.indexOf("})();")
+        val loaderStart = script.indexOf("window.__dshLoadClient(")
+        assertTrue(themeEnd in 0 until loaderStart)
+        // 旧签名行为保持：不传主题时只有 loader
+        assertEquals(
+            "window.__dshLoadClient(\"x\");",
+            DshPluginHostLogic.buildLoaderScript("x"),
+        )
+    }
+
     /** 测试辅助：对称还原 jsQuote 输出（只处理本实现产出的转义形态）。 */
     private fun unquoteSimple(q: String): String {
         val body = q.removeSurrounding("\"")

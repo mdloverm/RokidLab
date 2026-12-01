@@ -35,6 +35,9 @@ internal object ToolGuards {
 
     fun default(): List<ToolGuard> = listOf(
         PageScopeGuard(),
+        // 2026-11-25：插件能力授权面（只对 DSH_PLUGIN）。紧跟 page-scope：两条都是
+        // 纯查表的准入面判定，必须排在有状态的限流之前（被拒的请求不扣配额）。
+        DshCapabilityGuard(),
         UnknownToolGuard(),
         ToolEnabledGuard(),
         GroupScopeGuard(),
@@ -67,7 +70,7 @@ internal class PageScopeGuard(
 
     override val id: String = "page-scope"
 
-    override val sources: Set<ToolSource> = setOf(ToolSource.AIUI_PAGE)
+    override val sources: Set<ToolSource> = setOf(ToolSource.AIUI_PAGE, ToolSource.DSH_PLUGIN)
 
     override fun evaluate(ctx: ToolCallContext): ToolDecision? {
         val reason = PageScope.rejectReason(
@@ -78,6 +81,54 @@ internal class PageScopeGuard(
             denyTools = denyTools,
         ) ?: return null
         return ToolDecision.Deny(DecisionOrigin.PAGE_SCOPE, reason)
+    }
+}
+
+/**
+ * dsh 插件的**能力授权面**（2026-11-25）：插件未声明的能力，对应工具一律拒绝。
+ *
+ * ## 为什么单独一条 guard，而不是塞进 PageScope
+ * PageScope 回答的是"**第三方制品**能不能碰这批工具"（对所有第三方面一视同仁）；
+ * 本条回答的是"**这个插件**声明了哪些能力"（逐插件不同）。两者判据不同、失败文案不同，
+ * 合在一起会让"是边界拒的还是声明不足"在日志里分不清——而这恰是排查插件问题第一件要分的事。
+ *
+ * ## 位置：紧跟 page-scope
+ * 两条都是"准入面"判定（纯查表、零副作用、不看会话状态），必须排在任何有状态判定
+ * （限流）之前：被准入面拒掉的请求不该消耗配额。
+ *
+ * ## fail-closed 三态
+ * - `dshCapabilities == null` → **不表态**（非插件调用；插件路径必须显式传，传 null 由调用方负责）；
+ * - 空集 → 拒绝（声明为空 = 什么都不许）；
+ * - 有集 → 查 [com.rokidlab.phone.ai.dsh.DshToolScope]，不在白名单内拒绝。
+ *
+ * 🚨 与本 guard 同时生效的还有 [PageScopeGuard]：两者是**交集**（都过才执行）。
+ * 所以插件能做的事 ⊆ 页面能做的事 ⊆ AI 能做的事。放开能力不等于放大边界。
+ */
+internal class DshCapabilityGuard(
+    private val scope: (Collection<String>) -> Set<String> =
+        com.rokidlab.phone.ai.dsh.DshToolScope::allowedTools,
+) : ToolGuard {
+
+    override val id: String = "dsh-capability"
+
+    override val sources: Set<ToolSource> = setOf(ToolSource.DSH_PLUGIN)
+
+    override fun evaluate(ctx: ToolCallContext): ToolDecision? {
+        // 非插件路径：本 guard 不适用（不是"允许"，是"不参与判定"）
+        val caps = ctx.dshCapabilities ?: return null
+        val allowed = scope(caps)
+        if (ctx.name in allowed) return null
+        // 文案要点：说清"缺哪个能力"，否则插件作者只会看到"没权限"而无从下手
+        val need = com.rokidlab.phone.ai.dsh.DshToolScope.capabilityFor(ctx.name)
+        val hint = when {
+            caps.isEmpty() -> "插件未声明任何 dsh.capabilities 能力"
+            need != null -> "插件未声明 $need"
+            else -> "该工具不对插件开放"
+        }
+        return ToolDecision.Deny(
+            DecisionOrigin.PAGE_SCOPE,
+            "dsh plugin cannot call ${ctx.name}: $hint",
+        )
     }
 }
 
@@ -294,7 +345,7 @@ internal class PageElevatedDomainGuard : ToolGuard {
 
     override val id: String = "page-elevated-domain"
 
-    override val sources: Set<ToolSource> = setOf(ToolSource.AIUI_PAGE)
+    override val sources: Set<ToolSource> = setOf(ToolSource.AIUI_PAGE, ToolSource.DSH_PLUGIN)
 
     override fun evaluate(ctx: ToolCallContext): ToolDecision? {
         val domain = ctx.domain ?: return null

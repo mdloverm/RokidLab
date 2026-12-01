@@ -1,6 +1,7 @@
 package com.rokidlab.phone.ai.dsh
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -234,5 +235,121 @@ class DshPluginCenterSupportTest {
     fun `pretty pkg name falls back to raw when nothing left`() {
         assertEquals("", DshPluginCenterSupport.prettyPkgName(""))
         assertEquals("Dsh", DshPluginCenterSupport.prettyPkgName("dsh"))
+    }
+
+    // ══════════ ⑥ 版本兼容（A0）══════════
+
+    private fun pluginWithEngines(engine: String?): DshPluginIndex.Plugin = DshPluginIndex.Plugin(
+        name = "compat-pkg", title = null, description = null, icon = null,
+        author = "someone", homepage = null, repository = null, category = null,
+        labels = emptyList(), sortValues = emptyMap(),
+        versions = listOf(
+            DshPluginIndex.Version("1.0.0", 1L, DshPluginIndex.Source.Npm(null), engine),
+        ),
+    )
+
+    @Test
+    fun `version compat consumes engines dsh of recommended version`() {
+        // LAB_BASELINE=0.2.3-alpha.2：^0.2.2 容纳它（alpha.2 > 0.2.2 的下界判断见版本层单测）
+        val ok = DshPluginCenterSupport.versionCompat(pluginWithEngines("^0.2.2"))
+        assertTrue(ok!!.ok)
+        assertEquals("1.0.0", ok.version)
+        assertEquals(DshVersionCompat.Evidence.STATIC_CONTRACT, ok.evidence)
+
+        val bad = DshPluginCenterSupport.versionCompat(pluginWithEngines("^0.3.0"))
+        assertTrue(!bad!!.ok)
+        assertEquals(DshVersionCompat.Evidence.STATIC_CONTRACT, bad.evidence)
+        assertTrue(bad.detail!!.contains("not in range"))
+    }
+
+    @Test
+    fun `version compat marks unverified range and no declaration`() {
+        val unverified = DshPluginCenterSupport.versionCompat(pluginWithEngines("latest"))
+        assertTrue(!unverified!!.ok)
+        assertEquals(DshVersionCompat.Evidence.UNVERIFIED, unverified.evidence)
+
+        val none = DshPluginCenterSupport.versionCompat(pluginWithEngines(null))
+        assertTrue(none!!.ok) // 无声明 → 任意版本
+    }
+
+    @Test
+    fun `compat info suppresses compatible badge but keeps detail evidence`() {
+        val info = DshPluginCenterSupport.compatInfo(pluginWithEngines("^0.2.2"))!!
+        assertEquals(DshPluginCenterSupport.CompatState.COMPATIBLE, info.state)
+        assertEquals(DshVersionCompat.Evidence.STATIC_CONTRACT, info.evidence)
+        assertEquals("0.2.3-alpha.2", info.baseline)
+        assertFalse(DshPluginCenterSupport.showCompatBadge(info))
+    }
+
+    @Test
+    fun `compat info shows incompatible and unverified on card`() {
+        val bad = DshPluginCenterSupport.compatInfo(pluginWithEngines("^0.3.0"))!!
+        assertEquals(DshPluginCenterSupport.CompatState.INCOMPATIBLE, bad.state)
+        assertTrue(DshPluginCenterSupport.showCompatBadge(bad))
+
+        val unknown = DshPluginCenterSupport.compatInfo(pluginWithEngines("latest"))!!
+        assertEquals(DshPluginCenterSupport.CompatState.UNVERIFIED, unknown.state)
+        assertEquals(DshVersionCompat.Evidence.UNVERIFIED, unknown.evidence)
+        assertTrue(DshPluginCenterSupport.showCompatBadge(unknown))
+    }
+
+    @Test
+    fun `compat info null when no recommended version`() {
+        val noVersions = pluginWithEngines("^0.2.2").copy(versions = emptyList())
+        assertNull(DshPluginCenterSupport.compatInfo(noVersions))
+        assertFalse(DshPluginCenterSupport.showCompatBadge(null))
+    }
+
+    // ══════════ ⑦ 运行时诊断快照（C，2026-11-24） ══════════
+
+    @Test
+    fun `runtime diagnostics aggregates three ledgers`() {
+        val surfaces = mapOf(
+            "panel" to DshSlotLedger.SurfaceReport(
+                "eva",
+                listOf("conversation.input.dock", "sidebar.brand.mark", "settings.general.item"),
+            ),
+            "overlay" to DshSlotLedger.SurfaceReport("eva", listOf("shell.overlay")),
+        )
+        val services = listOf(
+            DshServiceBus.UnifiedRow("compaction.policy", "eva", listOf("eva"), emptyList(), emptyList()),
+            DshServiceBus.UnifiedRow("sessions", null, emptyList(), listOf("eva"), emptyList()),
+            DshServiceBus.UnifiedRow("module:x", null, emptyList(), emptyList(), listOf("eva")),
+        )
+        val commands = listOf(
+            DshCommandLedger.Command("sync", "Sync", "", "eva", "panel"),
+        )
+        val d = DshPluginCenterSupport.runtimeDiagnostics(surfaces, services, commands)
+        assertEquals(2, d.surfaceCount)
+        assertEquals(
+            "三个 seat（dock/brand/settings）+ overlay = 4",
+            4,
+            d.occupiedSeats.size,
+        )
+        assertTrue(d.occupiedSeats.contains(DshSeat.SHELL_OVERLAY))
+        assertEquals(1, d.hostedServiceCount)
+        assertEquals("有 stub 消费者的服务数（可信度指标）", 1, d.stubServiceCount)
+        assertEquals(1, d.commandCount)
+        assertTrue(d.summary.contains("stub=1"))
+    }
+
+    @Test
+    fun `runtime diagnostics of empty runtime is all zero`() {
+        val d = DshPluginCenterSupport.runtimeDiagnostics(emptyMap(), emptyList(), emptyList())
+        assertEquals(0, d.surfaceCount)
+        assertTrue(d.occupiedSeats.isEmpty())
+        assertEquals(0, d.hostedServiceCount)
+        assertEquals(0, d.stubServiceCount)
+        assertEquals(0, d.commandCount)
+    }
+
+    @Test
+    fun `runtime diagnostics ignores unknown slot names`() {
+        val surfaces = mapOf(
+            "panel" to DshSlotLedger.SurfaceReport("eva", listOf("conversation.chat.node")),
+        )
+        val d = DshPluginCenterSupport.runtimeDiagnostics(surfaces, emptyList(), emptyList())
+        assertEquals(1, d.surfaceCount)
+        assertTrue("未收编的官方槽不产生 seat 占位", d.occupiedSeats.isEmpty())
     }
 }

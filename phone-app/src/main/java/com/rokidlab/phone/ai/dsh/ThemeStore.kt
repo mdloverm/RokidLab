@@ -29,6 +29,12 @@ data class ThemeProfile(
     val source: String,
     /** 色板：槽位名（BrewColors 字段名）→ #RRGGBB，17 个槽位全量 */
     val colors: Map<String, String>,
+    /**
+     * 完整原始 token 集（阶段 A，2026-11-24）：包内 CSS 变量原文（name 不含 `--` → 原始值），
+     * 不做槽位拍平——17 槽位只是派生视图，原始 token 集是后续「保留完整 token 集」路线的数据底座。
+     * 纯数据，无可执行面；旧档案无此字段 = 空表。
+     */
+    val tokens: Map<String, String> = emptyMap(),
     val importedAt: Long,
     /** 附带壁纸 id（hidden 资产，2026-11-24「一整套」：激活主题时随配色一起生效，列表不可见） */
     val wallpaperId: String? = null,
@@ -102,6 +108,7 @@ object ThemeStore {
     private const val KEY_NAME = "name"
     private const val KEY_SOURCE = "source"
     private const val KEY_COLORS = "colors"
+    private const val KEY_TOKENS = "tokens"
     private const val KEY_AT = "importedAt"
     private const val KEY_WALLPAPER_ID = "wallpaperId"
     private const val KEY_PET_SKIN_ID = "petSkinId"
@@ -174,6 +181,9 @@ object ThemeStore {
         com.rokidlab.phone.design.theme.BrewThemeManager.applyCustomTheme(profile.id, profile.name, profile.colors)
         profile.wallpaperId?.let { WallpaperStore.setActive(ctx, it) }
         profile.petSkinId?.let { PetSkinStore.setActive(ctx, it) }
+        // 眼镜配色推送预留点（2026-11-27）：所有换色路径都过这里；今天无 sink = no-op。
+        // 放在本地生效之后——推送失败不能拖垮手机端换色。
+        ThemePalettePush.publish(profile)
     }
 
     /** 恢复默认主题：配色回冰蓝；当前壁纸/桌宠若是任何主题包的附带资产则一并卸下（用户自装的保留）。 */
@@ -213,6 +223,12 @@ object ThemeStore {
             name = o.optString(KEY_NAME),
             source = o.optString(KEY_SOURCE),
             colors = colors,
+            // 完整原始 token 集（旧档案没有 → 空表，不判坏）
+            tokens = o.optJSONObject(KEY_TOKENS)?.let { tj ->
+                val m = LinkedHashMap<String, String>()
+                for (key in tj.keys()) m[key] = tj.getString(key)
+                m
+            } ?: emptyMap(),
             importedAt = o.optLong(KEY_AT, 0L),
             wallpaperId = o.optString(KEY_WALLPAPER_ID).ifBlank { null },
             petSkinId = o.optString(KEY_PET_SKIN_ID).ifBlank { null },
@@ -258,6 +274,12 @@ object ThemeStore {
         val colors = JSONObject()
         m.colors.forEach { (k, v) -> colors.put(k, v) }
         put(KEY_COLORS, colors)
+        // 完整原始 token 集：空表不写字段（旧档案兼容）
+        if (m.tokens.isNotEmpty()) {
+            val tokens = JSONObject()
+            m.tokens.forEach { (k, v) -> tokens.put(k, v) }
+            put(KEY_TOKENS, tokens)
+        }
         m.wallpaperId?.let { put(KEY_WALLPAPER_ID, it) }
         m.petSkinId?.let { put(KEY_PET_SKIN_ID, it) }
         m.iconPath?.let { put(KEY_ICON_PATH, it) }

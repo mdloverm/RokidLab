@@ -34,8 +34,8 @@ import com.rokidlab.phone.aiui.AiuiWebHost
  */
 internal object PhoneMotionStream {
     private const val TAG = "PhoneMotionStream"
-    /** ticker 固定 100ms 触发，真正的发送节流由 Control.periodMs 决定（rate 变化无需重启线程） */
-    private const val TICK_MS = 100L
+    /** ticker 固定 20ms 触发，真正的发送节流由 Control.periodMs 决定（20Hz 时实际 40~60ms 一包） */
+    private const val TICK_MS = 20L
     private const val LOG_STRIDE = 100L
 
     private val lock = Any()

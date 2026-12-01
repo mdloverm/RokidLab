@@ -567,7 +567,7 @@ private fun SessionRow(
             }
             Text(
                 text = stringResource(R.string.chat_sessions_count, meta.messageCount) +
-                    " · " + formatSessionTime(meta.updatedAt),
+                    " · " + formatSessionTime(LocalContext.current, meta.updatedAt),
                 color = BrewDim,
                 fontSize = 10.sp,
                 modifier = Modifier.padding(top = 3.dp),
@@ -915,7 +915,11 @@ private fun GroupEditorDialog(
                     items(mcpServers, key = { it.config.id }) { st ->
                         NarrowOption(
                             title = st.config.name,
-                            subtitle = if (st.connected) "已连接 · ${st.tools.size} 个工具" else "未连接",
+                            subtitle = if (st.connected) {
+                                stringResource(R.string.mcp_status_connected, st.tools.size)
+                            } else {
+                                stringResource(R.string.mcp_status_disconnected)
+                            },
                             checked = st.config.id in disabledMcpServers,
                             onToggle = { on ->
                                 disabledMcpServers = if (on) {
@@ -1194,7 +1198,7 @@ private fun RenameSessionDialog(
  * 会话时间：今天只显示时分，今年显示月日，跨年才带年份 —— 列表信息密度有限，
  * 完整时间戳对"找上次那个对话"没有帮助。
  */
-private fun formatSessionTime(ms: Long): String {
+private fun formatSessionTime(ctx: android.content.Context, ms: Long): String {
     if (ms <= 0L) return ""
     val target = Calendar.getInstance().apply { timeInMillis = ms }
     val now = Calendar.getInstance()
@@ -1202,8 +1206,9 @@ private fun formatSessionTime(ms: Long): String {
         target.get(Calendar.DAY_OF_YEAR) == now.get(Calendar.DAY_OF_YEAR)
     val pattern = when {
         sameDay -> "HH:mm"
-        target.get(Calendar.YEAR) == now.get(Calendar.YEAR) -> "M月d日"
-        else -> "yyyy年M月d日"
+        target.get(Calendar.YEAR) == now.get(Calendar.YEAR) ->
+            ctx.getString(R.string.date_month_day_pattern)
+        else -> ctx.getString(R.string.date_year_month_day_pattern)
     }
     return SimpleDateFormat(pattern, Locale.getDefault()).format(Date(ms))
 }

@@ -89,6 +89,9 @@ class KeyButtonService : Service() {
         keepAlive.markStart()
         Log.i(TAG, "Service creating")
         keepAlive.startForegroundService()
+        // 手机失联自动退出（省电，2026-11-26）：连续 15s 收不到手机任何下行即停服务并退进程，
+        // 避免「Lab 已关闭但桌宠 HUD 继续解码渲染」把眼镜 CPU 打满（详见 IdleExitGuard 类注释）
+        IdleExitGuard.arm(this)
         // 拉起蓝牙隧道服务（ADB / 文件 / 投屏的服务端宿主）。两者互不依赖，只有 MainActivity 会同时启动，
         // 而眼镜端被官方 AssistServer 以 ThirdAppScene 强杀后，手机端的自愈路径是
         // `am start-foreground-service KeyButtonService`（phone-app ToolRegistry.ensureGlassesLinkRunning），
@@ -148,6 +151,10 @@ class KeyButtonService : Service() {
         }
         hud.debugApply(dsl, act)
     }
+
+    /** HUD 当前是否展示持续内容（歌词/视频/桌宠）；供播完息屏决策读取（2026-11-26） */
+    internal fun hudHasPersistentContent(): Boolean =
+        ::hud.isInitialized && hud.hasPersistentContent()
 
     // ── 抬头唤醒（HeadUpController 装配顺序兜底）──
     // 手机端配置可能早于 headUp 初始化到达（onCreate 里 configHandlers 先于 headUp 构造），
