@@ -122,6 +122,29 @@ internal object ReadOnlySubagent {
     }
 
     /**
+     * 本轮分组工具收窄槽（4a-2）：主循环在调用前写入（本轮上下文解析的
+     * [com.rokidlab.phone.ai.GroupToolScope]），子代理装配只读 Schema 时取走即清；
+     * 槽位为空时回退全局单例（`ChatStateHolder.currentGroupToolScope`）——
+     * UI 泳道行为与改造前逐字一致。ThreadLocal 手法与 [pendingUserText] 同款
+     * （set/take 隔着整个子代理多轮运行，两条并发泳道会串普通实例字段）。
+     */
+    private val pendingGroupScope = ThreadLocal<com.rokidlab.phone.ai.GroupToolScope?>()
+
+    /** 由主循环在调用子代理工具**之前**写入（在执行该工具的那个线程上） */
+    fun setPendingGroupScope(scope: com.rokidlab.phone.ai.GroupToolScope?) {
+        pendingGroupScope.set(scope)
+    }
+
+    /** 由子代理装配 Schema 时取走并清空；null = 槽位为空（调用方自行回退全局单例） */
+    internal fun takePendingGroupScope(): com.rokidlab.phone.ai.GroupToolScope? =
+        pendingGroupScope.get().also { pendingGroupScope.remove() }
+
+    /** 无条件清掉残留（不给取，只给清）：工具被拦下时槽位不会被 take 走的兜底 */
+    fun clearPendingGroupScope() {
+        pendingGroupScope.remove()
+    }
+
+    /**
      * 内层工具调用的进度上报槽（2026-10-06 审计加）。
      *
      * ## 为什么用槽位而不是给 [com.rokidlab.phone.ai.tools.ToolProvider.execute] 加参数
@@ -236,10 +259,13 @@ internal object ReadOnlySubagent {
         val localOnly = app.chatLocalOnlyEnabled
         val service = LlmRegistry.newService(cfg, LlmRegistry.Profile.SUBAGENT)
         // 只读工具 + 摘掉自己（深度恒为 1）；分组收窄（二期）与主循环同源叠加
+        // ★ 4a-2：优先取主循环写入的**本轮上下文** scope（headless 轮不读全局单例
+        // 的「当前 UI 会话」分组）；槽位为空回退全局单例（UI 泳道行为不变）。
         val tools = ToolRegistry.schemasReadOnly(
             context,
             excludeGlassesTools = localOnly,
-            groupScope = com.rokidlab.phone.store.ChatStateHolder.currentGroupToolScope(),
+            groupScope = takePendingGroupScope()
+                ?: com.rokidlab.phone.store.ChatStateHolder.currentGroupToolScope(),
         )
             .filterNot { functionNameOf(it) == TOOL_NAME }
 

@@ -699,6 +699,16 @@ class AiConversationService(private val session: com.rokidlab.phone.glasses.CxrL
          * 自主任务传 true。同样放在参数表末尾，理由同上。
          */
         queueIfBusy: Boolean = false,
+        /**
+         * **本轮会话上下文**（4a-2）：headless 泳道注入的独立会话键与分组配置，
+         * 语义见 [com.rokidlab.phone.ai.session.AgentTurnContext]。
+         *
+         * null = UI 泳道（默认）：内核读点照旧读全局单例 `ChatStateHolder`
+         * （当前会话/当前分组），行为与改造前逐字一致。headless 泳道（4a-3）
+         * 注入后，本轮的排队键/隔离键/分组收窄/提示词合并都按上下文解析，
+         * 不再错挂到 UI 当前会话上。同样放在参数表末尾，理由同上。
+         */
+        turnContext: com.rokidlab.phone.ai.session.AgentTurnContext? = null,
     ) {
         // 审计修 2026-10-26：入口主线程防护。本函数返回 Unit、结果全走回调派发，但快速路径会
         // 同步调 sendAiTextViaLink（内含 Thread.sleep 与生成 Job 阻塞 join），主线程调用必 ANR。
@@ -714,7 +724,7 @@ class AiConversationService(private val session: com.rokidlab.phone.glasses.CxrL
                     recordHistory = recordHistory, onDelta = onDelta, onTrace = onTrace,
                     readOnlyTools = readOnlyTools, imageBase64 = imageBase64,
                     sessionPrompt = sessionPrompt, onGeneration = onGeneration,
-                    queueIfBusy = queueIfBusy,
+                    queueIfBusy = queueIfBusy, turnContext = turnContext,
                 )
             }
             return
@@ -729,13 +739,23 @@ class AiConversationService(private val session: com.rokidlab.phone.glasses.CxrL
         //   在入口合并而不是让每条调用链各自传 —— 与 trace 全局汇聚点同一理由：
         //   打字 / 眼镜语音 / 定时任务都汇进 sendAiTextMessage，合并点只有这里一处，
         //   新入口照常传 sessionPrompt 就自动带上分组人设，不会漏。
+        //   ★ 4a-2：headless 轮（注入了 turnContext）没有「当前 UI 会话」可言，
+        //   分组人设从上下文取（combinePrompts 纯函数，UI 泳道经 ChatStateHolder 委托同源）。
         val effectiveSessionPrompt =
-            com.rokidlab.phone.store.ChatStateHolder.combineGroupPrompt(sessionPrompt)
+            if (turnContext != null) {
+                com.rokidlab.phone.ai.session.AgentTurnContext.combinePrompts(
+                    turnContext.groupPrompt, sessionPrompt,
+                )
+            } else {
+                com.rokidlab.phone.store.ChatStateHolder.combineGroupPrompt(sessionPrompt)
+            }
 
         // ★ 忙时顺延（2026-10-23）：后台到达（自主任务）不在用户聊得正好时抢场。
         //   ⚠️ 必须放在 bumpAiGen **之前** —— bump 代际就是抢占本身，排了也白排。
         if (queueIfBusy && turnInFlight.get() > 0) {
-            val sid = com.rokidlab.phone.store.ChatStateHolder.currentSessionId
+            // ★ 4a-2：排队键按本轮上下文解析（headless 轮用注入的 sessionId，
+            //   不读全局单例 —— 否则会与 UI 会话的队列串）
+            val sid = turnSid(turnContext)
             var deferrals = 0
             // 排水后重入仍可能又撞上在飞回合（用户在"排水→启动"的窗口里开了新话题）：
             // 预算内重新排，预算尽照旧抢场（改造前行为），绝不无限乒乓。
@@ -748,6 +768,7 @@ class AiConversationService(private val session: com.rokidlab.phone.glasses.CxrL
                         skipTtsAudioFinished, showAsrResult, localTakeover, instruction,
                         recordHistory, onDelta, onTrace, readOnlyTools, imageBase64,
                         sessionPrompt, onGeneration, queueIfBusy = false,
+                        turnContext = turnContext,
                     )
                 }
             }
@@ -792,13 +813,15 @@ class AiConversationService(private val session: com.rokidlab.phone.glasses.CxrL
             // ★ 插话兜底（2026-11-22）：快路轮 / 最终回复段没有 round loop，STEP 泳道
             //   的插话残留在这里提升为 TURN，随后 drainInbox 自动执行落盘动作
             //   （round 顶部的正常消费点见 sendAiTextViaLink 主循环）。
+            //   ★ 4a-2：提升/排水的会话键按本轮上下文解析（null = UI 泳道，drainInbox
+            //   内部照旧读全局单例 —— 排水语义是"排当前会话的队"，保持原样）。
             val promoted = com.rokidlab.phone.ai.AgentInbox.promoteOrphanSteer(
-                com.rokidlab.phone.store.ChatStateHolder.currentSessionId,
+                turnSid(turnContext),
             )
             if (promoted > 0) {
                 Log.i(TAG, "settle: promoted $promoted orphan interjection(s) to turn lane")
             }
-            drainInbox()
+            drainInbox(sid = turnContext?.sessionId)
         }
         val settledResult: (Boolean, String?) -> Unit = { success, err ->
             settleGuard.settle {
@@ -838,7 +861,7 @@ class AiConversationService(private val session: com.rokidlab.phone.glasses.CxrL
             Log.i(TAG, "sendAiTextMessage: local-only mode (no glasses), skip link/prerequisites")
             session.onBusyChanged(true)
             session.appScope.launch(Dispatchers.IO) {
-                sendAiTextViaLink(null, text, settledResult, onReply, contextText, interruptOfficialFirst, skipTtsAudioFinished, showAsrResult, localTakeover, instruction, recordHistory, onDelta, myGen, readOnlyTools, trace, imageBase64, effectiveSessionPrompt)
+                sendAiTextViaLink(null, text, settledResult, onReply, contextText, interruptOfficialFirst, skipTtsAudioFinished, showAsrResult, localTakeover, instruction, recordHistory, onDelta, myGen, readOnlyTools, trace, imageBase64, effectiveSessionPrompt, surface = null, turnContext = turnContext)
             }
             return
         }
@@ -848,7 +871,7 @@ class AiConversationService(private val session: com.rokidlab.phone.glasses.CxrL
         if (session.cxrlConnected && session.glassBtConnected && link != null) {
             Log.i(TAG, "sendAiTextMessage: using existing CXRLink (fast path)")
             dispatchOrSettle("fast path") {
-                sendAiTextViaLink(link, text, settledResult, onReply, contextText, interruptOfficialFirst, skipTtsAudioFinished, showAsrResult, localTakeover, instruction, recordHistory, onDelta, myGen, readOnlyTools, trace, imageBase64, effectiveSessionPrompt)
+                sendAiTextViaLink(link, text, settledResult, onReply, contextText, interruptOfficialFirst, skipTtsAudioFinished, showAsrResult, localTakeover, instruction, recordHistory, onDelta, myGen, readOnlyTools, trace, imageBase64, effectiveSessionPrompt, surface = null, turnContext = turnContext)
             }
             return
         }
@@ -862,7 +885,7 @@ class AiConversationService(private val session: com.rokidlab.phone.glasses.CxrL
             Log.w(TAG, "sendAiTextMessage: missing glasses prerequisites -> fall back to local-only")
             session.onBusyChanged(true)
             session.appScope.launch(Dispatchers.IO) {
-                sendAiTextViaLink(null, text, settledResult, onReply, contextText, interruptOfficialFirst, skipTtsAudioFinished, showAsrResult, localTakeover, instruction, recordHistory, onDelta, myGen, readOnlyTools, trace, imageBase64, effectiveSessionPrompt)
+                sendAiTextViaLink(null, text, settledResult, onReply, contextText, interruptOfficialFirst, skipTtsAudioFinished, showAsrResult, localTakeover, instruction, recordHistory, onDelta, myGen, readOnlyTools, trace, imageBase64, effectiveSessionPrompt, surface = null, turnContext = turnContext)
             }
             return
         }
@@ -891,7 +914,7 @@ class AiConversationService(private val session: com.rokidlab.phone.glasses.CxrL
                         // 必须切后台线程执行，否则慢速路径阻塞主线程导致 ANR/闪退。
                         // session.onStatus/session.onBusyChanged 已线程安全，onReply 由调用方切主线程，onResult 内部 runOnUiThread。
                         session.appScope.launch(Dispatchers.IO) {
-                            sendAiTextViaLink(l, text, settledResult, onReply, contextText, interruptOfficialFirst, skipTtsAudioFinished, showAsrResult, localTakeover, instruction, recordHistory, onDelta, myGen, readOnlyTools, trace, imageBase64, effectiveSessionPrompt)
+                            sendAiTextViaLink(l, text, settledResult, onReply, contextText, interruptOfficialFirst, skipTtsAudioFinished, showAsrResult, localTakeover, instruction, recordHistory, onDelta, myGen, readOnlyTools, trace, imageBase64, effectiveSessionPrompt, surface = null, turnContext = turnContext)
                         }
                     },
                     onFailure = {
@@ -901,7 +924,7 @@ class AiConversationService(private val session: com.rokidlab.phone.glasses.CxrL
                         Log.w(TAG, "sendAiTextMessage: glasses connect failed -> fall back to local-only")
                         session.cleanup()
                         session.appScope.launch(Dispatchers.IO) {
-                            sendAiTextViaLink(null, text, settledResult, onReply, contextText, interruptOfficialFirst, skipTtsAudioFinished, showAsrResult, localTakeover, instruction, recordHistory, onDelta, myGen, readOnlyTools, trace, imageBase64, effectiveSessionPrompt)
+                            sendAiTextViaLink(null, text, settledResult, onReply, contextText, interruptOfficialFirst, skipTtsAudioFinished, showAsrResult, localTakeover, instruction, recordHistory, onDelta, myGen, readOnlyTools, trace, imageBase64, effectiveSessionPrompt, surface = null, turnContext = turnContext)
                         }
                     },
                 ),
@@ -917,14 +940,40 @@ class AiConversationService(private val session: com.rokidlab.phone.glasses.CxrL
      * settledResult 可能在主线程同步回调（快速路径），直接重入 sendAiTextMessage
      * 会把下一回合跑在主线程上（慢速路径的 onReady 注释里已有同一判据）。
      */
-    private fun drainInbox() {
-        val sid = com.rokidlab.phone.store.ChatStateHolder.currentSessionId
-        val (run, droppedStale) = com.rokidlab.phone.ai.AgentInbox.drainTurn(sid)
+    // ===== 4a-2：本轮会话上下文解析（null = UI 泳道回退全局单例，行为逐字不变）=====
+    //
+    // 内核对 `ChatStateHolder` 的「本轮归属」读点（当前会话键 / 当前分组收窄 /
+    // 分组人设合并）一律经这三个助手解析：headless 轮（注入了 AgentTurnContext）
+    // 按上下文取，UI 泳道照旧读全局单例。助手本身无状态 —— 逐读点调用，
+    // 不做"入口快照"，保持与改造前「每处实时读」完全一致的时序语义。
+
+    /** 本轮的会话键（inbox 排队 / 插话提升 / 重复调用检测隔离等） */
+    private fun turnSid(ctx: com.rokidlab.phone.ai.session.AgentTurnContext?): String =
+        ctx?.sessionId ?: com.rokidlab.phone.store.ChatStateHolder.currentSessionId
+
+    /** 本轮分组的工具收窄范围（装配侧与执行侧同源） */
+    private fun turnGroupToolScope(
+        ctx: com.rokidlab.phone.ai.session.AgentTurnContext?,
+    ): com.rokidlab.phone.ai.GroupToolScope? =
+        ctx?.groupToolScope ?: com.rokidlab.phone.store.ChatStateHolder.currentGroupToolScope()
+
+    /** 本轮分组排除的技能名集合 */
+    private fun turnGroupDisabledSkills(
+        ctx: com.rokidlab.phone.ai.session.AgentTurnContext?,
+    ): Set<String> =
+        ctx?.groupDisabledSkills
+            ?: com.rokidlab.phone.store.ChatStateHolder.currentGroupDisabledSkills()
+
+    private fun drainInbox(sid: String? = null) {
+        // ★ 4a-2：sid 缺省 = UI 泳道照旧读全局单例（排水的是"当前会话"的队）；
+        //   headless 轮收尾时显式传本轮上下文的 sessionId（它排的队就是这个键）
+        val target = sid ?: com.rokidlab.phone.store.ChatStateHolder.currentSessionId
+        val (run, droppedStale) = com.rokidlab.phone.ai.AgentInbox.drainTurn(target)
         if (droppedStale > 0) {
             Log.w(TAG, "drainInbox: dropped $droppedStale stale queued item(s) (session switched away)")
         }
         if (run == null) return
-        Log.i(TAG, "drainInbox: dispatching deferred turn (session=$sid)")
+        Log.i(TAG, "drainInbox: dispatching deferred turn (session=$target)")
         session.appScope.launch(Dispatchers.IO) { run() }
     }
 
@@ -1401,6 +1450,15 @@ class AiConversationService(private val session: com.rokidlab.phone.glasses.CxrL
          * 为 null（记录关闭 / 会话未绑定）时不留痕 —— 留痕失败不能阻断用户功能。
          */
         val agentTurn: com.rokidlab.phone.ai.session.AgentTurn? = null,
+        /**
+         * **本轮会话上下文**（4a-2）：语义见 [com.rokidlab.phone.ai.session.AgentTurnContext]。
+         *
+         * 加它的理由与 [userText] 同型：工具执行侧（[executeToolInTurn]）拿不到
+         * sendAiTextViaLink 的局部变量，分组收窄（SkillRegistry 排除表 / 子代理
+         * Schema 收窄）原先直接读全局单例 `ChatStateHolder` —— headless 轮会把
+         * UI 当前会话的分组配置错套到自己身上。null = UI 泳道回退全局单例。
+         */
+        val turnContext: com.rokidlab.phone.ai.session.AgentTurnContext? = null,
     )
 
     /**
@@ -1607,6 +1665,12 @@ private fun executeToolInTurn(
         //   放在重试循环之外：同一次调用的重放不该重复注入。
         if (tc.name == com.rokidlab.phone.ai.subagent.ReadOnlySubagent.TOOL_NAME) {
             com.rokidlab.phone.ai.subagent.ReadOnlySubagent.setPendingUserText(ctx.userText)
+            // ★ 本轮分组工具收窄（4a-2）：子代理装配只读 Schema 时按本轮上下文解析，
+            //   与主循环装配侧同源（不读全局单例的「当前 UI 会话」分组）。
+            //   ThreadLocal 手法与 setPendingUserText 同款（取走即清）。
+            com.rokidlab.phone.ai.subagent.ReadOnlySubagent.setPendingGroupScope(
+                turnGroupToolScope(ctx.turnContext),
+            )
             // ★ 内层进度上报（2026-10-06 审计修）：子代理最多 6 轮 × 每轮多个工具、最长 90秒，
             //   此前全部只进 logcat ⇒ 过程时间线上只有外层一行 research_subtask 在转圈，
             //   是唯一一条"用户能明确感到它在骗我"的路径。
@@ -1654,8 +1718,9 @@ private fun executeToolInTurn(
                 // 分组技能收窄（二期）：与装配侧 skillsContext 同一份排除表 ——
                 // 清单里看不到的技能，模型从历史里复述出来也读不到正文
                 // （读取侧准入见 SkillRegistry.unavailableReason）。
+                // ★ 4a-2：按本轮上下文解析（见 TurnExecContext.turnContext）
                 val groupDisabledSkills =
-                    com.rokidlab.phone.store.ChatStateHolder.currentGroupDisabledSkills()
+                    turnGroupDisabledSkills(ctx.turnContext)
                 return when (tc.name) {
                     com.rokidlab.phone.ai.LongTermMemoryManager.TOOL_NAME ->
                         com.rokidlab.phone.ai.LongTermMemoryManager.execute(
@@ -2208,6 +2273,12 @@ private fun executeToolInTurn(
          * 或自有实现（落事件流/通知栏）——内核不再直依赖 UI 状态持有器。
          */
         surface: com.rokidlab.phone.ai.session.AgentTurnSurface? = null,
+        /**
+         * **本轮会话上下文**（4a-2）：headless 泳道注入，语义见
+         * [com.rokidlab.phone.ai.session.AgentTurnContext]；
+         * null = UI 泳道（内核读点回退全局单例，行为与改造前逐字一致）。
+         */
+        turnContext: com.rokidlab.phone.ai.session.AgentTurnContext? = null,
     ) {
         // 串行化所有 AI 下行发送：聊天发送 / ASR push / 文件轮询 / SDK 上行多个并发入口
         // 在 WiFi 稳定连接时全部命中快速路径，同一 CXRLink 并发 sendCustomCmd 会与
@@ -2430,7 +2501,12 @@ private fun executeToolInTurn(
                 // 大窗口模型与窗口未知时行为与改造前逐字一致（见 CompactionPolicy.forWindow）。
                 agentSession.applyModelCapabilities(route.capabilities)
                 // 菜单点名累计集按对话会话归属（换会话即清空，见 syncPickedHistorySession）
-                syncPickedHistorySession(agentSession.currentSessionId())
+                // ★ 4a-2：headless 轮跳过 —— picked history 是 UI 菜单的会话态，
+                //   headless 的 sessionId 不在 UI 会话索引里，sync 进去会把用户
+                //   聊天页的点名历史误清（UI 状态污染，与 4a-1 收敛写点同一理由）
+                if (turnContext == null) {
+                    syncPickedHistorySession(agentSession.currentSessionId())
+                }
                 // 同时校验 AgentSessionManager 开关，关闭时本次不注入历史也不记录本轮
                 val memoryEnabled = agentSession.isEnabled(session.appContext)
                 val effectiveRecord = recordHistory && memoryEnabled
@@ -2450,8 +2526,9 @@ private fun executeToolInTurn(
                 }
                 // 1b（DSH 对齐）：新用户消息 = 上下文变了，跨轮的重复不是循环 ——
                 // 连续链在轮起点重置（DSH 在 agent/pre-step 见到 user 消息时删链，同语义）
+                // ★ 4a-2：隔离键按本轮上下文解析
                 com.rokidlab.phone.ai.ToolRepetitionTracker.reset(
-                    com.rokidlab.phone.store.ChatStateHolder.currentSessionId,
+                    turnSid(turnContext),
                 )
                 // 决策门钩子（只在用户真实发起的轮次生效）：刷新空闲检测活跃时刻 +
                 // 「别烦我」句式命中记 24h 冷却。自主任务/拍照答题 recordHistory=false，
@@ -2516,10 +2593,11 @@ private fun executeToolInTurn(
                 // 工具/MCP 走 ToolRegistry 的 groupScope（装配侧），审批侧读同一个
                 // resolver（ChatStateHolder.currentGroupToolScope）—— 两侧同源，
                 // 「不下发」与「调不动」不可能分裂。技能另有一份排除表。
+                // ★ 4a-2：headless 轮按本轮上下文解析（不读全局单例的当前分组）
                 val groupToolScope =
-                    com.rokidlab.phone.store.ChatStateHolder.currentGroupToolScope()
+                    turnGroupToolScope(turnContext)
                 val groupDisabledSkills =
-                    com.rokidlab.phone.store.ChatStateHolder.currentGroupDisabledSkills()
+                    turnGroupDisabledSkills(turnContext)
                 val skillsOn = !localLight && com.rokidlab.phone.ai.SkillRegistry.isEnabled(session.appContext)
                 val skillsContext = if (skillsOn) {
                     com.rokidlab.phone.ai.SkillRegistry.skillsContext(session.appContext, groupDisabledSkills)
@@ -3110,7 +3188,7 @@ private fun executeToolInTurn(
 
                 // executeTool / runTool 已提为成员方法 executeToolInTurn / runToolInTurn
                 //（2026-10-05 god-class 拆分第二步）：隐式捕获 6 个外层变量 + session 全转显式入参。
-                val execCtx =                 TurnExecContext(
+        val execCtx =                 TurnExecContext(
                     phoneOnly = phoneOnly,
                     readOnlyTools = readOnlyTools,
                     localLight = localLight,
@@ -3126,6 +3204,9 @@ private fun executeToolInTurn(
                     // 会把本轮授权写进新会话的时间线。句柄构造点在本轮 beginTurn 之后，
                     // 取到的就是"这一轮自己的"会话记录。
                     agentTurn = agentTurn,
+                    // ★ 4a-2：工具执行侧的分组收窄（SkillRegistry 排除表 / 子代理
+                    //   Schema 收窄）按本轮上下文解析 —— 见 TurnExecContext.turnContext
+                    turnContext = turnContext,
                 )
 
                 var reply = ""
@@ -3361,7 +3442,7 @@ private fun executeToolInTurn(
                     //   historyForRequest 只排除在飞轮号，插话轮自动带上。
                     //   落盘动作由 interject() 在入队时闭包好，这里只负责在轮边界执行。
                     com.rokidlab.phone.ai.AgentInbox.takeStepSteering(
-                        com.rokidlab.phone.store.ChatStateHolder.currentSessionId,
+                        turnSid(turnContext),
                     ).forEach { it() }
                     // ★ 暂停消费（2026-11-22）：轮边界检查 pauseRequested —— 用户长按停止键
                     //   请求暂停。与抢占同仪式（保留 user 消息 + 落半截正文 + 任务标可续），
@@ -4079,6 +4160,9 @@ private fun executeToolInTurn(
                             //   set/take 必在同线程；若未来改走并行泳道，sink 会取不到
                             //   ⇒ 退化为"只有外层一行"（与改造前一致，不会错显）。
                             if (tc.name == com.rokidlab.phone.ai.subagent.WriteSubagent.TOOL_NAME) {
+                                // ★ 本轮分组工具收窄（4a-2）：与只读子代理同款 ThreadLocal
+                                //   手法，scope 取本函数局部解析好的 groupToolScope（本轮上下文）
+                                com.rokidlab.phone.ai.subagent.WriteSubagent.setPendingGroupScope(groupToolScope)
                                 com.rokidlab.phone.ai.subagent.WriteSubagent.setSubStepSink { round, toolName, stateName, argsJson, result ->
                                     val subState = runCatching { AgentStep.State.valueOf(stateName) }
                                         .getOrDefault(AgentStep.State.RUNNING)
@@ -4248,9 +4332,13 @@ private fun executeToolInTurn(
                             // 三条泳道（并行/串行/收尾）共用这一个 finally，行为一致。
                             com.rokidlab.phone.ai.tools.VisionToolProvider.clearPendingImage()
                             com.rokidlab.phone.ai.subagent.ReadOnlySubagent.clearPendingUserText()
+                            // 本轮分组 scope 槽位的同类兜底（4a-2）：取走即清之外再兜一层，
+                            // 不清会让池线程上后来者拿到上一轮的分组收窄。
+                            com.rokidlab.phone.ai.subagent.ReadOnlySubagent.clearPendingGroupScope()
                             // write 型子代理 sink 的同类兜底：工具在真正执行前被拦下时
                             // 槽位不会被 take 走，不清会让池线程上后来者拿到旧 sink。
                             com.rokidlab.phone.ai.subagent.WriteSubagent.clearSubStepSink()
+                            com.rokidlab.phone.ai.subagent.WriteSubagent.clearPendingGroupScope()
                             // 产物回报通道的同类兜底（2026-10-13）：工具被拦下/抛异常时槽位
                             // 不会被 take 走，不清会让后来者拿到上一件产物的路径（错挂芯片）。
                             com.rokidlab.phone.ai.ProducedFileSink.clear()
@@ -4532,10 +4620,11 @@ private fun executeToolInTurn(
                             tc.arguments,
                         )
                         val repeatCount = com.rokidlab.phone.ai.ToolRepetitionTracker.noteAndCount(
-                            // ⚠️ 会话隔离的 key 用**聊天会话 id**（`ChatStateHolder.currentSessionId`），
-                            // 不是 `session`（那是眼镜连接会话 CxrLHiRokidSession，与聊天会话无关）。
-                            // 跨会话隔离是硬要求：否则"新对话"会被别的对话的重复计数误伤。
-                            com.rokidlab.phone.store.ChatStateHolder.currentSessionId,
+                            // ⚠️ 会话隔离的 key 用**聊天会话 id**，不是 `session`（那是眼镜
+                            // 连接会话 CxrLHiRokidSession，与聊天会话无关）。跨会话隔离是硬
+                            // 要求：否则"新对话"会被别的对话的重复计数误伤。
+                            // ★ 4a-2：按本轮上下文解析（headless 轮用注入的 sessionId）
+                            turnSid(turnContext),
                             repeatFingerprint,
                         )
                         val repeatNote = if (com.rokidlab.phone.ai.ToolRepetitionTracker.isReminderAt(repeatCount)) {

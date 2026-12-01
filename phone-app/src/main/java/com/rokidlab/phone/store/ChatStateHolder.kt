@@ -756,15 +756,13 @@ internal object ChatStateHolder {
      * （眼镜语音 / 定时任务）只要照常传 sessionPrompt 就自动带上分组人设，不会漏。
      * 两段都在分组与会话各自的配置里编辑，这里只负责拼装顺序。
      */
-    internal fun combineGroupPrompt(sessionPrompt: String?): String? {
-        val g = currentGroupPrompt()
-        val s = sessionPrompt?.trim()?.takeIf { it.isNotBlank() }
-        return when {
-            g != null && s != null -> "$g\n\n$s"
-            g != null -> g
-            else -> s
-        }
-    }
+    internal fun combineGroupPrompt(sessionPrompt: String?): String? =
+        // 4a-2：合并逻辑下沉为纯函数（ai.session.AgentTurnContext.combinePrompts），
+        // 与 headless 泳道的入口合并共用同一份实现；这里只负责取「当前分组」的人设。
+        com.rokidlab.phone.ai.session.AgentTurnContext.combinePrompts(
+            currentGroupPrompt(),
+            sessionPrompt,
+        )
 
     /**
      * **当前会话所属分组**的工具收窄范围；未分组或该组没有任何收窄配置时返回 null。

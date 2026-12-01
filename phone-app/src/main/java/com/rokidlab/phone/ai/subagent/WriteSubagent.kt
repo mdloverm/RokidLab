@@ -133,6 +133,29 @@ internal object WriteSubagent {
             .toSet()
     }
 
+    /**
+     * 本轮分组工具收窄槽（4a-2）：主循环在调用前写入（本轮上下文解析的
+     * [com.rokidlab.phone.ai.GroupToolScope]），子代理装配 Schema 时取走即清；
+     * 槽位为空时回退全局单例（`ChatStateHolder.currentGroupToolScope`）——
+     * UI 泳道行为与改造前逐字一致。ThreadLocal 手法与 [subStepSink] 同款
+     * （两条并发泳道会串普通实例字段）。
+     */
+    private val pendingGroupScope = ThreadLocal<com.rokidlab.phone.ai.GroupToolScope?>()
+
+    /** 由主循环在调用子代理工具**之前**写入（在执行该工具的那个线程上） */
+    fun setPendingGroupScope(scope: com.rokidlab.phone.ai.GroupToolScope?) {
+        pendingGroupScope.set(scope)
+    }
+
+    /** 由子代理装配 Schema 时取走并清空；null = 槽位为空（调用方自行回退全局单例） */
+    internal fun takePendingGroupScope(): com.rokidlab.phone.ai.GroupToolScope? =
+        pendingGroupScope.get().also { pendingGroupScope.remove() }
+
+    /** 无条件清掉残留（不给取，只给清）：工具被拦下时槽位不会被 take 走的兜底 */
+    fun clearPendingGroupScope() {
+        pendingGroupScope.remove()
+    }
+
     /** 风险档查询：未登记的名字按最保守的外部档兜底（与 ToolRiskMap 同判据） */
     private fun riskOf(name: String): ToolRisk =
         runCatching { ToolRegistry.riskOfOrNull(name) }.getOrNull()
@@ -193,13 +216,16 @@ internal object WriteSubagent {
         val localOnly = app.chatLocalOnlyEnabled
         val service = LlmRegistry.newService(cfg, LlmRegistry.Profile.SUBAGENT)
         val allowed = allowedToolNames()
-        // 分组收窄（二期）：子代理在主循环的轮内被派生，天然继承当前会话的分组 ——
+        // 分组收窄（二期）：子代理在主循环的轮内被派生，天然继承本轮的分组 ——
         // 分组排掉的工具，子代理同样不该拿到（装配侧与主循环同源）。
+        // ★ 4a-2：优先取主循环写入的**本轮上下文** scope（headless 轮不读全局单例
+        // 的「当前 UI 会话」分组）；槽位为空回退全局单例（UI 泳道行为不变）。
         val tools = ToolRegistry.schemasFor(
             context,
             ToolRegistry.DOMAIN_ALL,
             excludeGlassesTools = localOnly,
-            groupScope = com.rokidlab.phone.store.ChatStateHolder.currentGroupToolScope(),
+            groupScope = takePendingGroupScope()
+                ?: com.rokidlab.phone.store.ChatStateHolder.currentGroupToolScope(),
         ).filter { functionNameOf(it) in allowed }
         if (tools.isEmpty()) {
             return "没有可用的本机执行工具（可能都被设置页禁用了），子任务无法进行。"
