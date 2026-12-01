@@ -709,6 +709,13 @@ class AiConversationService(private val session: com.rokidlab.phone.glasses.CxrL
          * 不再错挂到 UI 当前会话上。同样放在参数表末尾，理由同上。
          */
         turnContext: com.rokidlab.phone.ai.session.AgentTurnContext? = null,
+        /**
+         * **本轮渲染面端口**（4a-3 起透传）：语义见 [com.rokidlab.phone.ai.session.AgentTurnSurface]。
+         * null = UI 泳道默认装配（写 `ChatStateHolder`，与改造前行为逐字一致）；
+         * 真 headless 泳道传 [com.rokidlab.phone.ai.session.AgentTurnSurface.QUIET]
+         * （不写无人看的全局 Compose 状态）。同样放在参数表末尾，理由同上。
+         */
+        surface: com.rokidlab.phone.ai.session.AgentTurnSurface? = null,
     ) {
         // 审计修 2026-10-26：入口主线程防护。本函数返回 Unit、结果全走回调派发，但快速路径会
         // 同步调 sendAiTextViaLink（内含 Thread.sleep 与生成 Job 阻塞 join），主线程调用必 ANR。
@@ -861,7 +868,7 @@ class AiConversationService(private val session: com.rokidlab.phone.glasses.CxrL
             Log.i(TAG, "sendAiTextMessage: local-only mode (no glasses), skip link/prerequisites")
             session.onBusyChanged(true)
             session.appScope.launch(Dispatchers.IO) {
-                sendAiTextViaLink(null, text, settledResult, onReply, contextText, interruptOfficialFirst, skipTtsAudioFinished, showAsrResult, localTakeover, instruction, recordHistory, onDelta, myGen, readOnlyTools, trace, imageBase64, effectiveSessionPrompt, surface = null, turnContext = turnContext)
+                sendAiTextViaLink(null, text, settledResult, onReply, contextText, interruptOfficialFirst, skipTtsAudioFinished, showAsrResult, localTakeover, instruction, recordHistory, onDelta, myGen, readOnlyTools, trace, imageBase64, effectiveSessionPrompt, turnContext = turnContext, surface = surface)
             }
             return
         }
@@ -871,7 +878,7 @@ class AiConversationService(private val session: com.rokidlab.phone.glasses.CxrL
         if (session.cxrlConnected && session.glassBtConnected && link != null) {
             Log.i(TAG, "sendAiTextMessage: using existing CXRLink (fast path)")
             dispatchOrSettle("fast path") {
-                sendAiTextViaLink(link, text, settledResult, onReply, contextText, interruptOfficialFirst, skipTtsAudioFinished, showAsrResult, localTakeover, instruction, recordHistory, onDelta, myGen, readOnlyTools, trace, imageBase64, effectiveSessionPrompt, surface = null, turnContext = turnContext)
+                sendAiTextViaLink(link, text, settledResult, onReply, contextText, interruptOfficialFirst, skipTtsAudioFinished, showAsrResult, localTakeover, instruction, recordHistory, onDelta, myGen, readOnlyTools, trace, imageBase64, effectiveSessionPrompt, turnContext = turnContext, surface = surface)
             }
             return
         }
@@ -885,7 +892,7 @@ class AiConversationService(private val session: com.rokidlab.phone.glasses.CxrL
             Log.w(TAG, "sendAiTextMessage: missing glasses prerequisites -> fall back to local-only")
             session.onBusyChanged(true)
             session.appScope.launch(Dispatchers.IO) {
-                sendAiTextViaLink(null, text, settledResult, onReply, contextText, interruptOfficialFirst, skipTtsAudioFinished, showAsrResult, localTakeover, instruction, recordHistory, onDelta, myGen, readOnlyTools, trace, imageBase64, effectiveSessionPrompt, surface = null, turnContext = turnContext)
+                sendAiTextViaLink(null, text, settledResult, onReply, contextText, interruptOfficialFirst, skipTtsAudioFinished, showAsrResult, localTakeover, instruction, recordHistory, onDelta, myGen, readOnlyTools, trace, imageBase64, effectiveSessionPrompt, turnContext = turnContext, surface = surface)
             }
             return
         }
@@ -914,7 +921,7 @@ class AiConversationService(private val session: com.rokidlab.phone.glasses.CxrL
                         // 必须切后台线程执行，否则慢速路径阻塞主线程导致 ANR/闪退。
                         // session.onStatus/session.onBusyChanged 已线程安全，onReply 由调用方切主线程，onResult 内部 runOnUiThread。
                         session.appScope.launch(Dispatchers.IO) {
-                            sendAiTextViaLink(l, text, settledResult, onReply, contextText, interruptOfficialFirst, skipTtsAudioFinished, showAsrResult, localTakeover, instruction, recordHistory, onDelta, myGen, readOnlyTools, trace, imageBase64, effectiveSessionPrompt, surface = null, turnContext = turnContext)
+                            sendAiTextViaLink(l, text, settledResult, onReply, contextText, interruptOfficialFirst, skipTtsAudioFinished, showAsrResult, localTakeover, instruction, recordHistory, onDelta, myGen, readOnlyTools, trace, imageBase64, effectiveSessionPrompt, turnContext = turnContext, surface = surface)
                         }
                     },
                     onFailure = {
@@ -924,7 +931,7 @@ class AiConversationService(private val session: com.rokidlab.phone.glasses.CxrL
                         Log.w(TAG, "sendAiTextMessage: glasses connect failed -> fall back to local-only")
                         session.cleanup()
                         session.appScope.launch(Dispatchers.IO) {
-                            sendAiTextViaLink(null, text, settledResult, onReply, contextText, interruptOfficialFirst, skipTtsAudioFinished, showAsrResult, localTakeover, instruction, recordHistory, onDelta, myGen, readOnlyTools, trace, imageBase64, effectiveSessionPrompt, surface = null, turnContext = turnContext)
+                            sendAiTextViaLink(null, text, settledResult, onReply, contextText, interruptOfficialFirst, skipTtsAudioFinished, showAsrResult, localTakeover, instruction, recordHistory, onDelta, myGen, readOnlyTools, trace, imageBase64, effectiveSessionPrompt, turnContext = turnContext, surface = surface)
                         }
                     },
                 ),

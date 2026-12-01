@@ -26,9 +26,6 @@ import org.json.JSONObject
 import java.time.LocalDate
 import java.util.Calendar
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.CountDownLatch
-import java.util.concurrent.TimeUnit
-
 /**
  * 定时任务调度器（Application 级单例，由 LabApplication 持有）。
  * 任务持久化到 SharedPreferences，调度挂载在 appScope（不随 Activity 销毁取消）。
@@ -45,12 +42,6 @@ class TimerScheduler(private val appContext: Context) {
         private const val PREFS_ADB = "adb_prefs"
         private const val KEY_ADB_IP = "ip"
         private const val ADB_PORT = 5555
-
-        /**
-         * 自主任务等待 Agent 回复的上限（毫秒）。多轮只读工具 + 联网查询的正常量级是
-         * 十几秒到几十秒；超过此值按「无回复」处理并如实通知，绝不无限等待卡住调度协程。
-         */
-        private const val AGENT_TASK_TIMEOUT_MS = 90_000L
 
         /**
          * 一次性/每日提醒错过触发后的补跑宽限（毫秒）：
@@ -644,19 +635,15 @@ class TimerScheduler(private val appContext: Context) {
     }
 
     /**
-     * 让 Agent 跑一轮**只读**推理并返回回复文本。
-     *
-     * 用 [CountDownLatch] 把 sendAiTextMessage 的异步回调转成同步结果；超时上限 90s
-     * （多轮只读工具 + 联网查询的正常量级），超时按「无回复」处理。
+     * 让 Agent 跑一轮**只读**推理并返回回复文本 —— [com.rokidlab.phone.ai.session.HeadlessAgentRunner]
+     * 的薄包装（4a-3：通用无头入口落成后，本方法只剩「解析 session + 特例参数」）。
      *
      * 显示口径与用户在聊天框发消息一致（默认下行链路：眼镜打开助手页并显示问答），
-     * 但 `skipTtsAudioFinished=true` 保留回复留在屏上；`showAsrResult=true` 让眼镜端
-     * 能看到「问了什么」—— 主动播报若只出声不显示，用户会莫名听到一段话无从对照。
+     * 但 `skipTtsAudioFinished=true` 保留回复留在屏上；`showAsrResult=false` 让官方 AI
+     * 无感知（杜绝双响应）—— 这些特例现在是 TurnRequest 的缺省值，无需显式传。
      *
-     * 2026-10-23：`queueIfBusy=true` —— 撞上用户正在进行的对话时**顺延排队**
-     * （AiConversationService.AgentInbox），不再 bump 代际抢场。顺延期间本方法
-     * 立即返回（[deferred] 置位），调用方据此走 onSkip 不计失败；任务本身还在队列里，
-     * 当前回合落地后会照常跑、照常播报。
+     * 顺延/超时/send 异常的语义都在 Runner 的 [com.rokidlab.phone.ai.session.HeadlessAgentRunner.TurnOutcome]
+     * 里（顺延 ≠ 失败、超时不清已到手的回复），本方法只做 outcome → 原返回值形状的翻译。
      */
     private fun requestAgentReply(
         prompt: String,
@@ -668,45 +655,22 @@ class TimerScheduler(private val appContext: Context) {
             Log.w(TAG, "requestAgentReply: cxrL not ready")
             return null
         }
-        val latch = CountDownLatch(1)
-        val out = java.util.concurrent.atomic.AtomicReference<String?>(null)
-        try {
-            app.cxrL.sendAiTextMessage(
-                text = prompt,
-                onResult = { _, err ->
-                    // 顺延 ≠ 失败：任务没跑但也没错，跑完会播报。没有这个区分，
-                    // 顺延会被当成"无回复"发一条失败通知（用户在忙自己的事，莫名收到报错）。
-                    if (err == com.rokidlab.phone.ai.AgentInbox.RESULT_DEFERRED) {
-                        deferred?.set(true)
-                    }
-                    latch.countDown()
-                },
-                onReply = { r -> out.set(r) },
-                // 先让出官方 AI 会话：无人值守轮次若走完整 ASR 回注，官方 AI 会把 prompt
-                // 当用户提问自己答一遍（眼镜播官方回复 + Lab 解说 = 回复两次）
-                interruptOfficialFirst = true,
-                skipTtsAudioFinished = true,
-                // 不在眼镜端重发 ASR_Result：官方 AI 无感知，杜绝双响应
-                showAsrResult = false,
-                localTakeover = false,
+        val outcome = com.rokidlab.phone.ai.session.HeadlessAgentRunner.runTurn(
+            app.cxrL,
+            com.rokidlab.phone.ai.session.HeadlessAgentRunner.TurnRequest(
+                prompt = prompt,
                 recordHistory = recordHistory,
-                readOnlyTools = true,
-                // 忙时顺延：不在用户聊得正好时抢场（2026-10-23，见 requestAgentReply 注释）
-                queueIfBusy = true,
-            )
-        } catch (e: Exception) {
-            Log.w(TAG, "requestAgentReply: send failed: ${e.message}")
-            return null
+                // ★ 保持 UI 装配（surface=null）而不是 QUIET：本轮的 trace 走全局汇聚点
+                //   进聊天窗（过程卡可见），token 计量与过程卡同源 —— 这是「后台但可见」
+                //   的混合泳道，行为与改造前逐字一致。真 headless 泳道（4c 渲染端）用
+                //   Runner 默认的 QUIET。
+                surface = null,
+            ),
+        )
+        if (outcome.deferred) {
+            deferred?.set(true)
         }
-        return try {
-            if (!latch.await(AGENT_TASK_TIMEOUT_MS, TimeUnit.MILLISECONDS)) {
-                Log.w(TAG, "requestAgentReply: timeout after ${AGENT_TASK_TIMEOUT_MS}ms")
-            }
-            out.get()
-        } catch (e: InterruptedException) {
-            Thread.currentThread().interrupt()
-            null
-        }
+        return outcome.reply
     }
 
     /** 按需执行 ADB 操作。

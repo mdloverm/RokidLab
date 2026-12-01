@@ -788,7 +788,16 @@ class CxrLHiRokidSession(
         onGeneration: ((Long) -> Unit)? = null,
         /** 忙时顺延（后台到达专用），语义见 [com.rokidlab.phone.domain.AiConversationService.sendAiTextMessage] */
         queueIfBusy: Boolean = false,
-    ) = aiConversation.sendAiTextMessage(text, onResult, onReply, contextText, interruptOfficialFirst, skipTtsAudioFinished, showAsrResult, localTakeover, instruction, recordHistory, onDelta, onTrace, readOnlyTools, imageBase64, sessionPrompt, onGeneration, queueIfBusy)
+        /** 本轮会话上下文（4a-2 headless 泳道），语义见 [com.rokidlab.phone.domain.AiConversationService.sendAiTextMessage] */
+        turnContext: com.rokidlab.phone.ai.session.AgentTurnContext? = null,
+        /** 本轮渲染面端口（4a-1），语义见 [com.rokidlab.phone.domain.AiConversationService.sendAiTextMessage] */
+        surface: com.rokidlab.phone.ai.session.AgentTurnSurface? = null,
+    ) = aiConversation.sendAiTextMessage(
+        text, onResult, onReply, contextText, interruptOfficialFirst, skipTtsAudioFinished,
+        showAsrResult, localTakeover, instruction, recordHistory, onDelta, onTrace,
+        readOnlyTools, imageBase64, sessionPrompt, onGeneration, queueIfBusy,
+        turnContext, surface,
+    )
 
     /**
      * @param onlyIfGlassesTurn true = 仅当在途轮由眼镜发起时才真的中止（防御眼镜侧
