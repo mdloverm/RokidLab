@@ -129,6 +129,12 @@ android {
 
     buildTypes {
         debug {
+            // debug 与 release 同证书：debug 版可直接覆盖升级正式版（免卸载，
+            // 规避 INSTALL_FAILED_UPDATE_INCOMPATIBLE）。keystore 缺失的机器
+            // （如 CI）保持默认 debug 签名，不影响 debug 构建本身。
+            if (signingConfigs.getByName("release").storeFile != null) {
+                signingConfig = signingConfigs.getByName("release")
+            }
             manifestPlaceholders["cleartextTrafficPermitted"] = "true"
         }
 

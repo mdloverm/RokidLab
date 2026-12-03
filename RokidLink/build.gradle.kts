@@ -121,6 +121,13 @@ android {
     }
 
     buildTypes {
+        debug {
+            // debug 与 release 同证书：眼镜端 debug/realease 双向覆盖安装免卸载
+            // （keystore 缺失时回落默认 debug 签名）
+            if (signingConfigs.getByName("release").storeFile != null) {
+                signingConfig = signingConfigs.getByName("release")
+            }
+        }
         release {
             signingConfig = signingConfigs.getByName("release")
             // 开启 R8：APK 13.8MB → 9.1MB。
