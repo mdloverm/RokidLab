@@ -29,6 +29,14 @@ interface SdkBridge {
      * 使 takePhoto()/startAudioStream() 在 Android 15 可用。
      */
     fun grantPermissions(perms: Array<GlassPermission>): Capability<Unit>
+
+    /**
+     * 诊断用：读取眼镜系统侧「佩戴检测开关」（IMediaStreamService.getWearingSwitch）。
+     *
+     * SDK 的 onGlassWearingStatus 依赖该开关打开才会由眼镜系统服务推
+     * onWearingStatusNotify。只读、不改变任何状态；反射失败以 reason 上报。
+     */
+    fun readWearingSwitch(link: CXRLink): Capability<Boolean>
 }
 
 /** 默认实现：反射细节集中在此，失败以 reason 显式上报。 */
@@ -59,7 +67,8 @@ class DefaultSdkBridge : SdkBridge {
         )
     }
 
-    override fun rawSendCustomCmd(link: CXRLink, cmd: String, caps: Caps): Capability<Int> {
+    /** 反射取 CXRLink 内部的 IMediaStreamService，供 rawSendCustomCmd / 诊断共用。 */
+    private fun mediaStreamOf(link: CXRLink): Capability<IMediaStreamService> {
         val type = IMediaStreamService::class.java
         val field = when (val byName = SdkFieldMap.instanceFieldOfType(link, MEDIA_STREAM_FIELD_CANDIDATES, type)) {
             is Capability.Available -> byName
@@ -72,8 +81,25 @@ class DefaultSdkBridge : SdkBridge {
         }
         val svc = runCatching { field.value.get(link) as? IMediaStreamService }.getOrNull()
             ?: return Capability.Unavailable("IMediaStreamService 字段存在但取值为空/类型不符")
+        return Capability.Available(svc)
+    }
+
+    override fun rawSendCustomCmd(link: CXRLink, cmd: String, caps: Caps): Capability<Int> {
+        val svc = when (val r = mediaStreamOf(link)) {
+            is Capability.Available -> r.value
+            is Capability.Unavailable -> return Capability.Unavailable(r.reason)
+        }
         return runCatching { Capability.Available(svc.sendCustomCmd(cmd, caps.serialize())) }
             .getOrElse { Capability.Unavailable("sendCustomCmd 调用失败: ${it.message}") }
+    }
+
+    override fun readWearingSwitch(link: CXRLink): Capability<Boolean> {
+        val svc = when (val r = mediaStreamOf(link)) {
+            is Capability.Available -> r.value
+            is Capability.Unavailable -> return Capability.Unavailable(r.reason)
+        }
+        return runCatching { Capability.Available(svc.getWearingSwitch()) }
+            .getOrElse { Capability.Unavailable("getWearingSwitch 调用失败: ${it.message}") }
     }
 
     override fun grantPermissions(perms: Array<GlassPermission>): Capability<Unit> {

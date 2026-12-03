@@ -51,6 +51,14 @@ class LabLinkClient(
     /** 令牌注入（仅测试用：测试两端须共享同一固定令牌；生产恒内部随机生成） */
     testToken: ByteArray? = null,
     /**
+     * 生产令牌覆盖（Base64，16B 解码校验）：持久化令牌（LabApplication Prefs 生成一次
+     * 全程复用）。背景：CXR 链路「操作期短命」，空闲期 ll_discover 发不出去；令牌若每
+     * 实例随机生成，每次 App 重启都要重新引导，独立蓝牙线路在空闲期永远建不起来。
+     * 持久化后仅首次需要引导（CXR 或 ADB 文件交接），此后断线重连直接 AUTH。
+     * 非法/缺失时回落随机生成（testToken 优先级更高，测试不受影响）。
+     */
+    tokenOverrideB64: String? = null,
+    /**
      * 竞态回归钩子（仅测试用）：在五条静态流的读线程 `start()` 之后、
      * `hasActiveSession` 置位之前执行一次，用来把「全局标志尚未置位」的窗口
      * 撑成确定性时序。生产恒为 null，零开销。见 `LabLinkClientTest` 重建用例。
@@ -78,10 +86,29 @@ class LabLinkClient(
 
         private const val RECONNECT_BASE_MS = LinkTiming.RECONNECT_BACKOFF_MS
         private const val RECONNECT_MAX_MS = LinkTiming.RECONNECT_BACKOFF_MAX_MS
+
+        /**
+         * 直连 AUTH 允许的连续失败上限：达到即视为两端令牌不一致，回退「先引导再连接」。
+         * 比眼镜端拉黑阈值（3）小 1，留出一次引导窗口，避免对着拉黑白撞。
+         */
+        private const val MAX_DIRECT_AUTH_FAILURES = 2L
     }
 
-    /** 16B 会话令牌（本端生成；经 ll_discover 下发，AUTH 携带同值） */
-    private val token: ByteArray = testToken ?: LinkEndpoint.newToken()
+    /**
+     * 16B 会话令牌：测试注入 > 持久化覆盖 > 随机生成（经 ll_discover / ADB 交接下发，AUTH 携带同值）。
+     * 来源记录在 [tokenFromOverride]：持久化令牌两端一致，断线重连可跳过引导直接 AUTH（见 connectLoop）。
+     */
+    private val token: ByteArray
+    private val tokenFromOverride: Boolean
+
+    init {
+        val overridden = tokenOverrideB64?.let { b64 ->
+            runCatching { java.util.Base64.getDecoder().decode(b64) }.getOrNull()
+                ?.takeIf { it.size == 16 }
+        }
+        token = testToken ?: overridden ?: LinkEndpoint.newToken()
+        tokenFromOverride = overridden != null
+    }
 
     /** 令牌 Base64 形式（ll_discover 载荷用）。java.util.Base64：minSdk 28 可用，且 JVM 测试无 Android stub 问题 */
     val sessionTokenB64: String =
@@ -212,8 +239,15 @@ class LabLinkClient(
             var established = false
             var provisionBlocked = false
             try {
-                // 令牌引导前置：眼镜端没拿到令牌时 AUTH 必败（还会白吃 3 次拉黑）
-                if (!provisionSession()) {
+                // 🚨 持久化令牌且近期无 AUTH 失败 → 跳过引导直接 AUTH（2026-12-02 真机死锁修复）。
+                // 折叠/空闲态下引导双路全断：CXR 原路被 cxrlReady（含佩戴态）挡住、
+                // 蓝牙 ADB 隧道折叠即断（EOFException）——旧的「先引导成功才连接」
+                // 让 LabLink 在折叠态永远起不来，展开自动切回的 WEAR 信号源随之死亡。
+                // 但眼镜端令牌早已 provision 并持久化（LabTokenProvisioner），两端
+                // 令牌一致，直接 AUTH 即可建连 —— 独立线路的本意就是空闲期无需引导。
+                // 连续 AUTH 失败（≥2）说明两端令牌不一致：回退「先引导再连接」的
+                // 保守路径，避免对着拉黑白撞 3 次（眼镜端 authFail 连续 3 次拉黑）。
+                if (!canSkipProvision() && !provisionSession()) {
                     provisionBlocked = true
                     provisionFailureLog.onFailure(provisionFailureReason() ?: DiscoverReasons.UNKNOWN)
                 } else {
@@ -269,6 +303,13 @@ class LabLinkClient(
         }
     }
 
+    /**
+     * 可否跳过令牌引导直接 AUTH：令牌来自持久化覆盖（双端一致，眼镜端早已 provision）
+     * 且近期无 AUTH 失败。随机令牌（首个实例，眼镜端必然没见过）绝不跳过。
+     */
+    private fun canSkipProvision(): Boolean =
+        tokenFromOverride && authFailures.get() < MAX_DIRECT_AUTH_FAILURES
+
     private fun connectOne() {
         // 1) WiFi 直连优先
         val wifiIp = runCatching { wifiIpProvider() }.getOrDefault("").trim()
@@ -323,6 +364,8 @@ class LabLinkClient(
         attachGate?.invoke()
         hasActiveSession = true
         sessionsOpened.incrementAndGet()
+        // AUTH 成功：直连失败计数清零，后续断线重连恢复「跳过引导直接 AUTH」路径
+        authFailures.set(0)
         logFn("session up via $routeDesc")
         runCatching { onSessionUp?.invoke() }
     }

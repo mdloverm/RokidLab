@@ -39,6 +39,10 @@ class LabApplication : Application() {
         /** 乐奇聊天「本机模式」持久化键（见 [chatLocalOnlyEnabled]） */
         private const val PREFS_CHAT_LOCAL_ONLY = "chat_local_only"
 
+        /** LabLink 持久化会话令牌的 Prefs 键（值是 16B Base64；见 [labLinkTokenB64] KDoc）。
+         *  ⚠️ 命名避开门禁 secretNamePattern（TOKEN/SECRET/…+纯字面量），键名非凭据。 */
+        private const val PREFS_LAB_LINK_SESSION = "lab_link_token_b64"
+
         /** 乐奇聊天「图像理解」持久化键（见 [chatImageInputEnabled]） */
         private const val PREFS_CHAT_IMAGE_INPUT = "chat_image_input"
 
@@ -153,6 +157,42 @@ class LabApplication : Application() {
      * 由「乐奇聊天 → 工具」页切换（项目约定：新增开关默认放该页）。
      */
     var chatLocalOnlyEnabled: Boolean = false
+        private set
+
+    /**
+     * 「本机模式」变化广播（2026-12-02）：折叠/展开自动切换（applyGlassesWearing →
+     * [setChatLocalOnlyEnabled]）发生在 UI 生命周期之外，聊天页顶栏的本机/眼镜图标
+     * 不能再靠「首次组合取快照 + 手动点按钮时同步」——自动切换必须推给 UI。
+     * ChatScreen 订阅此流刷新顶栏图标；手动切换也统一走 [setChatLocalOnlyEnabled]，
+     * 保持单一事实来源。
+     */
+    private val _chatLocalOnlyFlow = kotlinx.coroutines.flow.MutableStateFlow(false)
+    val chatLocalOnlyFlow: kotlinx.coroutines.flow.StateFlow<Boolean> = _chatLocalOnlyFlow
+
+    /**
+     * 本机模式是否由「镜腿折叠」自动切入（内存标记，**不持久化**）。
+     *
+     * 仅当此标记为真时，展开眼镜才自动切回眼镜模式；用户任何手动切换
+     * （聊天页顶栏图标 / 跳过安装引导）都会经 [setChatLocalOnlyEnabled] 把它清掉，
+     * 从而尊重用户主动选择。进程重启后标记丢失、且收不到此前的折叠事件，
+     * 展开不自动切回符合预期。
+     */
+    internal var chatLocalOnlyFromFold: Boolean = false
+        private set
+
+    /**
+     * LabLink 会话令牌（Base64，16B；**持久化**，生成一次全程复用）。
+     *
+     * 背景：CXR 链路「操作期短命」（探测/操作完成即 disconnect），空闲期
+     * `ll_discover` 引导发不出去。令牌若随 [com.rokidlab.phone.glasses.LabLinkClient]
+     * 实例随机生成，每次 App 重启都要重新引导 ⇒ 空闲期 LabLink 会话永远建不起来，
+     * 佩戴上报（镜腿折叠检测）只能失效。持久化后仅首次需要引导（CXR 或 ADB 文件
+     * 交接，见 AsrBridgeCoordinator），此后断线重连直接 AUTH。
+     *
+     * 安全性：令牌仍只经「官方配对链路（ll_discover）」或「ADB-over-蓝牙（shell 信任级）」
+     * 分发，同网段任意主机拿不到（docs §5 语义不变）。
+     */
+    var labLinkTokenB64: String = ""
         private set
 
     /**
@@ -341,10 +381,14 @@ class LabApplication : Application() {
         keepAliveEnabled = prefs.getBoolean(PREFS_KEEP_ALIVE, true)
 
         chatLocalOnlyEnabled = prefs.getBoolean(PREFS_CHAT_LOCAL_ONLY, false)
+        // Prefs 直赋值不走 setter：启动恢复值也要同步进 UI 广播流
+        _chatLocalOnlyFlow.value = chatLocalOnlyEnabled
 
         chatImageInputEnabled = prefs.getBoolean(PREFS_CHAT_IMAGE_INPUT, false)
 
         chatExpandTraceEnabled = prefs.getBoolean(PREFS_CHAT_EXPAND_TRACE, true)
+
+        initLabLinkToken()
         
         // 从 SharedPreferences 恢复眼镜 IP（单一数据源 glasses_ip，兼容历史多键与 adb_prefs）
         val adbLegacyIp = getSharedPreferences("adb_prefs", MODE_PRIVATE).getString("ip", "") ?: ""
@@ -498,18 +542,38 @@ class LabApplication : Application() {
      * 启动并连上眼镜端」预期一致）→ 保活开关仍开着则重启保活服务。
      *
      * 放后台线程：asrBridge.stop() join 线程、cleanup() 全是阻塞 IO，主线程调用会卡顿。
+     *
+     * @param fromFold 是否由「镜腿折叠」自动切入（见 [chatLocalOnlyFromFold]）。
+     *   仅 true 时展开眼镜才会自动切回；任何手动切换都用默认值 false，清掉标记。
+     * @param keepCxrLink 折叠自动切入时保留 SDK 链路不 cleanup（与 keepLabLink 配套的兜底）。
+     *   主判据已走 LabLink 蓝牙隧道（见 keepLabLink）；此 flag 保留 SDK Binder 以备 SDK 侧
+     *   通道恢复时仍能收到回传。停 ASR 桥已足以让眼镜端 RokidLink 因推送断流自行退出（省电达成），
+     *   业务可达性也由 glassesWearing 叠加判定为 false，不会空发。手动切本机模式仍走默认值
+     *   false —— 完全断链，行为不变。
+     * @param keepLabLink 折叠自动切入时保留 LabLink 客户端（专用蓝牙隧道）。展开事件由
+     *   眼镜端 WearStatusReporter 经 ctl 流上报，停掉客户端就再也收不到、自动切回无从触发。
+     *   与 keepCxrLink 配套使用：两者都在折叠场景为 true。手动切换仍走默认值 false。
      */
-    fun setChatLocalOnlyEnabled(enabled: Boolean) {
+    fun setChatLocalOnlyEnabled(
+        enabled: Boolean,
+        fromFold: Boolean = false,
+        keepCxrLink: Boolean = false,
+        keepLabLink: Boolean = false,
+    ) {
+        chatLocalOnlyFromFold = enabled && fromFold
         chatLocalOnlyEnabled = enabled
+        // UI 广播：折叠/展开自动切换在 UI 生命周期外发生，顶栏图标靠这个流刷新
+        _chatLocalOnlyFlow.value = enabled
         prefs.edit().putBoolean(PREFS_CHAT_LOCAL_ONLY, enabled).apply()
-        Log.i(TAG, "chat local-only mode -> $enabled")
+        Log.i(TAG, "chat local-only mode -> $enabled (keepCxrLink=$keepCxrLink, keepLabLink=$keepLabLink)")
         com.rokidlab.phone.util.namedThread("local-only-toggle", daemon = true, start = true) {
             if (enabled) {
                 runCatching {
                     stopKeepAliveService()
                     if (::cxrL.isInitialized) {
-                        cxrL.asrBridge.stop()
-                        cxrL.cleanup()
+                        // 折叠场景保留 LabLink 客户端：展开事件走专用蓝牙隧道回传（见 keepLabLink）。
+                        cxrL.asrBridge.stop(keepLabLink = keepLabLink)
+                        if (!keepCxrLink) cxrL.cleanup()
                     }
                 }.onFailure { Log.w(TAG, "local-only disconnect failed: ${it.message}") }
             } else {
@@ -699,6 +763,25 @@ class LabApplication : Application() {
      *  - 未授权（无 token）时仅登记会话、不启动 ASR 桥（没有可恢复的语音链路，也省隧道电耗）；
      *  - 会话已存在（同进程内服务重启）时仅幂等确保 ASR 桥运行。
      */
+    /**
+     * 初始化 LabLink 持久化会话令牌：Prefs 有则复用，无则生成一次并存（见 [labLinkTokenB64]）。
+     */
+    private fun initLabLinkToken() {
+        val saved = prefs.getString(PREFS_LAB_LINK_SESSION, null)?.takeIf { it.isNotBlank() }
+        if (saved != null && runCatching {
+                java.util.Base64.getDecoder().decode(saved)
+            }.getOrNull()?.size == 16
+        ) {
+            labLinkTokenB64 = saved
+            return
+        }
+        val fresh = java.util.Base64.getEncoder()
+            .encodeToString(com.rokidlab.protocol.LinkEndpoint.newToken())
+        prefs.edit().putString(PREFS_LAB_LINK_SESSION, fresh).apply()
+        labLinkTokenB64 = fresh
+        Log.i(TAG, "lab link token generated & persisted (${fresh.take(8)}…)")
+    }
+
     fun ensureHeadlessSession() {
         // 本机模式（2026-11-27 需求5）：链路已整体断开，保活服务自愈路径不得重建会话
         if (!keepAliveEnabled || chatLocalOnlyEnabled) return

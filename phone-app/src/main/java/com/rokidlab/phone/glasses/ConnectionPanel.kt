@@ -184,6 +184,7 @@ internal fun connectionStatus(
     ctx: android.content.Context?,
 ): ConnectionStatus = when {
     !hostAppInstalled -> ConnectionStatus(ctx?.getString(R.string.not_installed) ?: "Not installed", BrewWarning)
+    !connection.wearing -> ConnectionStatus(ctx?.getString(R.string.glasses_folded) ?: "Glasses folded", BrewMuted)
     connection.connected -> ConnectionStatus(ctx?.getString(R.string.connected) ?: "Connected", BrewCyan)
     busy && connection.authorized -> ConnectionStatus(ctx?.getString(R.string.connecting) ?: "Connecting", BrewCyan)
     connection.connecting -> ConnectionStatus(ctx?.getString(R.string.connecting) ?: "Connecting", BrewCyan)

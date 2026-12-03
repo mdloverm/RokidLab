@@ -231,6 +231,21 @@ class CxrLHiRokidSession(
     internal var onQueryComplete: (() -> Unit)? = null
     internal var cxrlConnected = false
     internal var glassBtConnected = false
+    /**
+     * 眼镜佩戴状态：镜腿折叠时 SDK 报 false，眼镜已休眠、不可交互。
+     * 默认 true —— 旧 SDK/眼镜端不报该回调时不能误判成「一直断开」。
+     * 由 ConnectionService 注册的 [FullCXRLinkCallback.onWearingStatus] 回写。
+     */
+    internal var glassesWearing = true
+
+    /** CXR 链路可用且眼镜佩戴中：替代原「只看 cxrlConnected」的业务判据。 */
+    internal val cxrlReady: Boolean
+        get() = cxrlConnected && glassesWearing
+
+    /** 眼镜完整可达（链路 + 蓝牙 + 佩戴）：向眼镜下发消息/语音前统一过这道闸。 */
+    internal val glassesReady: Boolean
+        get() = cxrlConnected && glassBtConnected && glassesWearing
+
     internal var operationStarted = false
     /** 防止超时与 operation.onReady 回调竞态 */
     internal var operationCompleted = false
@@ -366,7 +381,7 @@ class CxrLHiRokidSession(
     internal val ambientListen = AmbientListenCoordinator(
         appScope = appScope,
         linkProvider = { cxrLink },
-        linkAlive = { cxrlConnected },
+        linkAlive = { cxrlReady },
         cmdLock = aiCmdLock,
         onFinalSentence = { text -> aiConversation.dispatchGlassesAsrText(text, fromAmbient = true) },
     )
@@ -384,6 +399,11 @@ class CxrLHiRokidSession(
         appContext = appContext,
         appScope = appScope,
         linkProvider = { cxrLink },
+        // 🚨 这里必须只判「CXR 链路能否送指令」（cxrlConnected），不能用 cxrlReady
+        // （含 glassesWearing）：镜腿折叠态佩戴判 false，会让 ll_discover 明明链路
+        // 活着也走 ADB 兜底 —— 折叠态蓝牙 ADB 隧道必断，引导双路全败，LabLink
+        // 起不来 → WEAR 展开上报收不到 → 自动切回死锁（2026-12-02 真机）。
+        // ambientListen 那侧保持 cxrlReady：发语音/环境音确实要求佩戴中。
         linkAlive = { cxrlConnected },
         cmdLock = aiCmdLock,
         asrDeliver = { text -> dispatchGlassesAsrText(text) },
@@ -406,6 +426,8 @@ class CxrLHiRokidSession(
         // 眼镜 WiFi 真实状态上报：经 listener 转发（MainActivity 装配，设置卡实时显示）。
         // 中转属性而非直连 deviceControl：上游消费方在 UI 层，session 不该耦合它的状态存储。
         onGlassesWifiReport = { json -> glassesWifiReportListener?.invoke(json) },
+        // 镜腿折叠/展开：LabLink 专用蓝牙隧道上报 → 佩戴统一入口（切本机模式/自动切回）。
+        onWearingReport = { wearing -> applyGlassesWearing(wearing, "lablink") },
         onOpenAi = { requestGlassesOpenAi() },
         // 环境音转写：眼镜端官方字幕链路结果 → AmbientListenCoordinator 收集
         onAmbientText = { json -> ambientListen.onAmbientFrame(json) },
@@ -1549,6 +1571,9 @@ class CxrLHiRokidSession(
         queryQueue.clear()
         cxrlConnected = false
         glassBtConnected = false
+        // ⚠️ 不在这里复位 glassesWearing：折叠会触发本机模式并 cleanup()，
+        // 若在 cleanup 里复位，UI 会从「镜腿已折叠」掉回「未连接」，丢失折叠语义。
+        // 复位放在 connectAndRunCustomAppOperation 真正重建链路时（见 ConnectionService）。
         operationStarted = false
         notifyConnectionChanged()
     }
@@ -1868,8 +1893,9 @@ class CxrLHiRokidSession(
 
     /** 探针单轮：先看握手新鲜度，不新鲜则用 pidof 定论，确认不在才拉起。 */
     private suspend fun probeGlassesResidentServiceOnce(link: CXRLink) {
-        if (!cxrlConnected) {
-            Log.d(TAG, "probe: cxrl disconnected, skip")
+        // 镜腿折叠也算不可达：休眠中的眼镜拉起服务是徒劳，还会徒增 ADB/CXR 流量。
+        if (!cxrlReady) {
+            Log.d(TAG, "probe: cxrl disconnected or glasses folded, skip")
             return
         }
         val before = GlassesHandshake.lastHelloAtMs
@@ -2061,14 +2087,67 @@ class CxrLHiRokidSession(
     internal fun notifyConnectionChanged() {
         // HUD 数据下行：链路状态是 bind 的 link 键（同值幂等不发）；
         // 重连瞬间眼镜端 dataMap 是空的，全量重发补齐断连期间错过的增量
-        HudDataHub.updateLink(cxrlConnected)
-        if (cxrlConnected) HudDataHub.resendAll()
+        HudDataHub.updateLink(cxrlReady)
+        if (cxrlReady) HudDataHub.resendAll()
         onConnectionChanged(
             CxrConnectionState(
                 authorized = hasAuthorization(),
                 cxrlConnected = cxrlConnected,
                 glassBtConnected = glassBtConnected,
+                wearing = glassesWearing,
             ),
         )
+    }
+
+    /**
+     * 佩戴状态唯一处理入口（2026-12-02）。
+     *
+     * 三条上报通道都汇入这里、天然幂等：
+     *  1. SDK 设备信息通道（onDeviceInfoNotifiy → GlassInfo.wearingStatus）—— 真机未稳定触发；
+     *  2. SDK 佩戴回调（onWearingStatusNotify）—— 受眼镜侧 getWearingSwitch 闸门拦截，真机收不到；
+     *  3. **LabLink 专用蓝牙隧道**（WearStatusReporter → ctl 流 WEAR 消息）—— 当前主通道，
+     *     不依赖 SDK / WiFi，折叠态下 RokidLink 进程存活、蓝牙在，稳定可达（真机验证）。
+     *
+     * 放在 session 而非 ConnectionService：asrBridge（LabLink 接收方）在构造期就要注入本回调，
+     * 而 ConnectionService 构造晚于 asrBridge —— 成员方法可被两边直接调用，无循环依赖。
+     */
+    internal fun applyGlassesWearing(wearing: Boolean, source: String) {
+        mainHandler.post {
+            if (glassesWearing == wearing) return@post
+            Log.i(TAG, "glasses wearing=$wearing (source=$source)")
+            glassesWearing = wearing
+            notifyConnectionChanged()
+            if (!wearing) {
+                // 折叠 = 用户摘下眼镜、不再用它：自动切「本机模式」。
+                // 后续聊天直接走手机侧模型与工具链，不再空等眼镜。
+                val app = appContext.applicationContext as? LabApplication
+                if (app != null && !app.chatLocalOnlyEnabled) {
+                    // 保留 SDK 链路 + LabLink 客户端：展开事件走 LabLink ctl 回传，
+                    // 断链就再也收不到、自动切回无从触发。停推送长连接已足以让眼镜端
+                    // IdleExitGuard 自行退出省电；业务可达性也由 glassesWearing 叠加判定为 false。
+                    app.setChatLocalOnlyEnabled(
+                        true, fromFold = true, keepCxrLink = true, keepLabLink = true,
+                    )
+                    Log.i(TAG, "glasses folded -> local-only mode switched ON (fromFold, keepCxrLink, keepLabLink)")
+                }
+                // 只停眼镜播报，不作废手机端在途生成、不 bump AI 代际
+                appScope.launch { stopSpeak() }
+            } else {
+                val app = appContext.applicationContext as? LabApplication
+                if (app != null && app.chatLocalOnlyEnabled && app.chatLocalOnlyFromFold) {
+                    // 展开眼镜：只切回「由折叠自动切过去」的本机模式。
+                    // 内部会 launchApp 重建 CXR 链路 + asrBridge.start() 恢复推送，
+                    // 用户主动选的本机模式（fromFold=false）保持不动。
+                    app.setChatLocalOnlyEnabled(false)
+                    Log.i(TAG, "glasses unfolded -> local-only mode switched OFF (auto restore)")
+                } else {
+                    // 非折叠来源：保持现有行为，仅恢复推送长连接
+                    // （否则眼镜端 IdleExitGuard 会误退进程）
+                    appScope.launch { asrBridge.ensurePushUp() }
+                }
+                // 唤醒因折叠而未启动的 pending operation（切回时 onConnected 也会触发，此处兜底）
+                connection.maybeRunPendingOperation()
+            }
+        }
     }
 }

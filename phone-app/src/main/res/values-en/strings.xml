@@ -120,6 +120,7 @@
     <!-- Mirror -->
     <string name="connecting">Connecting…</string>
     <string name="connected">Connected</string>
+    <string name="glasses_folded">Glasses folded</string>
     <string name="disconnected">Disconnected</string>
     <string name="record">Record</string>
     <string name="stop">Stop</string>

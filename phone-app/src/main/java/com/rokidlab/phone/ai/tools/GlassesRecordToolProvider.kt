@@ -108,8 +108,8 @@ internal object GlassesRecordToolProvider : ToolProvider {
         }
         val link = session.cxrLink
             ?: return "录像失败：眼镜链路未就绪（CXRL 未连接）。请稍后重试或建议用户重新连接眼镜。"
-        if (!session.cxrlConnected || !session.glassBtConnected) {
-            return "录像失败：眼镜链路未就绪。请稍后重试或建议用户重新连接眼镜。"
+        if (!session.glassesReady) {
+            return "录像失败：眼镜链路未就绪或镜腿已折叠。请稍后重试或建议用户重新连接眼镜。"
         }
 
         // ── 产物可见性：stop 才产出文件，故只在这一支做前后快照 ──

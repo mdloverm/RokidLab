@@ -85,7 +85,7 @@ internal class GlassToolConfirmChannel : ApprovalGate.ConfirmResolver {
          * —— 眼镜端握手都收到了（眼镜在线、RokidLink 在跑），却因登记表为空被判「眼镜端未连接」，
          * 图片下发被直接丢弃。应用单例持有的是**当前真正在用**的会话，用它兜底可一次性消除这类"登记漂移"。
          *
-         * 返回 null / 已断开的旧会话都安全：取值处仍有 `cxrlConnected && cxrLink != null` 校验。
+         * 返回 null / 已断开的旧会话都安全：取值处仍有 `cxrlReady && cxrLink != null` 校验。
          */
         @Volatile
         var appSessionProvider: (() -> CxrLHiRokidSession?)? = null
@@ -93,7 +93,7 @@ internal class GlassToolConfirmChannel : ApprovalGate.ConfirmResolver {
 
     /** 当前会话：优先最新的「已连接且 CXR link 可用」者 → 最新登记项 → 应用单例兜底 */
     private val session: CxrLHiRokidSession?
-        get() = liveSessions.lastOrNull { it.cxrlConnected && it.cxrLink != null }
+        get() = liveSessions.lastOrNull { it.cxrlReady && it.cxrLink != null }
             ?: liveSessions.lastOrNull()
             ?: appSessionProvider?.invoke()
 
@@ -102,7 +102,7 @@ internal class GlassToolConfirmChannel : ApprovalGate.ConfirmResolver {
      * 仅返回「已连接且 CXR link 可用」者；无在线会话时返回 null（调用方静默跳过）。
      */
     fun liveSession(): CxrLHiRokidSession? =
-        session?.takeIf { it.cxrlConnected && it.cxrLink != null }
+        session?.takeIf { it.cxrlReady && it.cxrLink != null }
 
     /** 审计标识：日志里区分"这次问的是眼镜还是手机"（手机通道是 `phone`） */
     override val channelId: String = "glass"
@@ -131,7 +131,7 @@ internal class GlassToolConfirmChannel : ApprovalGate.ConfirmResolver {
         val s = session ?: return false
         // 确认指令走 CXR 通道：只要求会话在线 + CXR link 可用。
         // （旧实现额外要求 glassBtConnected，蓝牙链路抖动时会误判「无确认通道」→ 打电话被策略挡）
-        if (!(s.cxrlConnected && s.cxrLink != null)) return false
+        if (!(s.cxrlReady && s.cxrLink != null)) return false
         // 插播 B：眼镜端已明确不支持确认通道（旧版 v1，握手超时判定）时直接判不可用，
         // 让 ApprovalGate 立刻按「无通道」降级放行，而不是白等 35s 超时。
         // 尚未握手（null）时走乐观路径——依赖眼镜端 30s 窗口兜底。

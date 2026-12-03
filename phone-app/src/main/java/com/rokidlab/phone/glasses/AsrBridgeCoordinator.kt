@@ -88,6 +88,12 @@ internal class AsrBridgeCoordinator(
      */
     private val onAmbientText: (String) -> Unit = {},
     /**
+     * 收到「镜腿折叠/展开」上报（[ControlMessage.wearReport]，LabLink ctl 流）。
+     * 眼镜端 WearStatusReporter 读系统 property（P-sensor 硬件直出）经专用蓝牙隧道上报，
+     * 不依赖 CXR SDK 佩戴回调 / WiFi。交 session 的佩戴统一入口处理（切本机模式/自动切回）。
+     */
+    private val onWearingReport: (Boolean) -> Unit = {},
+    /**
      * 收到「环境音回复播完」标记（[LinkProtocol.MARKER_AMBIENT_TTS_DONE]）：
      * 眼镜端 Lab 回复 TTS 真正播完时上行，AmbientListenCoordinator 据此把静默自动停
      * 定时器对表回 10s —— AI 回合（生成+播报）期间远场字幕帧被眼镜端硬闸全丢，
@@ -127,6 +133,18 @@ internal class AsrBridgeCoordinator(
         /** ASR 文字文件通道：眼镜端把 ASR_TEXT 追加写入该文件，手机端轮询 tail 读取。
          *  logcat 缓冲会被眼镜高频系统日志数秒内冲掉，文件通道保证可靠读到 */
         private const val GLASSES_ASR_FILE = "/sdcard/Android/data/com.rokidlab.rokidlink/files/ai_asr.log"
+
+        /** 眼镜端 RokidLink external files 目录（与 GLASSES_ASR_FILE 同目录，shell 可写）。
+         *  ADB 文件交接引导（sendLabDiscover 兜底）：不经 CXR，空闲期 LabLink 也能引导建连 */
+        private const val GLASSES_EXT_FILES_DIR = "/sdcard/Android/data/com.rokidlab.rokidlink/files"
+        private const val GLASSES_TOKEN_FILE = "$GLASSES_EXT_FILES_DIR/lablink_token.txt"
+        private const val GLASSES_TOKEN_OK_FILE = "$GLASSES_EXT_FILES_DIR/lablink_token_ok.txt"
+
+        /**
+         * 写完交接文件后眼镜端轮询周期 2s（LabTokenProvisioner.POLL_MS）：等待引导完成
+         * 再放行 AUTH，否则「文件刚写、眼镜还没轮询」的 AUTH 会被拒并触发 60s 拉黑。
+         */
+        private const val TOKEN_PROVISION_WAIT_MS = 3_000L
         private const val KEY_LAST_ASR_TS = "ai_asr_last_ts"
 
         /** 眼镜端「双击退出对话窗口」时经 RFCOMM 推送通道上行到手机的音乐停止标记 */
@@ -473,6 +491,10 @@ internal class AsrBridgeCoordinator(
         }
         val newClient = LabLinkClient(
             wifiIpProvider = { (appContext as? LabApplication)?.glassesIp.orEmpty() },
+            // 持久化令牌：生成一次全程复用（Prefs）。空闲期 CXR 链路不在时无需重新引导，
+            // LabLink 断线重连直接 AUTH —— 独立蓝牙线路（佩戴上报）空闲可用的前提。
+            tokenOverrideB64 = (appContext as? LabApplication)?.labLinkTokenB64
+                ?.takeIf { it.isNotBlank() },
             rfcommLocalPortProvider = {
                 // 专用 SCN：不与 5556/7660/8849 抢同一条 RFCOMM 客户端通道
                 (appContext as? LabApplication)?.routeManager?.tunnelToLabLink()
@@ -488,6 +510,12 @@ internal class AsrBridgeCoordinator(
                     Channels.CTL -> {
                         // 能力通告：眼镜端订阅表是下行路由白名单的唯一真值来源
                         ControlMessage.parseTopics(payload)?.let { LabDownlinkRouter.onTopics(it) }
+                        // 镜腿折叠/展开：眼镜端 WearStatusReporter 经专用蓝牙隧道上报。
+                        // 严格整串匹配（parseWear），不会误吃 topic 通告；重复态由 session 幂等吞掉。
+                        ControlMessage.parseWear(payload)?.let { wearing ->
+                            Log.i(TAG, "wear report via LabLink: wearing=$wearing")
+                            onWearingReport(wearing)
+                        }
                     }
                 }
             },
@@ -523,7 +551,13 @@ internal class AsrBridgeCoordinator(
         startDownlinkPing()
     }
 
-    fun stop() {
+    /**
+     * @param keepLabLink 折叠自动切本机模式时为 true：保留 LabLink 客户端（专用蓝牙隧道），
+     *   否则展开事件（WearStatusReporter 经 ctl 流上报）收不到、自动切回无从触发。
+     *   此时只停推送长连接 + 文件轮询，下行路由白名单随会话死亡自动回落 CXR；
+     *   用户手动切本机模式用默认值 false —— 完全停桥，行为不变。
+     */
+    fun stop(keepLabLink: Boolean = false) {
         accepting = false
         pollJob?.cancel()
         pollJob = null
@@ -531,15 +565,17 @@ internal class AsrBridgeCoordinator(
         topicsProbeJob = null
         pushClient?.stop()
         pushClient = null
-        labLinkClient?.stop()
-        labLinkClient?.let { LabDownlinkRouter.unbind(it) }
-        labLinkClient = null
-        LabDownlinkRouter.clearTopics() // 双保险：stop 路径也必须让下行立刻回落 CXR
+        if (!keepLabLink) {
+            labLinkClient?.stop()
+            labLinkClient?.let { LabDownlinkRouter.unbind(it) }
+            labLinkClient = null
+            LabDownlinkRouter.clearTopics() // 双保险：stop 路径也必须让下行立刻回落 CXR
+            stopDownlinkPing()
+        }
         pushWasDown = false
         catchUpRequested = false
         asrHandling = false
         lastStartAtMs = 0L
-        stopDownlinkPing()
     }
 
     /**
@@ -584,25 +620,53 @@ internal class AsrBridgeCoordinator(
     private var lastDiscoverFailure: String? = null
 
     private fun sendLabDiscover(): Boolean {
-        val link = linkProvider() ?: return discoverBlocked(DiscoverReasons.NO_LINK)
-        if (!linkAlive()) return discoverBlocked(DiscoverReasons.LINK_DOWN)
+        val link = linkProvider()
         val client = labLinkClient ?: return discoverBlocked(DiscoverReasons.NO_CLIENT)
-        val fields = AiChannel.encodeLabDiscover(client.sessionTokenB64, LabLinkClient.GLASSES_PORT)
-        val caps = Caps().also { c -> fields.forEach { c.write(it) } }
-        return try {
-            // 按条加锁与下行主链路（KeyDown/open/ASR/TTS/ping）串行，避免插进指令序列中间
-            val r = synchronized(cmdLock) { link.sendCustomCmd(AiChannel.TOPIC_LAB_DISCOVER, caps) }
-            if (r == 0) {
-                lastDiscoverFailure = null
-                Log.d(TAG, "ll_discover sent (token=${client.sessionTokenB64.take(8)}…, port=${LabLinkClient.GLASSES_PORT})")
-                true
-            } else {
+        if (link != null && linkAlive()) {
+            val fields = AiChannel.encodeLabDiscover(client.sessionTokenB64, LabLinkClient.GLASSES_PORT)
+            val caps = Caps().also { c -> fields.forEach { c.write(it) } }
+            try {
+                // 按条加锁与下行主链路（KeyDown/open/ASR/TTS/ping）串行，避免插进指令序列中间
+                val r = synchronized(cmdLock) { link.sendCustomCmd(AiChannel.TOPIC_LAB_DISCOVER, caps) }
+                if (r == 0) {
+                    lastDiscoverFailure = null
+                    Log.d(TAG, "ll_discover sent (token=${client.sessionTokenB64.take(8)}…, port=${LabLinkClient.GLASSES_PORT})")
+                    return true
+                }
                 Log.w(TAG, "ll_discover sendCustomCmd -> $r")
-                discoverBlocked(DiscoverReasons.sendRejected(r))
+            } catch (e: Exception) {
+                Log.w(TAG, "ll_discover send failed: ${e.message}")
             }
+        } else {
+            lastDiscoverFailure = if (link == null) DiscoverReasons.NO_LINK else DiscoverReasons.LINK_DOWN
+        }
+        // CXR 链路不可用/发送失败：ADB 文件交接兜底（2026-12-02 独立蓝牙线路）。
+        // 手机把令牌写进 RokidLink external files（同一 ADB 通道已在读 ai_asr.log），
+        // 眼镜端 LabTokenProvisioner 轮询就地 provisionToken —— 不经 CXR，空闲期可用。
+        return adbFallbackProvision(client.sessionTokenB64)
+    }
+
+    private fun adbFallbackProvision(tokenB64: String): Boolean {
+        val adb = runCatching { adbClientProvider() }.getOrNull()
+        if (adb == null) {
+            return discoverBlocked("adb unavailable (no shared session)")
+        }
+        return try {
+            // 已引导回执：眼镜端已 provision 同值令牌，直接放行 AUTH，不重写不空等
+            val ok = adb.executeShellCommand("cat $GLASSES_TOKEN_OK_FILE 2>/dev/null", 5_000).trim()
+            if (ok == tokenB64) return true
+            val writeCmd = "mkdir -p $GLASSES_EXT_FILES_DIR && printf '%s' '$tokenB64' > $GLASSES_TOKEN_FILE"
+            adb.executeShellCommand(writeCmd, 10_000)
+            // printf 失败不报错：cat 回读比对确认真的写进去了
+            val readback = adb.executeShellCommand("cat $GLASSES_TOKEN_FILE 2>/dev/null", 5_000).trim()
+            if (readback != tokenB64) {
+                return discoverBlocked("adb token file write mismatch")
+            }
+            Log.i(TAG, "lab token handed off via ADB file, waiting glasses poll (${TOKEN_PROVISION_WAIT_MS}ms)")
+            Thread.sleep(TOKEN_PROVISION_WAIT_MS)
+            true
         } catch (e: Exception) {
-            Log.w(TAG, "ll_discover send failed: ${e.message}")
-            discoverBlocked(DiscoverReasons.sendThrew(e.message))
+            discoverBlocked("adb fallback failed: ${e.message}")
         }
     }
 

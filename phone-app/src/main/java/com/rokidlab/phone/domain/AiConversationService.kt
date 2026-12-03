@@ -882,7 +882,7 @@ class AiConversationService(private val session: com.rokidlab.phone.glasses.CxrL
 
         // 快速路径: 如果 CXR 已连接且 link 可用，直接发送（跳过前置检查 + 重新 connect）
         val link = session.cxrLink
-        if (session.cxrlConnected && session.glassBtConnected && link != null) {
+        if (session.glassesReady && link != null) {
             Log.i(TAG, "sendAiTextMessage: using existing CXRLink (fast path)")
             dispatchOrSettle("fast path") {
                 sendAiTextViaLink(link, text, settledResult, onReply, contextText, interruptOfficialFirst, skipTtsAudioFinished, showAsrResult, localTakeover, instruction, recordHistory, onDelta, myGen, readOnlyTools, trace, imageBase64, effectiveSessionPrompt, turnContext = turnContext, surface = surface)
@@ -1138,7 +1138,7 @@ class AiConversationService(private val session: com.rokidlab.phone.glasses.CxrL
         /** 非空时经 onStatus 给用户一句人话说明（2026-10-17 补：回复已落手机、眼镜静默的原因） */
         linkLostNote: String? = null,
     ): Boolean {
-        if (session.cxrLink === link && session.cxrlConnected) return true
+        if (session.cxrLink === link && session.cxrlReady) return true
         Log.w(TAG, "sendAiTextViaLink: link stale/closed, abort send")
         session.mainHandler.post {
             if (!linkLostNote.isNullOrBlank()) session.onStatus(linkLostNote)
@@ -1160,7 +1160,7 @@ class AiConversationService(private val session: com.rokidlab.phone.glasses.CxrL
      * [session.onStatus] 是手机端状态行，不吃换行，保持原文。
      */
     internal fun sendGlassesProgress(link: CXRLink, text: String) {
-        if (session.cxrLink !== link || !session.cxrlConnected) return
+        if (session.cxrLink !== link || !session.cxrlReady) return
         runCatching {
             synchronized(session.aiCmdLock) {
                 val caps = Caps()
@@ -1263,7 +1263,7 @@ class AiConversationService(private val session: com.rokidlab.phone.glasses.CxrL
      * 文案按项目纪律走 strings.xml（`voice_node_*`），文件名类节点带上具体文件。
      */
     private fun speakNodeOnGlass(node: com.rokidlab.phone.ai.VoiceNodeAnnouncer.NodeKind, file: String) {
-        if (session.cxrLink == null || !session.cxrlConnected) return
+        if (session.cxrLink == null || !session.cxrlReady) return
         val ctx = session.appContext
         val text = when (node) {
             com.rokidlab.phone.ai.VoiceNodeAnnouncer.NodeKind.FILE_SAVED ->
@@ -1300,7 +1300,7 @@ class AiConversationService(private val session: com.rokidlab.phone.glasses.CxrL
      */
     internal fun requestGlassesContinueDialog(): Boolean {
         val link = session.cxrLink
-        if (link == null || !session.cxrlConnected) {
+        if (link == null || !session.cxrlReady) {
             Log.w(TAG, "requestGlassesContinueDialog: no active link, skipped")
             return false
         }
@@ -1310,7 +1310,7 @@ class AiConversationService(private val session: com.rokidlab.phone.glasses.CxrL
             caps.write("true")
             val r = synchronized(session.aiCmdLock) {
                 // 加锁期间链路可能被 cleanup 替换，复查同一条 link 再发
-                if (session.cxrLink !== link || !session.cxrlConnected) return@synchronized -1
+                if (session.cxrLink !== link || !session.cxrlReady) return@synchronized -1
                 link.sendCustomCmd(LinkProtocol.CXR_CHANNEL_AI, caps)
             }
             Log.i(TAG, "continue dialog: sendCustomCmd(Ai, TTS_AudioFinished, true) -> $r")
@@ -1348,7 +1348,7 @@ class AiConversationService(private val session: com.rokidlab.phone.glasses.CxrL
      */
     internal fun requestGlassesOpenAi(): Boolean {
         val link = session.cxrLink
-        if (link == null || !session.cxrlConnected) {
+        if (link == null || !session.cxrlReady) {
             Log.w(TAG, "requestGlassesOpenAi: no active link, skipped (phone not connected to glasses)")
             return false
         }
@@ -1358,7 +1358,7 @@ class AiConversationService(private val session: com.rokidlab.phone.glasses.CxrL
             caps.write("{\"privacy_level\":2}")
             val r1 = synchronized(session.aiCmdLock) {
                 // 加锁期间链路可能被 cleanup 替换，复查同一条 link 再发
-                if (session.cxrLink !== link || !session.cxrlConnected) return@synchronized -1
+                if (session.cxrLink !== link || !session.cxrlReady) return@synchronized -1
                 link.sendCustomCmd(LinkProtocol.CXR_CHANNEL_AI, caps)
             }
             Log.i(TAG, "headup open-ai: sendCustomCmd(Ai, KeyDown_Client privacy_level=2) -> $r1")

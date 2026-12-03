@@ -119,6 +119,12 @@ class BtTunnelService : Service() {
         enableAdbTcp()
         // LabLink 服务端（旁路新建，不动既有通道；见 lablink-protocol-design.md）
         LabLinkBootstrap.ensureStarted("service-onCreate")
+        // 镜腿折叠/展开上报：经 LabLink 专用蓝牙隧道走，不依赖 SDK 佩戴回调 / WiFi。
+        // 折叠后 RokidLink 进程存活、蓝牙在，上报能持续工作（真机验证）。
+        WearStatusReporter.start()
+        // LabLink 令牌文件交接引导：手机经 ADB-over-BT 写令牌文件，本端轮询就地
+        // provisionToken —— 空闲期 CXR 链路不在时 LabLink 会话也能建立（独立线路关键）。
+        LabTokenProvisioner.start(this)
         // 健康看门狗：隧道异常 / ADB 失效 / BridgeActivity 销毁时自动恢复，防止链路永久失效
         startWatchdog()
     }
@@ -320,6 +326,8 @@ class BtTunnelService : Service() {
         tunnelServer?.stop()
         tunnelServer = null
         AsrPushServer.stop()
+        WearStatusReporter.stop()
+        LabTokenProvisioner.stop()
         LabLinkBootstrap.stop()
         Log.i(TAG, "BtTunnelService destroyed")
         // 自愈：app idle 可能停掉本服务（实测日志：Stopping service due to app idle），

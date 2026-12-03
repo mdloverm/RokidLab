@@ -421,6 +421,10 @@ internal class CxrBridgeCoordinator(
                         lab == null -> Log.w(TAG, "lab_discover: LabLink listen failed, will retry next round")
                         else -> {
                             lab.provisionToken(token)
+                            // 收敛持久化 + 回执 marker：与文件交接路（LabTokenProvisioner）
+                            // 幂等。此后 LabLinkServer 重建时 start() 内部恢复，进程重启
+                            // 后 AUTH 无需重新引导。
+                            LabTokenProvisioner.persistProvisioned(token)
                             Log.i(TAG, "lab_discover: token provisioned for LabLink :${decoded.second}")
                         }
                     }

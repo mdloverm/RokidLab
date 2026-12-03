@@ -66,6 +66,38 @@ class ConnectionService(private val session: com.rokidlab.phone.glasses.CxrLHiRo
     @Volatile
     private var cachedServiceConnectionField: java.lang.reflect.Field? = null
 
+    /**
+     * 佩戴状态轮询只启动一次（会话级单例）。跟随 [com.rokidlab.phone.glasses.CxrLHiRokidSession.cxrLink]
+     * 当前值，不绑某条链路实例——App 启动阶段有多次短命探测链路（查安装状态/已装 app），
+     * 每条 onConnected 都会触发，探测完 cleanup() 把链路置 null，绑实例的循环会永久退出。
+     */
+    @Volatile
+    private var wearPollStarted = false
+
+    /**
+     * 周期调用 getGlassDeviceInfo()，SDK 回传的 GlassInfo.wearingStatus 经 onDeviceInfo 处理。
+     * 单例启动、每轮读 session.cxrLink 当前值；链路断开（null）时跳过、下条链路连上自然恢复。
+     * 折叠时 keepCxrLink 保留链路，展开事件能被继续查到。
+     */
+    private fun ensureWearStatusPoll() {
+        if (wearPollStarted) return
+        val shouldStart = synchronized(this) {
+            if (wearPollStarted) false else { wearPollStarted = true; true }
+        }
+        if (!shouldStart) return
+        session.appScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            kotlinx.coroutines.delay(1500L)
+            while (true) {
+                val current = session.cxrLink
+                if (current != null && session.cxrlConnected) {
+                    runCatching { current.getGlassDeviceInfo() }
+                        .onFailure { Log.w(TAG, "wear-status poll failed: ${it.message}") }
+                }
+                kotlinx.coroutines.delay(3000L)
+            }
+        }
+    }
+
     /** 已 bind 的 Rokid 主机 App ServiceConnection（cleanup 时统一 unbind，防泄漏） */
     private val boundConnections = java.util.concurrent.CopyOnWriteArrayList<ServiceConnection>()
 
@@ -341,6 +373,12 @@ class ConnectionService(private val session: com.rokidlab.phone.glasses.CxrLHiRo
         // 的 sendAiTextMessage）必须存活到 onReady；抢占代际会把它的代际顶掉导致入口校验失败。
         // 真正需要打断旧请求的场景由调用方（新请求入口）自行抢占代际，或被替换掉的 link 身份兜底。
         session.cleanup(abortInFlightAi = false)
+        // 重建链路 = 眼镜重新可用：清掉上一次折叠留下的佩戴态。
+        // 不能放在 cleanup() 里 —— 折叠→本机模式的 cleanup 之后还要继续显示「镜腿已折叠」。
+        session.glassesWearing = true
+
+        // 佩戴状态处理见 session.applyGlassesWearing —— SDK 通道与 LabLink 蓝牙通道共用同一入口。
+
         val link = CXRLink(session.appContext).also { newLink ->
             // 反射绕过 CXR-L SDK 的 cmd 黑名单（一次到位：连接建立时清理，
             // 避免过去在 sendAiTextViaLink 每条 AI 消息下行都重复反射一次的开销）
@@ -358,6 +396,9 @@ class ConnectionService(private val session: com.rokidlab.phone.glasses.CxrLHiRo
                         if (connected) {
                             session.asrBridge.start()
                             // 环境音录入不自动恢复：默认关、由用户显式开启（顶栏耳朵按钮/工具）
+                            // 周期查询设备信息拿佩戴状态：单例轮询跟随当前链路，不绑本条 newLink。
+                            // （旧的绑实例写法在启动阶段短命探测链路 cleanup 后永久退出，真机只查到一次）
+                            ensureWearStatusPoll()
                         }
                         // connected=false 不再停 ASR 桥（2026-11-27）：推送通道独立于 CXR 链路，
                         // CXR 断开/重连窗口里推送可能仍然健康 —— 停桥会让眼镜端 IdleExitGuard
@@ -375,6 +416,24 @@ class ConnectionService(private val session: com.rokidlab.phone.glasses.CxrLHiRo
                         session.notifyConnectionChanged()
                         maybeRunPendingOperation()
                     }
+                },
+                // 设备信息通道：SDK 收到 onDeviceInfoNotifiy 时解析出 GlassInfo.wearingStatus
+                // （系统层折叠/展开时稳定下发 {"wearingStatus":"0"/"1"}）。这条路只检查
+                // DEVICE_MANAGE（已补），不受 getWearingSwitch 闸门影响，是本机主用判据。
+                onDeviceInfo = { info ->
+                    val raw = info.wearingStatus
+                    android.util.Log.i(TAG, "onGlassDeviceInfo: wearingStatus=$raw")
+                    // SDK GlassInfo.wearingStatus 是 String，实测回传 "true"/"false"（SDK 1.1.2），
+                    // 系统层 Dev 通知是 "0"/"1"。两种都认，兼容不同 SDK 版本。
+                    when (raw?.lowercase()) {
+                        "false", "0" -> session.applyGlassesWearing(false, "deviceInfo")
+                        "true", "1" -> session.applyGlassesWearing(true, "deviceInfo")
+                    }
+                },
+                // 镜腿折叠/展开（SDK 佩戴回调）：部分设备开关打开时仍能收到，作为兜底通道。
+                // 两路都汇入 applyGlassesWearing，重复信号被幂等吃掉。
+                onWearingStatus = { wearing ->
+                    session.applyGlassesWearing(wearing, "wearCallback")
                 },
                 // 眼镜 AI 助手场景开关（Ai_SceneStatus 上行）：下行文字链路据此保证
                 // ASR_Result 不早于场景打开发送（冷启动首条丢文字竞态，详见 waitAiSceneOpen）。
@@ -460,7 +519,7 @@ class ConnectionService(private val session: com.rokidlab.phone.glasses.CxrLHiRo
     internal fun maybeRunPendingOperation() {
         synchronized(session.operationLock) {
             val operation = session.pendingOperation ?: return
-            if (session.operationStarted || !session.cxrlConnected || !session.glassBtConnected) return
+            if (session.operationStarted || !session.glassesReady) return
             val link = session.cxrLink ?: return
             session.operationStarted = true
             session.operationCompleted = false

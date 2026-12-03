@@ -22,6 +22,19 @@ object ControlMessage {
     private const val REQ_TOPICS = "TOPICS?"
     private const val ANN_TOPICS = "TOPICS "
 
+    /**
+     * 眼镜 → 手机：镜腿折叠/展开上报（`WEAR 0`=折叠摘下，`WEAR 1`=展开佩戴）。
+     *
+     * 数据源是眼镜系统 `vendor.rkd.glasses.is_spread` property（P-sensor 硬件直出），
+     * 走 LabLink 专用蓝牙 SCN 隧道上报——不依赖 CXR SDK 佩戴回调（眼镜侧
+     * getWearingSwitch 闸门 + DEVICE_MANAGE 双重拦截真机上收不到），也不依赖 WiFi
+     * （折叠时 disableWifiWithTakeOff 会关 WiFi）。
+     *
+     * 🚨 与普通下行控制消息共用 ctl 流（5 条静态流之一）：首字节 'L' 与
+     * [DownlinkMessage] 的 0x00 互斥，[parseWear] 严格校验前缀，不会误吃 topic 通告。
+     */
+    private const val WEAR_PREFIX = "WEAR "
+
     /** 手机 → 眼镜：请求对端通告可迁移 topic 列表 */
     fun topicsRequest(): ByteArray = (MAGIC + REQ_TOPICS).toByteArray(Charsets.UTF_8)
 
@@ -50,5 +63,23 @@ object ControlMessage {
         val parts = body.split(',')
         if (parts.any { it.isEmpty() }) return null
         return parts.toHashSet()
+    }
+
+    /** 眼镜 → 手机：上报佩戴状态（true=展开佩戴，false=折叠摘下） */
+    fun wearReport(wearing: Boolean): ByteArray =
+        (MAGIC + WEAR_PREFIX + if (wearing) "1" else "0").toByteArray(Charsets.UTF_8)
+
+    /**
+     * 解析佩戴上报；非佩戴消息/格式非法返回 null。
+     * 严格匹配整串（不接受尾随内容），避免与 `TOPICS ...` 等其它 LABCTL 动词混淆。
+     */
+    fun parseWear(payload: ByteArray): Boolean? {
+        if (payload.isEmpty() || payload.size > StreamFramer.MAX_MESSAGE) return null
+        val text = String(payload, Charsets.UTF_8)
+        return when (text) {
+            MAGIC + WEAR_PREFIX + "1" -> true
+            MAGIC + WEAR_PREFIX + "0" -> false
+            else -> null
+        }
     }
 }

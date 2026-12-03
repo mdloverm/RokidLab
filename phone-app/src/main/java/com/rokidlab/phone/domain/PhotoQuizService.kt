@@ -187,7 +187,7 @@ internal class PhotoQuizService(private val session: CxrLHiRokidSession) {
 
         // 快速路径: 已有连接直接拍照，拍完保持连接（乐奇聊天可继续使用）
         val link = session.cxrLink
-        if (session.cxrlConnected && session.glassBtConnected && link != null) {
+        if (session.glassesReady && link != null) {
             Log.i(TAG, "takeGlassesPhoto: fast path, using existing CXRLink")
             requestPhotoFromLink(link, width, height, quality, onPhoto, onError, cleanupOnDone = false)
             return

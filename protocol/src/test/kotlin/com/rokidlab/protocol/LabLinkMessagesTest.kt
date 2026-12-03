@@ -104,4 +104,24 @@ class LabLinkMessagesTest {
         } catch (_: IllegalArgumentException) {
         }
     }
+
+    @Test
+    fun `wear report roundtrip distinguishes folded from worn`() {
+        assertEquals(true, ControlMessage.parseWear(ControlMessage.wearReport(true)))
+        assertEquals(false, ControlMessage.parseWear(ControlMessage.wearReport(false)))
+    }
+
+    @Test
+    fun `wear report is isolated from topics announce and downlink data`() {
+        // 三条消息共用同一 ctl 流，动词必须靠前缀严格隔离，不能互相误吃
+        assertNull(ControlMessage.parseWear(ControlMessage.topicsRequest()))
+        assertNull(ControlMessage.parseWear(ControlMessage.topicsAnnounce(setOf("a"))))
+        assertNull(ControlMessage.parseTopics(ControlMessage.wearReport(false)))
+        assertNull(ControlMessage.parseWear(DownlinkMessage.encode("tts_stop", ByteArray(0))))
+        assertNull(DownlinkMessage.decode(ControlMessage.wearReport(false)))
+        // 尾随内容必须拒绝（严格整串匹配）
+        assertNull(ControlMessage.parseWear("LABCTL/1 WEAR 0x".toByteArray()))
+        assertNull(ControlMessage.parseWear("LABCTL/1 WEAR 2".toByteArray()))
+        assertNull(ControlMessage.parseWear(ByteArray(0)))
+    }
 }

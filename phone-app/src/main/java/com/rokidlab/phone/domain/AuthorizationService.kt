@@ -24,8 +24,13 @@ class AuthorizationService {
     private companion object { const val TAG = "AuthorizationService" }
 
     /**
-     * 补齐 SDK 内部权限列表（MICROPHONE / CAMERA / MEDIA + flag）。
+     * 补齐 SDK 内部权限列表（MICROPHONE / CAMERA / MEDIA / DEVICE_MANAGE + flag）。
      * 走 L0 [com.rokidlab.phone.platform.SdkBridge]，反射失败原因以 [Capability.Unavailable.reason] 上报。
+     *
+     * DEVICE_MANAGE（2026-12-02）：SDK 的 `onWearingStatusNotify`（镜腿折叠/佩戴状态）在
+     * `ExternalAppClient.glassStatusCallback` 里先检查 `hasGlassPermission(DEVICE_MANAGE)`，
+     * 缺权限就直接 return，导致 `ICXRLinkCbk.onGlassWearingStatus` 永不触发。
+     * `hasGlassPermission` 只读本静态数组 + flag，不查系统，故在此补齐即可放行。
      */
     fun grantGlassPermissions() {
         when (
@@ -34,11 +39,12 @@ class AuthorizationService {
                     GlassPermission.MICROPHONE,
                     GlassPermission.CAMERA,
                     GlassPermission.MEDIA,
+                    GlassPermission.DEVICE_MANAGE,
                 ),
             )
         ) {
             is Capability.Available ->
-                Log.i(TAG, "glass permissions granted: MICROPHONE/CAMERA/MEDIA, flag=true")
+                Log.i(TAG, "glass permissions granted: MICROPHONE/CAMERA/MEDIA/DEVICE_MANAGE, flag=true")
             is Capability.Unavailable ->
                 Log.e(TAG, "grant glass permissions failed: ${r.reason}")
         }

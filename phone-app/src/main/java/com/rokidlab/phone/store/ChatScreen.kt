@@ -526,9 +526,11 @@ internal fun ChatModule(app: LabApplication) {
     // 生成期间禁止切/建会话（H1）：在途那一轮会把过程与正文写进"当前会话"，
     // 中途换会话会让它落进别人的记录里。标志同步给 ChatStateHolder（唯一事实来源）。
     LaunchedEffect(sending) { ChatStateHolder.setGenerating(sending) }
-    // 「本机模式」开关（不连眼镜也能聊）：状态源是 LabApplication（每次发送时读取），
-    // 这里只做 UI 镜像，因此首次组合时取当前值即可。
-    var localOnly by remember { mutableStateOf(app.chatLocalOnlyEnabled) }
+    // 「本机模式」开关（不连眼镜也能聊）：状态源是 LabApplication.chatLocalOnlyFlow。
+    // 🚨 不能用 remember 快照：折叠/展开自动切换（applyGlassesWearing）发生在 UI
+    // 生命周期之外，快照只反映首次组合时的值 —— 2026-12-02 真机：切换成功但
+    // 顶栏图标不变。订阅流之后手动/自动两条路径都经 setChatLocalOnlyEnabled 刷新。
+    val localOnly = app.chatLocalOnlyFlow.collectAsState().value
     // ── 程序模式：输入直接发给运行中的本地程序（见 InteractiveRunManager）──
     // 最新启动的活跃程序；没有活跃程序时 programMode 自动退回（LaunchedEffect 复位）
     val activeRuns = com.rokidlab.phone.platform.InteractiveRunManager.runs.collectAsState()
@@ -650,7 +652,12 @@ internal fun ChatModule(app: LabApplication) {
     }
 
     LaunchedEffect(ChatStateHolder.currentSessionId, messages.size, followRevision) {
-        if (messages.isEmpty()) return@LaunchedEffect
+        if (messages.isEmpty()) {
+            // 清屏后列表清空：贴底状态复位。否则清屏前用户上翻过（pinned=false）时，
+            // 空屏上会残留"回到底部"悬浮钮（空列表无底可回，按钮毫无意义）。
+            pinnedToBottom = true
+            return@LaunchedEffect
+        }
         val sessionId = ChatStateHolder.currentSessionId
         if (positionedSession != sessionId) {
             // 进入/切换会话：无条件定位到最底部并保持跟随
@@ -1575,9 +1582,9 @@ internal fun ChatModule(app: LabApplication) {
                 // 2026-11-27 需求5：切换内部还会完全断开 / 重建眼镜端链路（见
                 // LabApplication.setChatLocalOnlyEnabled）—— 开本机 = 停保活 + 停 ASR 桥 +
                 // cleanup 断 CXR；关本机 = 重新拉起眼镜端 RokidLink 并重启 ASR 桥。
-                val next = !localOnly
-                localOnly = next
-                app.setChatLocalOnlyEnabled(next)
+                // 顶栏图标不在这里手动赋值：setChatLocalOnlyEnabled 内部经
+                // chatLocalOnlyFlow 广播，collectAsState 自动刷新（与折叠自动切换同路）。
+                app.setChatLocalOnlyEnabled(!localOnly)
             },
             onClearChat = {
                 if (ChatStateHolder.messages.isNotEmpty()) showClearConfirm = true
@@ -1607,12 +1614,19 @@ internal fun ChatModule(app: LabApplication) {
         val aiuiDemoShowing = AiuiDemoController.current != null
 
         // 气泡喇叭点播：云萌音色 = 手机出声（VoiceBroadcast）；默认音色 = 眼镜端离线 TTS。
+        // 🚨 本机模式（chatLocalOnlyEnabled，折叠自动切入时 keepCxrLink=true 保留 SDK 链路）
+        // 下默认音色的 tts_play 照样送达眼镜出声 —— 与「本机模式 = 眼镜不参与」冲突
+        // （2026-12-02 真机 20:33:51 实测）。本机模式回落手机系统 TTS（LocalTts），
+        // 云萌音色 VoiceBroadcast 本来就只播手机、无需分流。
         // 再点同一条 = 停止。高亮状态在播完/停止后自动恢复。
         var speakingMsgId by remember { mutableStateOf<Long?>(null) }
         fun speakMsg(msg: ChatMsg) {
             if (speakingMsgId == msg.id) {
                 VoiceBroadcast.cancel()
-                runCatching { app.cxrL }.getOrNull()?.stopTtsOnGlass()
+                LocalTts.stop()
+                if (!app.chatLocalOnlyEnabled) {
+                    runCatching { app.cxrL }.getOrNull()?.stopTtsOnGlass()
+                }
                 speakingMsgId = null
                 return
             }
@@ -1622,7 +1636,12 @@ internal fun ChatModule(app: LabApplication) {
                 .replace(Regex("[*_`#>]"), "")
                 .trim()
             scope.launch(Dispatchers.IO) {
-                if (voiceId.isBlank()) {
+                if (app.chatLocalOnlyEnabled && voiceId.isBlank()) {
+                    // 本机模式 + 默认音色：眼镜不出声，回落手机系统 TTS
+                    // （引擎懒初始化，首点未 ready 时返回 false 但文本已排队，ready 自动补播）
+                    val ok = LocalTts.speak(ctx, text)
+                    if (ok) delay((text.length * 260L + 1200L).coerceIn(1500L, 30_000L))
+                } else if (voiceId.isBlank()) {
                     // 默认音色：眼镜端离线 TTS（播放时长未知，按字数估时后清高亮）
                     val session = runCatching { app.cxrL }.getOrNull()
                     val ok = session != null &&
@@ -2054,7 +2073,7 @@ internal fun ChatModule(app: LabApplication) {
                 }
             }
             androidx.compose.animation.AnimatedVisibility(
-                visible = !pinnedToBottom,
+                visible = !pinnedToBottom && messages.isNotEmpty(),
                 enter = fadeIn(tween(150)),
                 exit = fadeOut(tween(150)),
                 modifier = Modifier.align(Alignment.Center),

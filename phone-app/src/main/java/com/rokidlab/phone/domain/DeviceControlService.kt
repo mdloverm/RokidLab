@@ -411,7 +411,7 @@ class DeviceControlService(private val session: com.rokidlab.phone.glasses.CxrLH
      */
     fun sendImuControl(start: Boolean): Int {
         val link = session.cxrLink ?: return -2
-        if (!session.cxrlConnected || !session.glassBtConnected) return -2
+        if (!session.glassesReady) return -2
         return try {
             val caps = Caps()
             AiChannel.encodeImuControl(start).forEach { caps.write(it) }
@@ -437,7 +437,7 @@ class DeviceControlService(private val session: com.rokidlab.phone.glasses.CxrLH
      */
     fun sendWifiQuery(): Int {
         val link = session.cxrLink ?: return -2
-        if (!session.cxrlConnected || !session.glassBtConnected) return -2
+        if (!session.glassesReady) return -2
         return try {
             val caps = Caps()
             val r = synchronized(session.aiCmdLock) { link.sendCustomCmd(AiChannel.TOPIC_WIFI_QUERY, caps) } ?: -3
@@ -477,7 +477,7 @@ class DeviceControlService(private val session: com.rokidlab.phone.glasses.CxrLH
                 return -1
             }
         val link = session.cxrLink ?: return -2
-        if (!session.cxrlConnected || !session.glassBtConnected) return -2
+        if (!session.glassesReady) return -2
         return try {
             val caps = Caps()
             fields.forEach { caps.write(it) }
@@ -520,7 +520,7 @@ class DeviceControlService(private val session: com.rokidlab.phone.glasses.CxrLH
      */
     fun sendScreenOffTimeout(sec: Int): Int {
         val link = session.cxrLink ?: return -1
-        if (!session.cxrlConnected || !session.glassBtConnected) return -1
+        if (!session.glassesReady) return -1
         val payload = JSONArray()
             .put(JSONObject().put("key", "settings_screen_offTimeout").put("value", sec.toString()))
             .toString()
@@ -556,7 +556,7 @@ class DeviceControlService(private val session: com.rokidlab.phone.glasses.CxrLH
      */
     fun sendControlScreenOff(): Int {
         val link = session.cxrLink ?: return -1
-        if (!session.cxrlConnected || !session.glassBtConnected) return -1
+        if (!session.glassesReady) return -1
         val payload = JSONObject()
             .put("command", "control_screen")
             .put("params", JSONObject().put("action", "off"))
@@ -614,7 +614,7 @@ class DeviceControlService(private val session: com.rokidlab.phone.glasses.CxrLH
         // 重建期间（3~5s）ASR 推送通道与 ADB 隧道均不可用，保存设置后紧接着说话的
         // 第一条语音必然丢失（实测 21:28:46：保存设置→session.cleanup→start 连调两次→通道断开→丢字）。
         val existingLink = session.cxrLink
-        if (existingLink != null && session.cxrlConnected && session.glassBtConnected) {
+        if (existingLink != null && session.glassesReady) {
             val caps = Caps()
             AiChannel.encodeQuizConfig(enabled).forEach { caps.write(it) }
             val r = synchronized(session.aiCmdLock) { existingLink.sendCustomCmd(AiChannel.TOPIC_KEY_QUIZ, caps) }
@@ -737,7 +737,7 @@ class DeviceControlService(private val session: com.rokidlab.phone.glasses.CxrLH
         // 与 sendKeyQuizConfig 同策略：链路已就绪时复用现有连接直发，不走 connectAndRunCustomAppOperation
         // 的 session.cleanup() 全链路重建（重建期间 3~5s 内 ASR 推送通道与 ADB 隧道均不可用，会丢语音）。
         val existingLink = session.cxrLink
-        if (existingLink != null && session.cxrlConnected && session.glassBtConnected) {
+        if (existingLink != null && session.glassesReady) {
             val caps = Caps()
             AiChannel.encodeContinueDialog(enabled).forEach { caps.write(it) }
             val r = synchronized(session.aiCmdLock) {
@@ -829,7 +829,8 @@ class DeviceControlService(private val session: com.rokidlab.phone.glasses.CxrLH
     private fun awaitCxrSession(): Boolean {
         android.util.Log.w("CxrLInstall", "CXR 会话未连接，等待恢复（最多 ${LINK_RECOVER_WAIT_MS}ms）…")
         val deadline = System.currentTimeMillis() + LINK_RECOVER_WAIT_MS
-        while (!session.cxrlConnected && System.currentTimeMillis() < deadline) {
+        // 折叠中的眼镜即使链路还在也不可交互：按「未恢复」处理，别空等到超时。
+        while (!session.cxrlReady && System.currentTimeMillis() < deadline) {
             try {
                 Thread.sleep(500L)
             } catch (_: InterruptedException) {
@@ -837,8 +838,8 @@ class DeviceControlService(private val session: com.rokidlab.phone.glasses.CxrLH
                 break
             }
         }
-        android.util.Log.i("CxrLInstall", "等待结束：cxrlConnected=${session.cxrlConnected}")
-        return session.cxrlConnected
+        android.util.Log.i("CxrLInstall", "等待结束：cxrlReady=${session.cxrlReady}")
+        return session.cxrlReady
     }
 
     fun uninstallApp(packageName: String, onUninstallResult: ((Boolean) -> Unit)? = null) {
