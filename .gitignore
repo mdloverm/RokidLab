@@ -61,3 +61,4 @@ ui.xml
 .trae/commit_msg_*.txt
 .trae/documents/
 .trae/petprobe/
+.trae/plans/

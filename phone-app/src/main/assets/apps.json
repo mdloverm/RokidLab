@@ -1,19 +1,20 @@
 {
     "schemaVersion":  1,
-    "generatedAt":  "2026-12-01T00:00:00.000Z",
-    "brewVersion":  "5.9",
-    "brewVersionCode":  45,
+    "generatedAt":  "2026-12-03T00:00:00.000Z",
+    "brewVersion":  "6.0",
+    "brewVersionCode":  46,
     "brewIconUrl":  "",
-    "brewApkUrl":  "https://gitee.com/dlover1314/RokidLab/releases/download/v5.9/RokidLab-v5.9-release.apk",
-    "brewReleaseUrl":  "https://gitee.com/dlover1314/RokidLab/releases/tag/v5.9",
-    "brewNotes":  "DSH 宿主能力扩展 + Trae/WorkBuddy 接入 + 双端 IMU + 主题体系增强",
+    "brewApkUrl":  "https://gitee.com/dlover1314/RokidLab/releases/download/v6.0/RokidLab-v6.0-release.apk",
+    "brewReleaseUrl":  "https://gitee.com/dlover1314/RokidLab/releases/tag/v6.0",
+    "brewNotes":  "Agent 工作站四阶段 + LabLink 折叠态直连修复 + 本机模式 TTS 兜底",
     "brewChanges":  [
-                        "DSH 宿主能力扩展：座位系统、事件总线、沙箱、主题桥、命令与槽位台账",
-                        "Trae 与 WorkBuddy 接入：登录卡片、协议适配、忙碌与轮换调度",
-                        "双端 IMU：眼镜端头部运动流与手机端运动流增强，视频帧解码",
-                        "主题体系：自定义主题构建器、图片取色、主题推送、开机 cinema",
-                        "会话投影：注册表与检查点缓存，长会话恢复更快",
-                        "内嵌眼镜端更新为 5.9（需重装眼镜端生效）"
+                        "Agent 内核：终态分类、轮内压缩预检、并行工具有界滚动池、子代理摘要隔离",
+                        "思考预算：三档语义升级、任务级跨段总闸、消耗可见化进度",
+                        "PTC 执行引擎：quickjs 沙箱 + 工具绑定桥 + DSH 语义对齐",
+                        "远程驱动：会话事件流 Web/CLI 只读查看器、SSE 实时跟随、POST /run",
+                        "LabLink：令牌持久化引导，折叠态可直连 AUTH，镜腿折叠/展开 WEAR 上报",
+                        "本机模式 TTS 兜底：折叠时点播回落手机扬声器",
+                        "内嵌眼镜端更新为 6.0（需重装眼镜端生效）"
                     ],
     "apps":  [
                  {

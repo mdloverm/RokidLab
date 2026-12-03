@@ -27,7 +27,7 @@ import java.net.URL
 internal object DshSidePanelImporter {
 
     private const val TAG = "DshSidePanelImporter"
-    private const val UA = "RokidLab/5.9 (Android; DshSidePanelImporter)"
+    private const val UA = "RokidLab/6.0 (Android; DshSidePanelImporter)"
 
     /** 流式拉取的条目过滤器：只把信息卡需要的文本文件读进内存（模型/图片全丢弃） */
     private fun isInfoEntry(path: String): Boolean {

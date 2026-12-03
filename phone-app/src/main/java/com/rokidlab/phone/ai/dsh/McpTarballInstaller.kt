@@ -34,7 +34,7 @@ import java.net.URL
 internal object McpTarballInstaller {
 
     private const val TAG = "McpTarballInstaller"
-    private const val UA = "RokidLab/5.9 (Android; McpTarballInstaller)"
+    private const val UA = "RokidLab/6.0 (Android; McpTarballInstaller)"
     private const val DIR = "dsh_mcp"
 
     sealed interface InstallResult {

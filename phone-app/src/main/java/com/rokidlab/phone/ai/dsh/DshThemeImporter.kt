@@ -34,7 +34,7 @@ import java.net.URL
 internal object DshThemeImporter {
 
     private const val TAG = "DshThemeImporter"
-    private const val UA = "RokidLab/5.9 (Android; DshThemeImporter)"
+    private const val UA = "RokidLab/6.0 (Android; DshThemeImporter)"
 
     /** 单个 CSS/文本文件解析天花板 */
     const val MAX_CSS_BYTES = 512 * 1024
