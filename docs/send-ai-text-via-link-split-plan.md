@@ -167,9 +167,15 @@
 | Step 2a | `prepareAgentTurn` 抽取（装配段 835 行 + 28 个装配结果回传） | ✅ `8494e64` |
 | Step 2b | `runAgentLoop` 抽取（主循环 1583 行，34 依赖 + 34 状态） | ✅ `72b5c59` |
 | Step 2c | `deliverGlassesResult` 抽取（下行段 418 行 + 14 依赖 + 5 共享变量搬入，无需 outcome） | 1 个 commit |
-| Step 2b | `runAgentLoop` 抽取 | 1 个 commit |
 | Step 2c | `deliverGlassesResult` 抽取 | 1 个 commit |
-| Step 3 | 状态机细分（观察 2 周后决定） | 待定 |
+| Step 3 | 状态机细分（**先真机验证，观察期结束后再动**） | 待定 |
+
+### ✅ 收束状态（2026-12-05）
+
+- Step 0 → 2c 全部落地，提交链：`0227f37`（bug 清理）→ `0faf3ce`（Step 0）→ `fa4c71c`（Step 1）→ `8494e64`（2a）→ `72b5c59`（2b）→ `a393f22`（2c）。
+- 每步均通过 `compileDebugKotlin` + 全量单测（phone-app 2903 / RokidLink 86 绿）+ 契约测试；`sendAiTextViaLink` 由 3486 行降至骨架 + 3 个阶段方法 + `AiMainLoopPure`。
+- **当前进入观察期**：真机验证（对话/工具轮/打断/下行到眼镜/会话恢复）至少 2 周，期间发现回归先回滚对应 commit，不叠加修复。
+- Step 3（主循环状态机细分）冻结，待观察期无回归后再启动。
 
 每个 commit 单独编译 + 全量单测；目标是把 3486 行降到主体 <600 行 + 4 个 200~700 行的阶段方法 + 若干 object，且**外部调用点零改动**（签名不变）。
 
