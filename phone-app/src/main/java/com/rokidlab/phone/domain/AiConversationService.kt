@@ -3366,29 +3366,6 @@ private fun executeToolInTurn(
                 // var（不是 val）：溢出恢复时整体替换，见下方 callModel 的 catch
                 var messages = buildMessages()
 
-                /**
-                 * 撤掉 tail 里"不够用时回复 [NEED_TOOLS]"那条旧指令（2026-10-09，P0-2）。
-                 *
-                 * 只在**菜单模式的后续轮升级到全量**时调用 —— 那条路径不重建 messages
-                 * （重建会劈散 in-flight 的 tool 配对 → 400），于是菜单段连同它的约定残留在上下文里，
-                 * 模型会照着"已经失效的指令"再喊一次标记。
-                 * 详见 [com.rokidlab.phone.ai.InternalMarkerGuard.neutralizeMenuInstruction]。
-                 * 幂等：已撤过则不改（可安全重复调用）。
-                 */
-                fun neutralizeMenuTail() {
-                    for (i in 0 until messages.length()) {
-                        val m = messages.optJSONObject(i) ?: continue
-                        if (m.optString("role") != "system") continue
-                        val c = m.optString("content")
-                        val fixed = com.rokidlab.phone.ai.InternalMarkerGuard
-                            .neutralizeMenuInstruction(c, activeTools.size)
-                        if (fixed != null && fixed != c) {
-                            m.put("content", fixed)
-                            Log.i(TAG, "menu instruction revoked at msg[$i] (tools=${activeTools.size})")
-                        }
-                    }
-                }
-
                 // 命中该调用的回合视为进入 AIUI/代码生成会话 → 下轮起切精简工具子集（仅切一次）
                 val isCodeGenCall: (String, String) -> Boolean = { name, args ->
                     name == ToolRegistry.TOOL_CODE_FILE ||
@@ -3460,59 +3437,6 @@ private fun executeToolInTurn(
                 var codeGenUsed = false
                 // 记录各项目成功生成的源文件（project -> 文件名集合），供收敛时生成权威结论
                 val genFilesByProject = LinkedHashMap<String, MutableSet<String>>()
-                // save_code_file 的 (project, file) 提取器 —— 供**生成线程**上两处回填复用
-                //（主工具循环 / 收尾总结轮），避免同一份 arguments 反复 JSON 解析。
-                // 实现已抽到 AiToolParamRepair.codeFileTarget（纯函数 + 有单测）。
-                fun codeFileTargetOf(tc: com.rokidlab.phone.ai.ToolCallInfo): Pair<String, String>? =
-                    com.rokidlab.phone.ai.AiToolParamRepair.codeFileTarget(tc.arguments)
-
-                // ★ 过程面板的**文件产物**解析基准（2026-10-10）：文件类工具的
-                //   `path`/`file` 参数都是**相对路径**，基准是该项目的私有镜像根
-                //   （`AiuiProject.projectDir`，与 save_code_file 的落盘镜像同一棵树）。
-                //   解析不出来时返回 null —— `AgentStep.artifactOf` 会只认绝对路径，
-                //   **宁可少显示一个芯片，也不给一个打不开的路径**（用户会以为文件丢了）。
-                fun artifactBaseDirOf(argsRaw: String): String? = runCatching {
-                    val proj = org.json.JSONObject(argsRaw).optString("project").trim()
-                    if (proj.isEmpty()) return@runCatching null
-                    // 名字归一（应用名 → 项目文件夹名）：与文件工具走**同一套**解析，
-                    // 否则用户用应用名指代项目时，芯片路径会指向一个不存在的目录（点开必失败）。
-                    // 解析不出时退回原名 —— 至多让"点开预览"如实报文件不存在，不会指错项目。
-                    val real = com.rokidlab.phone.ai.AiuiProject
-                        .resolveProjectName(session.appContext, proj) ?: proj
-                    com.rokidlab.phone.ai.AiuiProject.projectDir(session.appContext, real).absolutePath
-                }.getOrNull()
-
-                // save_code_file 的产物形态特殊：参数是 project + **file**（不是 path），
-                // 且它写的是私有镜像 ⇒ 必须在**结束后**才知道文件是否真落盘。
-                // 这类产物由 saveCodeArtifact 单独算，不走通用 artifactOf。
-                fun saveCodeArtifact(
-                    argsRaw: String,
-                    succeeded: Boolean,
-                ): List<com.rokidlab.phone.ai.AgentStep.Artifact> {
-                    val target = com.rokidlab.phone.ai.AiToolParamRepair.codeFileTarget(argsRaw)
-                        ?: return emptyList()
-                    val (p, f) = target
-                    // 与落盘同一套名字解析：解析出的**真实文件夹名**才是芯片该显示的归属
-                    val real = com.rokidlab.phone.ai.AiuiProject
-                        .resolveProjectName(session.appContext, p) ?: p
-                    val abs = runCatching {
-                        com.rokidlab.phone.ai.AiuiProject.projectDir(session.appContext, real)
-                            .resolve(f).absolutePath
-                    }.getOrNull() ?: return emptyList()
-                    return listOf(
-                        com.rokidlab.phone.ai.AgentStep.Artifact(
-                            path = abs,
-                            // 带项目名前缀（`aiui-test/app.json`）：用户核对"生成到了哪个项目"，
-                            // 只给文件名时多项目并行会看不出归属。
-                            label = "$real/$f",
-                            action = if (succeeded) {
-                                com.rokidlab.phone.ai.AgentStep.Action.CREATE
-                            } else {
-                                com.rokidlab.phone.ai.AgentStep.Action.WRITE
-                            },
-                        )
-                    )
-                }
                 // 轮次预算分账（详见 MAX_READONLY_ROUNDS 注释）：只读轮（查资料）与动作轮（落盘/装机等）
                 // 各自独立计数，避免 AIUI 任务的勘察把落盘额度吃光。混合轮按动作轮计费。
                 var readOnlyRounds = 0
@@ -3915,7 +3839,7 @@ private fun executeToolInTurn(
                                 // —— 这就是 gps-live 案每轮多烧 2 次模型调用的来源。
                                 // 不重建是因为 in-flight 的 assistant(tool_calls)/tool 配对在 messages 里，
                                 // 劈散会被服务端 400；所以改用**追加显式覆盖**（幂等、位置更靠后＝优先级更高）。
-                                neutralizeMenuTail()
+                                AiMainLoopPure.neutralizeMenuTail(messages, activeTools.size) { Log.i(TAG, it) }
                             }
                             Log.i(
                                 TAG,
@@ -4346,9 +4270,9 @@ private fun executeToolInTurn(
                                 //   （终态那次会以同 key 覆盖掉这条）。
                                 val isCodeFileStep = tc.name == ToolRegistry.TOOL_CODE_FILE
                                 val runningArtifacts = if (isCodeFileStep) {
-                                    saveCodeArtifact(tc.arguments, succeeded = false)
+                                    AiMainLoopPure.saveCodeArtifact(session.appContext, tc.arguments, succeeded = false)
                                 } else {
-                                    AgentStep.artifactOf(tc.name, tc.arguments, artifactBaseDirOf(tc.arguments))
+                                    AgentStep.artifactOf(tc.name, tc.arguments, AiMainLoopPure.artifactBaseDirOf(session.appContext, tc.arguments))
                                 }
                                 onTrace?.invoke(
                                     AgentStep.tool(
@@ -4388,7 +4312,7 @@ private fun executeToolInTurn(
                                             // 产物芯片：内层文件工具的参数同样带 project/path，
                                             // 与主循环工具行走同一套解析（解析不出 → 无芯片，不猜路径）
                                             artifacts = AgentStep.artifactOf(
-                                                toolName, argsJson, artifactBaseDirOf(argsJson),
+                                                toolName, argsJson, AiMainLoopPure.artifactBaseDirOf(session.appContext, argsJson),
                                             ),
                                         ),
                                     )
@@ -4453,12 +4377,13 @@ private fun executeToolInTurn(
                                 // 参数推出的产物（ARTIFACT_SPECS）+ 工具回报的产物（ProducedFileSink）
                                 // 合并；按路径去重，参数推的那条优先（它的 action 更精确，如 READ/WRITE）。
                                 val baseArts = if (tc.name == ToolRegistry.TOOL_CODE_FILE) {
-                                    saveCodeArtifact(
+                                    AiMainLoopPure.saveCodeArtifact(
+                                        session.appContext,
                                         tc.arguments,
                                         results[idx]?.startsWith("已生成") == true,
                                     )
                                 } else {
-                                    AgentStep.artifactOf(tc.name, tc.arguments, artifactBaseDirOf(tc.arguments))
+                                    AgentStep.artifactOf(tc.name, tc.arguments, AiMainLoopPure.artifactBaseDirOf(session.appContext, tc.arguments))
                                 }
                                 val arts = if (reportedFiles.isEmpty()) {
                                     baseArts
@@ -4732,7 +4657,7 @@ private fun executeToolInTurn(
                         if (tc.name == ToolRegistry.TOOL_CODE_FILE) {
                             codeGenUsed = true
                             if (results[idx]?.startsWith("已生成") == true) {
-                                codeFileTargetOf(tc)?.let { (p, f) ->
+                                AiMainLoopPure.codeFileTargetOf(tc)?.let { (p, f) ->
                                     val files = genFilesByProject.getOrPut(p) { LinkedHashSet() }
                                     files.add(f)
                                     // ★ 多文件生成汇总进度（2026-10-12 对标 Codex）：每成功落一个
@@ -5214,9 +5139,13 @@ private fun executeToolInTurn(
                             buildMessages = buildMessages,
                             isCodeGenCall = isCodeGenCall,
                             buildTools = buildTools,
-                            artifactBaseDirOf = ::artifactBaseDirOf,
-                            saveCodeArtifact = ::saveCodeArtifact,
-                            codeFileTargetOf = ::codeFileTargetOf,
+                            artifactBaseDirOf = { args: String ->
+                                AiMainLoopPure.artifactBaseDirOf(session.appContext, args)
+                            },
+                            saveCodeArtifact = { args: String, ok: Boolean ->
+                                AiMainLoopPure.saveCodeArtifact(session.appContext, args, ok)
+                            },
+                            codeFileTargetOf = AiMainLoopPure::codeFileTargetOf,
                             // ★ 2a：收尾阶段按 SUMMARY 映射取 effort 覆盖（off=null / deep=high / auto=low）
                             effortOverride = com.rokidlab.phone.ai.llm.ThinkingPolicy.phaseEffort(
                                 thinkMode,

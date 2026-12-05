@@ -1,6 +1,6 @@
 # `sendAiTextViaLink` 巨型函数拆分方案
 
-> 状态：Step 0 已落地（`AiMainLoopContractTest`），后续步骤待执行。2026-12-05。
+> 状态：Step 0/1 已落地（契约测试 + 4 个辅助函数外提），Step 2 待执行。2026-12-05。
 > 对象：`phone-app/.../domain/AiConversationService.kt:2389-5874`，3486 行单函数。
 > 类规模：6008 行；该函数零直接单测。
 
@@ -66,21 +66,27 @@
 
 ## 3. 三层切法（按风险从低到高）
 
-### 第一层：零依赖纯函数外提（低风险，可立即做）
+### 第一层：辅助函数外提（低风险，✅ Step 1 已落地）
 
-把局部 fun 中**不捕获外部状态**的提到 `object AiMainLoopPure` 新文件：
+把下面 4 个局部 fun 提到 `object AiMainLoopPure` 新文件（`AiMainLoopPure.kt`）。
+🔴 **依赖列经 Step 1 实测修正**：初稿把它写成"零依赖纯函数"是误判——4 个里只有 `codeFileTargetOf` 真正零依赖；其余把捕获的 `messages` / `activeTools.size` / `Log` / `session.appContext` 全部转成显式参数（用户拍板"4 个全提，依赖显式化"），函数体逐字搬运、行为零变更。
 
-| 局部 fun | 行号 | 依赖 | 处置 |
+| 局部 fun | 原行号 | **实测依赖** | 处置 |
 |---|---|---|---|
-| `neutralizeMenuTail` | :3379 | 入参 messages | 纯函数 → `object`，补单测 |
-| `codeFileTargetOf` | :3467 | 入参 tc | 纯函数 → `object`，补单测 |
-| `artifactBaseDirOf` | :3475 | 入参 argsRaw + companion | 纯函数 → `object`，补单测 |
-| `saveCodeArtifact` | :3489 | 写产物文件 + 回调 | 有 IO，留第二层 |
+| `neutralizeMenuTail` | :3379 | 捕获 `messages`（可变 JSONArray）、`activeTools.size`、`Log.i(TAG)` | 转显式参数 `messages/toolCount/log` → `object`，补单测 |
+| `codeFileTargetOf` | :3467 | 入参 tc（唯一真纯函数，包装 `AiToolParamRepair.codeFileTarget`） | → `object`，补单测 |
+| `artifactBaseDirOf` | :3475 | 捕获 `session.appContext` | 转显式参数 `context` → `object` |
+| `saveCodeArtifact` | :3489 | 捕获 `session.appContext`（只解析路径，**不写文件**，初稿"有 IO"判定不准） | 转显式参数 `context` → `object` |
 | `residentNames` | :3127 | `pickedToolHistory` 成员 | 转显式参数 → 第二层 |
 | `projectRules` | :3240 | 缓存字段 + companion | 留第二层 |
 | `callModel` | :3725 | 大量捕获（cfg/messages/onTrace…） | 留第三层 |
 | `runToolWorker` | :4295 | 大量捕获 + 下标并行写 | 留第三层 |
 | `sendTtsPlay` / `sendTtsPlayWithRetry` | :5793/:5808 | link + 共享变量 | 留第二层（下行段一起抽） |
+
+**Step 1 单测边界**：`neutralizeMenuTail` / `codeFileTargetOf` 有真实 JVM 行为单测（9 条）；
+`artifactBaseDirOf` / `saveCodeArtifact` 依赖 Android Context，本工程 test 依赖只有 junit + org.json
+（无 Robolectric / mock 框架），造不出 Context —— 其搬运正确性由 `AiMainLoopContractTest` 的
+结构不变量 + 编译保证，行为验证仍属真机那一环。不为凑覆盖率造假 Context 假装测过。
 
 ⚠️ **并发取证先做**：`runToolWorker` 按下标写 `results[idx]` / `lookImages[idx]`，技能里明确这类"分槽数组互不重叠"**不需要加锁**——不要看多线程就加 `@Volatile`/锁，那会掩盖真实共享面。在 KDoc 写明"若挪到工作线程必须补同步"即可。
 
@@ -156,8 +162,8 @@
 
 | 阶段 | 内容 | 提交 |
 |---|---|---|
-| Step 0 | 契约测试 + 基线 | 1 个 commit |
-| Step 1 | 4 个纯函数外提 + 单测 | 1 个 commit |
+| Step 0 | 契约测试 + 基线 | ✅ `0faf3ce` |
+| Step 1 | 4 个辅助函数外提 + 单测（依赖显式化） | 1 个 commit |
 | Step 2a | `prepareAgentTurn` 抽取 | 1 个 commit |
 | Step 2b | `runAgentLoop` 抽取 | 1 个 commit |
 | Step 2c | `deliverGlassesResult` 抽取 | 1 个 commit |
