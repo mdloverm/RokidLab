@@ -1,6 +1,6 @@
 # `sendAiTextViaLink` 巨型函数拆分方案
 
-> 状态：Step 0/1 已落地（契约测试 + 4 个辅助函数外提），Step 2 待执行。2026-12-05。
+> 状态：Step 0/1/2a 已落地（契约测试 + 4 个辅助函数外提 + `prepareAgentTurn` 装配段外提），Step 2b/2c 待执行。2026-12-05。
 > 对象：`phone-app/.../domain/AiConversationService.kt:2389-5874`，3486 行单函数。
 > 类规模：6008 行；该函数零直接单测。
 
@@ -97,7 +97,7 @@
 | 新方法 | 覆盖原行 | 依赖包 | 风险点 |
 |---|---|---|---|
 | `runOfficialInterrupt` | 2515-2539 | 无（已是成员） | 已抽，仅是确认 |
-| `prepareAgentTurn` | 2540-3587（装配段） | `deps`: generation/text/cfg 回调/8 个类成员；`st`: activeTools/aiuiMode/… | 10 个局部 fun 中 4 个在此；**别顺手改装配顺序** |
+| `prepareAgentTurn` | ✅ 实际 2572-3406（835 行，到 `execCtx` 构造为止） | `AgentTurnPrepareDeps` 15 项（入口参数 + replyRef/agentTurn/isSuperseded/turnSurface）；`AgentTurnPreparation` 28 项回传（含 `route`/`execCtx`，调用方按原 val/var 抄回） | `residentNames` 局部 fun 因主循环 4643 仍调用，提升为成员；快路命中返回 null 由调用点 `?: return@launchAiGeneration` 承接；**别顺手改装配顺序** |
 | `runAgentLoop` | 3588-5410（for 循环） | `deps`: callModel/runToolWorker/budget/isSuperseded；`st`: messages/toolCalls/reply… | 最大块；5 个 `return@launchAiGeneration` 要保留标签语义 |
 | `deliverGlassesResult` | 5460-5886（下行段） | `deps`: link/replyRef/flags；`st`: asrResult/reply | 5 处提前 return 对应 onResult 收尾，**必须逐处核对回调调用一次且仅一次** |
 
@@ -134,7 +134,7 @@
 | 标记 | 函数体快照 2389-5874 | **全源集不变量（契约测试用）** |
 |---|---:|---:|
 | `[NEED_TOOLS]` | 22 | **54** |
-| `isSuperseded` | 14 | **26** |
+| `isSuperseded` | 14 | **31**（Step 2a +5：显式依赖接线） |
 | `onTrace?.invoke` | 24 | **38** |
 | `onResult?.invoke` | 10 | **30** |
 | `agentTurn?.finish` | 6 | **8** |
@@ -142,7 +142,7 @@
 | `visionRejectedRef` | 5 | **5** |
 | `pauseHitRef` | 3 | **3** |
 | `heartbeatStop` | 4 | **4** |
-| `readOnlyTools` | 22 | **52** |
+| `readOnlyTools` | 22 | **57**（Step 2a +5：显式依赖接线） |
 | `runSummaryPhase` | 2 | **4** |
 | `ToolRepetitionTracker` | 5 | **7** |
 
@@ -163,8 +163,8 @@
 | 阶段 | 内容 | 提交 |
 |---|---|---|
 | Step 0 | 契约测试 + 基线 | ✅ `0faf3ce` |
-| Step 1 | 4 个辅助函数外提 + 单测（依赖显式化） | 1 个 commit |
-| Step 2a | `prepareAgentTurn` 抽取 | 1 个 commit |
+| Step 1 | 4 个辅助函数外提 + 单测（依赖显式化） | ✅ `fa4c71c` |
+| Step 2a | `prepareAgentTurn` 抽取（装配段 835 行 + 29 个装配结果回传） | 1 个 commit |
 | Step 2b | `runAgentLoop` 抽取 | 1 个 commit |
 | Step 2c | `deliverGlassesResult` 抽取 | 1 个 commit |
 | Step 3 | 状态机细分（观察 2 周后决定） | 待定 |

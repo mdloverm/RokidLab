@@ -56,6 +56,44 @@ class AiMainLoopContractTest {
         )
     }
 
+    /**
+     * Step 2a 装配段外提的专属契约：28 个装配结果必须逐个抄回闭包局部，
+     * 且快路退出只能以 `return null` 交给调用点 `?: return@launchAiGeneration` 承接。
+     * 漏抄一个字段 = 编译绿但主循环读到默认值（静默裁切）。
+     */
+    @Test
+    fun `装配段回传字段与调用点抄回一一对应`() {
+        val src = serviceSource().readText(Charsets.UTF_8)
+        val clsStart = src.indexOf("private class AgentTurnPreparation(")
+        assertTrue("AgentTurnPreparation 声明消失", clsStart >= 0)
+        val clsEnd = src.indexOf("\n    )", clsStart)
+        assertTrue("AgentTurnPreparation 结束符消失", clsEnd > clsStart)
+        val fields = Regex("""val (\w+):""")
+            .findAll(src.substring(clsStart, clsEnd))
+            .map { it.groupValues[1] }
+            .toSet()
+        assertEquals("回传字段数漂移", 28, fields.size)
+
+        val callStart = src.indexOf("val prepared = prepareAgentTurn(")
+        assertTrue("prepareAgentTurn 调用点消失", callStart >= 0)
+        val callEnd = src.indexOf("val agentSession = com.rokidlab.phone.ai.AgentSessionManager", callStart)
+        assertTrue("回传抄回块结束符消失", callEnd > callStart)
+        val copied = Regex("""prepared\.(\w+)""")
+            .findAll(src.substring(callStart, callEnd))
+            .map { it.groupValues[1] }
+            .toSet()
+        assertEquals("回传字段与抄回点不一致：缺=${fields - copied} 多=${copied - fields}", fields, copied)
+
+        val fnStart = src.indexOf("private fun prepareAgentTurn(")
+        val fnEnd = src.indexOf("private fun residentNames(", fnStart)
+        assertTrue("prepareAgentTurn 边界异常", fnStart >= 0 && fnEnd > fnStart)
+        val body = src.substring(fnStart, fnEnd)
+        assertEquals("装配段残留标签 return", 0, occurrences(body, "return@launchAiGeneration"))
+        // projectRules() 局部 fun 内也有一条 `if (...) return null`，故只数独立成行的快路退出。
+        assertEquals("快路退出必须独立成行返回 null", 1, Regex("""^\s*return null$""", RegexOption.MULTILINE)
+            .findAll(body).count())
+    }
+
     /** 两泳道骨架仍在：局部 fun 可以搬家，但这些语义块不能消失。 */
     @Test
     fun `关键控制流锚点仍存在`() {
@@ -68,9 +106,14 @@ class AiMainLoopContractTest {
     private companion object {
         const val ANCHOR = "src/main/java/com/rokidlab/phone/domain/AiConversationService.kt"
 
+        /**
+         * Step 2a 基线调整：`isSuperseded` 26→31、`readOnlyTools` 52→57。
+         * 差值来自 `AgentTurnPrepareDeps` 的显式依赖接线（字段声明 + 别名 + 两处实参），
+         * 不是逻辑增减；正文逐字审计 820 行零差异。其余 10 个标记保持原值。
+         */
         val MARK_COUNTS = mapOf(
             "[NEED_TOOLS]" to 54,
-            "isSuperseded" to 26,
+            "isSuperseded" to 31,
             "onTrace?.invoke" to 38,
             "onResult?.invoke" to 30,
             "agentTurn?.finish" to 8,
@@ -78,7 +121,7 @@ class AiMainLoopContractTest {
             "visionRejectedRef" to 5,
             "pauseHitRef" to 3,
             "heartbeatStop" to 4,
-            "readOnlyTools" to 52,
+            "readOnlyTools" to 57,
             "runSummaryPhase" to 4,
             "ToolRepetitionTracker" to 7,
         )
@@ -89,7 +132,7 @@ class AiMainLoopContractTest {
             "drainInbox", "executeToolWithApproval", "interject", "isAiBusy", "isReadOnlyTool",
             "isReplyEcho", "launchAiGeneration", "launchDedicatedLane", "notifyLongTaskDone",
             "rememberPickedTools", "requestGlassesContinueDialog", "requestGlassesOpenAi",
-            "requestPause", "runPtcProgram", "runSummaryPhase", "runToolInTurn",
+            "requestPause", "prepareAgentTurn", "residentNames", "runPtcProgram", "runSummaryPhase", "runToolInTurn",
             "sendAiTextMessage", "sendAiTextViaLink", "sendGlassesProcessLine",
             "sendGlassesProgress", "setAgentTraceSink", "setGlassesAiUiCallbacks",
             "speakNodeOnGlass", "stopSpeak", "syncPickedHistorySession", "toolArgProgressText",
@@ -107,7 +150,7 @@ class AiMainLoopContractTest {
             "fun residentNames(", "fun projectRules(", "fun neutralizeMenuTail(",
             "fun codeFileTargetOf(", "fun artifactBaseDirOf(", "fun saveCodeArtifact(",
             "fun callModel(", "fun runToolWorker(", "fun sendTtsPlay(",
-            "fun sendTtsPlayWithRetry(", "for (round in", "runSummaryPhase(",
+            "fun sendTtsPlayWithRetry(", "fun prepareAgentTurn(", "for (round in", "runSummaryPhase(",
             "while (!heartbeatStop.get())", "synchronized(aiSendLock)",
         )
 
