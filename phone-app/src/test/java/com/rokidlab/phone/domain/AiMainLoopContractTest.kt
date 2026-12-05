@@ -147,6 +147,54 @@ class AiMainLoopContractTest {
         assertEquals("正常出口数漂移", 1, occurrences(body, "exitTurn = false"))
     }
 
+
+    /**
+     * Step 2c 下行段外提的专属契约：14 个闭包捕获必须经 deps 显式传入且调用点逐一接线；
+     * 5 个跨 try 共享变量声明必须随段搬入（留在入口函数 = 死变量，搬丢 = 静默裁切）；
+     * 调用点必须留在 AI 泳道外层 try 之内（作用域要求，也是行为等价的前提）。
+     */
+    @Test
+    fun `下行段依赖实参与共享变量搬入一一对应`() {
+        val src = serviceSource().readText(Charsets.UTF_8)
+        val depStart = src.indexOf("private class AiReplyDeliverDeps(")
+        assertTrue("AiReplyDeliverDeps 声明消失", depStart >= 0)
+        val depEnd = src.indexOf("\n    )", depStart)
+        val depFields = Regex("""val (\w+):""")
+            .findAll(src.substring(depStart, depEnd))
+            .map { it.groupValues[1] }
+            .toSet()
+        assertEquals("下行依赖字段数漂移", 14, depFields.size)
+
+        val entryFn = src.indexOf("internal fun sendAiTextViaLink(")
+        assertTrue("入口函数声明消失", entryFn >= 0)
+        val callStart = src.indexOf("deliverGlassesResult(", entryFn)
+        assertTrue("deliverGlassesResult 调用点消失", callStart >= 0)
+        val callEnd = src.indexOf("} catch (e: Exception) {", callStart)
+        assertTrue("外层 catch 消失", callEnd > callStart)
+        val seg = src.substring(callStart, callEnd)
+        val depArgs = Regex("""^\s{16}(\w+) = \w+,$""", RegexOption.MULTILINE)
+            .findAll(seg).map { it.groupValues[1] }.toSet()
+        assertEquals("依赖实参与字段不一致：缺=${depFields - depArgs} 多=${depArgs - depFields}", depFields, depArgs)
+
+        val fnStart = src.indexOf("private fun deliverGlassesResult(")
+        val fnEnd = src.indexOf("internal fun sendAiTextViaLink(", fnStart)
+        assertTrue("deliverGlassesResult 边界异常", fnStart >= 0 && fnEnd > fnStart)
+        val body = src.substring(fnStart, fnEnd)
+        for (name in depFields) {
+            assertTrue("依赖 $name 缺别名", Regex("""val $name = deps\.$name""").containsMatchIn(body))
+        }
+        assertEquals("下行段残留标签 return", 0, occurrences(body, "return@launchAiGeneration"))
+        assertEquals("共享变量声明数漂移（应恰在方法内声明一次）", 1, occurrences(body, "var glassSpoken = \"\""))
+        assertEquals("cloudPcm 声明漂移", 1, occurrences(body, "var cloudPcm: ByteArray? = null"))
+        // 入口函数主体（synchronized 块内、调用点之前）不得再声明下行段共享变量
+        val entryStart = src.indexOf("synchronized(aiSendLock)")
+        val entrySeg = src.substring(entryStart, callStart)
+        assertEquals("入口函数残留 glassSpoken 声明", 0, occurrences(entrySeg, "var glassSpoken"))
+        assertEquals("入口函数残留 cloudPcm 声明", 0, occurrences(entrySeg, "var cloudPcm"))
+        assertEquals("入口函数残留 asrResult 声明", 0, occurrences(entrySeg, "var asrResult"))
+        assertEquals("入口函数残留 endResult 声明", 0, occurrences(entrySeg, "var endResult"))
+    }
+
     /** 两泳道骨架仍在：局部 fun 可以搬家，但这些语义块不能消失。 */
     @Test
     fun `关键控制流锚点仍存在`() {
@@ -162,18 +210,21 @@ class AiMainLoopContractTest {
         /**
          * Step 2a 基线调整：`isSuperseded` 26→31、`readOnlyTools` 52→57。
          * Step 2b 基线调整：`isSuperseded` 31→36、`pauseHitRef` 3→8、`readOnlyTools` 57→62。
-         * 两次差值都来自显式依赖接线（deps/st 字段声明 + 别名 + 两处实参），不是逻辑增减；
-         * 正文逐字审计（2a 820 行、2b 1585 行）零差异。其余 9 个标记保持原值。
+         * Step 2c 基线调整：`isSuperseded` 36→41、`visionRejectedRef` 5→10、`pauseHitRef` 8→13
+         * （依赖接线各 +5：deps 字段声明 + 别名 + 两处实参）；`onResult?.invoke` 30→31、
+         * `sendCustomCmd` 105→106（原下行 catch 复制成 AI 泳道 + 方法内同款两份，含注释）。
+         * 正文逐字审计（2a 820 行、2b 1585 行、2c 418 行 + 8 行共享变量）零差异。
+         * 其余 7 个标记保持原值。
          */
         val MARK_COUNTS = mapOf(
             "[NEED_TOOLS]" to 54,
-            "isSuperseded" to 36,
+            "isSuperseded" to 41,
             "onTrace?.invoke" to 38,
-            "onResult?.invoke" to 30,
+            "onResult?.invoke" to 31,
             "agentTurn?.finish" to 8,
-            "sendCustomCmd" to 105,
-            "visionRejectedRef" to 5,
-            "pauseHitRef" to 8,
+            "sendCustomCmd" to 106,
+            "visionRejectedRef" to 10,
+            "pauseHitRef" to 13,
             "heartbeatStop" to 4,
             "readOnlyTools" to 62,
             "runSummaryPhase" to 4,
@@ -186,7 +237,7 @@ class AiMainLoopContractTest {
             "drainInbox", "executeToolWithApproval", "interject", "isAiBusy", "isReadOnlyTool",
             "isReplyEcho", "launchAiGeneration", "launchDedicatedLane", "notifyLongTaskDone",
             "rememberPickedTools", "requestGlassesContinueDialog", "requestGlassesOpenAi",
-            "requestPause", "prepareAgentTurn", "residentNames", "runAgentLoop", "runPtcProgram", "runSummaryPhase", "runToolInTurn",
+            "deliverGlassesResult", "requestPause", "prepareAgentTurn", "residentNames", "runAgentLoop", "runPtcProgram", "runSummaryPhase", "runToolInTurn",
             "sendAiTextMessage", "sendAiTextViaLink", "sendGlassesProcessLine",
             "sendGlassesProgress", "setAgentTraceSink", "setGlassesAiUiCallbacks",
             "speakNodeOnGlass", "stopSpeak", "syncPickedHistorySession", "toolArgProgressText",
@@ -204,7 +255,7 @@ class AiMainLoopContractTest {
             "fun residentNames(", "fun projectRules(", "fun neutralizeMenuTail(",
             "fun codeFileTargetOf(", "fun artifactBaseDirOf(", "fun saveCodeArtifact(",
             "fun callModel(", "fun runToolWorker(", "fun sendTtsPlay(",
-            "fun sendTtsPlayWithRetry(", "fun prepareAgentTurn(", "fun runAgentLoop(", "for (round in", "runSummaryPhase(",
+            "fun sendTtsPlayWithRetry(", "fun prepareAgentTurn(", "fun runAgentLoop(", "fun deliverGlassesResult(", "for (round in", "runSummaryPhase(",
             "while (!heartbeatStop.get())", "synchronized(aiSendLock)",
         )
 

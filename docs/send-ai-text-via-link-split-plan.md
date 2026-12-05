@@ -1,6 +1,6 @@
 # `sendAiTextViaLink` 巨型函数拆分方案
 
-> 状态：Step 0/1/2a/2b 已落地（契约测试 + 辅助函数外提 + `prepareAgentTurn` 装配段 + `runAgentLoop` 主循环），Step 2c 待执行。2026-12-05。
+> 状态：Step 0/1/2a/2b/2c 已落地（契约测试 + 辅助函数外提 + `prepareAgentTurn` 装配段 + `runAgentLoop` 主循环 + `deliverGlassesResult` 下行段）。2026-12-05。
 > 对象：`phone-app/.../domain/AiConversationService.kt:2389-5874`，3486 行单函数。
 > 类规模：6008 行；该函数零直接单测。
 
@@ -99,7 +99,7 @@
 | `runOfficialInterrupt` | 2515-2539 | 无（已是成员） | 已抽，仅是确认 |
 | `prepareAgentTurn` | ✅ 实际 2572-3406（835 行，到 `execCtx` 构造为止） | `AgentTurnPrepareDeps` 15 项（入口参数 + replyRef/agentTurn/isSuperseded/turnSurface）；`AgentTurnPreparation` 28 项回传（含 `route`/`execCtx`，调用方按原 val/var 抄回） | `residentNames` 局部 fun 因主循环 4643 仍调用，提升为成员；快路命中返回 null 由调用点 `?: return@launchAiGeneration` 承接；**别顺手改装配顺序** |
 | `runAgentLoop` | ✅ 实际 3670-5252（1583 行 for 循环） | `AgentLoopDeps` 34 项只读；`AgentLoopState` 34 项 var 进出（writeBackState 回填）；callModel/runToolWorker 随体搬迁 | 循环内实际仅 2 处退出（抢占/暂停），改写为 `AgentLoopOutcome(exitTurn=true)`；分槽数组写保持不加锁 |
-| `deliverGlassesResult` | 5460-5886（下行段） | `deps`: link/replyRef/flags；`st`: asrResult/reply | 5 处提前 return 对应 onResult 收尾，**必须逐处核对回调调用一次且仅一次** |
+| `deliverGlassesResult` | ✅ 实际 5859-6276（418 行尾段） | `AiReplyDeliverDeps` 14 项；reply/asrResult/endResult/glassSpoken/cloudPcm 五个共享变量**只在下行段使用，声明搬入方法** | 实测仅 7 处独立提前 return + 5 处 `if (...) return` 守卫；尾段 return 语义与原「return 出函数」等价，无需 outcome；外层 try 的 catch 复制为 AI 泳道 + 方法内同款两份 |
 
 **切法铁律**（技能 §操作规程）：
 - 每步 `cp AiConversationService.kt .workbuddy/...-backup`，Python 脚本按行号切除 + `assert` 边界行内容 + 括号配平；
@@ -134,15 +134,15 @@
 | 标记 | 函数体快照 2389-5874 | **全源集不变量（契约测试用）** |
 |---|---:|---:|
 | `[NEED_TOOLS]` | 22 | **54** |
-| `isSuperseded` | 14 | **36**（2a +5 / 2b +5：显式依赖接线） |
+| `isSuperseded` | 14 | **41**（2a/2b/2c 各 +5：显式依赖接线） |
 | `onTrace?.invoke` | 24 | **38** |
-| `onResult?.invoke` | 10 | **30** |
+| `onResult?.invoke` | 10 | **31**（Step 2c +1：下行 catch 复制成两份同款） |
 | `agentTurn?.finish` | 6 | **8** |
-| `sendCustomCmd` | 20 | **105** |
-| `visionRejectedRef` | 5 | **5** |
-| `pauseHitRef` | 3 | **8**（Step 2b +5：显式依赖接线） |
+| `sendCustomCmd` | 20 | **106**（Step 2c +1：catch 注释随复制 +1） |
+| `visionRejectedRef` | 5 | **10**（Step 2c +5：显式依赖接线） |
+| `pauseHitRef` | 3 | **13**（2b/2c 各 +5：显式依赖接线） |
 | `heartbeatStop` | 4 | **4** |
-| `readOnlyTools` | 22 | **62**（2a +5 / 2b +5：显式依赖接线） |
+| `readOnlyTools` | 22 | **62**（2a/2b 各 +5：显式依赖接线） |
 | `runSummaryPhase` | 2 | **4** |
 | `ToolRepetitionTracker` | 5 | **7** |
 
@@ -165,7 +165,8 @@
 | Step 0 | 契约测试 + 基线 | ✅ `0faf3ce` |
 | Step 1 | 4 个辅助函数外提 + 单测（依赖显式化） | ✅ `fa4c71c` |
 | Step 2a | `prepareAgentTurn` 抽取（装配段 835 行 + 28 个装配结果回传） | ✅ `8494e64` |
-| Step 2b | `runAgentLoop` 抽取（主循环 1583 行，34 依赖 + 34 状态） | 1 个 commit |
+| Step 2b | `runAgentLoop` 抽取（主循环 1583 行，34 依赖 + 34 状态） | ✅ `72b5c59` |
+| Step 2c | `deliverGlassesResult` 抽取（下行段 418 行 + 14 依赖 + 5 共享变量搬入，无需 outcome） | 1 个 commit |
 | Step 2b | `runAgentLoop` 抽取 | 1 个 commit |
 | Step 2c | `deliverGlassesResult` 抽取 | 1 个 commit |
 | Step 3 | 状态机细分（观察 2 周后决定） | 待定 |
