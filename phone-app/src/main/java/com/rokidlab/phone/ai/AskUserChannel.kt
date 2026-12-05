@@ -5,6 +5,9 @@ import android.util.Log
 import com.rokid.cxr.Caps
 import com.rokidlab.phone.R
 import com.rokidlab.phone.glasses.AiChannel
+import com.rokidlab.phone.glasses.GlassesDisplayGate
+import com.rokidlab.phone.glasses.GlassesHandshake
+import com.rokidlab.phone.glasses.LinkProtocol
 import com.rokidlab.phone.permission.PermissionBridge
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
@@ -98,10 +101,14 @@ internal object AskUserChannel {
             Log.w(TAG, "cannot launch ask dialog (no BAL exemption / not foreground)")
             return null
         }
-        notifyGlasses(question)
         val id = "au-${System.currentTimeMillis()}-${seq.incrementAndGet()}"
         val waiter = Waiter()
         pending[id] = waiter
+        // 眼镜选择题：恰好 2 项时把 A/B 原文记下来，作答时回填给模型。
+        if (question.options.size == 2) {
+            glassesChoiceOptions[id] = question.options[0].label to question.options[1].label
+        }
+        notifyGlasses(question, id)
         return try {
             ctx.startActivity(
                 // ⚠️ 把等待上限一并传进界面（2026-10-13 审计修 M2）：界面据此在**同一时刻**
@@ -124,24 +131,40 @@ internal object AskUserChannel {
             null
         } finally {
             pending.remove(id)
+            glassesChoiceOptions.remove(id)
+            // 无论手机点选 / 眼镜作答 / 超时 / 中断：都要关眼镜窗 + 归还显示占用。
+            // 关窗幂等（手机已作答时眼镜端 respond 已清过一次，再发一次无害）。
+            notifyGlassesClose(id)
+            releaseGate(id)
         }
     }
 
     /**
-     * 眼镜端提醒（尽力而为，失败静默）：TTS 一句「有问题需要你选择，请看手机」。
-     * 不下发选项原文 —— 眼镜上念一堆选项既念不完也无法作答，只会把用户绕晕。
+     * 眼镜端提醒（尽力而为，失败静默）。
+     *
+     * 2026-12-04 起分两种：
+     * - **恰好 2 个候选项**：走选择题确认通道（[TOPIC_TOOL_CONFIRM] mode=choice），
+     *   眼镜显示「点头=A / 摇头=B」，用户不必掏手机即可作答。id 用 `au-` 前缀，
+     *   回执由 [onGlassesAnswer] 分流。
+     * - **其它情况**（>2 项 / 纯自由输入）：退回 TTS 一句「有问题需要你选择，请看手机」，
+     *   不下发选项原文 —— 眼镜上念一堆选项既念不完也无法作答。
+     *
+     * @param id 本次 ask 的 waiter id（`au-` 前缀），选择题作答回执要靠它认领
+     * @return 是否成功下发眼镜选择题（true 时 [onGlassesAnswer] 可能先于手机点选到达）
      */
-    private fun notifyGlasses(question: AskUser.Question) {
+    private fun notifyGlasses(question: AskUser.Question, id: String?): Boolean {
+        if (id != null && question.options.size == 2) {
+            if (sendGlassesChoice(id, question)) return true
+        }
+        // 兜底：选择题下发失败或不支持 → 纯 TTS 提醒看手机
         runCatching {
-            val s = GlassToolConfirmChannel.global.liveSession() ?: return
-            val link = s.cxrLink ?: return
+            val s = GlassToolConfirmChannel.global.liveSession() ?: return false
+            val link = s.cxrLink ?: return false
             val caps = Caps()
-            // 2026-11-27：硬编码文案迁语言包（本对象 init 时存了 appContext）
-            val hint = appContext?.getString(R.string.ask_user_tts_hint) ?: return
+            val hint = appContext?.getString(R.string.ask_user_tts_hint) ?: return false
             AiChannel.encodeTtsPlay(hint).forEach { caps.write(it) }
             val r = s.rawSendCustomCmd(link, AiChannel.TOPIC_TTS_PLAY, caps)
             if (r == 0) {
-                // 口型数据面：眼镜端 TTS 提醒也让数字人嘴动（文本伪包络）
                 com.rokidlab.phone.glasses.MouthHudFeed.startSynthetic(
                     hint,
                     com.rokidlab.phone.glasses.MouthEnvelope.estimateDurationMs(hint),
@@ -149,6 +172,140 @@ internal object AskUserChannel {
             }
             Log.i(TAG, "glasses tts hint sent -> $r (q=${question.text.take(20)})")
         }.onFailure { Log.w(TAG, "glasses tts hint failed: ${it.message}") }
+        return false
+    }
+
+    /**
+     * 下发眼镜选择题。caps = [id, tool, summary, mode, optA, optB]，
+     * 尾部三字段是 2026-12-04 选择题扩展，旧眼镜端读不到 ⇒ 退化成二值确认窗（无害）。
+     */
+    private fun sendGlassesChoice(id: String, question: AskUser.Question): Boolean {
+        val s = GlassToolConfirmChannel.global.liveSession() ?: return false
+        val link = s.cxrLink ?: return false
+        if (GlassesHandshake.supports(LinkProtocol.Cap.TOOL_CONFIRM) == false) return false
+        // 手势作答依赖 IMU 数据流 + 规则引擎活着（与工具确认同一套保活，见
+        // GlassToolConfirmChannel.ensureApprovalGestureAlive）：未武装时点头没反应，
+        // 用户会对着选择题白等。失败只记日志，不影响选择题本身下发。
+        runCatching {
+            com.rokidlab.phone.glasses.MotionRuleEngine.init(s.appContext)
+            com.rokidlab.phone.glasses.MotionRuleEngine.start()
+            val staleMs = System.currentTimeMillis() -
+                (com.rokidlab.phone.glasses.MotionBuffer.latest()?.t ?: 0L)
+            if (staleMs > 15_000L) s.deviceControl.sendImuControl(true)
+        }.onFailure { Log.w(TAG, "choice gesture re-arm failed: ${it.message}") }
+        // 选择题同样是模态层：acquire 清场，避免 HUD/图片盖住题目。
+        // token 存进映射，作答/超时/中断时原样归还（防与并发的工具确认串味）。
+        val gateToken = GlassesDisplayGate.acquire(GlassesDisplayGate.Layer.CONFIRM)
+        glassesChoiceGateToken[id] = gateToken
+        val a = glassesLabel(question.options[0].label)
+        val b = glassesLabel(question.options[1].label)
+        val summary = glassesLabel(question.text)
+        return runCatching {
+            val caps = Caps()
+            caps.write(id)
+            caps.write(AskUser.TOOL_NAME)
+            caps.write(summary)
+            caps.write(LinkProtocol.CONFIRM_MODE_CHOICE)
+            caps.write(a)
+            caps.write(b)
+            val r = s.rawSendCustomCmd(link, LinkProtocol.TOPIC_TOOL_CONFIRM, caps)
+            Log.i(TAG, "glasses choice sent (id=$id a=${a.take(12)} b=${b.take(12)}) -> $r")
+            r >= 0
+        }.onFailure {
+            Log.w(TAG, "glasses choice send failed: ${it.message}")
+            GlassesDisplayGate.release(GlassesDisplayGate.Layer.CONFIRM, gateToken)
+        }.getOrDefault(false)
+    }
+
+    /** 眼镜端一行显示的文本上限（小屏，防止长题目/长选项铺屏 —— 今天的确认铺屏坑） */
+    internal const val MAX_GLASSES_CHOICE_CHARS = 20
+
+    internal fun glassesLabel(raw: String): String = raw.trim().take(MAX_GLASSES_CHOICE_CHARS)
+
+    /**
+     * 二值作答 → 选项原文（纯函数，可 JVM 单测）：
+     * yes（点头）= A，no（摇头）= B；无映射返回 null（调用方忽略）。
+     */
+    internal fun choiceLabel(options: Pair<String, String>?, yes: Boolean): String? =
+        if (yes) options?.first else options?.second
+
+    /**
+     * 是否有等待中的眼镜选择题（MotionRuleEngine v2c 手势接管的生效条件之一）：
+     * 手势引擎在工具确认 pending 之后检查本项，把点头/摇头映射成选 A/选 B。
+     */
+    fun glassesChoicePending(): Boolean = glassesChoiceOptions.isNotEmpty()
+
+    /**
+     * 眼镜选择题的手势作答（由 MotionRuleEngine 检测到点头/摇头时调用，worker 线程）。
+     * @param yes true = 点头 = 选第一个选项；false = 摇头 = 选第二个选项
+     * @return true = 有等待中的选择题并已按手势回执；false = 无（手势无效果）
+     */
+    fun resolveByMotion(yes: Boolean): Boolean {
+        // 取最早挂起的一题（正常至多一个；并发多个按插入序）——ConcurrentHashMap
+        // 无顺序保证，这里只需任意一个有效作答，多题并发本就是异常场景。
+        val id = glassesChoiceOptions.keys.firstOrNull() ?: return false
+        Log.i(TAG, "resolve choice by motion (id=$id yes=$yes)")
+        onGlassesAnswer(id, yes, timedOut = false)
+        return true
+    }
+
+    /**
+     * 眼镜端作答回执（由 CxrLHiRokidSession 按 `au-` 前缀分流过来，binder 线程）。
+     * @param yes true = 点头 = 选第一个选项；false = 摇头 = 选第二个选项
+     * @param timedOut 眼镜端 30s 窗口到时未作答——不臆测成选 B，等手机或走 120s 超时
+     */
+    fun onGlassesAnswer(id: String, yes: Boolean, timedOut: Boolean = false) {
+        if (timedOut) {
+            // 超时关窗即可，绝不把"没作答"当成"选了 B"（AskUser.TIMEOUT_NOTE 契约）
+            Log.i(TAG, "glasses choice timed out (id=$id), no answer assumed")
+            releaseGate(id)
+            glassesChoiceOptions.remove(id)
+            notifyGlassesClose(id)
+            return
+        }
+        val w = pending[id] ?: run {
+            Log.w(TAG, "glasses answer for unknown/expired id=$id")
+            // 仍要通知眼镜关窗（可能手机已先作答，眼镜窗还挂着）
+            notifyGlassesClose(id)
+            return
+        }
+        val selected = glassesChoiceOptions[id]
+        val label = choiceLabel(selected, yes)
+        if (label == null) {
+            Log.w(TAG, "glasses answer id=$id has no mapped options")
+            return
+        }
+        // 走与手机点选相同的认领路径：onAnswer 会 remove waiter + countDown。
+        // 手机已先作答时这里拿到 false（expired），天然实现"先到先得"。
+        val claimed = onAnswer(id, declined = false, selected = listOf(label), freeText = "")
+        if (claimed) {
+            Log.i(TAG, "glasses choice answered (id=$id yes=$yes -> $label)")
+        }
+        releaseGate(id)
+        notifyGlassesClose(id)
+    }
+
+    /** 眼镜选择题 id → (A, B) 原文标签（作答时按 yes/no 取回原文回填给模型） */
+    private val glassesChoiceOptions = ConcurrentHashMap<String, Pair<String, String>>()
+
+    /** 眼镜选择题 id → 显示闸门 token（作答/超时/中断时原样归还） */
+    private val glassesChoiceGateToken = ConcurrentHashMap<String, Long>()
+
+    /** 归还选择题的显示占用并清理映射（幂等） */
+    private fun releaseGate(id: String) {
+        val token = glassesChoiceGateToken.remove(id) ?: return
+        GlassesDisplayGate.release(GlassesDisplayGate.Layer.CONFIRM, token)
+    }
+
+    /** 通知眼镜端关闭选择题悬浮窗（手势应答不经眼镜端按键路径，须显式清窗） */
+    private fun notifyGlassesClose(id: String) {
+        runCatching {
+            val s = GlassToolConfirmChannel.global.liveSession() ?: return
+            val link = s.cxrLink ?: return
+            val caps = Caps()
+            caps.write(id)
+            s.rawSendCustomCmd(link, LinkProtocol.TOPIC_TOOL_CONFIRM_CLOSE, caps)
+        }.onFailure { Log.w(TAG, "glasses choice close failed: ${it.message}") }
     }
 
     /**
@@ -187,8 +344,13 @@ internal object AskUserChannel {
      */
     fun abortAll() {
         val n = pending.size
+        pending.keys.forEach { notifyGlassesClose(it) }
         pending.values.forEach { it.latch.countDown() }
         pending.clear()
-        if (n > 0) Log.w(TAG, "aborted $n pending asks")
+        glassesChoiceOptions.clear()
+        if (n > 0) {
+            GlassesDisplayGate.clearAll("ask abortAll")
+            Log.w(TAG, "aborted $n pending asks")
+        }
     }
 }

@@ -176,14 +176,16 @@ export function clearInkRequestInterceptor() {
 
 export async function __inkFetch(input, init, metadata) {
   const signal = init?.signal;
+  const requestInit = { ...init };
   const resolved = await resolveInkFetchRequest(input, init, metadata);
   const fetchImpl = ensureFetchImplementation();
   if (signal !== undefined) resolved.init.signal = signal;
-  return fetchImpl(resolved.url, resolved.init);
+  return fetchImpl(resolved.url, { ...requestInit, ...resolved.init });
 }
 
 export async function fetchWithInkRequestInterceptor(input, init = {}, options = {}) {
   const signal = init.signal;
+  const requestInit = { ...init };
   const resolved = await resolveInkFetchRequest(
     input,
     init,
@@ -192,7 +194,7 @@ export async function fetchWithInkRequestInterceptor(input, init = {}, options =
   );
   const fetchImpl = ensureFetchImplementation(options.fetch);
   if (signal !== undefined) resolved.init.signal = signal;
-  return fetchImpl(resolved.url, resolved.init);
+  return fetchImpl(resolved.url, { ...requestInit, ...resolved.init });
 }
 
 globalThis.__inkFetch = __inkFetch;

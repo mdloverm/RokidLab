@@ -1006,21 +1006,6 @@ object KnowledgeBase {
         return "%$escaped%"
     }
 
-    /** 块得分（旧平铺计分，保留给潜在调用方）：每个命中的关键词贡献 1 + 出现次数 */
-    private fun scoreText(text: String, tokens: Set<String>): Double {
-        var score = 0.0
-        for (token in tokens) {
-            var count = 0
-            var idx = text.indexOf(token)
-            while (idx >= 0) {
-                count++
-                idx = text.indexOf(token, idx + token.length)
-            }
-            if (count > 0) score += 1.0 + count
-        }
-        return score
-    }
-
     /**
      * BM25 式混合评分：Σ idf(t) × tf·(k1+1)/(tf+k1)。
      * idf = ln(1 + (N-df+0.5)/(df+0.5))，稀有词（df 小）得分高、常见词得分低；

@@ -26,6 +26,53 @@ export const InkHostOperation = Object.freeze({
   Resources: Object.freeze({ List: 'resources.list', Read: 'resources.read' }),
 });
 
+// Pulling is independent of rendering and never calls a Provider inside WASM.
+function validateTelemetryProvider(provider) {
+  if (provider != null && typeof provider.onBatch !== 'function')
+    throw new TypeError('`telemetryProvider.onBatch` must be a function.');
+}
+
+class TelemetryDelivery {
+  #raw;
+  #provider;
+  #timer;
+  #state = { busy: false };
+  constructor(raw, provider) {
+    validateTelemetryProvider(provider);
+    this.#raw = raw;
+    this.#provider = provider;
+    this.#timer = setInterval(() => this.flush(), 250);
+    this.#timer.unref?.();
+  }
+  flush() {
+    const provider = this.#provider;
+    const state = this.#state;
+    if (!provider || state.busy || typeof this.#raw?.consumeTelemetryBatchJson !== 'function')
+      return;
+    const json = this.#raw.consumeTelemetryBatchJson();
+    if (!json) return;
+    state.busy = true;
+    try {
+      // Only the small admission state is retained by an unresolved Host promise.
+      Promise.resolve(provider.onBatch(JSON.parse(json)))
+        .catch((error) => {
+          console.error('Ink telemetry provider failed', error);
+        })
+        .finally(() => {
+          state.busy = false;
+        });
+    } catch (error) {
+      state.busy = false;
+      console.error('Ink telemetry provider failed', error);
+    }
+  }
+  close() {
+    clearInterval(this.#timer);
+    this.#raw = null;
+    this.#provider = null;
+  }
+}
+
 let bindingsPromise;
 let configuredNavigatorHost = null;
 let previewAppSequence = 0;
@@ -928,6 +975,37 @@ function serializeGeolocationPositionResponse(result) {
   });
 }
 
+function serializeGeocodeAddressResponse(result) {
+  let address = null;
+  if (result !== null) {
+    if (result == null || typeof result !== 'object' || Array.isArray(result)) {
+      throw new TypeError('geolocation.reverseGeocode() must return an address object or null.');
+    }
+    address = {};
+    for (const name of [
+      'formattedAddress',
+      'country',
+      'countryCode',
+      'region',
+      'city',
+      'district',
+      'street',
+      'streetNumber',
+      'postalCode',
+    ]) {
+      const value = result[name];
+      if (value != null && typeof value !== 'string') {
+        throw new TypeError(`Address field ${name} must be a string or null.`);
+      }
+      address[name] = value ?? null;
+    }
+  }
+  return serializeIpcResponseData({
+    type: 'Geolocation',
+    data: { type: 'Address', data: address },
+  });
+}
+
 function normalizeBatteryStatus(result, methodName = 'battery.start()') {
   if (result == null || typeof result !== 'object' || Array.isArray(result)) {
     throw new TypeError(`\`${methodName}\` must resolve to a battery status object.`);
@@ -1454,6 +1532,7 @@ const HOST_CAPABILITY_SERIALIZERS = {
     updateRecognitionContext: () => serializeSuccessResponse(),
   },
   geolocation: {
+    reverseGeocode: (result) => serializeGeocodeAddressResponse(result),
     getCurrentPosition: (result) => serializeGeolocationPositionResponse(result),
     watchPosition: () => serializeSuccessResponse(),
     clearWatch: () => serializeSuccessResponse(),
@@ -2179,13 +2258,192 @@ function statusBarState(result, request) {
   };
 }
 
-function normalizeHostCapabilities(capabilities, eventTarget = null, previousCleanup = null) {
+const MAPS_ERROR_REASONS = [
+  'unsupported',
+  'busy',
+  'invalid-state',
+  'permission-denied',
+  'destination-not-found',
+  'destination-ambiguous',
+  'position-unavailable',
+  'route-not-found',
+  'service-unavailable',
+  'cancelled',
+  'timeout',
+  'internal-error',
+];
+const MAPS_STATES = ['starting', 'active', 'rerouting', 'ending', 'unknown', 'ended'];
+const MAPS_MODES = ['walking', 'cycling', 'driving'];
+const MAPS_END_REASONS = ['requested', 'user', 'arrived', 'interrupted', 'error'];
+
+function mapsHostError(cause, fallback = 'internal-error') {
+  const reason = MAPS_ERROR_REASONS.includes(cause?.reason) ? cause.reason : fallback;
+  return new Error(`MAPS_${reason}: ${cause?.message || String(cause)}`);
+}
+
+function normalizeMapsDestination(value) {
+  if (
+    value?.type === 'poi' &&
+    value.provider === 'amap' &&
+    typeof value.id === 'string' &&
+    value.id.trim() &&
+    !('address' in value)
+  ) {
+    return { type: 'poi', provider: 'amap', id: value.id.trim() };
+  }
+  if (
+    value?.type === 'address' &&
+    typeof value.address === 'string' &&
+    value.address.trim() &&
+    !('id' in value) &&
+    !('provider' in value)
+  ) {
+    return { type: 'address', address: value.address.trim() };
+  }
+  throw mapsHostError(new Error('Invalid Maps destination'));
+}
+
+function normalizeMapsSnapshot(value, sessionId = null) {
+  if (
+    !value ||
+    typeof value.sessionId !== 'string' ||
+    !value.sessionId.trim() ||
+    (sessionId && value.sessionId !== sessionId) ||
+    !Number.isSafeInteger(value.version) ||
+    value.version < 1 ||
+    !MAPS_STATES.includes(value.state) ||
+    !MAPS_MODES.includes(value.travelMode) ||
+    (value.state === 'ended'
+      ? !MAPS_END_REASONS.includes(value.endReason)
+      : value.endReason != null) ||
+    (value.endReason === 'error' && !value.error) ||
+    (value.error &&
+      (!MAPS_ERROR_REASONS.includes(value.error.reason) || typeof value.error.message !== 'string'))
+  ) {
+    throw mapsHostError(new Error('Invalid Maps session snapshot'));
+  }
+  return {
+    sessionId: value.sessionId,
+    version: value.version,
+    state: value.state,
+    destination: normalizeMapsDestination(value.destination),
+    travelMode: value.travelMode,
+    endReason: value.endReason ?? null,
+    error: value.error ? { reason: value.error.reason, message: value.error.message } : null,
+  };
+}
+
+function createMapsHostCapability(capability, onInterrupted) {
+  const required = ['getCapabilities', 'navigate', 'reroute', 'end', 'getSession'];
+  const configured = capability && required.every((key) => typeof capability[key] === 'function');
+  const owners = new Map();
+  let disposed = false;
+  let closeTask = Promise.resolve();
+  let cleanup = null;
+  return {
+    source: capability,
+    acceptEvent(detail) {
+      return (
+        !disposed &&
+        configured &&
+        detail?.snapshot &&
+        owners.get(detail.targetId) === detail.snapshot.sessionId
+      );
+    },
+    release() {
+      if (disposed) return;
+      closeTask = closeTask.then(() => capability?.onCloseRequested?.()).catch(console.error);
+      return closeTask;
+    },
+    dispose() {
+      if (cleanup) return cleanup;
+      disposed = true;
+      const interrupted = [...owners];
+      owners.clear();
+      for (const [targetId, sessionId] of interrupted) onInterrupted?.(targetId, sessionId);
+      cleanup = closeTask.then(() => capability?.onDestroy?.()).catch(console.error);
+      return cleanup;
+    },
+    async invoke(method, request) {
+      if (disposed) throw mapsHostError(new Error('Maps host was replaced'), 'service-unavailable');
+      if (!configured) {
+        if (method === 'getCapabilities')
+          return {
+            type: 'Maps',
+            data: { type: 'Capabilities', data: { supported: false, travelModes: [] } },
+          };
+        throw mapsHostError(new Error('Maps capability is not configured'), 'unsupported');
+      }
+      if (!required.includes(method))
+        throw mapsHostError(new Error('Unknown Maps method'), 'unsupported');
+      if (method !== 'getCapabilities') {
+        requireStringField(request.targetId, 'targetId', 'maps');
+        requireStringField(request.sessionId, 'sessionId', 'maps');
+        if (method !== 'getSession') requireStringField(request.operationId, 'operationId', 'maps');
+        if (method === 'navigate' || method === 'reroute') {
+          request = { ...request, destination: normalizeMapsDestination(request.destination) };
+          if (!MAPS_MODES.includes(request.travelMode))
+            throw mapsHostError(new Error('Invalid Maps travelMode'));
+        }
+        if (method === 'navigate') owners.set(request.targetId, request.sessionId);
+        else if (owners.get(request.targetId) !== request.sessionId) {
+          throw mapsHostError(
+            new Error('Maps session belongs to another host or instance'),
+            'invalid-state',
+          );
+        }
+      }
+      let result;
+      try {
+        result = await capability[method](request);
+      } catch (cause) {
+        if (disposed)
+          throw mapsHostError(new Error('Maps host was replaced'), 'service-unavailable');
+        throw mapsHostError(cause);
+      }
+      if (disposed) throw mapsHostError(new Error('Maps host was replaced'), 'service-unavailable');
+      if (method === 'getCapabilities') {
+        if (
+          typeof result?.supported !== 'boolean' ||
+          !Array.isArray(result.travelModes) ||
+          result.travelModes.some((mode) => !MAPS_MODES.includes(mode))
+        ) {
+          throw mapsHostError(new Error('Invalid Maps capabilities'));
+        }
+        return {
+          type: 'Maps',
+          data: {
+            type: 'Capabilities',
+            data: {
+              supported: result.supported,
+              travelModes: result.supported ? [...new Set(result.travelModes)] : [],
+            },
+          },
+        };
+      }
+      const snapshot = normalizeMapsSnapshot(result, request.sessionId);
+      return { type: 'Maps', data: { type: 'Session', data: snapshot } };
+    },
+  };
+}
+
+function normalizeHostCapabilities(
+  capabilities,
+  eventTarget = null,
+  previousCleanup = null,
+  previousMaps = null,
+  onMapsInterrupted = null,
+) {
   const normalizedCapabilities = ensureHostCapabilitiesObject(capabilities);
   const defaultMediaCapability = createDefaultBrowserMediaCapability(eventTarget);
   if (!normalizedCapabilities && !defaultMediaCapability) {
     return null;
   }
 
+  const maps =
+    previousMaps?.source && previousMaps.source === normalizedCapabilities?.maps
+      ? previousMaps
+      : createMapsHostCapability(normalizedCapabilities?.maps, onMapsInterrupted);
   let statusBarQueue = Promise.resolve(previousCleanup);
   let lastStatusBarRequest = null;
   let disposed = false;
@@ -2207,14 +2465,26 @@ function normalizeHostCapabilities(capabilities, eventTarget = null, previousCle
   };
 
   return {
-    release: releaseStatusBar,
-    dispose() {
+    mapsHost: maps,
+    acceptMapsEvent: (detail) => maps.acceptEvent(detail),
+    release() {
+      return Promise.all([releaseStatusBar(), maps.release()]);
+    },
+    dispose(retainedMaps = null) {
       if (cleanup) return cleanup;
       disposed = true;
-      cleanup = releaseStatusBar();
+      cleanup = Promise.all([
+        releaseStatusBar(),
+        maps.source && maps.source === retainedMaps ? null : maps.dispose(),
+      ]);
       return cleanup;
     },
     async handleRequest(capability, method, requestJson) {
+      if (capability === 'maps') {
+        return serializeIpcResponseData(
+          await maps.invoke(method, parseHostCapabilityRequest(requestJson, capability, method)),
+        );
+      }
       if (capability === 'window' && method === 'setPreferredStatusBarVisibility') {
         const request = parseHostCapabilityRequest(requestJson, capability, method);
         if (
@@ -2270,7 +2540,18 @@ function normalizeHostCapabilities(capabilities, eventTarget = null, previousCle
       if (capability === 'mediaLibrary' && method === 'save') {
         request.data = Uint8Array.from(request.data || []);
       }
-      const result = await hook(request);
+      let result;
+      try {
+        result = await hook(request);
+      } catch (error) {
+        if (capability === 'geolocation' && method === 'reverseGeocode') {
+          const code = ['UNAVAILABLE', 'TIMEOUT'].includes(error?.code)
+            ? error.code
+            : 'PROVIDER_ERROR';
+          throw new Error(`${code}: ${error?.message || String(error)}`);
+        }
+        throw error;
+      }
       return serializer(result, request);
     },
   };
@@ -2540,6 +2821,17 @@ function buildMediaRecordingEvent(eventType, variant, detail, data) {
 }
 
 const HOST_CAPABILITY_EVENT_BUILDERS = {
+  'maps.sessionchange': (detail) => {
+    const payload = requireDetailObject(detail, 'maps.sessionchange');
+    return createIpcEvent(
+      'maps.sessionchange',
+      requireStringField(payload.targetId, 'targetId', 'maps.sessionchange'),
+      {
+        type: 'Maps',
+        data: { type: 'SessionChange', data: normalizeMapsSnapshot(payload.snapshot) },
+      },
+    );
+  },
   'window.statusBarChange': (detail) => {
     const payload = requireDetailObject(detail, 'window.statusBarChange');
     const pageId = requireStringField(payload.pageId, 'pageId', 'window.statusBarChange');
@@ -3209,6 +3501,47 @@ class AppModelContext extends EventTarget {
   }
 }
 
+function instantiateInkWebView(
+  bindings,
+  {
+    width,
+    height,
+    scaleFactor = 1,
+    appFps = 60,
+    layoutMode = 'bounded',
+    themeName = null,
+    themeCss = null,
+    systemAgent = false,
+    permissionChecks = false,
+    permissionRequests = false,
+    loopbackRoutingPolicy = 'default-transport',
+    hostPackages = [],
+    hostFontsDir = null,
+    displayColor = normalizeDisplayColor(),
+    scriptExecution = normalizeScriptExecutionOptions(),
+  },
+) {
+  return new bindings.InkWebView(
+    width,
+    height,
+    scaleFactor,
+    appFps,
+    layoutMode,
+    themeName,
+    themeCss,
+    systemAgent,
+    permissionChecks,
+    permissionRequests,
+    loopbackRoutingPolicy,
+    configuredNavigatorHost,
+    hostPackages,
+    hostFontsDir,
+    displayColor.mode,
+    displayColor.bits,
+    scriptExecution,
+  );
+}
+
 export class InkView {
   #appModelContext;
   get modelContext() {
@@ -3222,6 +3555,7 @@ export class InkView {
   }
   static async create(options) {
     const config = options || {};
+    validateTelemetryProvider(config.telemetryProvider);
     const width = Number(config.width);
     const layoutMode = normalizeLayoutMode(config.layoutMode);
     const themeName = normalizeThemeName(config.themeName);
@@ -3246,26 +3580,30 @@ export class InkView {
     const initialHeightRounder =
       layoutMode === 'width-constrained-auto-height' ? Math.ceil : Math.round;
     const physicalHeight = Math.max(1, initialHeightRounder(initialHeight * scaleFactor));
-    const rawView = new bindings.InkWebView(
-      physicalWidth,
-      physicalHeight,
+    const rawView = instantiateInkWebView(bindings, {
+      width: physicalWidth,
+      height: physicalHeight,
       scaleFactor,
       appFps,
       layoutMode,
       themeName,
       themeCss,
-      Boolean(config.systemAgent),
-      Boolean(config.permissionChecks),
-      Boolean(config.permissionRequests),
+      systemAgent: Boolean(config.systemAgent),
+      permissionChecks: Boolean(config.permissionChecks),
+      permissionRequests: Boolean(config.permissionRequests),
       loopbackRoutingPolicy,
-      configuredNavigatorHost,
-      normalizeHostPackages(config.hostPackages),
-      normalizeHostFontsDir(config.hostFontsDir),
-      displayColor.mode,
-      displayColor.bits,
+      hostPackages: normalizeHostPackages(config.hostPackages),
+      hostFontsDir: normalizeHostFontsDir(config.hostFontsDir),
+      displayColor,
       scriptExecution,
-    );
-    const view = new InkView(rawView, config);
+    });
+    let view;
+    try {
+      view = new InkView(rawView, config);
+    } catch (failure) {
+      rawView.destroy();
+      throw failure;
+    }
     if (config.hostProvider) {
       try {
         await view.setHostProvider(config.hostProvider);
@@ -3311,6 +3649,8 @@ export class InkView {
   #onContentSizeChanged;
   #onMessage;
   #onPerformanceEntry;
+  #telemetryProvider = null;
+  #telemetryDelivery = null;
   #onOpenRequested;
   #hostCapabilitiesTarget;
   #hostCapabilityController = null;
@@ -3318,6 +3658,7 @@ export class InkView {
   #hostProviderBinding = null;
 
   constructor(rawView, options = {}) {
+    validateTelemetryProvider(options.telemetryProvider);
     this.#rawView = rawView;
     this.#canvas = options.canvas || null;
     this.#surface = null;
@@ -3351,6 +3692,7 @@ export class InkView {
     this.onPerformanceEntry = options.onPerformanceEntry || null;
     this.onOpenRequested = options.onOpenRequested || null;
     this.setHostCapabilities(options.hostCapabilities || null);
+    this.setTelemetryProvider(options.telemetryProvider || null);
   }
 
   #clearSurfaceContents() {
@@ -3674,6 +4016,37 @@ export class InkView {
     }
   }
 
+  #openHostOptions(options) {
+    const normalized = normalizeOpenHostOptions(options);
+    if (normalized && this.#telemetryProvider && options.telemetry != null) {
+      normalized.telemetry = options.telemetry;
+    }
+    return normalized;
+  }
+
+  /** Provider callbacks run after the native drain returns. Only one batch can
+   * be in flight; a slow async provider leaves the remaining data in Ink's cap.
+   * Hosts own durable persistence, retry, identity and upload. */
+  setTelemetryProvider(provider) {
+    validateTelemetryProvider(provider);
+    this.#telemetryDelivery?.close();
+    if (!provider && this.#telemetryProvider) this.#rawView.disableTelemetry?.();
+    this.#telemetryProvider = provider;
+    this.#telemetryDelivery =
+      provider && !this.#destroyed ? new TelemetryDelivery(this.#rawView, provider) : null;
+    return this;
+  }
+
+  getTelemetryDiagnostics() {
+    if (this.#destroyed || typeof this.#rawView.telemetryDiagnosticsJson !== 'function') return {};
+    return JSON.parse(this.#rawView.telemetryDiagnosticsJson());
+  }
+
+  flushTelemetry() {
+    this.#telemetryDelivery?.flush();
+    return this;
+  }
+
   #consumePerformanceEntry() {
     if (typeof this.#rawView.consumePerformanceEntry !== 'function') {
       return false;
@@ -3875,6 +4248,7 @@ export class InkView {
       typeof this.#rawView.currentClosedSource === 'function'
         ? this.#rawView.currentClosedSource()
         : '';
+    this.flushTelemetry();
     this.#closeRequested = true;
     this.#hostCapabilityController?.release();
     this.stopRendering();
@@ -3890,6 +4264,11 @@ export class InkView {
         if (this.#destroyed || typeof this.#rawView.dispatchHostCapabilityEvent !== 'function') {
           return;
         }
+        if (
+          eventType === 'maps.sessionchange' &&
+          !this.#hostCapabilityController?.acceptMapsEvent(event?.detail)
+        )
+          return;
         const buildIpcEvent = HOST_CAPABILITY_EVENT_BUILDERS[eventType];
         if (typeof buildIpcEvent !== 'function') {
           return;
@@ -4134,33 +4513,12 @@ export class InkView {
     return this.#domCleanup;
   }
 
-  /** Opens a complete single-file Ink program. */
+  /** Accepts Source containing a project, named template updates, or both. */
   openSource({ source, sourceName = null, appId }, query = null, hostOptions = null) {
     if (typeof appId !== 'string' || !appId.trim()) {
       throw new TypeError('`appId` must be a non-empty string.');
     }
     if (typeof source !== 'string') throw new TypeError('`source` must be a string.');
-    new InkHostStream(
-      this.#rawView,
-      'source',
-      {
-        appId,
-        sourceName,
-        query: serializeQuery(query),
-        hostOptions: normalizeOpenHostOptions(hostOptions),
-      },
-      () => this.#destroyed,
-    ).send('open', source);
-    this.#resetCloseRequestedState();
-    this.requestRender();
-    return this;
-  }
-
-  /** Streams a single page, then activates its script once finish succeeds. */
-  startSourceStream({ appId, sourceName = null }, query = null, hostOptions = null) {
-    if (typeof appId !== 'string' || !appId.trim()) {
-      throw new TypeError('`appId` must be a non-empty string.');
-    }
     const stream = new InkHostStream(
       this.#rawView,
       'source',
@@ -4168,14 +4526,42 @@ export class InkView {
         appId,
         sourceName,
         query: serializeQuery(query),
-        hostOptions: normalizeOpenHostOptions(hostOptions),
+        hostOptions: this.#openHostOptions(hostOptions),
       },
       () => this.#destroyed,
     );
+    try {
+      stream.send('open', source);
+      this.#resetCloseRequestedState();
+    } finally {
+      // Dispatch can commit valid updates before reporting a later failure.
+      this.#requestSourceRender();
+    }
+    return this;
+  }
+
+  /** Streams Source; initialization activates once before its updates or at EOF. */
+  startSourceStream({ appId, sourceName = null }, query = null, hostOptions = null) {
+    if (typeof appId !== 'string' || !appId.trim()) {
+      throw new TypeError('`appId` must be a non-empty string.');
+    }
+    return this.#sourceWriter({
+      appId,
+      sourceName,
+      query: serializeQuery(query),
+      hostOptions: this.#openHostOptions(hostOptions),
+    });
+  }
+
+  #sourceWriter(options) {
+    const stream = new InkHostStream(this.#rawView, 'source', options, () => this.#destroyed);
     let state = 'open';
     const send = (action, chunk = null) => {
-      stream.send(action, chunk);
-      this.requestRender();
+      try {
+        stream.send(action, chunk);
+      } finally {
+        this.#requestSourceRender();
+      }
     };
     send('open');
     this.#resetCloseRequestedState();
@@ -4196,12 +4582,20 @@ export class InkView {
       abort: () => {
         if (state === 'closed') throw new Error('Source stream is closed.');
         send('abort');
-        this.#clearSurfaceContents();
+        if (this.#rawView.isRunning?.() === false) this.#clearSurfaceContents();
         state = 'closed';
         return this;
       },
     });
     return writer;
+  }
+
+  #requestSourceRender() {
+    // Failed dispatch can activate a replacement in a previously closed view.
+    if (this.#closeRequested && !this.#destroyed && this.#rawView.isRunning?.()) {
+      this.#resetCloseRequestedState();
+    }
+    this.requestRender();
   }
 
   openBundle({ appId, files, initialPage = null, query = null, hostOptions = null }) {
@@ -4215,7 +4609,7 @@ export class InkView {
       normalizeBundleFiles(files),
       initialPage,
       serializeQuery(query),
-      normalizeOpenHostOptions(hostOptions),
+      this.#openHostOptions(hostOptions),
     );
     this.#consumeCloseRequested();
     if (!this.#consumeClosed()) {
@@ -4234,7 +4628,7 @@ export class InkView {
       path.trim(),
       initialPage,
       serializeQuery(query),
-      normalizeOpenHostOptions(hostOptions),
+      this.#openHostOptions(hostOptions),
     );
     this.#consumeCloseRequested();
     if (!this.#consumeClosed()) {
@@ -4441,12 +4835,32 @@ export class InkView {
 
   setHostCapabilities(capabilities) {
     ensureHostCapabilitiesObject(capabilities);
-    const cleanup = this.#hostCapabilityController?.dispose() || this.#hostCapabilityCleanup;
+    const previousMaps = this.#hostCapabilityController?.mapsHost;
+    const cleanup =
+      this.#hostCapabilityController?.dispose(capabilities?.maps) || this.#hostCapabilityCleanup;
     this.#hostCapabilityCleanup = cleanup;
     const normalizedCapabilities = normalizeHostCapabilities(
       capabilities,
       this.#hostCapabilitiesTarget,
       cleanup,
+      previousMaps,
+      (targetId, sessionId) => {
+        if (this.#destroyed || typeof this.#rawView.dispatchHostCapabilityEvent !== 'function')
+          return;
+        try {
+          this.#rawView.dispatchHostCapabilityEvent(
+            JSON.stringify(
+              createIpcEvent('maps.sessioninterrupted', targetId, {
+                type: 'Maps',
+                data: { type: 'Interrupted', data: { sessionId } },
+              }),
+            ),
+          );
+          this.requestRender();
+        } catch (error) {
+          console.error('InkView failed to interrupt the replaced Maps host.', error);
+        }
+      },
     );
     this.#hostCapabilityController = normalizedCapabilities;
     if (typeof this.#rawView.setHostCapabilities === 'function') {
@@ -4586,6 +5000,7 @@ export class InkView {
   }
 
   stopRendering() {
+    if (this.#telemetryProvider) this.#rawView.suspendTelemetryFrames?.();
     this.#autoRender = false;
     if (this.#frameHandle != null) {
       this.#animationFrameApi.cancel(this.#frameHandle);
@@ -4729,6 +5144,8 @@ export class InkView {
     if (this.#destroyed) {
       return;
     }
+    this.flushTelemetry();
+    this.setTelemetryProvider(null);
     this.#destroyed = true;
     this.#hostProviderBinding?.dispose();
     this.#hostProviderBinding = null;
@@ -4783,21 +5200,7 @@ export async function renderPreviewToImageBitmap(files, options = {}) {
 
   const targetCanvas = new globalThis.OffscreenCanvas(width, height);
   const backingCanvas = createDomCanvas(width, height);
-  const rawView = new bindings.InkWebView(
-    width,
-    height,
-    1,
-    60,
-    'bounded',
-    null,
-    null,
-    false,
-    false,
-    'default-transport',
-    configuredNavigatorHost,
-    [],
-    null,
-  );
+  const rawView = instantiateInkWebView(bindings, { width, height });
 
   try {
     rawView.bindCanvas(backingCanvas);
@@ -4863,6 +5266,7 @@ export function createFrameworkBindings() {
 
 /** Explicit worker session. All operation code executes inside Ink QuickJS/WASM. */
 export class InkWorkerHost {
+  #telemetryDelivery = null;
   #raw;
   #calls = new Map();
   #timer = null;
@@ -4873,22 +5277,44 @@ export class InkWorkerHost {
   #deliveryEvents = [];
   #deliveryIndex = 0;
   static async create(options) {
+    validateTelemetryProvider(options.telemetryProvider);
     await initInk(options.wasm || {});
     const services = new Map(Object.entries(options.services || {}));
     for (const handler of services.values())
       if (typeof handler !== 'function')
         throw new TypeError('Worker service handlers must be functions');
-    const raw = new RawInkWebWorkerHost(
-      normalizeBundleFiles(options.files),
-      options.worker,
-      serializeHostJson(options.configuration || {}),
-      JSON.stringify([...services.keys()]),
-    );
-    return new InkWorkerHost(raw, services);
+    let raw;
+    try {
+      raw = new RawInkWebWorkerHost(
+        normalizeBundleFiles(options.files),
+        options.worker,
+        serializeHostJson(options.configuration || {}),
+        JSON.stringify([...services.keys()]),
+        options.telemetryProvider && options.telemetry ? JSON.stringify(options.telemetry) : null,
+      );
+    } catch (error) {
+      try {
+        const batch = JSON.parse(error)?.telemetryBatch;
+        if (batch && options.telemetryProvider)
+          Promise.resolve(options.telemetryProvider.onBatch(batch)).catch(() => {});
+      } catch (_) {
+        /* Preserve the original Worker startup error. */
+      }
+      throw error;
+    }
+    return new InkWorkerHost(raw, services, options.telemetryProvider);
   }
-  constructor(raw, services = new Map()) {
+  constructor(raw, services = new Map(), telemetryProvider = null) {
     this.#raw = raw;
     this.#services = services;
+    if (telemetryProvider) this.#telemetryDelivery = new TelemetryDelivery(raw, telemetryProvider);
+  }
+  flushTelemetry() {
+    this.#telemetryDelivery?.flush();
+    return this;
+  }
+  getTelemetryDiagnostics() {
+    return this.#closed ? {} : JSON.parse(this.#raw.telemetryDiagnosticsJson?.() || '{}');
   }
   invoke(operation, input, options = {}) {
     return this.#invoke(operation, input, options, null);
@@ -5173,6 +5599,9 @@ export class InkWorkerHost {
         /* Close all resources. */
       }
     }
+    this.#telemetryDelivery?.flush();
+    this.#telemetryDelivery?.close();
+    this.#telemetryDelivery = null;
     this.#raw.free?.();
   }
 }

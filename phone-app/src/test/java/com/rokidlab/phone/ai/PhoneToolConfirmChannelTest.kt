@@ -4,6 +4,7 @@ import com.rokidlab.phone.ai.approval.ApprovalGate
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNull
 import org.junit.Test
 
 /**
@@ -64,11 +65,60 @@ class PhoneToolConfirmChannelTest {
     }
 
     @Test
+    fun `眼镜提示只用短工具名 不念 wire name 也不铺屏`() {
+        // 2026-12-04：眼镜确认曾把完整命令原文铺满小屏（ShellStageGuard 把
+        // reviewSummary 拼进 prompt）。现在眼镜端只下发一句「执行「X」」，
+        // 这里锁住那句话里的 X：必须有显示名、不能是 wire name、且长度封顶。
+        assertEquals(
+            "删除文件",
+            GlassToolConfirmChannel.global.glassesLabel("delete_file", "删除文件"),
+        )
+        assertNull(
+            "查不到显示名时 displayNameOf 原样返回 wire name，不该念出来",
+            GlassToolConfirmChannel.global.glassesLabel("mcp__abc__do_thing", "mcp__abc__do_thing"),
+        )
+        assertNull(
+            "null 显示名走兜底",
+            GlassToolConfirmChannel.global.glassesLabel("run_shell", null),
+        )
+        assertEquals(
+            "长显示名必须截断，否则又会在眼镜小屏铺开",
+            20,
+            GlassToolConfirmChannel.global.glassesLabel("x", "一个".repeat(30))?.length,
+        )
+    }
+
+    @Test
     fun `abortAll 在无等待者时是幂等的空操作`() {
         // 连接流程重启 / 被切到后台时会无差别调用它，不能因为"没有等待者"抛异常，
         // 也不能把通道状态改成别的（它只该清空等待者，不该影响可用性判定）
         PhoneToolConfirmChannel.abortAll()
         PhoneToolConfirmChannel.abortAll()
         assertFalse("abortAll 不该把通道变成「可用」", PhoneToolConfirmChannel.isAvailable())
+    }
+
+    // ── P1 ask_user 眼镜作答（2026-12-04）──
+
+    @Test
+    fun `眼镜选择题点头选A摇头选B`() {
+        val options = "牛肉面" to "轻食沙拉"
+        assertEquals("点头=A", "牛肉面", AskUserChannel.choiceLabel(options, true))
+        assertEquals("摇头=B", "轻食沙拉", AskUserChannel.choiceLabel(options, false))
+    }
+
+    @Test
+    fun `眼镜选择题无映射时返回null不猜答案`() {
+        assertNull("无映射不得臆测选项", AskUserChannel.choiceLabel(null, true))
+        assertNull("无映射不得臆测选项", AskUserChannel.choiceLabel(null, false))
+    }
+
+    @Test
+    fun `眼镜选择题文案截断防止小屏铺屏`() {
+        assertEquals("短文案原样", "中午吃什么", AskUserChannel.glassesLabel("  中午吃什么  "))
+        assertEquals(
+            "长选项必须截断到 20 字，否则又铺满眼镜小屏",
+            AskUserChannel.MAX_GLASSES_CHOICE_CHARS,
+            AskUserChannel.glassesLabel("一个".repeat(30)).length,
+        )
     }
 }

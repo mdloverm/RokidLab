@@ -2,8 +2,10 @@ package com.rokidlab.phone.ai
 
 import android.util.Log
 import com.rokid.cxr.Caps
+import com.rokidlab.phone.R
 import com.rokidlab.phone.ai.approval.ApprovalGate
 import com.rokidlab.phone.glasses.CxrLHiRokidSession
+import com.rokidlab.phone.glasses.GlassesDisplayGate
 import com.rokidlab.phone.glasses.GlassesHandshake
 import com.rokidlab.phone.glasses.LinkProtocol
 import com.rokidlab.phone.glasses.MotionBuffer
@@ -41,6 +43,9 @@ internal class GlassToolConfirmChannel : ApprovalGate.ConfirmResolver {
         private const val TAG = "ToolConfirm"
         /** 手机端等待上限：略大于眼镜端 30s 窗口，让「超时取消」回执先到达 */
         private const val CONFIRM_TIMEOUT_MS = 35_000L
+
+        /** 眼镜提示里工具名的字符上限：一句简单的话，超过就截断（≈10 个汉字） */
+        private const val MAX_GLASSES_NAME_CHARS = 20
 
         /**
          * 全局唯一通道（常驻）：**动态绑定当前会话**。
@@ -174,6 +179,9 @@ internal class GlassToolConfirmChannel : ApprovalGate.ConfirmResolver {
             return ApprovalGate.ConfirmOutcome.NOT_ANSWERED
         }
         ensureApprovalGestureAlive(s)
+        // P0 显示调度：确认是最高优先级模态层，登场即抢占屏幕（收起图片/HUD）。
+        // token 必须在 finally 原样归还——代际错配的迟到 release 会被 gate 忽略。
+        val gateToken = GlassesDisplayGate.acquire(GlassesDisplayGate.Layer.CONFIRM)
         val id = "tc-${System.currentTimeMillis()}-${seq.incrementAndGet()}"
         val waiter = ConfirmWaiter()
         pending[id] = waiter
@@ -182,7 +190,7 @@ internal class GlassToolConfirmChannel : ApprovalGate.ConfirmResolver {
             val caps = Caps()
             caps.write(id)
             caps.write(toolName)
-            caps.write(prompt)
+            caps.write(glassesPrompt(toolName, s.appContext))
             val r = s.rawSendCustomCmd(link, LinkProtocol.TOPIC_TOOL_CONFIRM, caps)
             Log.i(TAG, "confirm request sent (id=$id tool=$toolName wait=${wait / 1000}s) -> $r")
             if (r < 0) {
@@ -206,6 +214,8 @@ internal class GlassToolConfirmChannel : ApprovalGate.ConfirmResolver {
             ApprovalGate.ConfirmOutcome.ABORTED
         } finally {
             pending.remove(id)
+            // P0：归还显示占用（幂等 + token 校验，回执/超时/叫停/中断全覆盖）
+            GlassesDisplayGate.release(GlassesDisplayGate.Layer.CONFIRM, gateToken)
             // ★ 2026-10-17 二轮审计补：审批结算（应答/超时/叫停）即清 armed 戳。
             //   armed 的语义是「挡住触发这次审批的那次手势」，审批结束就该作废 ——
             //   残留的旧戳会过滤掉时间戳更早的新手势；对话路径的审批不经 fire() 重设，
@@ -305,9 +315,50 @@ internal class GlassToolConfirmChannel : ApprovalGate.ConfirmResolver {
             it.latch.countDown()
         }
         pending.clear()
-        if (n > 0) Log.w(TAG, "aborted $n pending confirmations (aborted=$aborted)")
+        if (n > 0) {
+            // P0：叫停/清理必须同时解除显示占用，否则屏幕永久锁在"确认优先"态
+            GlassesDisplayGate.clearAll("confirm abortAll (aborted=$aborted)")
+            Log.w(TAG, "aborted $n pending confirmations (aborted=$aborted)")
+        }
     }
 
     // 操作摘要不再由本类生成：闸门把 ToolEntry.summarize 的产物随 confirm(prompt) 传进来，
     // 「摘要产地唯一」这条约束由 ApprovalGate 保证（见类注释）。
+
+    /**
+     * 眼镜端点头确认的提示语（2026-12-04）：**一句简单的话，只说要做什么，不说细节**。
+     *
+     * ## 为什么不直接下发闸门传来的 [prompt]
+     * 契约里 prompt 是「一句话摘要」，但 [com.rokidlab.phone.ai.approval.ShellStageGuard]
+     * 会把它拼成 `头 + reviewSummary`，而 `reviewSummary` 含**每条危险阶段的完整命令原文**；
+     * `install_packages` 的摘要也会把所有包名 join 进来。这些都直接铺到眼镜悬浮窗
+     * （22sp + WRAP_CONTENT，无截断）并由 TTS 全文念出 —— 一条 `rm -rf … && …` 在
+     * 眼镜小屏上铺满，用户既读不完也来不及在点头前判断，体验极差。
+     *
+     * 原文并没有丢：手机审批卡另有等宽原文块（[ToolDecision.Ask.detail] →
+     * [com.rokidlab.phone.ai.approval.ToolConfirmActivity]），授权留痕也记完整 prompt。
+     * 眼镜这一端只需要回答「要不要放行这个动作」，知道**是哪类操作**就够了。
+     *
+     * 文案取工具在设置页的同一套显示名（[ToolRegistry.displayNameOf]），查不到时退回
+     * 固定兜底短句，保证任何工具下眼镜上都只有一句话、不会铺屏。
+     */
+    internal fun glassesPrompt(toolName: String, ctx: android.content.Context): String {
+        val display = runCatching { ToolRegistry.displayNameOf(toolName, ctx) }.getOrNull()
+        val label = glassesLabel(toolName, display)
+            ?: return ctx.getString(R.string.tool_confirm_glass_hint_fallback)
+        return ctx.getString(R.string.tool_confirm_glass_hint, label)
+    }
+
+    /**
+     * 显示名 → 眼镜提示里的短标签（纯函数，可 JVM 单测）。
+     * @return null = 没有可用显示名，调用方改用固定兜底短句
+     */
+    internal fun glassesLabel(toolName: String, display: String?): String? {
+        // displayNameOf 查不到时原样返回 wire name（mcp__xxx__verb），
+        // 那不是给用户看的名字，退回兜底短句而不是把标识符念出来
+        if (display.isNullOrBlank() || display == toolName) return null
+        // 显示名也设上限：MCP 第三方显示名可能长，不能让它破例铺屏
+        return display.trim().take(MAX_GLASSES_NAME_CHARS)
+    }
+
 }

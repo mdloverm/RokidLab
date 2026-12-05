@@ -687,8 +687,8 @@ class LabApplication : Application() {
                         step.state == com.rokidlab.phone.ai.AgentStep.State.AWAITING_CONFIRM,
                 )
             },
-            onFinish = { failed ->
-                com.rokidlab.phone.store.ChatStateHolder.finishTrace(failed)
+            onFinish = { failed, includeStatus ->
+                com.rokidlab.phone.store.ChatStateHolder.finishTrace(failed, includeStatus)
                 com.rokidlab.phone.store.PetTurnSignal.reportWaiting(false)
                 com.rokidlab.phone.glasses.GlassesProcessBridge.finish(failed)
                 com.rokidlab.phone.glasses.HudDataHub.updateAiState(false)

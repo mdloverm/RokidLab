@@ -63,6 +63,7 @@ class HudCheatsheetTest {
         val cs = skillMd
         assertTrue("创作纪律（意象推理链）区块缺失", cs.contains("创作纪律"))
         assertTrue("意象推导要求缺失（决策2新增：设计必须回溯到用户当轮意象）", cs.contains("意象线索"))
+        assertTrue("写实度判断缺失（2026-12-04：矢量细描=简笔画重灾区，实体走 image/剪影概括）", cs.contains("写实度判断"))
         assertTrue("默认套路黑名单缺失", cs.contains("默认套路黑名单"))
         assertTrue("多样性铁律缺失", cs.contains("多样性铁律"))
     }
@@ -79,12 +80,12 @@ class HudCheatsheetTest {
     }
 
     @Test
-    fun `正交构图示例三个且可解析`() {
+    fun `正交构图示例四个且可解析`() {
         // 示例行形如 "A 阵列重复·数字雨：{json}"，JSON 到行尾为止
         val examples = skillMd.lines()
-            .filter { it.startsWith("A ") || it.startsWith("B ") || it.startsWith("C ") }
+            .filter { it.startsWith("A ") || it.startsWith("B ") || it.startsWith("C ") || it.startsWith("D ") }
             .map { line -> line.substringAfter("：").trim() }
-        assertEquals("正交示例应为 3 个（A/B/C）", 3, examples.size)
+        assertEquals("正交示例应为 4 个（A/B/C/D）", 4, examples.size)
         examples.forEachIndexed { idx, json ->
             assertTrue("示例 ${'A' + idx} 不是 JSON 对象开头", json.startsWith("{\"v\":1"))
             // 解析失败会抛 IllegalArgumentException —— 示例语法腐烂即红
@@ -95,13 +96,18 @@ class HudCheatsheetTest {
 
     @Test
     fun `示例覆盖不同构图范式`() {
-        // 三个示例必须来自不同范式且动用不同元素族——同质化的示例矩阵没有存在意义
+        // 四个示例必须来自不同范式且动用不同元素族——同质化的示例矩阵没有存在意义
         val a = skillMd.lines().first { it.startsWith("A ") }
         val b = skillMd.lines().first { it.startsWith("B ") }
         val c = skillMd.lines().first { it.startsWith("C ") }
+        val d = skillMd.lines().first { it.startsWith("D ") }
         assertTrue("A 应用宏实例（阵列重复范式）", a.contains("macros") && a.contains("\"use\""))
         assertTrue("B 应用表达式波形（极简单线范式）", b.contains("expr:") && b.contains("\"line\""))
         assertTrue("C 应用数据绑定（角落栖息范式）", c.contains("\"bind\"") && c.contains("zone\":\"B\""))
+        assertTrue(
+            "D 应用剪影概括（分层 polygon + 局部动画——矢量侧最强画风）",
+            d.contains("polygon") && d.contains("fillInk") && d.contains("anim"),
+        )
     }
 
     @Test

@@ -235,9 +235,14 @@ object MotionRuleEngine {
             val samples = MotionBuffer.recent(MAX_EVAL_WINDOW_MS)
             if (samples.size < 8) return
 
-            // v2c：审批等待期间手势优先接管（点头=确认、摇头=取消），用户规则暂停评估防误触
+            // v2c：审批等待期间手势优先接管（点头=确认、摇头=取消），用户规则暂停评估防误触。
+            // 2026-12-04：眼镜选择题（ask_user）也复用本接管——点头=选A、摇头=选B。
+            // 优先级：工具确认（副作用放行，安全关键）> 选择题（信息收集）。
             val confirm = GlassToolConfirmChannel.global
-            if (confirm.approvalPending()) {
+            val askUser = com.rokidlab.phone.ai.AskUserChannel
+            val pendingConfirm = confirm.approvalPending()
+            val pendingChoice = !pendingConfirm && askUser.glassesChoicePending()
+            if (pendingConfirm || pendingChoice) {
                 // 只认「触发规则之后」的新手势：触发本规则的那次点头/摇头此刻还可能在
                 // 手势窗口内，不挡掉就等于规则自己把安全确认点了（见 gestureArmedAfterT）
                 val gestureSamples = if (gestureArmedAfterT > 0L) {
@@ -253,12 +258,14 @@ object MotionRuleEngine {
                 val nodScore = score[0]; val shakeScore = score[1]
                 when {
                     nodScore > shakeScore && nodScore >= APPROVAL_GESTURE_MIN_DPS -> {
-                        Log.i(TAG, "approval gesture: nod (nod=%.0f°/s shake=%.0f°/s) -> confirm".format(nodScore, shakeScore))
-                        confirm.resolveByMotion(true)
+                        Log.i(TAG, "approval gesture: nod (nod=%.0f°/s shake=%.0f°/s) -> yes".format(nodScore, shakeScore))
+                        if (pendingConfirm) confirm.resolveByMotion(true)
+                        else askUser.resolveByMotion(true)
                     }
                     shakeScore > nodScore && shakeScore >= APPROVAL_GESTURE_MIN_DPS -> {
-                        Log.i(TAG, "approval gesture: shake (nod=%.0f°/s shake=%.0f°/s) -> deny".format(nodScore, shakeScore))
-                        confirm.resolveByMotion(false)
+                        Log.i(TAG, "approval gesture: shake (nod=%.0f°/s shake=%.0f°/s) -> no".format(nodScore, shakeScore))
+                        if (pendingConfirm) confirm.resolveByMotion(false)
+                        else askUser.resolveByMotion(false)
                     }
                 }
                 return

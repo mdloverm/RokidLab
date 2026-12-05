@@ -347,6 +347,37 @@ class HudExprTest {
         assertEquals(300f, parse("""{"type":"dot","x":10,"y":10,"anim":{"type":"fall","speed":999}}""").elements.single().anims.single().speed, 1e-4f)
     }
 
+    // ── 6b. fall.dir 任意向循环位移（2026-12-04 v4 实验，仅 Lab 单端；docs/hud-dsl.md G4）──
+
+    @Test
+    fun `fall dir 缺省 90 历史行为不变`() {
+        val anim = parse("""{"type":"dot","x":10,"y":10,"anim":{"type":"fall","speed":90}}""")
+            .elements.single().anims.single()
+        assertEquals("缺省 dir=向下（与历史 fall 完全一致）", 90f, anim.dir, 1e-4f)
+    }
+
+    @Test
+    fun `fall dir 任意方向解析与钳制`() {
+        fun dirOf(json: String) = parse(json).elements.single().anims.single().dir
+        // 0=向右（海浪行波/巡航）、180=向左、270=向上（气泡上浮）
+        assertEquals(0f, dirOf("""{"type":"dot","x":0,"y":0,"anim":{"type":"fall","dir":0}}"""), 1e-4f)
+        assertEquals(180f, dirOf("""{"type":"dot","x":0,"y":0,"anim":{"type":"fall","dir":180}}"""), 1e-4f)
+        assertEquals(270f, dirOf("""{"type":"dot","x":0,"y":0,"anim":{"type":"fall","dir":270}}"""), 1e-4f)
+        assertEquals(45f, dirOf("""{"type":"dot","x":0,"y":0,"anim":{"type":"fall","dir":45}}"""), 1e-4f)
+        // 越界钳制到 [0,360]
+        assertEquals(0f, dirOf("""{"type":"dot","x":0,"y":0,"anim":{"type":"fall","dir":-30}}"""), 1e-4f)
+        assertEquals(360f, dirOf("""{"type":"dot","x":0,"y":0,"anim":{"type":"fall","dir":500}}"""), 1e-4f)
+    }
+
+    @Test
+    fun `fall dir 不影响其他动画（写了不读）`() {
+        // 解析宽容：非 fall 动画带 dir 不报错、值恒缺省（与其他未知字段同策略）
+        val anim = parse("""{"type":"dot","x":0,"y":0,"anim":{"type":"pulse","period":2,"dir":0}}""")
+            .elements.single().anims.single()
+        assertEquals("pulse", anim.type)
+        assertEquals(90f, anim.dir, 1e-4f)
+    }
+
     @Test
     fun `text dir down 解析与非法值拒绝`() {
         val s = parse("""{"type":"text","x":10,"y":10,"content":"RAIN","dir":"down"}""")

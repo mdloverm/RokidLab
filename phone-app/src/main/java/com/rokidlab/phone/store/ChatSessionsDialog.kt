@@ -141,9 +141,9 @@ internal fun ChatSessionsDialog(
             }
         }
     }
-    val shownSessions = remember(sessions, matchedIds) {
-        sessions.filter { it.id in matchedIds }
-    }
+    // ★ 2026-12-05：不包 remember —— sessions 是 SnapshotStateList（增删改不变引用，
+    //   remember(sessions, …) 永不重算），重命名/删除后列表会卡在旧快照。直接过滤。
+    val shownSessions = sessions.filter { it.id in matchedIds }
 
     var renaming by remember { mutableStateOf<ChatSessionMeta?>(null) }
     var deleting by remember { mutableStateOf<ChatSessionMeta?>(null) }

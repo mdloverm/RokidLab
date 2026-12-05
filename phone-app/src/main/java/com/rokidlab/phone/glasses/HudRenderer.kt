@@ -86,12 +86,77 @@ internal object HudRenderer {
         drawBackground(canvas, scene)
         val paint = Paint(Paint.ANTI_ALIAS_FLAG)
         for ((idx, el) in scene.elements.withIndex()) {
+            // v4 window 时间窗（2026-12-04，仅 Lab 单端；眼镜端未同步）：窗外元素整帧跳过
+            // （t = 场景播放秒；解析期保证 winStart ≥ 0 时 winEnd > winStart）
+            if (el.winStart >= 0f && (tMs / 1000f < el.winStart || tMs / 1000f >= el.winEnd)) continue
             // v2 expr：每帧求值覆盖静态几何（无表达式的元素零开销直接画；与眼镜端同步）
             val base = if (el.exprs.isEmpty()) el else applyExpr(el, tMs, idx, data)
             // as=offset 数据位移（2026-10-26；expr 之后叠加，两条路径都生效；与眼镜端同步）
             val e = applyOffset(base, el, data)
-            drawEl(canvas, paint, e, tMs, data, anchors, nowMs, images, sparkSample, idx)
+            // v4 group（2026-12-04，仅 Lab 单端）：组上下文非空时 canvas 变换包裹（drawEl 主路径零改动）
+            val grouped = el.grpAnims.isNotEmpty() || el.grpRot != 0f || el.grpMirror || el.grpScale != 1f
+            if (grouped) {
+                drawGroupWrapped(canvas, paint, el, e, tMs, data, anchors, nowMs, images, sparkSample, idx)
+            } else {
+                drawEl(canvas, paint, e, tMs, data, anchors, nowMs, images, sparkSample, idx)
+            }
         }
+    }
+
+    /**
+     * v4 group 渲染包裹（2026-12-04，仅 Lab 单端；⚠️ 眼镜端未同步）：组级变换/动画用 canvas
+     * save/restore 包裹整个 [drawEl]——子元素自身的 spin/pulse 等在组空间内叠加，
+     * 与 use 组变换「先组后部件」同思想，但不侵入 drawEl 主路径（drawEl 保持与眼镜端逐行同源）。
+     * fade/pulse（透明度类）canvas 变换表达不了 → saveLayerAlpha 整层减透明（预览可接受的开销）。
+     */
+    private fun drawGroupWrapped(
+        canvas: Canvas,
+        paint: Paint,
+        el: HudDsl.El,
+        e: HudDsl.El,
+        tMs: Float,
+        data: Map<String, String>,
+        anchors: Map<String, Long>,
+        nowMs: Long,
+        images: Map<String, Bitmap>,
+        sparkSample: Boolean,
+        idx: Int,
+    ) {
+        canvas.save()
+        var alphaLayer = 1f
+        var scaleMul = el.grpScale
+        for (a in el.grpAnims) {
+            when (a.type) {
+                "spin" -> {
+                    val dir = if (a.reverse) -1f else 1f
+                    val frac = animT(tMs, a) / 1000f / a.period
+                    canvas.rotate(frac * 360f * dir + a.phase, el.grpPivX, el.grpPivY)
+                }
+                "orbit" -> {
+                    val dir = if (a.reverse) -1f else 1f
+                    val theta = (animT(tMs, a) / 1000f / a.period + a.phase / 360f) * 2.0 * Math.PI * dir
+                    canvas.translate(
+                        a.orbitR * Math.cos(theta).toFloat(),
+                        a.orbitR * Math.sin(theta).toFloat(),
+                    )
+                }
+                "scale" -> scaleMul *= 1f + a.amp * (2f * animWave(tMs, a) - 1f)
+                // 组级透明动画：与元素级同参数语义（enum 置暗的元素跳过，避免二次减透明）
+                "fade" -> if (el.bindAs != "enum") alphaLayer *= 0.2f + 0.8f * animWave(tMs, a)
+                "pulse" -> if (el.bindAs != "enum") alphaLayer *= 0.35f + 0.65f * animWave(tMs, a)
+            }
+        }
+        if (el.grpRot != 0f) canvas.rotate(el.grpRot, el.grpPivX, el.grpPivY)
+        if (el.grpMirror) canvas.scale(-1f, 1f, el.grpPivX, el.grpPivY)
+        if (scaleMul != 1f && scaleMul.isFinite() && scaleMul > 0f) {
+            canvas.scale(scaleMul, scaleMul, el.grpPivX, el.grpPivY)
+        }
+        if (alphaLayer < 0.999f) {
+            canvas.saveLayerAlpha(null as RectF?, (255 * alphaLayer).toInt().coerceIn(0, 255))
+        }
+        drawEl(canvas, paint, e, tMs, data, anchors, nowMs, images, sparkSample, idx)
+        if (alphaLayer < 0.999f) canvas.restore()
+        canvas.restore()
     }
 
     /**
@@ -216,8 +281,34 @@ internal object HudRenderer {
                 }
             }
         }
-        // fall 位移动画：y 向匀速循环位移（(t*speed)%zoneH，出底回顶）——text/ping/常规三分支各自应用
-        val fallDy = el.anims.firstOrNull { it.type == "fall" }?.let { (animT(tMs, it) / 1000f * it.speed) % el.zoneH } ?: 0f
+        // fall 位移动画（v4 实验扩展 dir 任意向，2026-12-04 仅 Lab 单端）：匀速循环位移——
+        // 沿 dir 方向（屏幕数学角：0=右 90=下 180=左 270=上）前进，越过回绕距离后跳回起点。
+        // dir=90/270（垂直，缺省）回绕=zoneH（历史行为逐位不变）；其余方向回绕=zone 对角线
+        // （保证元素完全穿出屏幕后才回绕，避免中途瞬移）。text/ping/常规三分支各自应用。
+        val (fallDx0, fallDy0) = el.anims.firstOrNull { it.type == "fall" }?.let { fa ->
+            val travelled = animT(tMs, fa) / 1000f * fa.speed
+            val vertical = fa.dir % 360f == 90f || fa.dir % 360f == 270f
+            val loop = if (vertical) el.zoneH
+            else Math.hypot(el.zoneW.toDouble(), el.zoneH.toDouble()).toFloat()
+            val d = travelled % loop
+            val rad = Math.toRadians(fa.dir.toDouble())
+            (d * Math.cos(rad)).toFloat() to (d * Math.sin(rad)).toFloat()
+        } ?: (0f to 0f)
+        // v4.1 sway 往复振荡（2026-12-04 与 glass-theme HudEngine 同步）：位移 = dx·(2·wave−1)
+        // ∈ [−dx,+dx] 正弦往返（wave 复用 animWave，天然吃 period/phase/delay/loop/once）；
+        // 与 fall 叠加共存。sway 允许多实例（唯一豁免重复类型禁令）：逐实例求和——
+        // dx/dy 不同周期叠出李萨如轨迹；折叠进同一位移向量——各 translate 应用点免费生效。
+        var swayDx = 0f
+        var swayDy = 0f
+        for (a in el.anims) {
+            if (a.type == "sway") {
+                val w = 2f * animWave(tMs, a) - 1f
+                swayDx += a.dx * w
+                swayDy += a.dy * w
+            }
+        }
+        val fallDx = fallDx0 + swayDx
+        val fallDy = fallDy0 + swayDy
         // bind as=text：整条走文本分支（bind 优先于 content；无数据 "--"）
         if (el.type == "text") {
             val raw = if (bindKey != null && el.bindAs == "text") {
@@ -278,9 +369,9 @@ internal object HudRenderer {
                 canvas.restore()
                 return
             }
-            if (fallDy != 0f) {
+            if (fallDx != 0f || fallDy != 0f) {
                 canvas.save()
-                canvas.translate(0f, fallDy)
+                canvas.translate(fallDx, fallDy)
             }
             if (el.dirDown) {
                 // v2 纵排：逐字符下排（步进 size*1.2），x,y 为首字符锚点，align 控横向对齐
@@ -305,14 +396,14 @@ internal object HudRenderer {
                     }
                 }
             }
-            if (fallDy != 0f) canvas.restore()
+            if (fallDx != 0f || fallDy != 0f) canvas.restore()
             return
         }
         // ping：独立的时间驱动扩散环
         if (el.type == "ping") {
-            if (fallDy != 0f) {
+            if (fallDx != 0f || fallDy != 0f) {
                 canvas.save()
-                canvas.translate(0f, fallDy)
+                canvas.translate(fallDx, fallDy)
             }
             val period = el.interval * 1000f
             val phase = (tMs % period) / period
@@ -336,8 +427,8 @@ internal object HudRenderer {
             if (el.useRot != 0f) canvas.rotate(el.useRot, el.pivX, el.pivY)
             if (el.useMirror) canvas.scale(-1f, 1f, el.pivX, el.pivY)
         }
-        // fall 位移在组变换后的元素空间内叠加（与 spin/pulse 等组合；与眼镜端同步）
-        if (fallDy != 0f) canvas.translate(0f, fallDy)
+        // fall 位移在组变换后的元素空间内叠加（与 spin/pulse 等组合；dir 任意向，仅 Lab 单端）
+        if (fallDx != 0f || fallDy != 0f) canvas.translate(fallDx, fallDy)
         for (a in el.anims) {
             when (a.type) {
                 "spin" -> {
@@ -666,7 +757,7 @@ internal object HudRenderer {
                 }
                 canvas.drawPath(path, paint)
             }
-            "path" -> canvas.drawPath(buildPath(el.pathData ?: "", el.pathDx, el.pathDy), paint)
+            "path" -> canvas.drawPath(pathOf(el), paint)
             "brackets" -> {
                 // 四角角标框：x,y = 框中心，w/h = 框大小，r = 臂长（2026-10-21 重写：
                 // 旧实现 inset=el.x、固定在屏幕四角且忽略 w/h/y，模型写的框尺寸全被丢弃）
@@ -741,7 +832,7 @@ internal object HudRenderer {
             }
             "path" -> {
                 val b = RectF()
-                buildPath(el.pathData ?: "", el.pathDx, el.pathDy).computeBounds(b, true)
+                pathOf(el).computeBounds(b, true)
                 left = b.left; top = b.top; right = b.right; bottom = b.bottom
             }
         }
@@ -759,6 +850,20 @@ internal object HudRenderer {
     }
 
     /** 极简 SVG path → android Path（v1 仅绝对坐标 M/L/H/V/C/Q/Z，非法指令已在解析期拒绝） */
+/**
+         * 取 path 的 Path 对象（2026-12-04 性能修复）：命中 el.pathObj 懒构建缓存。
+         * 未缓存或基准 dx/dy 变了（x/y 写了 expr）→ 重建并写回；语义与旧的逐次构建
+         * 完全一致，只是把静态 path 的解析代价从「每帧」降为「一次」。
+     */
+    private fun pathOf(el: HudDsl.El): Path {
+        val cached = el.pathObj
+        if (cached != null && el.pathCdx == el.pathDx && el.pathCdy == el.pathDy) return cached
+        val p = buildPath(el.pathData ?: "", el.pathDx, el.pathDy)
+        el.pathObj = p
+        el.pathCdx = el.pathDx
+        el.pathCdy = el.pathDy
+        return p
+    }
     // ══PARSE-SYNC(buildpath)-BEGIN══
     private fun buildPath(d: String, dx: Float, dy: Float): Path {
         val path = Path()
@@ -919,6 +1024,9 @@ internal object HudRenderer {
         var te = tMs - a.delay * 1000f
         if (te < 0f) te = 0f
         if (a.once && te > a.period * 1000f) te = a.period * 1000f
+        // v4 loop（2026-12-04，仅 Lab 单端）：N 个周期后冻结（once 的泛化）——
+        // spin/orbit 冻结在整圈落位（N×period 处 frac=N ≡ 起点 0°），pulse/fade 冻结回周期起点态
+        if (a.loop > 0 && te > a.period * 1000f * a.loop) te = a.period * 1000f * a.loop
         return te
     }
 
@@ -1015,6 +1123,8 @@ internal object HudRenderer {
         c.r = el.r; c.rx = el.rx; c.ry = el.ry; c.w = el.w; c.h = el.h
         c.radius = el.radius; c.start = el.start; c.sweep = el.sweep
         c.sides = el.sides; c.pts = el.pts; c.pathData = el.pathData; c.pathDx = el.pathDx; c.pathDy = el.pathDy
+        // path 缓存随副本共享（Path 只读；expr 改 dx/dy 时 pathOf 检测并重建）
+        c.pathObj = el.pathObj; c.pathCdx = el.pathCdx; c.pathCdy = el.pathCdy
         c.stroke = el.stroke; c.fillInk = el.fillInk; c.width = el.width
         c.opacity = el.opacity; c.dashOn = el.dashOn; c.dashOff = el.dashOff
         c.step = el.step; c.major = el.major; c.interval = el.interval
@@ -1031,6 +1141,10 @@ internal object HudRenderer {
         c.mw = el.mw
         c.font = el.font; c.tplLits = el.tplLits; c.tplNodes = el.tplNodes
         c.zoneCx = el.zoneCx; c.zoneCy = el.zoneCy
+        // v4 实验（2026-12-04，仅 Lab 单端）：组上下文 + 时间窗随副本走（expr/offset 路径不丢）
+        c.grpAnims = el.grpAnims; c.grpPivX = el.grpPivX; c.grpPivY = el.grpPivY
+        c.grpRot = el.grpRot; c.grpScale = el.grpScale; c.grpMirror = el.grpMirror
+        c.winStart = el.winStart; c.winEnd = el.winEnd
         return c
     }
 

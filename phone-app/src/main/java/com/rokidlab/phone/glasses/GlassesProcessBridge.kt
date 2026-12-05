@@ -103,6 +103,15 @@ object GlassesProcessBridge {
      */
     fun forward(step: AgentStep) {
         if (GlassesHandshake.supports(LinkProtocol.Cap.PROCESS_TIMELINE) != true) return
+        // P0 显示调度：确认/选择题占用屏幕时压后普通步骤帧，避免过程卡盖住确认窗口。
+        // ⚠️ AWAITING_CONFIRM 必须放行——它就是"请先拍板"的提示帧，用户要靠它判断，
+        //    而且它与确认窗口同源同刻，不是"叠加噪声"。
+        if (step.state != AgentStep.State.AWAITING_CONFIRM &&
+            !GlassesDisplayGate.canShow(GlassesDisplayGate.Layer.PROCESS)
+        ) {
+            Log.d(TAG, "step held back: display gate occupied (key=${step.key})")
+            return
+        }
         val frame = toFrame(step) ?: return
         synchronized(pendingLock) {
             // 同 key 覆盖：RUNNING→OK、进度百分比原地更新，窗口内只发最后一态

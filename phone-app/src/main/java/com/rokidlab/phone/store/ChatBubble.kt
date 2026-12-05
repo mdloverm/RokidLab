@@ -33,12 +33,12 @@ import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.MoreHoriz
 import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.VolumeUp
+import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.outlined.Build
 import androidx.compose.material.icons.outlined.Checklist
 import androidx.compose.material.icons.outlined.Compress
 import androidx.compose.material.icons.outlined.Flag
-import androidx.compose.material.icons.outlined.MenuBook
+import androidx.compose.material.icons.automirrored.outlined.MenuBook
 import androidx.compose.material.icons.outlined.Psychology
 import androidx.compose.material.icons.outlined.Report
 import androidx.compose.material.icons.outlined.Settings
@@ -380,7 +380,7 @@ internal fun ChatBubble(
                         if (!isUser && onSpeak != null) {
                             Spacer(Modifier.width(4.dp))
                             Icon(
-                                imageVector = Icons.Filled.VolumeUp,
+                                imageVector = Icons.AutoMirrored.Filled.VolumeUp,
                                 contentDescription = stringResource(R.string.chat_speaker_play),
                                 tint = if (speaking) BrewChat else BrewMuted,
                                 modifier = Modifier
@@ -819,7 +819,7 @@ private fun TraceStepRow(step: AgentStep) {
                     imageVector = when (step.kind) {
                         AgentStep.Kind.THINKING -> Icons.Outlined.Psychology
                         // 知识库检索：书 —— 一眼区分"模型调了工具"和"App 自己先查了你的文档"
-                        AgentStep.Kind.KNOWLEDGE -> Icons.Outlined.MenuBook
+                        AgentStep.Kind.KNOWLEDGE -> Icons.AutoMirrored.Outlined.MenuBook
                         AgentStep.Kind.TOOL -> Icons.Outlined.Build
                         // PLAN 不走进时间线（入口在输入框上方，见 PlanChip），这里仅为 when 穷尽
                         // 压缩历史：用"压缩"图标（与「思考」「工具」不同，

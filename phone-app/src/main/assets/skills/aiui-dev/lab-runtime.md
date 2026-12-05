@@ -6,7 +6,7 @@
 
 1. 本须知全文已在 load_skill 返回中，优先级最高。
 2. 写代码前用 load_skill_section(name="aiui-dev", section=…) 读官方章节，不要凭印象写 SFC：写 .ink 读 framework.md 的 SFC 章节，按键/生命周期查 events.md，组件查 components.md，样式查 wxss.md，API 先查 apis.md 索引再进对应域（wx.* → apis-wx.md），交付前过一遍 checklist.md。
-3. 本技能快照基于官方 main（2026-11-17 同步，对应运行时 ink v0.20.0，双端共用同一份 assets/ink）。可用新能力：`<streamdown>` / `<table>` / `<video>` 流式渲染、自定义组件、OPFS 持久化、流式 fetch（TextDecoder stream:true）、Web Audio、Widgets、后台 Agent Workers（app.json 用 `agentWorkers`，**`workers` 字段已废弃**）。⚠️ 新能力按需使用：页面若用了 0.16+ 的 API，在老固件眼镜的官方通道（AiuiActivity）可能渲染不出，不确定时优先用基础档（0.14）能力。⚠️ 官方文档可能**超前**于本 runtime：文档写了但宿主未配置的能力（如 `navigator.maps` / `navigator.geolocation`，见 §9.01）调用即抛 `Host capability … not configured`，页面级报错不崩宿主——API 存疑时以本文为准，定位/导航走 §9 的工具口。
+3. 本技能快照基于官方 main（2026-12-04 同步，运行时 ink v0.21.1，双端共用 assets/ink）。可用：`<streamdown>`/`<table>`/`<video>` 流式渲染、自定义组件、OPFS 持久化、流式 fetch、Web Audio、Widgets、Agent Workers（app.json 用 `agentWorkers`，**`workers` 已废弃**）、TS 入口（`.ts` 与 `.js` 同路径二选一）、`navigator.maps` 导航（见 §9.01）。⚠️ 页面若用 0.16+ API，在老固件眼镜的官方通道可能渲染不出，不确定时优先基础档（0.14）。⚠️ 官方**超前**于本 runtime：`navigator.geolocation` 未配置（调用抛 `Host capability … not configured`，见 §9.01）；`geolocation.reverseGeocode` 未接（手机端无"按任意坐标查地址"对等工具），坐标反查走工具口。API 存疑以本文为准。
 4. ⚠️ **同步覆盖边界（改技能前必读）**：官方文件（SKILL.md / checklist.md / framework / components / wxss / design-system-green / apis*）会被官方同步**整文件覆盖**（SkillFetcher.OFFICIAL_AIUI_DEV_FILES），**Lab 特有规则只准写在本文**（LOCAL_COMPANION_SKILL_FILES 管辖、同步天然保留，冲突以本文为准）——需要改官方行为时写在本文并声明覆盖，**禁止直接改官方文件**（改了会在下次同步时静默丢失）。由此派生两条无条件规则，不依赖官方文件是否提及：
    - 用户明确说"彩色/全彩/带颜色" ⇒ 直接按 §2.4 走（页面写全彩 + open_aiui_app(target=phone,color=true)，两步缺一不可）；
    - 彩色项目交付自检 ⇒ §8 的彩色项。
@@ -139,12 +139,7 @@ page { width: 450px; height: 360px; background-color: #000000FF; overflow: hidde
 - 与 §2.4 彩色版**不冲突**：`page` 是根容器、必须纯黑不透明，页面内部的卡片/分区仍可用 §2.4 的彩色 token 自由配色。
 - 这条规则同时解决手机端预览与眼镜端表现不一致的问题（两端共用同一份 ink 源码）。
 
-> **历史归因纠错（2026-10-04）**：早前版本把"缺 `page` 样式"当作眼镜亮线的原因，**已证伪**
-> —— canvas 位图与 CSS 盒 1:1、边缘全纯黑。**真正根因（已修）**：宿主 Activity 窗口没铺满屏
-> （`Theme.NoTitleBar.Fullscreen` 只去标题栏、不保证全屏尺寸，已用 `FLAG_FULLSCREEN` 修复，
-> 见 `AiuiLinkActivity.onCreate`）。本节规则仍要遵守（对齐官方、避免默认样式污染），但不是亮线原因。
-> ⚠️ **页面必须显式写 `width`/`height`，不要写 `height: 100%`** —— 眼镜屏 480x640，
-> 写 100% 会变 640 高，与官方 `fillxwrap` 语义不符。
+> 历史归因纠错：亮线根因是宿主窗口没铺满屏（已用 `FLAG_FULLSCREEN` 修），不是缺 `page` 样式；本规则仍须遵守以对齐官方。⚠️ 必须显式写 `width`/`height`，别写 `height:100%`（眼镜屏 480x640，与官方 `fillxwrap` 不符）。
 
 ## 7.1 配色
 - 背景用 `#000000`（透明底）：光波导对大面积高亮内容会产生光学鬼影（右上角倒置虚影），低亮度页面可显著抑制；**不要大面积铺 24% 以上的绿色填充**（泛光并遮蔽内容，官方 luminance rules 明令禁止）。
@@ -207,10 +202,12 @@ page { width: 450px; height: 360px; background-color: #000000FF; overflow: hidde
 - ⚠️ **"实时"的限制不在定时器**：ink 0.18 上 `setInterval` 与异步 `setData` 均可用（见 §9.0），
   用定时器刷新界面是成立的；但**页面工具调用限 30 次/分钟**，靠定时器反复调 `get_location`
   会很快耗尽额度 ⇒ 高频刷新用本地时钟/上次结果推进，工具调用按需触发，别拿定时器当轮询器。
-- ⚠️ 官方 2026-11 新增 geo 分册（`apis-geo-maps` 系统导航 / `apis-geo-geolocation`）：
-  `navigator.maps` 同样**未在本宿主配置**（同 geolocation，调用即抛错），
-  导航/定位一律走 `Lab.callTool` 工具口；官方样例 `assets/*.ink/.js` 本地未同步。
-- 📌 官方 `apis.md`/`apis-navigator.md` 指向 `./geo/geolocation.md` 的是**死链**（该文件不存在），别按那条链找文档。
+- ✅ **导航（ink 0.21.1 起）**：`navigator.maps` 已接（`hostCapabilities.maps` → 手机 `open_navigation`）。先 `await navigator.maps.getCapabilities()`，`supported=true` 时 `await navigator.maps.navigate({destination, travelMode})`；destination 用 `{type:'address',address:'杭州东站'}`（amap POI 无数据源，别用）。真机会**拉起手机地图 App**，不是眼镜内导航；`session.end()` 只翻本地会话状态，无法退出手机地图。`reroute` 失败保留原路线。失败时 `error.reason` 为 `service-unavailable`（手机无地图 App / 桥不可用），此时降级到 `Lab.callTool('open_navigation', {destination})`。反向地理（`geolocation.reverseGeocode`）未接。
+- 📌 `navigator.geolocation` 仍**未配置**（与 maps 不同），取位置继续走工具口；官方 `apis.md` 指向 `./geo/geolocation.md` 的旧链已随本次同步改写为 `./apis-geo-geolocation.md`。
+
+### 9.01b 命名模板片段（ink 0.21 新增，流式加载可用）
+- `openSource`/`startSourceStream` 的输入都是 Source：初始化之后可跟 `<template for="name">…</template>` 局部更新，**同一 `appId`**、每个完整更新到达即提交。手机端 `sourceStream` 分片通道已就绪，工具口不变。
+- 片段里不能含脚本/样式/远程 include；可复用已有页面的绑定与组件。片段失败不回滚已提交更新——写之前确认标记名唯一。
 
 ### 9.02 工具清单与开放边界
 
@@ -287,13 +284,10 @@ globalThis.Lab.callTool('control_head_motion', {action:'stop', owner:'dualimu'},
 
 **手机预览（AiuiDemoActivity）**：同款 wasm ink 跑在普通 WebView，定时器可用（未单独复测，与自托管宿主同引擎）；拿不准就用 `open_aiui_app(target=phone)` 装 `ink-loop-probe.aix` 跑一次三态判据。
 
-### 9.0.1 官方实时游戏范式（《闪电战机》2026-10 实包解析）
-- 主循环：页面主 realm `setInterval(tick, FRAME_MS)`，`onHide` 时 `clearInterval` 防重复 tick。
-- 渲染：`<canvas>` + `getContext('2d')` 逐帧重绘（星空/弹幕/飞机全用 `fillRect`/`drawImage`）；`setData` 只管 level、statusText 等 UI 状态，官方实包**不把它放进帧循环**（但 Lab 0.18 宿主上帧循环里调 `setData` 同样会重绘，见 §9.0）。
-- 结构：单页 `index.ink` 实测 **144KB** + 逻辑拆 `assets/*.js`（弹幕模式库 53KB、常量 25KB）——运行时无体积上限，§1 的 8000 字符是**生成可靠性软规则**（大型游戏按模块分文件即可）。
-- 输入：`onKeyDown`/长按 + `absolute-orientation`（头部姿态传感器控制飞机移动）。
-- 音频：BGM/SFX 走 Web Audio（mp3/wav/ogg 放 assets）。
-- 官方包元数据：viewport device-width（实渲染 480×640）、`inkVersion >=0.14.0`——未用 0.18 worker。
+### 9.0.1 官方实时游戏范式（《闪电战机》实包解析）
+- 主循环 `setInterval(tick, FRAME_MS)`，`onHide` 时 `clearInterval`。渲染用 `<canvas>` + 2d context 逐帧重绘；`setData` 只管 UI 状态，不放帧循环（Lab 宿主放帧循环也能重绘，见 §9.0）。
+- 结构：单页可到 144KB + 逻辑拆 `assets/*.js`——运行时无体积上限，§1 的 8000 字符是生成可靠性软规则。
+- 输入 `onKeyDown`/长按 + `absolute-orientation`；音频走 Web Audio（mp3/wav/ogg 放 assets）。
 
 ### 9.1 onMessage：既要转发工具结果，也要**执行启动参数**（两件都必须写）
 ```js

@@ -182,4 +182,88 @@ class HudRepeatDslTest {
         assertEquals(250f, scene.elements[0].x, 0.01f)
         assertEquals(340f, scene.elements[0].y, 0.01f)
     }
+
+    // ── 8. v4 实验：p.r / p.r360 实例级确定性伪随机（2026-12-04，仅 Lab 单端）──
+    // 展开期把 scope 注入的随机值替换成具体数值 → 零 expr 预算消耗；
+    // StrictMath sin-hash 按实例索引播种，跨 JVM/跨实现一致（将来进 spec 的前提）。
+
+    /** 与 HudDsl.paramRand 同源的参考实现 */
+    private fun rand(i: Int, salt: Int): Double {
+        val x = StrictMath.sin((i + 1) * 12.9898 + salt * 78.233) * 43758.5453
+        return (x - StrictMath.floor(x)).coerceIn(0.0, 0.999999)
+    }
+
+    @Test
+    fun `p r 展开期替换为逐实例随机且零 expr`() {
+        val body = """{"type":"dot","x":"p.x","y":"p.y","r":"p.r","opacity":"p.r"}"""
+        val scene = parseScene(
+            """{"type":"repeat","mode":"grid","n":8,"cols":4,"dx":30,"dy":30,"body":[$body]}""",
+        )
+        assertEquals(8, scene.elements.size)
+        scene.elements.forEachIndexed { i, el ->
+            assertTrue("实例$i 不应消耗 expr 预算（有 ${el.exprs.size} 个）", el.exprs.isEmpty())
+            assertEquals("r=实例随机", rand(i, 0).toFloat(), el.r, 0.01f)
+            assertEquals("opacity=实例随机", rand(i, 0).toFloat(), el.opacity, 0.01f)
+        }
+    }
+
+    @Test
+    fun `p r360 注入 anim phase 逐星相位`() {
+        val body = """{"type":"dot","x":"p.x","y":"p.y","r":2,
+            "anim":{"type":"pulse","period":4,"amp":0.7,"phase":"p.r360"}}"""
+        val scene = parseScene(
+            """{"type":"repeat","mode":"grid","n":6,"cols":3,"dx":40,"dy":40,"body":[$body]}""",
+        )
+        val phases = scene.elements.map { it.anims[0].phase }
+        assertTrue("相位应充分分散", phases.distinct().size >= 5)
+        phases.forEachIndexed { i, ph ->
+            assertEquals("相位=确定性随机×360", (rand(i, 1) * 360.0).toFloat(), ph, 0.01f)
+        }
+    }
+
+    @Test
+    fun `p r 可进 expr 子串替换（数值域仍按数字展开）`() {
+        val body = """{"type":"dot","x":"p.x","y":"p.y","r":"expr:p.r*3+1"}"""
+        val scene = parseScene(
+            """{"type":"repeat","mode":"ring","n":4,"r":30,"body":[$body]}""",
+        )
+        val env = FloatArray(7)
+        scene.elements.forEachIndexed { i, el ->
+            val v = HudExpr.eval(el.exprs["r"]!!, env)
+            assertEquals("expr 内 p.r 被替换为实例随机", rand(i, 0).toFloat() * 3f + 1f, v, 0.01f)
+        }
+    }
+
+    @Test
+    fun `p r 与 p r360 相互独立（双路 salt）`() {
+        val body = """{"type":"dot","x":"p.x","y":"p.y","r":"p.r","opacity":"expr:p.r360/360"}"""
+        val scene = parseScene(
+            """{"type":"repeat","mode":"ring","n":6,"r":30,"body":[$body]}""",
+        )
+        scene.elements.forEachIndexed { i, el ->
+            assertEquals("r 走 salt=0", rand(i, 0).toFloat(), el.r, 0.01f)
+            val op = HudExpr.eval(el.exprs["opacity"]!!, FloatArray(7))
+            assertEquals("opacity 走 salt=1 独立随机", rand(i, 1).toFloat(), op, 0.01f)
+        }
+    }
+
+    @Test
+    fun `宏参数与 p r 的优先级 - 显式传参覆盖随机 不传吃实例随机`() {
+        // 行为钉子：p.r/p.r360 用 putIfAbsent 注入——不遮蔽外层同名宏参数。
+        // use 显式传 p.r → 参数化覆盖（可按需关闭随机）；不传 → 实例随机生效。
+        val json = """{"v":1,"macros":{"m":[
+            {"type":"repeat","n":2,"mode":"ring","r":30,
+             "body":[{"type":"dot","x":"p.x","y":"p.y","r":"p.r"}]}
+        ]},"scene":[{"type":"use","use":"m","p":{"r":0.5}},{"type":"use","use":"m","x":60}]}"""
+        val scene = HudDsl.parse(json)
+        assertEquals(4, scene.elements.size)
+        // 前 2 个：显式传参覆盖
+        scene.elements.take(2).forEach { assertEquals("显式 p.r=0.5 覆盖随机", 0.5f, it.r, 0.001f) }
+        // 后 2 个：未传参 → 实例随机（两个实例互不相同）
+        val r2 = scene.elements[2].r
+        val r3 = scene.elements[3].r
+        assertEquals("实例随机=确定性 seed", rand(0, 0).toFloat(), r2, 0.01f)
+        assertEquals("实例随机=确定性 seed", rand(1, 0).toFloat(), r3, 0.01f)
+        assertTrue("两实例随机应不同", r2 != r3)
+    }
 }

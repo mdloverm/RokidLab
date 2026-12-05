@@ -135,8 +135,12 @@ class WorkBuddyAuthTest {
         // 兼容 data.Accounts[] 少一层包裹
         val flat = """{"code":0,"data":{"Accounts":[{"CapacityRemain":42}]}}"""
         assertEquals(42, WorkBuddyAuth.parseQuota(flat))
-        // 全过期 / 非 0 code / 坏 JSON → null（绝不编 0）
-        assertEquals(null, WorkBuddyAuth.parseQuota("""{"code":0,"data":{"Response":{"Data":{"Accounts":[{"CapacityRemain":0}]}}}}"""))
+        // 全用完 → 0 而不是 null（2026-12-05："--" 会把「余额 0」误报成「查不到」）
+        assertEquals(0, WorkBuddyAuth.parseQuota("""{"code":0,"data":{"Response":{"Data":{"Accounts":[{"CapacityRemain":0}]}}}}"""))
+        // 只有负数余额 → 归 0
+        assertEquals(0, WorkBuddyAuth.parseQuota("""{"code":0,"data":{"Accounts":[{"CapacityRemain":-5}]}}"""))
+        // 空 Accounts / 非 0 code / 坏 JSON → null（真·查不到）
+        assertEquals(null, WorkBuddyAuth.parseQuota("""{"code":0,"data":{"Response":{"Data":{"Accounts":[]}}}}"""))
         assertEquals(null, WorkBuddyAuth.parseQuota("""{"code":1001,"msg":"no auth"}"""))
         assertEquals(null, WorkBuddyAuth.parseQuota("bad"))
     }

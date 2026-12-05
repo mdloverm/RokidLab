@@ -197,6 +197,15 @@ internal object DisplayToolProvider : ToolProvider {
         caption: String,
         localFile: File? = null,
     ): GlassesPush {
+        // P0 显示调度：确认/选择题在场时跳过图片下发，避免盖住确认窗口。
+        // 图片是"发完即走"的一次性浮层，被压后本帧跳过、不做积压补发。
+        if (!com.rokidlab.phone.glasses.GlassesDisplayGate.canShow(
+                com.rokidlab.phone.glasses.GlassesDisplayGate.Layer.IMAGE
+            )
+        ) {
+            Log.i(TAG, "image push held back by display gate (confirm active)")
+            return GlassesPush.APP_NOT_READY
+        }
         // 注意：本方法**同步**执行（下载 + 压缩 + 下发），以便把真实结果回给模型。
         // 工具本身运行在 worker 线程（见 ToolGateway.call），不会卡主线程。
         var capSupport = GlassesHandshake.supports(LinkProtocol.Cap.SHOW_IMAGE)

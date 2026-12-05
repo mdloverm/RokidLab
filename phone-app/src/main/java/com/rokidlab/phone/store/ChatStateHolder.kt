@@ -909,6 +909,18 @@ internal object ChatStateHolder {
         messages.clear()
         msgIdCounter.set(0L)
         submit("clear session") { ChatHistoryStore.rewrite(sessionFile(ctx, id), emptyList()) }
+        // ★ 2026-12-05 用户反馈：清空后标题栏还挂着老标题，重进才变"新对话" ——
+        //   上面只清了消息，会话元数据（标题/预览/条数）没动。同步重置：界面立即回
+        //   "新对话"，下一轮首条消息会按 isFirstTurn（messageCount==0）重新派生标题；
+        //   之前排队的标题精炼回写时按"当前标题是否还是触发时的标题"自校验，会主动放弃。
+        val idx = sessions.indexOfFirst { it.id == id }
+        if (idx >= 0) {
+            sessions[idx] = sessions[idx].copy(
+                title = ChatSessionStore.DEFAULT_TITLE,
+                preview = "",
+                messageCount = 0,
+            )
+        }
         touchSession()
         return true
     }
@@ -1557,10 +1569,15 @@ internal object ChatStateHolder {
      * 收尾本轮过程：把**本轮过程消息**里仍处于 [AgentStep.State.RUNNING] 的步骤置为终态并落盘。
      *
      * @param failed true = 本轮整体失败/被打断（失败气泡场景），残留步骤标 FAILED；false = 正常收尾标 OK
+     * @param includeStatus true = 连流程状态行一起结清。**只有用户主动叫停**才传 true：
+     *   入口抢占时"替上一轮收尾"必须传 false，否则会误杀刚由拍照答题建立的新状态行
+     *   （见下方 2026-10-17 根因注释）。打断后没有 reply 走 finalizeTraceReply，
+     *   状态行的 RUNNING 再无别的出口，所以叫停路径必须自己收。
      */
-    fun finishTrace(failed: Boolean = false) = runOnMain { finishTraceOnMain(failed) }
+    fun finishTrace(failed: Boolean = false, includeStatus: Boolean = false) =
+        runOnMain { finishTraceOnMain(failed, includeStatus) }
 
-    private fun finishTraceOnMain(failed: Boolean) {
+    private fun finishTraceOnMain(failed: Boolean, includeStatus: Boolean) {
         // 只结清**本轮锚定的那一条**消息（[traceAnchorId]）。一轮的过程只落在一条消息上
         // （由 [upsertTraceOnMain] 的锚点保证），所以"这一条"就是"本轮全部过程"。
         //
@@ -1570,7 +1587,10 @@ internal object ChatStateHolder {
         val at = traceAnchorIndex()
         if (at < 0) return
         val old = messages[at]
-        // ★ 2026-10-17（用户报「过程还显示正在生成答案」）：**不碰流程状态行**。
+        // ★ 2026-10-17（用户报「过程还显示正在生成答案」）：includeStatus=false 时**不碰流程状态行**。
+        //   ★ 2026-12-04：新增 includeStatus 参数，仅用户主动叫停传 true —— 打断后没有 reply
+        //   走 finalizeTraceReply，状态行的 RUNNING 再无别的出口，必须在叫停路径结清；
+        //   入口抢占仍传 false，下面这段根因链依然成立。
         //
         //   根因链：拍照答题在调 sendAiQuestion **之前几毫秒**刚通过 onStage 建立了
         //   状态行（"正在生成答案..."，RUNNING）并锚定；而 sendAiTextMessage 入口
@@ -1583,7 +1603,7 @@ internal object ChatStateHolder {
         //   状态行的终态只归显式路径管：onStage terminal → finishStatusTrace；
         //   正常交付 → finalizeTraceReply 的 settledSteps（includeStatus=true）。
         //   Agent 轮自己的步骤（思考/工具/计划/运行/框架）仍在这里收，语义不变。
-        val updated = settledSteps(old.trace, failed, includeStatus = false)?.let { old.copy(trace = it) }
+        val updated = settledSteps(old.trace, failed, includeStatus)?.let { old.copy(trace = it) }
         val after = updated ?: old
         if (after != old) messages[at] = after
         // ★ 同 [finalizeTraceReplyOnMain]：没有残留也要落盘 —— 这一轮攒下的步骤

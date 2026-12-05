@@ -76,7 +76,7 @@ import androidx.compose.material.icons.filled.Psychology
 import androidx.compose.material.icons.filled.PsychologyAlt
 import androidx.compose.material.icons.filled.Send
 import androidx.compose.material.icons.outlined.Extension
-import androidx.compose.material.icons.outlined.MenuBook
+import androidx.compose.material.icons.automirrored.outlined.MenuBook
 import androidx.compose.material.icons.outlined.Psychology
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -178,6 +178,8 @@ import com.rokidlab.phone.glasses.CxrLHiRokidSession.Companion.KEY_AI_THINKING
 import com.rokidlab.phone.glasses.CxrLHiRokidSession.Companion.KEY_AI_THINK_MODE
 import com.rokidlab.phone.glasses.PhotoQuizFlow
 import com.rokidlab.phone.platform.InteractiveRunManager
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -376,6 +378,10 @@ internal fun ChatModule(app: LabApplication) {
     // 切会话 / 退后台 / 退页的写盘接线在下方 LaunchedEffect + DisposableEffect
     var input by remember { mutableStateOf(ChatStateHolder.loadDraft(ChatStateHolder.currentSessionId)) }
     var sending by remember { mutableStateOf(false) }
+    // ★ 2026-12-04：点停止只是**提出**取消请求（cancel_requested），在途工具可能还要
+    //   跑完当前调用。此前点按即 sending=false，界面假装已停，而过程卡还在转 ——
+    //   把取消请求当成了取消完成。现在维持 stopping 中间态，等 onResult 落地才复位。
+    var stopping by remember { mutableStateOf(false) }
     // ── 草稿分桶接线 ──
     // draftSessionId 记"当前 input 属于哪个会话"：切会话时把 input 存回旧会话、载入新会话的
     // 草稿。不可用 LaunchedEffect 的 onDispose 拿旧 id —— 触发 dispose 时 currentSessionId
@@ -477,9 +483,22 @@ internal fun ChatModule(app: LabApplication) {
     // 非空 = 上一轮被暂停：输入栏上方出「已暂停」横幅，恢复 = 重发该轮原文
     // （dispatchAi 原路重派 —— 与「说『继续』」等价但不用打字）。切会话/新建即清。
     var pausedResumeText by remember { mutableStateOf<String?>(null) }
-    // 横幅跟随会话：恢复重发属于"当时的那个会话"，切走即作废（会话 id 变化触发）
+    // 输入区"待发送态"统一跟随会话：切会话 / 新建会话即作废（会话 id 变化触发）。
+    // ★ 2026-12-05 交互专项修：这些是 ChatScreen 的无会话 key 的 remember 状态，原先只清了
+    //   pausedResumeText，导致 A 会话里引用了消息 / 挂了待发图 / 进了编辑态 / 排了队之后切到 B，
+    //   输入栏仍挂着 A 的内容 —— 一点发送就把旧会话的上下文、图片、编辑原文带进 B（串会话）。
+    //   草稿分桶（上方 LaunchedEffect）只存取 input 文本，switchTo/newSession 在状态层也够不到
+    //   UI 侧这些字段，故在同一个会话 id 监听里一处收口，覆盖侧栏/会话列表/两条新建入口。
     LaunchedEffect(ChatStateHolder.currentSessionId) {
         pausedResumeText = null
+        quoted = null
+        pendingImage = null
+        pendingImageThumb = null
+        pendingFile = null
+        editingTarget = null
+        draftBeforeEdit = ""
+        queuedPrompts.clear()
+        actionTarget = null
     }
     // 生成中点了发送（有输入）→ 弹「排队 / 停止并发送」选择弹窗
     var showBusySendMenu by remember { mutableStateOf(false) }
@@ -507,9 +526,14 @@ internal fun ChatModule(app: LabApplication) {
     // ── 任务计划浮层（2026-10-12 用户要求：计划走**独立底部弹层**）──
     // 入口在输入框上方那一行的最左侧（ChatBubble.PlanChip），完整清单在这里看。
     var planSheetOpen by remember { mutableStateOf(false) }
-    // 实时取"最新一版计划"：同 key 覆盖 ⇒ 最后出现的那条就是最新版（生成中的状态更新直接反映）
+    // 实时取"最新一版计划"：同 key 覆盖 ⇒ 最后出现的那条就是最新版（生成中的状态更新直接反映）。
+    // ★ 任务完成后不再常驻（2026-12-05 用户反馈）：最新一版计划**全部 done** 即视为"无计划"
+    //   —— 否则做完任务后计划浮层永远显示那份已完结的旧清单。下一条新任务的计划一出现
+    //   （有 pending/in_progress 步骤）就恢复显示；已有浮层由下方 latestPlanStep==null 的
+    //   LaunchedEffect 自动收起。
     val latestPlanStep: AgentStep? = ChatStateHolder.messages.asReversed()
         .firstNotNullOfOrNull { m -> m.trace.lastOrNull { it.kind == AgentStep.Kind.PLAN } }
+        ?.takeIf { step -> step.planSteps.any { it.status != "done" } }
     // 新计划出现时自动弹出一次；同一份计划的后续更新（步骤标题不变）不重复弹，不打断用户
     var shownPlanSignature by remember { mutableStateOf<String?>(null) }
     val planSignature = latestPlanStep?.planSteps?.joinToString("|") { it.title }
@@ -1015,6 +1039,7 @@ internal fun ChatModule(app: LabApplication) {
         //   （photoQuizActive）的并发派发，重演 H1。isGenerating() = generating || 答题中。
         if (sending || ChatStateHolder.isGenerating()) return
         sending = true
+        stopping = false
         val session = try {
             app.cxrL
         } catch (e: Exception) {
@@ -1039,7 +1064,9 @@ internal fun ChatModule(app: LabApplication) {
                     skipTtsAudioFinished = true,
                     onResult = { success, err ->
                         // onResult 由会话层 runOnUiThread 回调，已在主线程
+                        // 到这里才真正落地（cancelled），停止中间态随之一并复位
                         sending = false
+                        stopping = false
                         // 宠物结果姿态（dsh SUCCESS→review / ERROR→failed）：静默中止不发信号
                         if (success || !err.isNullOrBlank()) PetTurnSignal.report(success)
                         // ★ 暂停命中（2026-11-22）：不出失败气泡，改出「已暂停」横幅
@@ -1101,6 +1128,7 @@ internal fun ChatModule(app: LabApplication) {
                 Log.e(TAG, "sendAiTextMessage crashed", e)
                 scope.launch {
                     sending = false
+                    stopping = false
                     PetTurnSignal.report(false)
                     ChatStateHolder.finishTrace(failed = true)
                     appendMsg(
@@ -2272,8 +2300,9 @@ internal fun ChatModule(app: LabApplication) {
                             input = ""
                             showBusySendMenu = false
                             // 停止本轮（abort 异步落定后 onResult 触发排队自动发送，
-                            // 与「仅停止」共用同一条收尾路径，无竞态）
-                            sending = false
+                            // 与「仅停止」共用同一条收尾路径，无竞态）。
+                            // 不提前清 sending：进入"正在停止"中间态，等 onResult 落地。
+                            stopping = true
                             val sess = try { app.cxrL } catch (e: Exception) { null }
                             if (sess != null) {
                                 scope.launch(Dispatchers.IO) { sess.abortCurrentAi() }
@@ -2581,7 +2610,7 @@ internal fun ChatModule(app: LabApplication) {
                     // 书本图标（2026-09-28 用户要求）：与 Agent 过程里「知识库」步骤同款（MenuBook），
                     // 语义直读"读书/文档"，比文件夹更贴知识库
                     Icon(
-                        imageVector = Icons.Outlined.MenuBook,
+                        imageVector = Icons.AutoMirrored.Outlined.MenuBook,
                         contentDescription = null,
                         tint = BrewChat,
                         modifier = Modifier.size(20.dp),
@@ -2677,12 +2706,24 @@ internal fun ChatModule(app: LabApplication) {
                                     showBusySendMenu = true
                                 } else {
                                     // 停止当前回复：取消模型生成 + 停眼镜端播报（abortCurrentAi 内含
-                                    // tts_stop 下行，放后台线程避免阻塞主线程）
-                                    sending = false
+                                    // tts_stop 下行，放后台线程避免阻塞主线程）。
+                                    // 保持 sending=true 并进入 stopping：abort 只是请求取消，
+                                    // 在途工具可能还要跑完，等 onResult 才允许说"已停止"。
+                                    stopping = true
                                     val sess = try { app.cxrL } catch (e: Exception) { null }
                                     if (sess != null) {
                                         scope.launch(Dispatchers.IO) {
                                             sess.abortCurrentAi()
+                                        }
+                                        // 兜底：onResult 理应覆盖每条出口；万一漏一条，
+                                        // 不能让用户永远卡在"正在停止"（比假停止更糟）。
+                                        scope.launch {
+                                            delay(3_000)
+                                            if (stopping) {
+                                                Log.w(TAG, "stop did not settle in 3s, force reset")
+                                                stopping = false
+                                                sending = false
+                                            }
                                         }
                                     }
                                 }
@@ -2697,7 +2738,18 @@ internal fun ChatModule(app: LabApplication) {
                     contentAlignment = Alignment.Center,
                 ) {
                     val active = canSend
-                    if (sending) {
+                    if (stopping) {
+                        // 取消请求已发出、终端尚未落地：显示"正在停止"，不谎报已停
+                        androidx.compose.material3.CircularProgressIndicator(
+                            color = BrewBg,
+                            strokeWidth = 2.dp,
+                            modifier = Modifier
+                                .size(18.dp)
+                                .semantics {
+                                    contentDescription = ctx.getString(R.string.chat_stopping)
+                                },
+                        )
+                    } else if (sending) {
                         Icon(
                             imageVector = Icons.Filled.Clear,
                             contentDescription = stringResource(R.string.chat_stop),
@@ -3234,7 +3286,7 @@ private fun ChatInputField(
                     },
                     leadingIcon = {
                         Icon(
-                            imageVector = Icons.Outlined.MenuBook,
+                            imageVector = Icons.AutoMirrored.Outlined.MenuBook,
                             contentDescription = null,
                             tint = BrewChat,
                             modifier = Modifier.size(16.dp),

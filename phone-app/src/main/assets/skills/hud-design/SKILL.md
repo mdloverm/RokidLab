@@ -21,6 +21,12 @@ description: 当用户要求设计/修改 Rokid 眼镜 HUD 主题、抬头显示
   line/dashFlow/fall 方向场；是阵列（城市/星座/蜂巢/琴键）→ 宏 use 复制异参；
   是文字（诗/短语/歌词）→ text 纵排、弧排（arcR 环形铭文/表盘刻度字）或逐字。意象只给一个词也要推导到选型为止；
   实在拿不准就向用户追问一个更具体的意象，**不要**拿默认构图顶上。
+- 写实度判断（选型前的表现力边界，2026-12-04 实测教训：矢量细描是简笔画重灾区）：
+  意象需要「写实细节」（动物毛羽/人脸/实景照片感）→ 矢量原语堆不出细节（几十个 path
+  也只是几何拼贴），走第 6 节参考图工作流用 hud_image 上图；意象可「图形化概括」→
+  **剪影是矢量侧最强画风**：山=1~3 层 polygon 剪影（fillInk 墨量分层造远近），月=圆+glow，
+  动物/飞鸟=轮廓 path 一两笔 + 局部 anim（翅膀/腿一条线动起来就活）。宁可剪影概括，
+  不要细描失真（参考示例 D）。
 - 配色：单绿屏下的「色」= 墨量分层（stroke 0-3 / color 彩色预留）与透明度远近，
   按意象定明暗结构（雨夜=暗底强扫描线，雪原=大面积留白细线），不默认。
 - 运动强度跟意象走（急雨=快，禅意=慢，心跳=周期准），不是默认克制也不是默认热闹。
@@ -49,6 +55,7 @@ description: 当用户要求设计/修改 Rokid 眼镜 HUD 主题、抬头显示
 A 阵列重复·数字雨：{"v":1,"macros":{"rain":[{"type":"text","content":"7","x":"p.x","y":"expr:(t*p.v)%h","size":14,"opacity":"p.dim"}]},"scene":[{"type":"use","use":"rain","p":{"x":32,"v":90,"dim":0.7}},{"type":"use","use":"rain","p":{"x":96,"v":140,"dim":0.4}}]}
 B 极简单线·波动：{"v":1,"bg":{"scanline":0.02},"scene":[{"type":"line","x":-180,"y":"expr:40*sin(t*0.8)","x2":180,"y2":"expr:40*sin(t*0.8+1.5708)","stroke":2},{"type":"dot","x":0,"y":"expr:40*sin(t*0.8+1.5708)","r":4,"anim":{"type":"glow","amp":0.4}}]}
 C 角落栖息·数据：{"v":1,"scene":[{"type":"arc","zone":"B","x":-40,"y":30,"r":36,"start":90,"sweep":160,"stroke":1,"anim":{"type":"pulse","period":6}},{"type":"text","zone":"B","x":-40,"y":64,"content":"IDLE","size":10,"stroke":2,"align":"center","bind":{"key":"ai_state","as":"text"}}]}
+D 剪影概括·山月候鸟：{"v":1,"scene":[{"type":"circle","x":130,"y":-160,"r":30,"glow":8},{"type":"polygon","x":-40,"y":80,"pts":"-200,0 -100,-110 -30,-40 60,-80 200,0","stroke":1,"fillInk":1},{"type":"polygon","x":60,"y":150,"pts":"-180,0 -80,-70 40,-30 180,0","stroke":2,"fillInk":2},{"type":"path","x":-140,"y":-60,"d":"M-12,0 Q0,-10 12,0","stroke":2,"anim":{"type":"orbit","period":24,"orbitR":60}},{"type":"path","x":60,"y":-100,"d":"M-10,0 Q0,-8 10,0","stroke":2,"anim":{"type":"orbit","period":24,"orbitR":60,"phase":120}},{"type":"path","x":150,"y":-40,"d":"M-8,0 Q0,-6 8,0","stroke":2,"anim":{"type":"orbit","period":24,"orbitR":60,"phase":240}}]}
 
 ## 5. 数据与传感器能力映射（能力为意象服务：意象有此诉求才挂，没有就不硬挂）
 

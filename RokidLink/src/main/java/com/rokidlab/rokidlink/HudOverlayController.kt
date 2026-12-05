@@ -107,6 +107,20 @@ internal class HudOverlayController(    private val service: KeyButtonService,
         val once: Boolean = false,
         /** 缓动（2026-10-30；与手机端 HudDsl.Anim.ease 同步）：linear=默认；约束见 parseAnims */
         val ease: String = "linear",
+        /**
+         * 循环次数（2026-12-04 v4 与 glass-theme/Lab 手机端同步）：0 = 无限循环（缺省，
+         * 历史行为逐位不变）；N>0 = 播 N 个周期后冻结。渲染端 animT 把有效时间钳到
+         * period×N；与 once 二选一（loop:1 等价 once:true）。
+         */
+        val loop: Int = 0,
+        /**
+         * fall 位移方向（2026-12-04 v4 与两端同步）：屏幕数学角 0=右/90=下（缺省，历史
+         * 行为逐位不变）/180=左/270=上。垂直回绕=zoneH；其余方向回绕=zone 对角线。
+         */
+        val dir: Float = 90f,
+        /** sway 往复振幅（2026-12-04 v4.1 与两端同步）：位移 = dx·sin(2π·prog) ∈ [−dx,+dx] */
+        val dx: Float = 0f,
+        val dy: Float = 0f,
     )
 
     private class El {
@@ -131,6 +145,15 @@ internal class HudOverlayController(    private val service: KeyButtonService,
         var pathData: String? = null
         var pathDx = 0f
         var pathDy = 0f
+        // ── path 预构建缓存（2026-12-04 性能修复）──
+        // 症状：精细资产（d 78KB / 23483 token）每帧重建 Path ⇒ 仅 token 化就 25ms（PC 上，
+        // 已超 60fps 预算 151%），眼镜端帧率塌到个位数，环「停一会转一下」。
+        // 语义：pathData 是静态的（EXPR_ATTRS 不含 d）⇒ 解析期建一次即可；但 pathDx/pathDy
+        // 来自 x/y 且 x/y 可写 expr，故用 pathCdx/pathCdy 记录构建时的基准，运行时比对
+        // （不一致说明 expr 改了位置，需重建，此时退回逐次构建保正确）。
+        var pathObj: android.graphics.Path? = null
+        var pathCdx = Float.NaN
+        var pathCdy = Float.NaN
         var stroke = 3
         var fillInk = -1
         var width = 1f
@@ -261,6 +284,23 @@ internal class HudOverlayController(    private val service: KeyButtonService,
         var videoLoop = true
         /** video 专属：播放倍速（钳 [0.25,4]） */
         var videoSpeed = 1f
+        // ── v4 group 展开结果（2026-12-04；与 glass-theme HudEngine.El / 手机端 HudDsl.El 同步）──
+        /** 组级动画（白名单 spin/orbit/scale/fade/pulse；非空 = 本元素是 group 展开出的子元素） */
+        var grpAnims: List<Anim> = emptyList()
+        /** 组静态旋转角（度，绕组定位点） */
+        var grpRot = 0f
+        /** 组静态缩放（缺省 1） */
+        var grpScale = 1f
+        /** 组水平镜像（绕 x=pivX 翻转） */
+        var grpMirror = false
+        /** 组旋转/缩放的定位点（展开时已换算成屏幕绝对坐标） */
+        var grpPivX = 0f
+        var grpPivY = 0f
+        // ── v4 window 时间窗（2026-12-04）：仅在 [winStart, winEnd) 秒可见 ──
+        /** 起始秒；<0 = 无时间窗（元素始终可见，历史行为） */
+        var winStart = -1f
+        /** 结束秒 */
+        var winEnd = -1f
     }
 
     private class Scene(
@@ -302,8 +342,20 @@ internal class HudOverlayController(    private val service: KeyButtonService,
             "use", "brackets", "ruler", "ping", "text", "image", "repeat",
             // video（2026-11-25；与手机端 HudDsl.KNOWN_TYPES 同步）
             "video",
+            // group（2026-12-04 v4 补齐；与 glass-theme/Lab 手机端同步）
+            "group",
         )
-        private val KNOWN_ANIMS = setOf("spin", "orbit", "pulse", "fade", "scale", "glow", "dashFlow", "fall", "marquee")
+        private val KNOWN_ANIMS = setOf(
+            "spin", "orbit", "pulse", "fade", "scale", "glow", "dashFlow", "fall", "marquee",
+            // v4.1（2026-12-04 与 glass-theme/Lab 手机端同步）：sway 往复振荡
+            "sway",
+        )
+        /** group.anim 白名单（canvas 变换/透明度可整组应用的五类；与手机端 GROUP_ANIMS 同步） */
+        private val GROUP_ANIMS = setOf("spin", "orbit", "scale", "fade", "pulse")
+        /** group 元素允许的字段（错误消息即说明书；与手机端 GROUP_KEYS 同步） */
+        private val GROUP_KEYS = setOf("type", "x", "y", "zone", "rot", "mirror", "scale", "anim", "children", "window")
+        /** group.children 元素数上限（2026-12-04 v4；展开后仍受 MAX_ELEMENTS 兜底） */
+        private const val MAX_GROUP_CHILDREN = 16
         /** anim.ease 合法值（2026-10-30；与手机端 HudDsl.KNOWN_EASE 同步） */
         private val KNOWN_EASE = setOf("linear", "in", "out", "inout", "back")
         /** 连续流动动画：加缓动必在循环点产生速度断裂 → 一律拒绝（与手机端同步） */
@@ -533,8 +585,146 @@ internal class HudOverlayController(    private val service: KeyButtonService,
                     gRot, gMirror, gPivX, gPivY, inGroup, pScope)
                 return
             }
+            // ── v4 group 组编排（2026-12-04 与 glass-theme/手机端同步）──
+            if (type == "group") {
+                expandGroup(o, depth, macros, out, anims, binds, dx, dy, inMacro,
+                    gRot, gMirror, gPivX, gPivY, inGroup, pScope)
+                return
+            }
             if (type !in KNOWN_TYPES) throw IllegalArgumentException("未知元素类型 $type")
             out.add(parseEl(o, type, anims, binds, dx, dy, inMacro, gRot, gMirror, gPivX, gPivY))
+        }
+
+        /**
+         * v4 group 展开（2026-12-04，与 glass-theme HudEngine.expandGroup / 手机端 HudDsl 同源）：
+         * children 坐标相对组定位点；组级 rot/scale/mirror/anim/window 展开后统一回填到每个子元素
+         * （子元素自身 window 优先于组 window）。组不递归（嵌套 group 显式拒绝，不消耗宏深度）。
+         */
+        private fun expandGroup(
+            o: JSONObject, depth: Int, macros: Map<String, JSONArray>,
+            out: MutableList<El>, anims: IntArray, binds: IntArray, dx: Float, dy: Float,
+            inMacro: Boolean, gRot: Float, gMirror: Boolean, gPivX: Float, gPivY: Float,
+            inGroup: Boolean, pScope: Map<String, String>,
+        ) {
+            for (k in o.keys()) {
+                if (k !in GROUP_KEYS) {
+                    throw IllegalArgumentException(
+                        "group 不支持字段 $k（可用：type/x/y/zone/rot/mirror/scale/anim/children/window；" +
+                            "组级字段写在 group 上，元素级字段写在 children 的元素上）",
+                    )
+                }
+            }
+            val children = o.optJSONArray("children")
+                ?: throw IllegalArgumentException("group 缺 children 数组（组内元素列表，坐标相对组定位点）")
+            if (children.length() < 1 || children.length() > MAX_GROUP_CHILDREN) {
+                throw IllegalArgumentException(
+                    "group.children 元素数须 1..$MAX_GROUP_CHILDREN（给了 ${children.length()}；更大阵列用 repeat）",
+                )
+            }
+            val rot = optF(o, "rot", 0f).coerceIn(-360f, 360f)
+            val mirror = o.optBoolean("mirror", false)
+            if ((rot != 0f || mirror) && (inGroup || gRot != 0f || gMirror)) {
+                throw IllegalArgumentException("group 的 rot/mirror 不支持嵌套（外层 use/group 已带变换）")
+            }
+            val gScale = optF(o, "scale", 1f).coerceIn(0.2f, 4f)
+            val gAnims = parseGroupAnims(o)
+            val gWin = parseWindowArr(o, "group")
+            // 组定位点：x/y 相对 zone 中心（同普通元素语义）；children 的 dx/dy 基准累加它
+            val zoneName = o.optString("zone", "full").ifBlank { "full" }
+            val zone = ZONES[zoneName]
+                ?: throw IllegalArgumentException("未知区域 $zoneName")
+            val gx = dx + optF(o, "x", 0f)
+            val gy = dy + optF(o, "y", 0f)
+            val pivX = zone[0] + zone[2] / 2f + gx
+            val pivY = zone[1] + zone[3] / 2f + gy
+            val mark = out.size
+            for (i in 0 until children.length()) {
+                val child = children.optJSONObject(i)
+                    ?: throw IllegalArgumentException("group.children[$i] 不是对象")
+                if (child.optString("type") == "group") {
+                    throw IllegalArgumentException("group 不支持嵌套 group（组是最小编排单位；要分层先用宏把内部打包）")
+                }
+                expand(substParams(child, pScope), depth, macros, out, anims, binds, gx, gy, inMacro,
+                    gRot, gMirror, gPivX, gPivY, inGroup, pScope)
+            }
+            // 组上下文回填（展开后统一注入；子元素自身的 window 优先于组 window）
+            for (k in mark until out.size) {
+                val el = out[k]
+                if (el.winStart < 0f && gWin != null) {
+                    el.winStart = gWin[0]
+                    el.winEnd = gWin[1]
+                }
+                el.grpPivX = pivX
+                el.grpPivY = pivY
+                el.grpRot = rot
+                el.grpScale = gScale
+                el.grpMirror = mirror
+                el.grpAnims = gAnims
+            }
+        }
+
+        /** group.anim 解析（v4，与 glass-theme parseGroupAnims 同源）：白名单 spin/orbit/scale/fade/pulse；
+         *  fall/marquee/dashFlow/glow 是元素级语义（对一组元素不成立）→ 定向拒绝。 */
+        private fun parseGroupAnims(o: JSONObject): List<Anim> {
+            val raw = o.opt("anim") ?: return emptyList()
+            val items: List<JSONObject> = when (raw) {
+                is JSONObject -> listOf(raw)
+                is JSONArray -> (0 until raw.length()).map {
+                    raw.optJSONObject(it) ?: throw IllegalArgumentException("group.anim[$it] 不是对象")
+                }
+                else -> throw IllegalArgumentException("group.anim 必须是对象或数组")
+            }
+            if (items.size > 2) throw IllegalArgumentException("group 组合动画最多 2 个（${items.size} 个）")
+            val outA = ArrayList<Anim>(items.size)
+            for ((i, a) in items.withIndex()) {
+                val at = a.optString("type")
+                if (at !in GROUP_ANIMS) {
+                    throw IllegalArgumentException(
+                        "group.anim[$i] 未知或不适用于组：$at（组级可选：spin/orbit/scale/fade/pulse；" +
+                            "fall/marquee/dashFlow/glow 是元素级语义，请写在 children 的元素上）",
+                    )
+                }
+                if (outA.any { it.type == at }) throw IllegalArgumentException("group 动画类型重复：$at")
+                val easeVal = a.optString("ease", "linear").ifBlank { "linear" }
+                if (easeVal != "linear") {
+                    throw IllegalArgumentException("group.anim[$i] 暂不支持 ease（组级缓动留待定稿；删掉 ease 字段）")
+                }
+                val loop = a.optInt("loop", 0)
+                if (loop < 0 || loop > 60) {
+                    throw IllegalArgumentException("group.anim[$i].loop 须 0..60（0=无限循环；N=播 N 周期后冻结）")
+                }
+                outA.add(
+                    Anim(
+                        type = at,
+                        period = optF(a, "period", 10f).coerceIn(1f, 300f),
+                        phase = optF(a, "phase", 0f).coerceIn(0f, 360f),
+                        reverse = a.optBoolean("reverse", false),
+                        orbitR = clampCoord(optF(a, "orbitR", 100f)),
+                        amp = optF(a, "amp", if (at == "scale") 0.3f else 0.5f).coerceIn(0f, 0.9f),
+                        delay = optF(a, "delay", 0f).coerceIn(0f, 300f),
+                        once = a.optBoolean("once", false),
+                        loop = loop,
+                    ),
+                )
+            }
+            return outA
+        }
+
+        /** window 时间窗解析（v4，与 glass-theme parseWindowArr 同源）：[t0,t1] 秒，
+         *  0 ≤ t0 < t1 ≤ 300。无 window 字段 = null。 */
+        private fun parseWindowArr(o: JSONObject, what: String): FloatArray? {
+            if (!o.has("window")) return null
+            val wa = o.optJSONArray("window")
+                ?: throw IllegalArgumentException("$what.window 必须是 [t0,t1] 数组（秒）")
+            if (wa.length() != 2) {
+                throw IllegalArgumentException("$what.window 需要 [t0,t1] 两个值（秒；给了 ${wa.length()} 个）")
+            }
+            val t0 = optF(wa.optDouble(0, 0.0), 0f)
+            val t1 = optF(wa.optDouble(1, 0.0), 0f)
+            if (t0 < 0f || t1 <= t0 || t1 > 300f) {
+                throw IllegalArgumentException("$what.window 需 0 ≤ t0 < t1 ≤ 300 秒（给了 [$t0,$t1]）")
+            }
+            return floatArrayOf(t0, t1)
         }
 
         /** 与手机端 HudDsl.expandRepeat 逐字同源（2026-11-20）：ring/line/grid 阵列展开 */
@@ -615,12 +805,27 @@ internal class HudOverlayController(    private val service: KeyButtonService,
                 }
                 scope["x"] = fmtParamNum(px.toDouble())
                 scope["y"] = fmtParamNum(py.toDouble())
+                // v4 实例级确定性伪随机（2026-12-04 与 glass-theme/手机端同步）：展开期替换 →
+                // 零 expr 预算。⚠️ putIfAbsent 不遮蔽外层同名宏参数（use 显式传 p.r 可关闭随机）；
+                // StrictMath.sin-hash 保证跨实现一致——同一份 JSON 任何解析器展开出同一组数值。
+                scope.putIfAbsent("r", fmtParamNum(paramRand(i, 0).toDouble()))
+                scope.putIfAbsent("r360", fmtParamNum((paramRand(i, 1) * 360.0).coerceAtMost(359.999)))
                 for (j in 0 until body.length()) {
                     val elem = body.optJSONObject(j)!!
                     expand(substParams(elem, scope), depth + 1, macros, out, anims, binds,
                         bx, by, inMacro = true, gRot, gMirror, gPivX, gPivY, inGroup, scope)
                 }
             }
+        }
+
+        /**
+         * repeat 实例级确定性伪随机（v4，与 glass-theme HudEngine.paramRand / 手机端逐行同源）：
+         * 按实例索引播种的 sin-hash（glsl 经典套路），返回 [0,1)。StrictMath 保证跨平台一致——
+         * 同一索引在任何 JVM 上展开出同一数值，两个 salt 得到相互独立的第二路随机。
+         */
+        private fun paramRand(i: Int, salt: Int): Float {
+            val x = StrictMath.sin((i + 1) * 12.9898 + salt * 78.233) * 43758.5453
+            return (x - StrictMath.floor(x)).toFloat().coerceIn(0f, 0.999999f)
         }
 
         private fun parseEl(
@@ -643,6 +848,11 @@ internal class HudOverlayController(    private val service: KeyButtonService,
             el.useMirror = gMirror
             el.pivX = gPivX
             el.pivY = gPivY
+            // v4 window 时间窗（2026-12-04 与 glass-theme/手机端同步）：元素级优先于组级
+            parseWindowArr(o, type)?.let {
+                el.winStart = it[0]
+                el.winEnd = it[1]
+            }
             // ── v2 属性表达式：值字符串以 "expr:" 开头 → 运行时每帧求值（与手机端同步）──
             // 解析期只做适用性/语法/护栏校验并存 AST；数值字段照常读静态值（运行时被求值结果覆盖）。
             val exprs = HashMap<String, HudExpr.Node>()
@@ -1272,7 +1482,11 @@ internal class HudOverlayController(    private val service: KeyButtonService,
             for (a in items) {
                 val at = a.optString("type")
                 if (at !in KNOWN_ANIMS) throw IllegalArgumentException("未知动画 $at")
-                if (out.any { it.type == at }) throw IllegalArgumentException("同元素动画类型重复：$at")
+                // v4.1：sway 是唯一允许多实例的动画（逐实例求和；dx/dy 异周期叠李萨如轨迹）。
+                // 与 glass-theme HudEngine.parseAnims / 手机端 HudDsl.parseAnims 同规则。
+                if (at != "sway" && out.any { it.type == at }) {
+                    throw IllegalArgumentException("同元素动画类型重复：$at")
+                }
                 if (at == "scale" && type !in SCALE_TYPES) {
                     throw IllegalArgumentException("scale 仅适用于 circle/rect/dot/polygon")
                 }
@@ -1323,8 +1537,27 @@ internal class HudOverlayController(    private val service: KeyButtonService,
                         delay = optF(a, "delay", 0f).coerceIn(0f, 300f),
                         once = a.optBoolean("once", false),
                         ease = easeVal,
+                        // v4 loop（2026-12-04 与 glass-theme/手机端同步）：0=无限；N=播 N 周期后冻结
+                        loop = run {
+                            val lp = a.optInt("loop", 0)
+                            if (lp < 0 || lp > 60) {
+                                throw IllegalArgumentException("anim.loop 须 0..60（0=无限循环；N=播 N 周期后冻结；给了 $lp）")
+                            }
+                            if (lp > 0 && a.optBoolean("once", false)) {
+                                throw IllegalArgumentException("anim loop 与 once 二选一（loop:1 等价 once:true）")
+                            }
+                            lp
+                        },
+                        // v4 fall.dir（仅 fall 消费；其他类型写了不读，缺省 90 无副作用）
+                        dir = if (at == "fall") optF(a, "dir", 90f).coerceIn(0f, 360f) else 90f,
+                        // v4.1 sway dx/dy（仅 sway 消费；全 0 振幅无位移意义 → 拒绝，与两端同步）
+                        dx = if (at == "sway") clampCoord(optF(a, "dx", 0f)) else 0f,
+                        dy = if (at == "sway") clampCoord(optF(a, "dy", 0f)) else 0f,
                     ),
                 )
+                if (at == "sway" && out.last().dx == 0f && out.last().dy == 0f) {
+                    throw IllegalArgumentException("anim sway.dx/dy 至少一个非 0（全 0 = 无位移，无意义）")
+                }
             }
             return out
         }
@@ -2188,12 +2421,78 @@ internal class HudOverlayController(    private val service: KeyButtonService,
             val data = owner.dataMap
             val anchors = owner.anchorMap
             for ((idx, el) in scene.elements.withIndex()) {
+                // v4 window 时间窗（2026-12-04）：仅 [winStart, winEnd) 秒可见；winStart<0 = 无窗（历史行为）
+                if (el.winStart >= 0f) {
+                    val sec = tMs / 1000f
+                    if (sec < el.winStart || sec >= el.winEnd) continue
+                }
                 // v2 expr：每帧求值覆盖静态几何（无表达式的元素零开销直接画；与手机端同步）
                 val base = if (el.exprs.isEmpty()) el else applyExpr(el, tMs, idx, data)
                 // as=offset 数据位移（2026-10-26；expr 之后叠加；head 键由本端 IMU 实时写入 dataMap）
                 val e = applyOffset(base, el, data)
-                drawEl(canvas, paint, tmpPaint, haloPaint, e, tMs, data, anchors, nowMs, sparkBufs, idx)
+                // v4 group：展开出的子元素带组上下文 → 走 canvas 包裹整体变换
+                if (e.grpAnims.isNotEmpty() || e.grpRot != 0f || e.grpMirror || e.grpScale != 1f) {
+                    drawGroupWrapped(canvas, paint, tmpPaint, haloPaint, e, tMs, data, anchors, nowMs, sparkBufs, idx)
+                } else {
+                    drawEl(canvas, paint, tmpPaint, haloPaint, e, tMs, data, anchors, nowMs, sparkBufs, idx)
+                }
             }
+            canvas.restore()
+        }
+
+        /**
+         * v4 group 渲染包裹（2026-12-04，与 glass-theme HudEngine.drawGroupWrapped /
+         * 手机端 HudRenderer.drawGroupWrapped 同源）：组级变换/动画用 canvas save/restore
+         * 包裹整个 drawEl——子元素自身的 spin/pulse 在组空间内叠加。
+         * fade/pulse（透明度类）canvas 变换表达不了 → saveLayerAlpha 整层减透明。
+         */
+        private fun drawGroupWrapped(
+            canvas: Canvas,
+            paint: Paint,
+            tmpPaint: Paint,
+            haloPaint: Paint,
+            el: El,
+            tMs: Float,
+            data: Map<String, String>,
+            anchors: Map<String, Long>,
+            nowMs: Long,
+            sparkBufs: HashMap<String, SparkBuf>,
+            idx: Int,
+        ) {
+            canvas.save()
+            var alphaLayer = 1f
+            var scaleMul = el.grpScale
+            for (a in el.grpAnims) {
+                when (a.type) {
+                    "spin" -> {
+                        val dir = if (a.reverse) -1f else 1f
+                        val frac = animT(tMs, a) / 1000f / a.period
+                        canvas.rotate(frac * 360f * dir + a.phase, el.grpPivX, el.grpPivY)
+                    }
+                    "orbit" -> {
+                        val dir = if (a.reverse) -1f else 1f
+                        val theta = (animT(tMs, a) / 1000f / a.period + a.phase / 360f) * 2.0 * Math.PI * dir
+                        canvas.translate(
+                            (a.orbitR * Math.cos(theta)).toFloat(),
+                            (a.orbitR * Math.sin(theta)).toFloat(),
+                        )
+                    }
+                    "scale" -> scaleMul *= 1f + a.amp * (2f * animWave(tMs, a) - 1f)
+                    // 组级透明动画：与元素级同参数语义（enum 置暗的元素跳过，避免二次减透明）
+                    "fade" -> if (el.bindAs != "enum") alphaLayer *= 0.2f + 0.8f * animWave(tMs, a)
+                    "pulse" -> if (el.bindAs != "enum") alphaLayer *= 0.35f + 0.65f * animWave(tMs, a)
+                }
+            }
+            if (el.grpRot != 0f) canvas.rotate(el.grpRot, el.grpPivX, el.grpPivY)
+            if (el.grpMirror) canvas.scale(-1f, 1f, el.grpPivX, el.grpPivY)
+            if (scaleMul != 1f && scaleMul.isFinite() && scaleMul > 0f) {
+                canvas.scale(scaleMul, scaleMul, el.grpPivX, el.grpPivY)
+            }
+            if (alphaLayer < 0.999f) {
+                canvas.saveLayerAlpha(null as android.graphics.RectF?, (255 * alphaLayer).toInt().coerceIn(0, 255))
+            }
+            drawEl(canvas, paint, tmpPaint, haloPaint, el, tMs, data, anchors, nowMs, sparkBufs, idx)
+            if (alphaLayer < 0.999f) canvas.restore()
             canvas.restore()
         }
 
@@ -2245,6 +2544,28 @@ internal class HudOverlayController(    private val service: KeyButtonService,
 
     companion object {
         private const val TAG = KeyButtonService.TAG
+
+        /**
+         * 解析自检入口（2026-12-04，仅供单测；生产代码不走这里）。
+         * 存在的理由：v4 语法（group/window/loop/dir/sway/p.r）此前只在玻璃主题引擎与
+         * 手机端实现，眼镜端是**第三份独立实现**——两端语义漂移时，资产要到真机下发
+         * 才暴露「未知元素类型 group」。这里把解析统计暴露给测试，钉住能解析 + 特性识别。
+         */
+        internal fun parseStatsForTest(json: String): Map<String, Int> {
+            val scene = HudSceneParser.parse(json)
+            return mapOf(
+                "elements" to scene.elements.size,
+                "anims" to scene.elements.sumOf { it.anims.size },
+                "groupElements" to scene.elements.count { it.grpAnims.isNotEmpty() },
+                "groupAnims" to scene.elements.sumOf { it.grpAnims.size },
+                "sway" to scene.elements.sumOf { el -> el.anims.count { it.type == "sway" } },
+                "window" to scene.elements.count { it.winStart >= 0f },
+                "loopAnims" to scene.elements.sumOf { el -> el.anims.count { it.loop > 0 } },
+                "dirAnims" to scene.elements.sumOf { el ->
+                    el.anims.count { it.type == "fall" && it.dir != 90f }
+                },
+            )
+        }
 
         /**
          * 试戴自动收起（2026-10-25 用户要求 12s → 60s：看清动画节拍 + 走开一下再回来看
@@ -2327,7 +2648,8 @@ internal class HudOverlayController(    private val service: KeyButtonService,
         private const val MAX_REPEAT_N = 64
         private const val MAX_REPEAT_BODY = 8
         private const val MAX_MACRO_DEPTH = 2
-        private const val MAX_JSON_CHARS = 32_000
+        /** 场景 JSON 上限（2026-12-04 v4.1：32000→131072，与手机端 HudDsl.MAX_JSON_CHARS 同步） */
+        private const val MAX_JSON_CHARS = 131_072
         private const val MAX_BIND_ELEMENTS = 8
         private const val MAX_TEXT_CHARS = 20
         /** text 多行上限（2026-10-25 P1-1：content 支持 \n 显式换行；每行仍 ≤MAX_TEXT_CHARS） */
@@ -2426,6 +2748,8 @@ internal class HudOverlayController(    private val service: KeyButtonService,
             var te = tMs - a.delay * 1000f
             if (te < 0f) te = 0f
             if (a.once && te > a.period * 1000f) te = a.period * 1000f
+            // v4 loop（2026-12-04 与玻璃主题引擎/手机端同步）：播 N 周期后冻结在整周期落位
+            if (a.loop > 0 && te > a.period * 1000f * a.loop) te = a.period * 1000f * a.loop
             return te
         }
 
@@ -2526,6 +2850,8 @@ internal class HudOverlayController(    private val service: KeyButtonService,
             c.r = el.r; c.rx = el.rx; c.ry = el.ry; c.w = el.w; c.h = el.h
             c.radius = el.radius; c.start = el.start; c.sweep = el.sweep
             c.sides = el.sides; c.pts = el.pts; c.pathData = el.pathData; c.pathDx = el.pathDx; c.pathDy = el.pathDy
+            // path 预构建缓存随副本共享（Path 构建后只读；expr 改了 dx/dy 时 pathOf 会检测并重建）
+            c.pathObj = el.pathObj; c.pathCdx = el.pathCdx; c.pathCdy = el.pathCdy
             c.stroke = el.stroke; c.fillInk = el.fillInk; c.width = el.width
             c.opacity = el.opacity; c.glow = el.glow; c.dashOn = el.dashOn; c.dashOff = el.dashOff
             c.step = el.step; c.major = el.major; c.interval = el.interval
@@ -2835,7 +3161,35 @@ internal class HudOverlayController(    private val service: KeyButtonService,
                 }
             }
             // fall 位移动画：y 向匀速循环位移（(t*speed)%zoneH，出底回顶）——text/ping/常规三分支各自应用
-            val fallDy = el.anims.firstOrNull { it.type == "fall" }?.let { (animT(tMs, it) / 1000f * it.speed) % el.zoneH } ?: 0f
+            // fall 位移动画（v4 dir 任意向，2026-12-04 与 glass-theme/手机端同步）：匀速循环位移——
+            // 沿 dir 方向（屏幕数学角：0=右 90=下 180=左 270=上）前进，越回绕距离跳回起点。
+            // dir=90/270（垂直，缺省）回绕=zoneH（历史行为逐位不变）；其余方向回绕=zone 对角线
+            // （保证元素完全穿出屏幕后才回绕，避免中途瞬移）。
+            val (fallDx0, fallDy0) = el.anims.firstOrNull { it.type == "fall" }?.let { fa ->
+                val travelled = animT(tMs, fa) / 1000f * fa.speed
+                val vertical = fa.dir % 360f == 90f || fa.dir % 360f == 270f
+                val loop = if (vertical) el.zoneH
+                else Math.hypot(el.zoneW.toDouble(), el.zoneH.toDouble()).toFloat()
+                val d = travelled % loop
+                val rad = Math.toRadians(fa.dir.toDouble())
+                (d * Math.cos(rad)).toFloat() to (d * Math.sin(rad)).toFloat()
+            } ?: (0f to 0f)
+            // v4.1 sway 往复振荡（与 glass-theme/手机端同步）：位移 = dx·(2·wave−1) ∈ [−dx,+dx]
+            // 正弦往返；sway 允许多实例（唯一豁免重复类型禁令）：逐实例求和——dx/dy 异周期
+            // 叠出李萨如轨迹；与 fall 叠加共存，折叠进同一位移向量。
+            var swayDx = 0f
+            var swayDy = 0f
+            for (a in el.anims) {
+                if (a.type == "sway") {
+                    val w = 2f * animWave(tMs, a) - 1f
+                    swayDx += a.dx * w
+                    swayDy += a.dy * w
+                }
+            }
+            val fallDx = fallDx0 + swayDx
+            val fallDy = fallDy0 + swayDy
+            // canvas 变换判据统一用「任一分量非 0」（save/restore 必须四处成对，见各分支）
+            val hasShift = fallDx != 0f || fallDy != 0f
             // bind as=text：整条走文本分支（bind 优先于 content；无数据 "--"）
             if (el.type == "text") {
                 val raw = if (bindKey != null && el.bindAs == "text") {
@@ -2898,9 +3252,9 @@ internal class HudOverlayController(    private val service: KeyButtonService,
                     canvas.restore()
                     return
                 }
-                if (fallDy != 0f) {
+                if (hasShift) {
                     canvas.save()
-                    canvas.translate(0f, fallDy)
+                    canvas.translate(fallDx, fallDy)
                 }
                 if (el.dirDown) {
                     // v2 纵排：逐字符下排（步进 size*1.2），x,y 为首字符锚点，align 控横向对齐
@@ -2925,13 +3279,13 @@ internal class HudOverlayController(    private val service: KeyButtonService,
                         }
                     }
                 }
-                if (fallDy != 0f) canvas.restore()
+                if (hasShift) canvas.restore()
                 return
             }
             if (el.type == "ping") {
-                if (fallDy != 0f) {
+                if (hasShift) {
                     canvas.save()
-                    canvas.translate(0f, fallDy)
+                    canvas.translate(fallDx, fallDy)
                 }
                 val period = el.interval * 1000f
                 val phase = (tMs % period) / period
@@ -2944,7 +3298,7 @@ internal class HudOverlayController(    private val service: KeyButtonService,
                 paint.style = Paint.Style.FILL
                 paint.alpha = (el.opacity * 255f).toInt().coerceIn(0, 255)
                 canvas.drawCircle(el.x, el.y, 2f, paint)
-                if (fallDy != 0f) canvas.restore()
+                if (hasShift) canvas.restore()
                 return
             }
             var alphaMul = fadeMul
@@ -2954,8 +3308,8 @@ internal class HudOverlayController(    private val service: KeyButtonService,
                 if (el.useRot != 0f) canvas.rotate(el.useRot, el.pivX, el.pivY)
                 if (el.useMirror) canvas.scale(-1f, 1f, el.pivX, el.pivY)
             }
-            // fall 位移在组变换后的元素空间内叠加（与 spin/pulse 等组合；与手机端同步）
-            if (fallDy != 0f) canvas.translate(0f, fallDy)
+            // fall/sway 位移在组变换后的元素空间内叠加（与 spin/pulse 等组合；与手机端同步）
+            if (hasShift) canvas.translate(fallDx, fallDy)
             for (a in el.anims) {
                 when (a.type) {
                     "spin" -> {
@@ -3290,7 +3644,7 @@ internal class HudOverlayController(    private val service: KeyButtonService,
                     }
                     canvas.drawPath(path, paint)
                 }
-                "path" -> canvas.drawPath(buildPath(el.pathData ?: "", el.pathDx, el.pathDy), paint)
+                "path" -> canvas.drawPath(pathOf(el), paint)
                 "brackets" -> {
                     // 四角角标框：x,y = 框中心，w/h = 框大小，r = 臂长（2026-10-21 重写，与手机端同步：
                     // 旧实现 inset=el.x、固定在屏幕四角且忽略 w/h/y，模型写的框尺寸全被丢弃）
@@ -3365,7 +3719,7 @@ internal class HudOverlayController(    private val service: KeyButtonService,
                 }
                 "path" -> {
                     val b = RectF()
-                    buildPath(el.pathData ?: "", el.pathDx, el.pathDy).computeBounds(b, true)
+                    pathOf(el).computeBounds(b, true)
                     left = b.left; top = b.top; right = b.right; bottom = b.bottom
                 }
             }
@@ -3383,6 +3737,20 @@ internal class HudOverlayController(    private val service: KeyButtonService,
         }
 
         /** 极简 SVG path → android Path（绝对坐标 M/L/H/V/C/Q/A/Z，非法指令已在解析期拒绝） */
+/**
+         * 取 path 的 Path 对象（2026-12-04 性能修复）：命中 el.pathObj 懒构建缓存。
+         * 未缓存或基准 dx/dy 变了（x/y 写了 expr）→ 重建并写回；语义与旧的逐次构建
+         * 完全一致，只是把静态 path 的解析代价从「每帧」降为「一次」。
+         */
+        private fun pathOf(el: El): Path {
+            val cached = el.pathObj
+            if (cached != null && el.pathCdx == el.pathDx && el.pathCdy == el.pathDy) return cached
+            val p = buildPath(el.pathData ?: "", el.pathDx, el.pathDy)
+            el.pathObj = p
+            el.pathCdx = el.pathDx
+            el.pathCdy = el.pathDy
+            return p
+        }
         // ══PARSE-SYNC(buildpath)-BEGIN══
         private fun buildPath(d: String, dx: Float, dy: Float): Path {
             val path = Path()

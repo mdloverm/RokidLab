@@ -23,11 +23,14 @@ import java.util.concurrent.atomic.AtomicReference
  * 不能占 accept 循环），`/follow` 转给 [SessionFollowStream]（回填 + 实时推送 + 心跳，
  * 纯 JVM 可单测）。4c-3：`POST /run` 经 start() 注册的 onRun 回调进 UI 泳道。
  *
- * ## 安全边界（4c-1 定案）
- *  - **只绑 127.0.0.1**：局域网内其它设备不可达，PC 经 `adb forward tcp:<port> tcp:<port>` 访问；
- *  - **随机 token**（每次启动重生成，32 位十六进制）：防同机其它进程扫描端口后白嫖读取；
+ * ## 安全边界（4c-1 定案；2026-12-05 用户要求改为局域网可达）
+ *  - **绑定 0.0.0.0**（所有网卡）：局域网内其它设备可直接访问，URL 里的 host 是手机当前
+ *    的局域网 IPv4（WiFi 网卡优先；拿不到局域网地址时回退 127.0.0.1，仅本机可用）；
+ *  - **随机 token**（每次启动重生成，32 位十六进制）：是局域网模式下**唯一**的访问防线 ——
+ *    URL 含 token 即等于钥匙，不要把带 token 的完整地址发到不可信的群里；
  *  - **只读 + 单条驱动路由**：GET 面只读；唯一写路由是 4c-3 的 `POST /run`
  *    （text 进 UI 泳道，与手打同一条通道，审批/门禁语义原样生效）。
+ *    ⚠️ 局域网可达后，任何拿到 token 的设备都能通过 /run 驱动聊天，请知悉。
  *
  * ## 生命周期
  * 用户显式开/关（执行轨迹弹窗的「Web 查看」按钮），**不随 App 常驻** —— 长期监听的
@@ -60,7 +63,7 @@ object SessionViewerServer {
             val s = Server(app, onRun)
             server.set(s)
             s.start()
-            Log.i(TAG, "viewer started: ${s.url} (use: adb forward tcp:${s.port} tcp:${s.port})")
+            Log.i(TAG, "viewer started: ${s.url} (LAN reachable, token required)")
             s.url
         } catch (e: Exception) {
             Log.e(TAG, "viewer start failed", e)
@@ -87,13 +90,19 @@ object SessionViewerServer {
 
     private class Server(private val app: Context, private val runHandler: ((String) -> Boolean)?) {
 
-        private val socket = ServerSocket(0, 4, InetAddress.getByName("127.0.0.1"))
+        /** 绑定所有网卡（2026-12-05 用户要求局域网可达）；防线只剩 URL 里的随机 token */
+        private val socket = ServerSocket(0, 4, InetAddress.getByName("0.0.0.0"))
         val port: Int get() = socket.localPort
 
         /** 32 位十六进制随机 token（每次启动重生成） */
         private val token: String = newToken()
 
-        val url: String get() = "http://127.0.0.1:$port/ui?token=$token"
+        /**
+         * 访问地址（含 token）。host **每次读取时动态解析**当前局域网 IPv4：换网/重连 WiFi
+         * 后再复制一次就是新地址（端口与 token 不变，旧地址在换网后可能失效）。
+         * 拿不到局域网地址（飞行模式/纯蜂窝）时回退 127.0.0.1，仅本机可用。
+         */
+        val url: String get() = "http://${lanHost()}:$port/ui?token=$token"
 
         private val running = AtomicReference(false)
 
@@ -336,5 +345,24 @@ object SessionViewerServer {
             }
             return sb.toString()
         }
+
+        /**
+         * 手机当前局域网 IPv4（纯函数式的探测，无副作用）：WiFi 网卡（wlan/ap 开头）
+         * 优先，其次任意已连接网卡的站点内地址；没有则返回 127.0.0.1（本机回退）。
+         */
+        private fun lanHost(): String = runCatching {
+            val candidates = java.net.NetworkInterface.getNetworkInterfaces().asSequence()
+                .filter { it.isUp && !it.isLoopback }
+                .flatMap { nif ->
+                    nif.inetAddresses.asSequence()
+                        .filterIsInstance<java.net.Inet4Address>()
+                        .filter { it.isSiteLocalAddress }
+                        .map { nif.name to it.hostAddress.orEmpty() }
+                }
+                .filter { (_, addr) -> addr.isNotBlank() }
+                .toList()
+            val wlan = candidates.firstOrNull { (name, _) -> name.startsWith("wlan") || name.startsWith("ap") }
+            (wlan ?: candidates.firstOrNull())?.second
+        }.getOrNull()?.takeIf { it.isNotBlank() } ?: "127.0.0.1"
     }
 }

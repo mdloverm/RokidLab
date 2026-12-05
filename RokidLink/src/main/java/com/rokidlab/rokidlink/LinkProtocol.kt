@@ -176,8 +176,19 @@ object LinkProtocol {
     val ASR_PUSH_HANDSHAKE: ByteArray = "ROKIDPUSH1".toByteArray(Charsets.UTF_8)
 
     // ── 工具确认通道（Phase 4：call_phone 等副作用工具执行前的眼镜端用户确认）──
-    /** 确认请求下行（手机端 → 眼镜端）：caps = [requestId, 工具名, 摘要文案] */
+    /**
+     * 确认请求下行（手机端 → 眼镜端）：
+     * caps = [requestId, 工具名, 摘要文案] —— 旧二值放行（点头=允许 / 摇头=取消）
+     * caps = [requestId, 工具名, 摘要文案, mode, optA, optB] —— 2026-12-04 选择题扩展：
+     *   mode="choice" 时眼镜显示「点头=A / 摇头=B」，回执 yes=选A、no=选B。
+     *   第 4~6 字段是**尾部可选**：旧手机端不下发 ⇒ 眼镜端走二值放行，零改动兼容。
+     */
     const val TOPIC_TOOL_CONFIRM = "rokidlab_tool_confirm"
+    /**
+     * 确认模式：absent/"" = 二值放行；"choice" = 选择题（点头=A、摇头=B）。
+     * 双端同源常量（改动请双改，逐字一致）。
+     */
+    const val CONFIRM_MODE_CHOICE = "choice"
     /** 确认结果上行（眼镜端 → 手机端）：caps = [requestId, "yes"/"no"] */
     const val TOPIC_TOOL_CONFIRM_RESULT = "rokidlab_tool_confirm_result"
     /** 确认窗口关闭下行（手机端 → 眼镜端）：点头/摇头手势在手机端应答后，通知眼镜端清掉悬浮窗。caps = [requestId] */

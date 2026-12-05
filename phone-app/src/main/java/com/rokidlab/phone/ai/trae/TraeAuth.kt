@@ -43,12 +43,9 @@ internal object TraeAuth {
      */
     private const val IDE_VERSION = "3.4.2"
     private const val IDE_VERSION_CODE = "1238630385922"
-    /** 目录接口专属版本码（桌面 completion.log 实测；与聊天的 buildId 不同） */
-    internal const val CATALOG_IDE_VERSION_CODE = "20260212"
 
     private const val EP_EXCHANGE = "/cloudide/api/v3/trae/oauth/ExchangeToken"
     private const val EP_USER_INFO = "/cloudide/api/v3/trae/GetUserInfo"
-    private const val EP_MODELS = "/api/ide/v1/get_detail_param"
     private const val EP_USAGE = "/trae/api/v2/pay/ide_user_ent_usage"
 
     /**
@@ -337,32 +334,6 @@ internal object TraeAuth {
         if (c.deviceId.isNotBlank()) put("X-Device-Id", c.deviceId)
     }
 
-    /**
-     * 目录（get_detail_param）专用请求头 —— 与桌面 Trae CN 3.4.2 实测请求逐项对齐
-     * （2026-11-29 completion.log 抓取）。⚠️ **不能复用 [chatHeaders]**：目录接口按
-     * `x-ide-version-code` 决定返回哪个模型桶，聊天用的 buildId（1238630385922）在此接口
-     * 不被识别 ⇒ 上游回落返回**全量 84 个**（用户看到"多出 50 多个"的根因）。
-     * 桌面目录请求的特征：code=20260212、x-plugin-channel=icube-ai、**无** X-Uid /
-     * Request-Traffic-Type / X-App-Version，`X-OS-Version` 用 URL 编码。
-     */
-    internal fun catalogHeaders(c: Credential): Map<String, String> = buildMap {
-        put("Content-Type", "application/json")
-        put("User-Agent", UA)
-        put("Authorization", "Cloud-IDE-JWT ${c.access}")
-        put("X-Cloudide-Token", c.access)
-        put("X-Ide-Token", c.access)
-        put("X-App-Id", APP_ID)
-        put("x-plugin-channel", "icube-ai")
-        put("x-ide-version-code", CATALOG_IDE_VERSION_CODE)
-        put("X-Ide-Version", IDE_VERSION)
-        put("X-Device-Cpu", "Intel")
-        put("X-Device-Type", "windows")
-        put("X-Os-Version", "Windows%2010%20Enterprise%20LTSC%202021")
-        put("X-Device-Brand", "Default%20string")
-        if (c.machineId.isNotBlank()) put("X-Machine-Id", c.machineId)
-        if (c.deviceId.isNotBlank()) put("X-Device-Id", c.deviceId)
-    }
-
     /** Remote 目录请求头（dsh-connect-trae 实测 CN 口径，x-trae-client-type=web） */
     internal fun remoteCatalogHeaders(c: Credential): Map<String, String> = mapOf(
         "Authorization" to "Cloud-IDE-JWT ${c.access}",
@@ -494,25 +465,6 @@ internal object TraeAuth {
                 rate = fresh.rate ?: snap.rate,
             )
         }
-    }
-
-    /** 单个 function 分组的模型表（`POST /api/ide/v1/get_detail_param`） */
-    private fun fetchModelsOfFunction(c: Credential, function: String): List<ModelEntry> {
-        val body = JSONObject().put("function", function).put("need_prompt", false).put("poly_prompt", true)
-        // 上游 Go struct 需要这些键存在（显式 null），缺了会解析异常
-        body.put("config_names", JSONObject.NULL)
-        body.put("current_config_info", JSONObject.NULL)
-        body.put("mode_type", JSONObject.NULL)
-        body.put("agent_type", JSONObject.NULL)
-
-        val text = HttpClient.postString(
-            url = TraeProtocolAdapter.AGENT_HOST + EP_MODELS,
-            body = body.toString(),
-            headers = catalogHeaders(c),
-            connectTimeout = 12_000,
-            readTimeout = 15_000,
-        )
-        return parseModels(text)
     }
 
     /**

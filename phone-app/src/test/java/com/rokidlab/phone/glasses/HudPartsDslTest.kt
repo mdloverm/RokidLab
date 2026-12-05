@@ -150,17 +150,14 @@ class HudPartsDslTest {
 
     @Test
     fun `物化长度护栏——部件体膨胀超限拒绝`() {
-        // 部件体 250 个 polygon（顶点坐标 999 拉长字面量；原始 JSON 极小，
-        // 物化后 ≈37K > 32K——眼镜端同一护栏会拒，源头先说清；2026-10-30 护栏 16K→32K 后加大部件体）
-        val pts = (0 until 16).joinToString(" ") { "999,999" }
-        val body = JSONArray(
-            (0 until 250).map {
-                JSONObject("""{"type":"polygon","pts":"$pts"}""")
-            },
-        )
+        // 2026-12-04 v4.1：MAX_JSON_CHARS 32K→131072（精细外部资产需要）。
+        // 元素数受 MAX_ELEMENTS=256、polygon 受 MAX_PTS=16 所限，堆元素撑不满新上限；
+        // 单元素体积唯一没有独立护栏的是 path.d——用它构造刚好超限的部件体。
+        val seg = "L 1 1 ".repeat(HudDsl.MAX_JSON_CHARS / 6 + 200)
+        val body = JSONArray().put(JSONObject("""{"type":"path","d":"M 0 0 $seg"}"""))
         val parts = mapOf("big" to body)
         val json = """{"v":1,"scene":[{"type":"use","use":"part:big"}]}"""
-        // 先确认部件本身合法（250 元素 = 展开上限内）
+        // 先确认部件本身合法（d 长度不单独设限，只有总字符护栏兜底）
         parse(json, parts)
         assertThrows(IllegalArgumentException::class.java) {
             HudDsl.materializeParts(json, parts)

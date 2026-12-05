@@ -884,7 +884,7 @@ class CxrLHiRokidSession(
      */
     fun setAgentTraceSink(
         onStep: ((com.rokidlab.phone.ai.AgentStep) -> Unit)?,
-        onFinish: ((Boolean) -> Unit)? = null,
+        onFinish: ((Boolean, Boolean) -> Unit)? = null,
     ) = aiConversation.setAgentTraceSink(onStep, onFinish)
 
     /** ASR 文字分发（Phase 3：委派到 L3 AiConversationService，AsrBridgeCoordinator 装配点零改动） */
@@ -1686,10 +1686,23 @@ class CxrLHiRokidSession(
                     }
                     LinkProtocol.TOPIC_TOOL_CONFIRM_RESULT -> {
                         // Phase 4：眼镜端工具确认结果回执（binder 线程，仅 countDown 无阻塞）
+                        // 2026-12-04：ask_user 选择题也走本 topic，按 id 前缀分流——
+                        //   "tc-" = 工具放行确认（点头=允许）/ "au-" = 选择题（点头=选项A、摇头=选项B）
                         val f = capsToFieldList(data)
                         val confirmId = f.getOrNull(0)
+                        val verdict = f.getOrNull(1) ?: ""
+                        // verdict 三态：yes / no / timeout（2026-12-04 超时不再冒充 no）
+                        val yes = verdict == "yes"
                         if (!confirmId.isNullOrBlank()) {
-                            toolConfirm.onResult(confirmId, f.getOrNull(1) == "yes")
+                            if (confirmId.startsWith("au-")) {
+                                // 选择题：timeout = 用户没作答，不臆测成选 B
+                                com.rokidlab.phone.ai.AskUserChannel.onGlassesAnswer(
+                                    confirmId, yes, timedOut = verdict == "timeout"
+                                )
+                            } else {
+                                // 工具确认：timeout 与 no 都按"没放行"处理（安全默认）
+                                toolConfirm.onResult(confirmId, yes)
+                            }
                         }
                     }
                     LinkProtocol.TOPIC_RECORD_RESULT -> {
@@ -1999,6 +2012,27 @@ class CxrLHiRokidSession(
         // 没有 token 时 CXR 链路本就用不起来，直接放弃更诚实。
         if (!hasAuthorization()) {
             Log.w(TAG, "probe: CXR appStart fallback skipped (no authorization token)")
+            return false
+        }
+        // ★ 2026-12-05 用户实测「长任务执行中任务被中断」根因修复：
+        //   探针在 AI 回合进行中触发本兜底 → launchApp → connectAndRunCustomAppOperation
+        //   首行 session.cleanup() 拆旧会话 + 重建 CXRLink → 在飞生成被 isSuperseded 的
+        //   link 身份兜底判死（真机 18:41:42 链：probe appStart → 链路重建 → gen=2
+        //   superseded → SSE 三连零产出 →「任务已中断」+ 眼镜 ai_assist 场景被带走关闭）。
+        //   恢复不急于这一轮：AI 忙时跳过，探针下一轮（≤60s）再来；链路重建永远让位给对话。
+        //   （ADB 拉起路径不受影响 —— am start 不动手机侧链路，无需让路。）
+        //
+        //   ★ 同日补充（用户反馈「RokidLink 有几率安装失败」）：守卫从「仅 AI 回合」
+        //     扩到「任意在飞 CXR 操作」（pendingOperation != null：installApk 上传
+        //     12.8MB 最长 180s、查询队列、启动/卸载等）。安装窗口最长 3 分钟，探针
+        //     每 60s 一轮、每 5 分钟一次强行拉起 —— 撞上就把在飞安装的 pendingOp
+        //     连人带超时一起拆掉（孤儿回调），表现＝「有几率安装失败/卡转圈」。
+        if (isAiBusy() || pendingOperation != null) {
+            Log.w(
+                TAG,
+                "probe: CXR appStart fallback deferred (AI busy=${isAiBusy()}, pendingOp=${pendingOperation?.packageName ?: "none"}), " +
+                    "retry next probe round",
+            )
             return false
         }
         val now = System.currentTimeMillis()

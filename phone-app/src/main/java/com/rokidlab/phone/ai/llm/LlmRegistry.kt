@@ -386,6 +386,32 @@ internal object LlmRegistry {
      *
      * 阻塞方法（refresh 含网络），须在 IO 线程调用；两个桌宠桥已有 worker + latch 包着。
      */
+    /**
+     * 主对话**轮首**的 OAuth 凭证保鲜（2026-12-05）。
+     *
+     * 背景：WorkBuddy / Trae 的 access token 有有效期，此前 `refreshIfNeeded()` 只在
+     * 登录卡的 LaunchedEffect 与桌宠 [freshPetCredential] 两处调用 —— 主对话链路从未刷新。
+     * App 被杀重启后（`WorkBuddyAuth.init` 从磁盘载入的可能是已过期 token），第一轮聊天
+     * 拿旧 token 请求 → 上游 401「密钥无效」，用户必须进设置页触发一次刷新才能恢复。
+     * 在轮首（AiConversationService 拿到 cfg 之后）静默刷新一次，重启后首轮直接可用。
+     *
+     * 判据与 [freshPetCredential] 同口径：仅 OAuth provider 域名命中、且**已登录**才刷新；
+     * `refreshIfNeeded` 内部只在过期/临期时才发网络请求，未过期零开销。
+     * 阻塞方法（刷新含网络），须在 IO 线程调用 —— 本轮生成跑在 namedThread 上，天然满足。
+     * 刷新失败只记日志，请求照发由上游 401 提示重新登录（不把网络抖动放大成"不能聊"）。
+     */
+    fun refreshChatCredential(ctx: Context?, cfg: AiConfig) {
+        if (ctx == null) return
+        runCatching {
+            when {
+                isWorkBuddyBase(cfg.baseUrl) ->
+                    if (WorkBuddyAuth.getCredential(ctx) != null) WorkBuddyAuth.refreshIfNeeded(ctx)
+                isTraeBase(cfg.baseUrl) ->
+                    if (TraeAuth.getCredential(ctx) != null) TraeAuth.refreshIfNeeded(ctx)
+            }
+        }.onFailure { Log.w(TAG, "chat credential refresh failed: ${it.javaClass.simpleName} ${it.message?.take(80)}") }
+    }
+
     fun freshPetCredential(ctx: Context, cfg: AiConfig): Boolean = when {
         isWorkBuddyBase(cfg.baseUrl) -> {
             if (WorkBuddyAuth.getCredential(ctx) == null) true

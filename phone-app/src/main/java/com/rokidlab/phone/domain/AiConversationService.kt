@@ -153,6 +153,16 @@ class AiConversationService(private val session: com.rokidlab.phone.glasses.CxrL
         const val SCENE_OPEN_RETRY_MS = 2_500L
 
         /**
+         * **生成期心跳间隔**（2026-12-05 用户反馈）：长任务执行中（工具循环/长思考，
+         * Ai 通道可能十几秒无帧），官方 AI 助手场景按自身空闲超时**自动关闭**——
+         * 用户看到「官方助手没处理就直接退了」。生成期间每 [AI_HEARTBEAT_INTERVAL_MS]
+         * 发一条隐形占位帧（全角空格，见 sendAiTextViaLink 心跳段注释），让官方界面
+         * 持续感知活动、维持「考虑中」状态，直到最终回复下行。8s 取值远低于
+         * 实测的官方空闲关闭窗（十几秒量级），又不会明显挤占链路。
+         */
+        const val AI_HEARTBEAT_INTERVAL_MS = 8_000L
+
+        /**
          * 代码生成轮的 HTTP 读超时（毫秒）。
          * 模型产出超大工具参数 JSON（save_code_file 的 content）前可能长时间不向 SSE 下发
          * 数据，默认 30s 会在首包到达前就超时、白白重放整轮（重放等于重新生成一次大文件）。
@@ -600,9 +610,16 @@ class AiConversationService(private val session: com.rokidlab.phone.glasses.CxrL
     @Volatile
     private var traceSink: ((com.rokidlab.phone.ai.AgentStep) -> Unit)? = null
 
-    /** 过程收尾（把残留的「进行中」步骤置终态），见 [setAgentTraceSink] */
+    /**
+     * 过程收尾（把残留的「进行中」步骤置终态），见 [setAgentTraceSink]。
+     *
+     * 两个参数：`failed` = 本轮是否失败/被打断；`includeStatus` = 是否连流程状态行
+     * （"正在生成答案…"）一起结清。只有**用户主动叫停**（[abortCurrentAi]）传 true ——
+     * 入口抢占必须传 false，否则会重演 2026-10-17 拍照答题的状态行误杀坑
+     * （状态行刚建立就被"替上一轮收尾"打成 FAILED，见 ChatStateHolder.finishTraceOnMain）。
+     */
     @Volatile
-    private var traceFinishSink: ((Boolean) -> Unit)? = null
+    private var traceFinishSink: ((Boolean, Boolean) -> Unit)? = null
 
     /**
      * 回声判定的「文本 + 时间戳」不可变对（审计修 2026-10-26）：
@@ -801,11 +818,37 @@ class AiConversationService(private val session: com.rokidlab.phone.glasses.CxrL
 
         // 上一轮已在本行被抢占：它的过程步骤不会再有终态事件，这里替它收尾
         // （否则那条被打断的思考/工具会永远以「进行中」转圈挂在聊天窗口里）
-        traceFinishSink?.invoke(true)
+        // includeStatus=false：本行是"替上一轮收尾"，不能碰可能刚由拍照答题建立的
+        // 新状态行（见 traceFinishSink 字段注释）。
+        traceFinishSink?.invoke(true, false)
 
         // 过程输出端：调用级参数优先，未传则走 App 级全局汇聚点（见 [setAgentTraceSink]）。
         // 眼镜语音 / 拍照答题 / 定时任务都不传 onTrace —— 全局汇聚点就是它们的通路。
-        val trace = onTrace ?: traceSink
+        //
+        // ★ 2026-12-04 代际门控（对齐 Codex turn/steer 的 expectedTurnId）：
+        //   过程汇聚点是 App 级单例，而已起跑的工具跑在独立守护线程上（"代际取消不波及
+        //   已起跑的工具"），它们在本轮被抢占/叫停后仍会往外推步骤。ChatStateHolder 的
+        //   `upsertTrace` 只认锚点不认轮次，且会复用末尾那条 content 为空的过程卡并
+        //   重新锚定 —— 同 key 后发覆盖把 abort 刚标成 FAILED 的工具行改回 RUNNING，
+        //   用户看到"点了停止，过程还在转"。
+        //   ⇒ 每条步骤在出口处校验代际：旧轮的迟到步骤一律丢弃；FRAMEWORK 放行
+        //   （"任务已中断，进度已保存"是给当前用户看的终态说明，不是旧轮的进行中步骤）。
+        val rawTrace = onTrace ?: traceSink
+        val trace: ((com.rokidlab.phone.ai.AgentStep) -> Unit)? = rawTrace?.let { sink ->
+            { step ->
+                if (myGen != aiGenSeq &&
+                    step.kind != com.rokidlab.phone.ai.AgentStep.Kind.FRAMEWORK
+                ) {
+                    Log.i(
+                        TAG,
+                        "drop stale trace step (gen=$myGen, latest=$aiGenSeq, " +
+                            "key=${step.key}, state=${step.state})",
+                    )
+                } else {
+                    sink(step)
+                }
+            }
+        }
 
         // 本回合的起始时刻（长任务完成通知的耗时起点，2026-11-22）：必须在派发前取，
         // settledResult 闭包按值捕获 —— 慢速路径的建链等待也算进任务耗时（用户视角
@@ -839,7 +882,7 @@ class AiConversationService(private val session: com.rokidlab.phone.glasses.CxrL
         }
         val settledResult: (Boolean, String?) -> Unit = { success, err ->
             settleGuard.settle {
-                traceFinishSink?.invoke(!success)
+                traceFinishSink?.invoke(!success, false)
                 onResult?.invoke(success, err)
                 // 长任务完成通知（2026-11-22 DSH 借鉴项）：回合落地时判定"耗时 ≥ 60s
                 // 且 App 在后台且成功"，命中则补系统通知 + 眼镜端一行摘要（见 notifyLongTaskDone）
@@ -1110,7 +1153,7 @@ class AiConversationService(private val session: com.rokidlab.phone.glasses.CxrL
             Log.e(TAG, "handleGlassesAiAsrText error", e)
             session.asrBridge.markAsrHandling(false)
             // 抛错路径不会走到 sendAiTextMessage 的结果包装，这里单独兜底「过程」收尾
-            traceFinishSink?.invoke(true)
+            traceFinishSink?.invoke(true, false)
         }
     }
 
@@ -2529,6 +2572,10 @@ private fun executeToolInTurn(
                 // 模型配置走全局唯一份（AiConfigService）：分组不再单独配模型
                 // （2026-10-19 用户要求移除分组级模型覆盖，原逐字段覆盖逻辑已删）。
                 val cfg = session.getAiConfig()
+                // OAuth 凭证保鲜（轮首）：WorkBuddy/Trae token 过期时静默刷新一次。
+                // 否则 App 重启后第一轮聊天拿磁盘上的旧 token 请求 → 上游 401「密钥无效」，
+                // 用户必须进设置页点一下才能恢复（refreshIfNeeded 未过期时零网络开销）。
+                com.rokidlab.phone.ai.llm.LlmRegistry.refreshChatCredential(session.appContext, cfg)
                 // 是否本机 Ollama 端点：判断口径统一走 LlmRegistry（改造前这里另有一份完全相同的
                 // 字符串判断，与构造参数里的口径各写一遍，任何一处漏改都会让本地模型的超时/调参失效）
                 val localBase = com.rokidlab.phone.ai.llm.LlmRegistry.isLocalBase(cfg.baseUrl)
@@ -4246,6 +4293,11 @@ private fun executeToolInTurn(
                     // 两条泳道共用同一份逻辑 —— 分成两份迟早漂移
                     fun runToolWorker(idx: Int) {
                         val tc = turn.toolCalls[idx]
+                        // ★ 提到 try 外（2026-12-04）：异常路径的 catch 要用它补过程终态，
+                        //   在 try 内声明时 catch 作用域不可见。
+                        val traceVisible = tc.name != LongTermMemoryManager.TOOL_NAME &&
+                            tc.name != com.rokidlab.phone.ai.AgentPlan.TOOL_NAME &&
+                            tc.name != com.rokidlab.phone.ai.AskUser.TOOL_NAME
                         try {
                             // 静默工具（眼镜端不显示进度行）：长期记忆维护（纯内部记账）+
                             // update_plan（无专属 statusText，避免显示"正在执行 update_plan…"这种黑话，
@@ -4287,17 +4339,6 @@ private fun executeToolInTurn(
                                     )
                                 }
                             }
-                            // Agent 过程：把这一步工具调用呈现到手机端「过程」时间线。
-                            // 只屏蔽长期记忆维护（纯内部记账，用户既看不懂也不需要看）；
-                            // load_skill 等虽然对眼镜静默，但用户明确想知道
-                            // "Agent 到底做了什么"，因此照常显示。
-                            // update_plan 不显示为工具行（"执行 update_plan…"是黑话），
-                            // 改由下方的结构化计划清单（AgentStep.Kind.PLAN）呈现。
-                            val traceVisible = tc.name != LongTermMemoryManager.TOOL_NAME &&
-                                tc.name != com.rokidlab.phone.ai.AgentPlan.TOOL_NAME &&
-                                // ask_user 不走通用工具行：分支内自发自终两条框架步骤
-                                // （「等待用户选择：…」→「用户已选择/跳过/超时」，同 key 覆盖）
-                                tc.name != com.rokidlab.phone.ai.AskUser.TOOL_NAME
                             if (traceVisible) {
                                 // ★ 文件产物（2026-10-10）：让「过程」行里的文件名可点开预览。
                                 //   save_code_file 特殊 —— 参数是 project+file（不是 path），
@@ -4492,6 +4533,35 @@ private fun executeToolInTurn(
                                 )
                                 if (node != null) speakNodeOnGlass(node, relFile)
                             }
+                        } catch (e: InterruptedException) {
+                            // ★ 2026-12-04 补终态：原实现只有 finally 没有 catch，工具被中断时
+                            //   上方那条 RUNNING 的 AgentStep 没有同 key 终态来覆盖，过程卡上
+                            //   就永远挂着一颗转圈点。事件流的 toolCall/toolResult 已由
+                            //   runToolInTurn 自己的 catch 成对补齐，这里只管 UI 过程通道。
+                            Thread.currentThread().interrupt()
+                            if (traceVisible) {
+                                onTrace?.invoke(
+                                    AgentStep.tool(
+                                        tc.id, tc.name, AgentStep.State.CANCELLED,
+                                        argsRaw = tc.arguments,
+                                        result = "任务已中止（工具被中断）",
+                                        presentation = ToolRegistry.presentationOf(tc.name),
+                                    ),
+                                )
+                            }
+                            throw e
+                        } catch (e: Exception) {
+                            if (traceVisible) {
+                                onTrace?.invoke(
+                                    AgentStep.tool(
+                                        tc.id, tc.name, AgentStep.State.FAILED,
+                                        argsRaw = tc.arguments,
+                                        result = "工具执行异常终止：${e.message ?: e.javaClass.simpleName}",
+                                        presentation = ToolRegistry.presentationOf(tc.name),
+                                    ),
+                                )
+                            }
+                            throw e
                         } finally {
                             // 残留兜底：**必须挂在 runToolWorker 自己的 finally 上**，
                             // 不能挂在泳道 launcher（launchDedicatedLane）里——挂那里只覆盖并行泳道。
@@ -5491,10 +5561,46 @@ private fun executeToolInTurn(
             session.onStatus("正在获取 AI 回复...")
         }
 
+        // ===== 生成期心跳保活（2026-12-05 用户反馈）=====
+        // 长任务执行中（多轮工具循环 / 长思考），Ai 通道可能十几秒没有帧，官方 AI 助手
+        // 场景按自身空闲超时**自动关闭**——用户看到「官方助手没处理就直接退了」。
+        // 生成窗口内每 AI_HEARTBEAT_INTERVAL_MS 发一条 TTS_Result 隐形占位帧
+        // （全角空格「　」，与上方 shield 同款：追加语义、不可见、不触发播报——
+        //  入站 TTS_Result 只更新 UI，见步骤-1b 注释），让官方界面持续感知
+        // 「对方还在考虑」，维持会话打开。最终回复的 TTS_Result 照常覆盖。
+        // 工具进度帧（deepSeekThread 并发）与本心跳共用 aiCmdLock 串行，互不冲突。
+        // 只在 join 窗口运行：join 返回后立即停止，后续下行（最终回复/早退分支）不受影响。
+        val heartbeatStop = java.util.concurrent.atomic.AtomicBoolean(false)
+        val heartbeatThread: Thread? = if (link != null) Thread({
+            while (!heartbeatStop.get()) {
+                try {
+                    Thread.sleep(AI_HEARTBEAT_INTERVAL_MS)
+                } catch (_: InterruptedException) {
+                    return@Thread
+                }
+                if (heartbeatStop.get() || isSuperseded()) return@Thread
+                runCatching {
+                    val caps = Caps()
+                    caps.write("TTS_Result")
+                    caps.write("　")
+                    caps.write(LinkProtocol.AI_REPLY_MARK)
+                    synchronized(session.aiCmdLock) {
+                        if (session.cxrLink !== link || !session.cxrlReady) return@Thread
+                        link.sendCustomCmd(LinkProtocol.CXR_CHANNEL_AI, caps)
+                    }
+                }
+            }
+        }, "ai-heartbeat").apply {
+            isDaemon = true
+            start()
+        } else null
+
         // ===== 等待 DeepSeek 完成（下行显示期间已并行执行）=====
         // runBlocking 而非 Thread.join：Job 是协程句柄；本调用方本就是后台线程且历来在此
         // 阻塞等待（最长一轮生成的时长），语义与 join 完全一致
         runBlocking { deepSeekJob.join() }
+        heartbeatStop.set(true)
+        heartbeatThread?.interrupt()
         // 兜底再清洗一次（生成线程里已清过一次；失败兜底文案等其他赋值路径也覆盖到）。
         // 幂等，成本可忽略。
         reply = com.rokidlab.phone.ai.ReplySanitizer.sanitize(replyRef.get())
@@ -5826,8 +5932,10 @@ private fun executeToolInTurn(
         com.rokidlab.phone.ai.PhoneToolConfirmChannel.abortAll(aborted = true)
         com.rokidlab.phone.ai.AskUserChannel.abortAll()
         // 收尾「过程」：被打断的请求不会再有第二段（OK/FAILED）事件，不兜底的话
-        // 聊天窗口里会永远挂着一个转圈的「进行中」步骤，看起来像卡死
-        traceFinishSink?.invoke(true)
+        // 聊天窗口里会永远挂着一个转圈的「进行中」步骤，看起来像卡死。
+        // ★ 2026-12-04：用户主动叫停时连状态行一起结清（includeStatus=true）——
+        //   打断后没有 reply 走 finalizeTraceReply，状态行的 RUNNING 再无别的出口。
+        traceFinishSink?.invoke(true, true)
         // 同步停掉三路播报（眼镜离线 TTS / 手机云萌 AudioTrack / 眼镜 PCM 流）
         stopSpeak()
     }
@@ -5869,12 +5977,13 @@ private fun executeToolInTurn(
      *     回到聊天页即可看到（不再要求先打开过聊天页）。
      *
      * @param onStep 每条过程步骤（可能从任意后台线程回调，实现方自行切主线程）
-     * @param onFinish 本轮收尾，参数 failed=true 表示整体失败/被打断。
-     *   两个调用点：请求入口抢占上一轮时、[abortCurrentAi] 时。
+     * @param onFinish 本轮收尾。第一个参数 failed=true 表示整体失败/被打断；
+     *   第二个参数 includeStatus=true 表示连流程状态行一起结清（仅用户主动叫停时为 true）。
+     *   调用点：请求入口抢占上一轮、回合结果落地、[abortCurrentAi]。
      */
     fun setAgentTraceSink(
         onStep: ((com.rokidlab.phone.ai.AgentStep) -> Unit)?,
-        onFinish: ((Boolean) -> Unit)? = null,
+        onFinish: ((Boolean, Boolean) -> Unit)? = null,
     ) {
         traceSink = onStep
         traceFinishSink = onFinish

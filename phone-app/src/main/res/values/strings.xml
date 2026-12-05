@@ -546,7 +546,7 @@
     <string name="chat_events_cat_lifecycle">过程</string>
     <string name="chat_events_web_start">Web 查看</string>
     <string name="chat_events_web_stop">停止 Web</string>
-    <string name="chat_events_web_started">Web 查看器已启动，访问地址已复制到剪贴板（PC 先执行 adb forward，完整地址也在 logcat）。再次点击可停止。</string>
+    <string name="chat_events_web_started">Web 查看器已启动（局域网可达），访问地址已复制到剪贴板，同网段电脑用浏览器直接打开即可（完整地址也在 logcat）。地址含 token 请勿外传。再次点击可停止。</string>
     <string name="chat_events_web_stopped">Web 查看器已停止。</string>
     <string name="chat_events_web_failed">启动失败，详情见日志。</string>
     <string name="chat_trace_cost_tokens">Token 用量 %1$s</string>
@@ -625,6 +625,7 @@
     <string name="chat_run_card_done">已结束</string>
     <string name="chat_send">发送</string>
     <string name="chat_stop">停止</string>
+    <string name="chat_stopping">正在停止…</string>
     <!-- 生成中发送/重试被门禁拦下时的反馈（此前静默 return，用户以为卡死） -->
     <string name="chat_generating_gate_hint">正在生成回复，请先点停止再发送</string>
     <!-- 生成中发送选择弹窗（DSH Go 插话体系借鉴：排队 / 停止并发送） -->
@@ -1714,6 +1715,8 @@
     <string name="ai_tool_get_phone_status_desc">查手机电量、音量与亮度</string>
     <string name="ai_tool_get_location_name">我的位置</string>
     <string name="ai_tool_get_location_desc">获取当前所在位置</string>
+    <string name="ai_tool_reverse_geocode_name">坐标查地址</string>
+    <string name="ai_tool_reverse_geocode_desc">把经纬度坐标解析成地址</string>
     <string name="ai_tool_set_phone_volume_name">手机音量调节</string>
     <string name="ai_tool_set_phone_volume_desc">调节手机媒体音量</string>
     <string name="ai_tool_get_agent_status_name">运行状态自检</string>
@@ -2679,6 +2682,10 @@
     <!-- 确认框/选项卡已过期（超时或任务被中止）后用户才操作的提示：如实告知"这次不作数"，
          否则用户会以为是自己批准/取消了，而副作用可能早已按超时策略发生或已放弃。 -->
     <string name="tool_confirm_expired">本次确认已超时，未执行任何操作</string>
+    <!-- 眼镜端点头确认的一句话提示：只说工具名，不下发完整命令/参数原文。
+         原文是手机审批卡的决策依据，眼镜小屏既铺不下也来不及在点头前读完。 -->
+    <string name="tool_confirm_glass_hint">执行「%1$s」</string>
+    <string name="tool_confirm_glass_hint_fallback">执行一个操作</string>
 
     <!-- ask_user 选项卡（用户选择页）：模型需要用户拍板时，
          由 AskUserActivity 在手机上弹候选项收集作答，眼镜在线时另有 TTS 提醒看手机。 -->

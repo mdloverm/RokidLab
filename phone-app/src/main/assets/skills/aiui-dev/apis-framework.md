@@ -10,6 +10,8 @@ Use [Navigator](./apis-navigator.md) for `navigator` properties and methods, and
 For instance-specific members, use [Widget](./apis-widget.md) or
 [Agent Worker](./apis-agent-worker.md).
 
+Use [Agent Sessions](./agent-session.md) for `getApp().getAgent()` and `getApp().environment`.
+
 ## Page Data
 
 ### `this.data`

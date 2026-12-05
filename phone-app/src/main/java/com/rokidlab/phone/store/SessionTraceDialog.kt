@@ -180,7 +180,8 @@ internal fun SessionTraceDialog(
             Spacer(Modifier.height(14.dp))
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
                 // 4c-1：会话事件流的 Web/CLI 只读查看器开关。启动即复制完整访问地址
-                // （localhost + token）到剪贴板；服务保持运行（PC 端复制完地址可以关掉本弹窗），
+                // （局域网 IP + token）到剪贴板（2026-12-05 起局域网内 PC 免 adb forward
+                // 直接访问）；服务保持运行（PC 端复制完地址可以关掉本弹窗），
                 // 再点一次显式停止。见 SessionViewerServer 的安全边界说明。
                 var webOn by remember { mutableStateOf(SessionViewerServer.isRunning) }
                 TextButton(onClick = {

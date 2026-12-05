@@ -286,6 +286,9 @@ object SkillFetcher {
         "apis-window.md" to "references/apis/window.md",
         "apis-widget.md" to "references/apis/widget.md",
         "apis-agent-worker.md" to "references/apis/agent-worker.md",
+        // ── 2026-12 官方新增（OPFS 持久化 / Agent 会话 API）──
+        "apis-opfs.md" to "references/apis/opfs.md",
+        "apis-agent-session.md" to "references/apis/agent-session.md",
         // ── 2026-11 官方重构后新增（同步时拉取，保持与上游同步更新）──
         "animation.md" to "references/animation.md",
         "design-full-color.md" to "references/design/full-color.md",

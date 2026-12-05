@@ -1,11 +1,18 @@
 Bundled third-party component
 =============================
 
-ink  (@yodaos-pkg/ink@0.20.0)
+ink  (@yodaos-pkg/ink@0.21.1)
 License: Apache License 2.0
 
 Upstream: https://github.com/yodaos-project/AIUI (npm @yodaos-pkg/ink)
-Upgraded from 0.18.0 on 2026-11-17. Changelog highlights 0.19 -> 0.20:
+Upgraded from 0.20.0 on 2026-12-04. Changelog highlights 0.20 -> 0.21:
+maps system navigation host capability, geolocation.reverseGeocode,
+telemetry provider, named Source template updates, IndexedDB response spool.
+Lab host additions: hostCapabilities.maps -> open_navigation tool,
+setTelemetryProvider -> logcat, geolocation.reverseGeocode -> phone-side
+reverse_geocode tool (wired 2026-12-05; Geocoder first + online fallback).
+
+Earlier upgrade from 0.18.0 on 2026-11-17. Highlights 0.19 -> 0.20:
 dispatchConnectivityState (network snapshot), hostCapabilities.speech
 (speak/synthesize/cancelSpeak), hostCapabilities.permissions.request,
 setAgentProvider / view.modelContext (official tools.call bridge),

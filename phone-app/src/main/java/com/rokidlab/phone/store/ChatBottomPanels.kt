@@ -77,6 +77,8 @@ import com.rokidlab.phone.domain.AiConfig
 import com.rokidlab.phone.glasses.AiChannel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 // ===== 聊天输入栏的弹出层 =====
 //
@@ -142,6 +144,11 @@ internal fun ProviderPickPanel(
     var modelNames by remember { mutableStateOf(mapOf<String, String>()) }
     // 「其余 N 个模型」已展开的供应商 id 集合（点击展开/收起，2026-11-29 用户要求）
     var expandedProviders by remember { mutableStateOf(setOf<String>()) }
+    // ★ 2026-12-05 用户反馈「WorkBuddy/Trae 有几率丢模型列表」根因修复：
+    //   下方四个 map 都由**并发的**拉取协程做 `map = map + (id to …)` 读-改-写 ——
+    //   两家（WB/Trae）几乎同时返回时，后写者读到的是旧快照，先写者的条目被整体覆盖丢失。
+    //   各家失败又静默 ⇒ 表现为"有几率丢列表"。统一过这把锁串行化，读写不再互相踩。
+    val stateLock = remember { Mutex() }
 
     LaunchedEffect(Unit) {
         activeCfg = session?.getOnlineAiConfig()
@@ -160,15 +167,21 @@ internal fun ProviderPickPanel(
             if (preset.supportsBalance) {
                 scope.launch(Dispatchers.IO) {
                     val b = ProviderCatalog.queryBalance(c.baseUrl, c.apiKey) ?: "--"
-                    balances = balances + (c.id to b)
+                    stateLock.withLock { balances = balances + (c.id to b) }
                 }
             }
             // WorkBuddy 走专属目录（官方选择器子集 + 显示名 + 积分倍率），
             // 不走下面的通用 /models——那个端点对 WB 返回的是假目录
             if (LlmRegistry.isWorkBuddyBase(c.baseUrl)) {
                 scope.launch(Dispatchers.IO) {
-                    val entries = runCatching { WorkBuddyAuth.fetchPickerModels() }.getOrNull().orEmpty()
-                    if (entries.isNotEmpty()) {
+                    // 首拉为空（网络抖动/网关瞬断）重试一次：面板每次打开都重拉，省得用户
+                    // 再开关一次面板等列表（2026-12-05 丢列表修复的另一半）
+                    var entries = runCatching { WorkBuddyAuth.fetchPickerModels() }.getOrNull().orEmpty()
+                    if (entries.isEmpty()) {
+                        kotlinx.coroutines.delay(800)
+                        entries = runCatching { WorkBuddyAuth.fetchPickerModels() }.getOrNull().orEmpty()
+                    }
+                    if (entries.isNotEmpty()) stateLock.withLock {
                         models = models + (c.id to entries.map { it.id }.take(100))
                         modelNames = modelNames + entries.mapNotNull { e -> e.name?.let { e.id to it } }.toMap()
                         // 倍率：目录项自带（v3 的 credits，覆盖大多数模型）打底，
@@ -183,8 +196,12 @@ internal fun ProviderPickPanel(
                 // Trae 同款：官方目录 get_detail_param（config_name + display_name + 倍率），
                 // 也不走通用 /models。倍率在每行的 features/display_contact_config（JSON 字符串）里
                 scope.launch(Dispatchers.IO) {
-                    val list = runCatching { TraeAuth.fetchModels() }.getOrNull().orEmpty()
-                    if (list.isNotEmpty()) {
+                    var list = runCatching { TraeAuth.fetchModels() }.getOrNull().orEmpty()
+                    if (list.isEmpty()) {
+                        kotlinx.coroutines.delay(800)
+                        list = runCatching { TraeAuth.fetchModels() }.getOrNull().orEmpty()
+                    }
+                    if (list.isNotEmpty()) stateLock.withLock {
                         models = models + (c.id to list.map { it.id }.take(100))
                         modelNames = modelNames + list.mapNotNull { e -> e.name?.let { e.id to it } }.toMap()
                         // 按上游声明的 rate 登记到**本供应商自己的**倍率表（与 WB 表互不干扰）
@@ -197,7 +214,7 @@ internal fun ProviderPickPanel(
                     LlmRegistry.listModels(c.baseUrl, c.apiKey, c.model)
                 }.getOrNull()
                 if (!fetched.isNullOrEmpty()) {
-                    models = models + (c.id to fetched.take(100))
+                    stateLock.withLock { models = models + (c.id to fetched.take(100)) }
                 }
             }
         }

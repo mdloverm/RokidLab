@@ -867,10 +867,13 @@ internal fun ChatSidePanel(
                         SidePanelTabs.TAB_SKILLS -> skills.isEmpty()
                         else -> sections.filter { it.id != pendingRemoval?.id }.isEmpty()
                     }
-                    // 历史页分组装配（LazyListScope 不是 Composable 上下文，remember 必须提到这）
-                    val groupedSessions = remember(sessions, groups) {
-                        groupSessionsForPanel(sessions, groups)
-                    }
+                    // 历史页分组装配（LazyListScope 不是 Composable 上下文，装配提前到这）。
+                    // ★ 2026-12-05 用户反馈「侧栏删会话后标题还是老的，重进才变」：
+                    //   原来包了 remember(sessions, groups) —— 但 sessions/groups 是
+                    //   SnapshotStateList，**增删改只变内部结构、不变引用**，remember 的
+                    //   key 永远相同 → 装配结果永久卡在首帧快照，面板不离开组合就永不刷新。
+                    //   改为每次重组直接装配（几个会话的过滤分组，开销可忽略）。
+                    val groupedSessions = groupSessionsForPanel(sessions, groups)
                     if (isEmptyTab) {
                         Text(
                             text = stringResource(R.string.side_tab_empty),

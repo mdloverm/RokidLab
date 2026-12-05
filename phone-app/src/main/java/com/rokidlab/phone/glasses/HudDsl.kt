@@ -23,8 +23,25 @@ internal object HudDsl {
     const val MAX_REPEAT_N = 64
     /** repeat.body 模板元素数上限（×n 后受 MAX_ELEMENTS 兜底） */
     const val MAX_REPEAT_BODY = 8
+    /**
+     * group.children 元素数上限（2026-12-04 v4 实验，仅 Lab 单端；展开后仍受 MAX_ELEMENTS 兜底）。
+     * 组的意义是「一起动的一小簇元素」（鸟/狼腿/烟花簇），16 个足够；更大阵列该用 repeat。
+     */
+    const val MAX_GROUP_CHILDREN = 16
+    /** group.anim 白名单（canvas 变换/透明度可整组应用的五类；fall/marquee/dashFlow/glow 是元素级语义） */
+    private val GROUP_ANIMS = setOf("spin", "orbit", "scale", "fade", "pulse")
+    /** group 元素允许的字段（错误消息即说明书：拼错字段定向报错） */
+    private val GROUP_KEYS = setOf("type", "x", "y", "zone", "rot", "mirror", "scale", "anim", "children", "window")
     const val MAX_MACRO_DEPTH = 2
-    const val MAX_JSON_CHARS = 32_000
+    /**
+     * 场景 JSON 字符上限（解析护栏，2026-12-04 v4.1：32000→131072，与 glass-theme
+     * HudEngine.MAX_JSON_CHARS 及眼镜端 HudOverlayController 同步）。
+     *
+     * ⚠️ 护栏 ≠ 模型输出预算：131072 是为了装下**外部工具链产出的精细资产**
+     * （生图矢量化后 100KB+ 是常态）；模型单轮手写 JSON 仍应控制在 32000 以内
+     * （超了会撞模型单轮输出上限被截断，见 GlassHudToolProvider 的 edit 增量策略）。
+     */
+    const val MAX_JSON_CHARS = 131_072
     const val MAX_BIND_ELEMENTS = 8
     const val MAX_TEXT_CHARS = 20
     /** text 多行上限（2026-10-25 P1-1：content 支持 \n 显式换行；每行仍 ≤MAX_TEXT_CHARS） */
@@ -106,7 +123,8 @@ internal object HudDsl {
      * 桌宠只需「站立 + 当前动作」两路交替，2 个够用。
      */
     const val MAX_VIDEOS = 2
-    private val KNOWN_ANIMS = setOf("spin", "orbit", "pulse", "fade", "scale", "glow", "dashFlow", "fall", "marquee")
+    // v4.1（2026-12-04 与 glass-theme 同步）：+sway 往复振荡
+    private val KNOWN_ANIMS = setOf("spin", "orbit", "pulse", "fade", "scale", "glow", "dashFlow", "fall", "marquee", "sway")
     /** anim.ease 合法值（2026-10-30；与眼镜端同步；错误消息是模型的说明书，改文案两端一起改） */
     val KNOWN_EASE = setOf("linear", "in", "out", "inout", "back")
     /** 连续流动动画：速度驱动、循环点匀速衔接，加缓动必产生速度断裂 → 一律拒绝 */
@@ -206,6 +224,28 @@ internal object HudDsl {
          * spin/orbit 须配合 once:true。与眼镜端 HudOverlayController.Anim 同步。
          */
         val ease: String = "linear",
+        /**
+         * 循环次数（2026-12-04 v4 实验，仅 Lab 单端）：0 = 无限循环（缺省，历史行为）；
+         * N>0 = 播 N 个周期后冻结（once 的泛化——once:true 等价 loop:1，两者互斥）。
+         * 渲染端 animT 把有效时间钳到 period×N；pulse/fade 冻结在周期起点态（回到底色），
+         * spin/orbit 冻结在整圈落位。眼镜端未同步：loop 下发眼镜会被拒绝。
+         */
+        val loop: Int = 0,
+        /**
+         * fall 位移方向（2026-12-04 v4 实验，仅 Lab 单端）：屏幕数学角度，0=向右(+x)、
+         * 90=向下(+y，缺省=历史 fall 行为逐位不变)、180=向左、270=向上。
+         * 渲染端：垂直方向回绕距离=zoneH（历史不变）；其余方向回绕=zone 对角线
+         * （保证穿出屏幕后才回绕）。眼镜端未同步：带 dir 的场景下发眼镜会被拒绝。
+         */
+        val dir: Float = 90f,
+        /**
+         * sway 往复振荡（2026-12-04 v4.1，与 glass-theme 同步）：dx/dy 振幅 px，仅 sway 消费——
+         * 位移 = dx·(2·wave−1) ∈ [−dx,+dx] 正弦往返（wave 复用 animWave，天然吃
+         * period/phase/delay/loop/once）；与 fall 叠加共存。其他动画类型写了不读。
+         * 眼镜端 RokidLink 未同步（同 loop/dir 先例）：带 sway 的场景下发眼镜会被拒绝。
+         */
+        val dx: Float = 0f,
+        val dy: Float = 0f,
     )
 
     /** 一个可绘制元素（解析/宏展开后的扁平结构；坐标已换算为屏幕绝对值） */
@@ -234,6 +274,13 @@ internal object HudDsl {
          */
         var pts: FloatArray? = null
         var pathData: String? = null
+        // path 预构建缓存（2026-12-04 性能修复，与眼镜端 El 同源）：静态 d 只在解析期建一次；
+        // 每帧新建 Path 会同时拖垮 CPU（78KB d 的 token 化≈5ms/帧）与硬件加速的
+        // DisplayList 缓存（对象身份变 ⇒ 缓存失效）。pathCdx/Cdy 记录构建时基准，
+        // 供 expr 改了 x/y 时（pathDx 每帧变）检测并重建。
+        var pathObj: android.graphics.Path? = null
+        var pathCdx = Float.NaN
+        var pathCdy = Float.NaN
         /** path 的绝对平移量（zone 左上角 + use 偏移），绘制时整体 translate */
         var pathDx = 0f
         var pathDy = 0f
@@ -370,6 +417,21 @@ internal object HudDsl {
         var videoLoop = true
         /** video 专属：播放倍速（钳 [0.25,4]，1=原速） */
         var videoSpeed = 1f
+        // ── v4 实验语法（2026-12-04，仅 Lab 单端：docs/hud-dsl.md「v4 实验」节）──
+        // ⚠️ 眼镜端 HudOverlayController 尚未同步：含下列字段的场景下发眼镜会被 fail-closed
+        // 拒绝（未知元素类型/字段白名单），仅手机预览 + 模型自查闭环可用。
+        /** group 注入到子元素的组级动画（白名单 spin/orbit/scale/fade/pulse；渲染端 canvas 变换包裹） */
+        var grpAnims: List<Anim> = emptyList()
+        /** 组变换锚点 = 组定位点的画布绝对坐标（组级 rot/scale/动画围绕它） */
+        var grpPivX = 0f
+        var grpPivY = 0f
+        /** 组级静态变换（canvas rotate/scale/mirror；0/1/false = 无） */
+        var grpRot = 0f
+        var grpScale = 1f
+        var grpMirror = false
+        /** 时间窗（秒）：winStart < 0 = 无窗；≥0 时仅 [winStart, winEnd) 播放区间内可见（G2 时间轴） */
+        var winStart = -1f
+        var winEnd = -1f
     }
 
     class Scene(
@@ -381,7 +443,9 @@ internal object HudDsl {
         /** 是否存在逐帧动画（决定眼镜端要不要跑 ticker；expr 元素也随 t 变化） */
         val hasAnim: Boolean
             get() = elements.any {
-                it.anims.isNotEmpty() || it.type == "ping" || it.exprs.isNotEmpty() || it.bindFadeMs > 0f
+                it.anims.isNotEmpty() || it.type == "ping" || it.exprs.isNotEmpty() || it.bindFadeMs > 0f ||
+                    // v4 实验（Lab 单端）：组级动画与时间窗都是时间函数，需要 ticker 驱动
+                    it.grpAnims.isNotEmpty() || it.winStart >= 0f
             }
 
         /** 存在走秒绑定（无逐帧动画也需按秒重绘：timer/calendar_next 按锚点本地走秒；本地时钟键按秒现取） */
@@ -945,10 +1009,23 @@ internal object HudDsl {
         // ── repeat 程序化展开原语（2026-11-20 DSL 能力升级）──
         // 少量 DSL 生成密集阵列：n 次迭代 body 模板，每轮注入 p.i(0-based)/p.t(0..1)/
         // p.ang(度)/p.x/p.y(相对定位点的偏移)，body 里写 "x":"p.x" 等即用。
+        // v4 实验（2026-12-04，仅 Lab 单端）：每轮另注入 p.r(0..1)/p.r360(0..360) 实例级
+        // 确定性伪随机——展开期替换为具体数值，**零 expr 预算消耗**；逐星相位（"phase":"p.r360"）、
+        // 逐星大小/透明度抖动（"r":"p.r*2" 走 expr 或直接 "r":"p.r"）不再吃 expr 墙。
         // 与 use 一样是展开期原语（自身不产生 El），复用 substParams + expand，
         // 因此 p.* 参数替换 / 动画 / bind / 变换传播全部现成可用。
         if (type == "repeat") {
             expandRepeat(o, depth, macros, parts, out, anims, binds, dx, dy, inMacro,
+                gRot, gMirror, gPivX, gPivY, inGroup, pScope)
+            return
+        }
+        // ── group 组原语（2026-12-04 v4 实验，仅 Lab 单端；docs/hud-dsl.md「v4 实验」节）──
+        // 与 use/repeat 同属展开期原语（自身不产生 El）：children 展开为普通元素，
+        // 组级 rot/mirror/scale/anim/window 注入到每个子元素的 grp*/win* 字段，
+        // 渲染端用 canvas 变换包裹（drawEl 主路径零改动）。
+        // 子元素坐标相对组定位点（zone 中心 + x/y）；不占宏深度预算（组不递归——嵌套显式拒绝）。
+        if (type == "group") {
+            expandGroup(o, depth, macros, parts, out, anims, binds, dx, dy, inMacro,
                 gRot, gMirror, gPivX, gPivY, inGroup, pScope)
             return
         }
@@ -962,7 +1039,10 @@ internal object HudDsl {
      * - ring（默认）：绕 x/y 定位点，r 半径、from/to 角度（度）、n 个均分点；
      * - line：从 x/y 到 x2/y2 线性均分 n 个点；
      * - grid：cols 列 × 自动行数，dx/dy 步长。
-     * 每轮作用域：p.i / p.t / p.ang / p.x / p.y / p.col / p.row（数值字符串，可直接进 x/y 或 expr）。
+     * 每轮作用域：p.i / p.t / p.ang / p.x / p.y / p.col / p.row（数值字符串，可直接进 x/y 或 expr）；
+     * v4 实验（仅 Lab）：p.r(0..1) / p.r360(0..360) 实例级确定性伪随机（按实例索引播种，
+     * StrictMath 保证跨平台一致；展开期替换成具体数值，不消耗 expr 预算）。
+     * p.r/p.r360 不遮蔽外层同名宏参数（use 显式传参=关闭随机）；i/t/x/y 维持既有实例优先语义。
      * 迭代内 body 走 [expand]（depth+1）⇒ repeat 嵌套受 MAX_MACRO_DEPTH 护栏；
      * n≤MAX_REPEAT_N、body≤MAX_REPEAT_BODY、展开总数仍受 MAX_ELEMENTS 兜底。
      */
@@ -1045,6 +1125,13 @@ internal object HudDsl {
             }
             scope["x"] = fmtParamNum(px.toDouble())
             scope["y"] = fmtParamNum(py.toDouble())
+            // v4 实验（仅 Lab 单端）：实例级确定性伪随机（展开期替换 → 零 expr 预算）。
+            // ⚠️ putIfAbsent：不遮蔽外层同名宏参数——use 显式传 p.r 可按需关闭随机（参数化覆盖），
+            // 且既有「宏参数 p.r 当半径」的场景零破坏（i/t/x/y/ang/col/row 维持既有实例优先语义）。
+            // StrictMath 保证跨 JVM/跨实现一致——同一份 JSON 在任何解析器展开出同一组数值，
+            // 这是将来写进 spec 的前提。
+            scope.putIfAbsent("r", fmtParamNum(paramRand(i, 0).toDouble()))
+            scope.putIfAbsent("r360", fmtParamNum((paramRand(i, 1) * 360.0).coerceAtMost(359.999)))
             // ⚠️ dx/dy 只传 repeat 自身定位点（bx/by），不再累加 px/py——
             // body 必须显式写 "x":"p.x","y":"p.y"，substParams 已把阵列偏移注入 x/y；
             // 若此处再累加会造成偏移加两次（光圈半径翻倍）。
@@ -1058,6 +1145,159 @@ internal object HudDsl {
 
     private fun cosDeg(deg: Float): Float = Math.cos(Math.toRadians(deg.toDouble())).toFloat()
     private fun sinDeg(deg: Float): Float = Math.sin(Math.toRadians(deg.toDouble())).toFloat()
+
+    /**
+     * repeat 实例级确定性伪随机（2026-12-04 v4 实验，仅 Lab 单端）：按实例索引播种的
+     * sin-hash（glsl 经典套路），返回 [0,1)。StrictMath 保证跨平台一致——同一索引在任何
+     * JVM 上展开出同一数值，两个 salt 得到相互独立的第二路随机（p.r / p.r360）。
+     */
+    private fun paramRand(i: Int, salt: Int): Float {
+        val x = StrictMath.sin((i + 1) * 12.9898 + salt * 78.233) * 43758.5453
+        return (x - StrictMath.floor(x)).toFloat().coerceIn(0f, 0.999999f)
+    }
+
+    /**
+     * group 组展开（2026-12-04 v4 实验，仅 Lab 单端；docs/hud-dsl.md「v4 实验」节）。
+     * 语义：children 里的元素坐标相对**组定位点**（zone 中心 + x/y）；
+     * 组级 rot/mirror/scale（静态，canvas 变换）与 anim（白名单五类）注入到每个子元素，
+     * 渲染端统一包裹；组级 window 作为子元素缺省时间窗（子元素自带 window 优先）。
+     * 约束：不嵌套 group（组是最小编排单位）；rot/mirror 不与外层 use 变换叠加；
+     * group 不占宏深度预算（children 与 group 同深度展开，宏在组内照常可用）。
+     */
+    private fun expandGroup(
+        o: JSONObject, depth: Int, macros: Map<String, JSONArray>, parts: Map<String, JSONArray>,
+        out: MutableList<El>, anims: IntArray, binds: IntArray, dx: Float, dy: Float,
+        inMacro: Boolean, gRot: Float, gMirror: Boolean, gPivX: Float, gPivY: Float,
+        inGroup: Boolean, pScope: Map<String, String>,
+    ) {
+        for (k in o.keys()) {
+            if (k !in GROUP_KEYS) {
+                throw IllegalArgumentException(
+                    "group 不支持字段 $k（可用：type/x/y/zone/rot/mirror/scale/anim/children/window；" +
+                        "组级字段写在 group 上，元素级字段写在 children 的元素上）",
+                )
+            }
+        }
+        val children = o.optJSONArray("children")
+            ?: throw IllegalArgumentException("group 缺 children 数组（组内元素列表，坐标相对组定位点）")
+        if (children.length() < 1 || children.length() > MAX_GROUP_CHILDREN) {
+            throw IllegalArgumentException(
+                "group.children 元素数须 1..$MAX_GROUP_CHILDREN（给了 ${children.length()}；更大阵列用 repeat）",
+            )
+        }
+        // 组级 rot/mirror 与 use 变换同走 canvas rotate/mirror 通道；嵌套变换拒绝（同 use 规则）
+        val rot = optF(o, "rot", 0f).coerceIn(-360f, 360f)
+        val mirror = o.optBoolean("mirror", false)
+        if ((rot != 0f || mirror) && (inGroup || gRot != 0f || gMirror)) {
+            throw IllegalArgumentException("group 的 rot/mirror 不支持嵌套（外层 use/group 已带变换）")
+        }
+        val gScale = optF(o, "scale", 1f).coerceIn(0.2f, 4f)
+        val gAnims = parseGroupAnims(o)
+        val gWin = parseWindowArr(o, "group")
+        // 组定位点：x/y 相对 zone 中心（同普通元素语义）；children 的 dx/dy 基准累加它
+        val zoneName = o.optString("zone", "full").ifBlank { "full" }
+        val zone = ZONES[zoneName]
+            ?: throw IllegalArgumentException("未知区域 $zoneName（可选：${ZONES.keys.joinToString("/")}）")
+        val gx = dx + optF(o, "x", 0f)
+        val gy = dy + optF(o, "y", 0f)
+        val pivX = zone[0] + zone[2] / 2f + gx
+        val pivY = zone[1] + zone[3] / 2f + gy
+        val mark = out.size
+        for (i in 0 until children.length()) {
+            val child = children.optJSONObject(i)
+                ?: throw IllegalArgumentException("group.children[$i] 不是对象")
+            if (child.optString("type") == "group") {
+                throw IllegalArgumentException("group 不支持嵌套 group（组是最小编排单位；要分层先用宏把内部打包）")
+            }
+            // 子元素与 group 同深度展开：group 不递归（嵌套已显式拒绝），不消耗宏深度
+            expand(substParams(child, pScope), depth, macros, parts, out, anims, binds, gx, gy, inMacro,
+                gRot, gMirror, gPivX, gPivY, inGroup, pScope)
+        }
+        // 组上下文回填（展开后统一注入；子元素自身的 window 优先于组 window）
+        for (k in mark until out.size) {
+            val el = out[k]
+            if (el.winStart < 0f && gWin != null) {
+                el.winStart = gWin[0]
+                el.winEnd = gWin[1]
+            }
+            el.grpPivX = pivX
+            el.grpPivY = pivY
+            el.grpRot = rot
+            el.grpScale = gScale
+            el.grpMirror = mirror
+            el.grpAnims = gAnims
+        }
+    }
+
+    /**
+     * group.anim 解析（2026-12-04 v4 实验，仅 Lab 单端）：白名单 spin/orbit/scale/fade/pulse
+     * ——canvas 变换/整层透明度可对一组元素统一应用；fall/marquee/dashFlow/glow 是元素级语义
+     * （循环位移裁剪、描边流光对一组元素不成立）→ 定向拒绝。单对象或数组（≤2，同元素级规则）；
+     * ease 仅 linear（组级缓动留待 v4 定稿）。
+     */
+    private fun parseGroupAnims(o: JSONObject): List<Anim> {
+        val raw = o.opt("anim") ?: return emptyList()
+        val items: List<JSONObject> = when (raw) {
+            is JSONObject -> listOf(raw)
+            is JSONArray -> (0 until raw.length()).map {
+                raw.optJSONObject(it) ?: throw IllegalArgumentException("group.anim[$it] 不是对象")
+            }
+            else -> throw IllegalArgumentException("group.anim 必须是对象或数组")
+        }
+        if (items.size > 2) throw IllegalArgumentException("group 组合动画最多 2 个（${items.size} 个）")
+        val outA = ArrayList<Anim>(items.size)
+        for ((i, a) in items.withIndex()) {
+            val at = a.optString("type")
+            if (at !in GROUP_ANIMS) {
+                throw IllegalArgumentException(
+                    "group.anim[$i] 未知或不适用于组：$at（组级可选：spin/orbit/scale/fade/pulse；" +
+                        "fall/marquee/dashFlow/glow 是元素级语义，请写在 children 的元素上）",
+                )
+            }
+            if (outA.any { it.type == at }) throw IllegalArgumentException("group 动画类型重复：$at")
+            val easeVal = a.optString("ease", "linear").ifBlank { "linear" }
+            if (easeVal != "linear") {
+                throw IllegalArgumentException("group.anim[$i] 暂不支持 ease（组级缓动留待 v4 定稿；删掉 ease 字段）")
+            }
+            val loop = a.optInt("loop", 0)
+            if (loop < 0 || loop > 60) {
+                throw IllegalArgumentException("group.anim[$i].loop 须 0..60（0=无限循环；N=播 N 周期后冻结）")
+            }
+            outA.add(
+                Anim(
+                    type = at,
+                    period = optF(a, "period", 10f).coerceIn(1f, 300f),
+                    phase = optF(a, "phase", 0f).coerceIn(0f, 360f),
+                    reverse = a.optBoolean("reverse", false),
+                    orbitR = clampCoord(optF(a, "orbitR", 100f)),
+                    amp = optF(a, "amp", if (at == "scale") 0.3f else 0.5f).coerceIn(0f, 0.9f),
+                    delay = optF(a, "delay", 0f).coerceIn(0f, 300f),
+                    once = a.optBoolean("once", false),
+                    loop = loop,
+                ),
+            )
+        }
+        return outA
+    }
+
+    /**
+     * window 时间窗解析（2026-12-04 v4 实验，仅 Lab 单端）：[t0,t1] 秒数组，
+     * 0 ≤ t0 < t1 ≤ 300（与 anim.delay/period 同量级）。返回 floatArrayOf(t0,t1)；无 window 字段 = null。
+     */
+    private fun parseWindowArr(o: JSONObject, what: String): FloatArray? {
+        if (!o.has("window")) return null
+        val wa = o.optJSONArray("window")
+            ?: throw IllegalArgumentException("$what.window 必须是 [t0,t1] 数组（秒）")
+        if (wa.length() != 2) {
+            throw IllegalArgumentException("$what.window 需要 [t0,t1] 两个值（秒；给了 ${wa.length()} 个）")
+        }
+        val t0 = optF(wa.optDouble(0, 0.0), 0f)
+        val t1 = optF(wa.optDouble(1, 0.0), 0f)
+        if (t0 < 0f || t1 <= t0 || t1 > 300f) {
+            throw IllegalArgumentException("$what.window 需 0 ≤ t0 < t1 ≤ 300 秒（给了 [$t0,$t1]）")
+        }
+        return floatArrayOf(t0, t1)
+    }
 
     private fun parseEl(
         o: JSONObject,
@@ -1651,6 +1891,8 @@ internal object HudDsl {
         el.anims = parseAnims(o, type, el.dashOn, el.dashOff)
         anims[0] += el.anims.size
         if (type == "ping") anims[0]++ // ping 本身是逐帧动画
+        // window 时间窗（2026-12-04 v4 实验，仅 Lab 单端）：仅 [t0,t1) 播放区间内绘制
+        parseWindowArr(o, "元素")?.let { el.winStart = it[0]; el.winEnd = it[1] }
         return el
     }
 
@@ -1727,10 +1969,14 @@ internal object HudDsl {
                 // 可选清单必须与 KNOWN_ANIMS 逐字对齐（2026-10-25 修：旧文案漏了 fall，
                 // 模型拼错时会以为 fall 不合法而主动回避它——错误消息是模型的说明书）
                 throw IllegalArgumentException(
-                    "anim[$i] 未知动画 $at（可选：spin/orbit/pulse/fade/scale/glow/dashFlow/fall/marquee）",
+                    "anim[$i] 未知动画 $at（可选：spin/orbit/pulse/fade/scale/glow/dashFlow/fall/marquee/sway）",
                 )
             }
-            if (out.any { it.type == at }) throw IllegalArgumentException("同元素动画类型重复：$at")
+            // v4.1：sway 是唯一允许多实例的动画（逐实例求和；dx/dy 异周期叠李萨如轨迹）。
+            // 与 glass-theme HudEngine.parseAnims / tools/validate.py 同规则。
+            if (at != "sway" && out.any { it.type == at }) {
+                throw IllegalArgumentException("同元素动画类型重复：$at")
+            }
             if (at == "scale" && type !in SCALE_TYPES) {
                 throw IllegalArgumentException("scale 仅适用于 circle/rect/dot/polygon（$type 没有）")
             }
@@ -1788,13 +2034,36 @@ internal object HudDsl {
                     // fall/marquee：匀速循环位移，speed = px/s 钳 [10,300]
                     speed = if (at == "fall" || at == "marquee") optF(a, "speed", 60f).coerceIn(10f, 300f)
                     else optF(a, "speed", 30f).coerceIn(1f, 300f),
-                    // 时间编排（2026-10-26）：delay 起始延迟秒（延迟期内元素停在首帧态）；
-                    // once=true 只播一个周期后冻结在终态（渲染端把有效时间钳到 period）
-                    delay = optF(a, "delay", 0f).coerceIn(0f, 300f),
-                    once = a.optBoolean("once", false),
-                    ease = easeVal,
-                ),
+            // 时间编排（2026-10-26）：delay 起始延迟秒（延迟期内元素停在首帧态）；
+            // once=true 只播一个周期后冻结在终态（渲染端把有效时间钳到 period）
+            delay = optF(a, "delay", 0f).coerceIn(0f, 300f),
+            once = a.optBoolean("once", false),
+            ease = easeVal,
+            // loop 循环次数（2026-12-04 v4 实验，仅 Lab 单端）：0=无限（缺省）；N=播 N 周期后冻结
+            loop = run {
+                val lp = a.optInt("loop", 0)
+                if (lp < 0 || lp > 60) {
+                    throw IllegalArgumentException("anim[$i].loop 须 0..60（0=无限循环；N=播 N 周期后冻结；给了 $lp）")
+                }
+                if (lp > 0 && a.optBoolean("once", false)) {
+                    throw IllegalArgumentException("anim[$i] loop 与 once 二选一（loop:1 等价 once:true）")
+                }
+                lp
+            },
+            // dir 位移方向（2026-12-04 v4 实验，仅 Lab 单端）：仅 fall 消费——0=向右/90=向下
+            // （缺省=历史行为）/180=向左/270=向上；其他动画类型写了不读（解析宽容，缺省 90 无副作用）
+            dir = if (at == "fall") optF(a, "dir", 90f).coerceIn(0f, 360f) else 90f,
+            // sway dx/dy（2026-12-04 v4.1 与 glass-theme 同步）：振幅 px，clampCoord 防01出 zone
+            dx = if (at == "sway") clampCoord(optF(a, "dx", 0f)) else 0f,
+            dy = if (at == "sway") clampCoord(optF(a, "dy", 0f)) else 0f,
+        ),
+        )
+        // 全 0 振幅 = 无位移无意义，解析期拒绝（与 validate/glass-theme 对齐）
+        if (at == "sway" && out.last().dx == 0f && out.last().dy == 0f) {
+            throw IllegalArgumentException(
+                "anim[${out.size - 1}] sway.dx/dy 至少一个非 0（全 0 = 无位移，无意义）",
             )
+        }
         }
         return out
     }
@@ -1849,6 +2118,15 @@ internal object HudDsl {
                 key == "grad" && v is JSONObject -> {
                     // grad.from/to 是端点色字符串，可宏参数化（"from":"p.c"）
                     out.put(key, substParams(v, scope))
+                }
+                key == "children" && v is JSONArray -> {
+                    // v4 group（Lab 单端）：组内子元素同样吃宏参数替换（宏体里的 group 可参数化）
+                    val arr = JSONArray()
+                    for (i in 0 until v.length()) {
+                        val item = v.optJSONObject(i) ?: throw IllegalArgumentException("children[$i] 不是对象")
+                        arr.put(substParams(item, scope))
+                    }
+                    out.put(key, arr)
                 }
                 key == "dash" && v is JSONArray -> {
                     val arr = JSONArray()
@@ -1971,6 +2249,9 @@ internal object HudDsl {
                             }
                         }
                     }
+                } else if (key == "children" && v is JSONArray) {
+                    // v4 group（Lab 单端）：组内子元素的 p.* 引用同样计数与校验
+                    for (i in 0 until v.length()) walk(v.optJSONObject(i) ?: throw IllegalArgumentException("children[$i] 不是对象"))
                 }
             }
         }

@@ -90,6 +90,17 @@ class HudBindDslTest {
     }
 
     @Test
+    fun `bind as text 仅 text 元素（by design，探针 P11 结论更正）`() {
+        // 2026-12-04 探针 P11 曾把「rect 不支持 as:text」记为缺口；核实为刻意白名单：
+        // 文本替换对无文本内容的元素无语义，形态映射按元素族收窄是有意设计。
+        // 钉住：拒绝 + 报错列出全部可用形态（错误消息即说明书）。
+        val e = assertThrows(IllegalArgumentException::class.java) {
+            parse("""{"type":"rect","x":10,"y":10,"w":40,"h":20,"bind":{"key":"ext.mood","as":"text"}}""")
+        }
+        assertTrue("报错应列出可选形态：${e.message}", e.message!!.contains("enum→任意图形"))
+    }
+
+    @Test
     fun `bind as sweep 拒绝 enum 键`() {
         assertThrows(IllegalArgumentException::class.java) {
             parse("""{"type":"arc","x":10,"y":10,"r":20,"bind":{"key":"link","as":"sweep"}}""")

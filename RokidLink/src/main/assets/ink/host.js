@@ -12,6 +12,13 @@
 //   ④ view.setAgentProvider       官方 tools.call 桥（页面 agent 可直调 Lab 工具）
 //   ⑤ hostMessage 拦截 sourceStream / networkState / voiceWakeup  三类宿主级消息
 //     （不经页面 realm，走既有 CMD_AIUI_MSG 下行，零协议改动；见各函数注释）
+//
+// 【2026-12-04 runtime 升级 0.20.0 → 0.21.1】配套新增：
+//   ⑥ hostCapabilities.maps       navigator.maps 系统导航 → 手机端 open_navigation
+//   ⑦ view.setTelemetryProvider   引擎性能批次 → logcat（诊断用，不进对话）
+// 【2026-12-05 补接 reverseGeocode】：手机端新增 reverse_geocode 工具
+//   （系统 Geocoder 优先 + 在线兜底），页面 geolocation.reverseGeocode 直连。
+//   getCurrentPosition 仍不接：眼镜无定位源，页面定位走 Lab.callTool('get_location')。
 import { createInkView } from './index.js';
 
 const canvas = document.getElementById('ink-root');
@@ -116,6 +123,10 @@ function hostMessage(jsonOrPayload) {
   // 工具调用结果：优先尝试兑现外层 window.Lab.callTool 的 Promise（若页面能访问到 Lab），
   // 同时把结果作为 onMessage 派发给 ink 页面。ink 沙箱内 Lab 不可见，页面必须靠 onMessage 接收。
   if (payload && payload.type === 'toolResult') {
+    // 0.21 导航回调先认领（cbId 前缀 maps*），避免被 Lab 桥当未知 cbId 丢掉
+    try { mapsResolveToolResult(payload); } catch (e) { /* ignore */ }
+    // 0.21 逆地理编码回调同款认领（cbId 前缀 geo*）
+    try { geocodeResolveToolResult(payload); } catch (e) { /* ignore */ }
     try {
       if (window.Lab && window.Lab.onToolResult) window.Lab.onToolResult(payload);
     } catch (e) { /* ignore */ }
@@ -300,8 +311,9 @@ function pushSensor(cap, x, y, z, w, ts) {
 // hostCapabilities.permissions.request（InkHostPermissionRequest{targetId, permissions}），
 // 宿主返回 [{name, granted}]。不挂这个钩子 = 一律拒绝（d.ts：No browser default）。
 // 决策在 Java 侧（AiuiLinkActivity.decidePermissions）：microphone 放行（眼镜 ASR 本身
-// 就在用麦克风），geolocation/camera 拒绝（眼镜无定位源；相机走 CXR 拍照管线，页面级
-// capture 后端尚未接通）。本侧只负责异步桥接。
+// 就在用麦克风），geolocation/camera 拒绝（眼镜无定位源，getCurrentPosition 拒绝 ——
+// 但 geolocation.reverseGeocode 是坐标→地址查询，不经权限、已接通手机端工具；
+// 相机走 CXR 拍照管线，页面级 capture 后端尚未接通）。本侧只负责异步桥接。
 const permissionPending = new Map();
 let permissionSeq = 0;
 
@@ -519,6 +531,7 @@ async function handleSourceStream(payload) {
       const v = await createInkView(buildStreamInkViewOptions(width, height));
       view = v;
       activateView(v);
+      attachTelemetry(v);
       streamHandle = v.startSourceStream(
         {
           appId: String(payload.appId || 'rokidlab.aiui.stream'),
@@ -662,8 +675,288 @@ function executePageTool(cbId, name, argsJson) {
   });
 }
 
+// ── 0.21 系统导航：navigator.maps → 手机 open_navigation ──────────
+// 官方契约（index.d.ts InkHostMapsCapability）：注册时 5 个方法**全部必需**；
+// navigate/reroute/end 返回 InkHostMapsSessionSnapshot，状态变更另经
+// `maps.sessionchange` 事件推给引擎（builder 会校验 sessionId 归属）。
+// Lab 侧语义降级：手机 open_navigation 是一次性「拉起地图 App + 定位目的地」，
+// 没有真正的导航会话控制，因此这里维护一个本地会话账本：
+//   - navigate 视为 starting→active（工具调用成功即 active）
+//   - reroute 再次调工具，version++，状态 active
+//   - end 只翻本地状态为 ended（无法让手机地图 App 退出，如实说明）
+//   - getSession 返回当前快照；只有一条会话，targetId 不匹配即报错
+// 失败时 error.reason 用官方枚举（service-unavailable / unsupported 等），
+// 页面可据此显示"手机地图未安装"而不是静默成功。
+const mapsSessions = new Map(); // targetId -> snapshot
+let mapsSessionSeq = 0;
+
+function mapsError(reason, message) {
+  const err = new Error(message);
+  err.reason = reason;
+  return err;
+}
+
+function mapsSnapshot(req) {
+  const key = String((req && req.targetId) || '');
+  const s = mapsSessions.get(key);
+  if (!s) throw mapsError('invalid-state', 'no active maps session for this target');
+  return s;
+}
+
+function mapsDestination(req) {
+  const d = (req && req.destination) || {};
+  if (d.type === 'poi' && d.provider === 'amap' && d.id) {
+    return { type: 'poi', provider: 'amap', id: String(d.id) };
+  }
+  if (d.type === 'address' && d.address) {
+    return { type: 'address', address: String(d.address) };
+  }
+  throw mapsError('invalid-state', 'maps destination must be an address or amap POI');
+}
+
+/** 把官方 travelMode 映射到手机 open_navigation 的 mode 枚举 */
+function mapsTravelModeToPhone(mode) {
+  return mode === 'walking' ? 'walk' : mode === 'cycling' ? 'bike' : 'drive';
+}
+
+/**
+ * 真正调用手机工具。不能复用 window.Lab.callTool —— 它是 IIFE 私有出口（见文件末尾），
+ * 本模块在 IIFE 之外；这里单独做一个一次性 Promise 包装（导航是低频动作，无需共享 pending 表）。
+ * 结果经 hostMessage({type:'toolResult'}) → window.Lab.onToolResult 回传，但那条路只认 IIFE 的
+ * cbId；所以 maps 自己登记一个临时回调出口，见 mapsResolveToolResult。
+ */
+const mapsPending = new Map();
+let mapsCbSeq = 0;
+function mapsResolveToolResult(payload) {
+  const entry = mapsPending.get(payload && payload.cbId);
+  if (!entry) return false;
+  mapsPending.delete(entry.cbId);
+  clearTimeout(entry.timer);
+  if (payload.ok) entry.resolve(payload.result);
+  else entry.reject(new Error(payload.error || 'open_navigation failed'));
+  return true;
+}
+function mapsInvokeTool(destination, travelMode) {
+  const args = { mode: mapsTravelModeToPhone(travelMode) };
+  if (destination.type === 'address') args.destination = destination.address;
+  else args.destination = destination.id;
+  return new Promise(function (resolve, reject) {
+    if (!window.Android || typeof window.Android.callTool !== 'function') {
+      reject(new Error('tool bridge unavailable'));
+      return;
+    }
+    const cbId = 'maps' + (++mapsCbSeq) + '_' + Date.now();
+    const timer = setTimeout(function () {
+      mapsPending.delete(cbId);
+      reject(new Error('open_navigation timed out'));
+    }, 20000);
+    mapsPending.set(cbId, { cbId: cbId, resolve: resolve, reject: reject, timer: timer });
+    try {
+      window.Android.callTool('open_navigation', JSON.stringify(args), cbId);
+    } catch (e) {
+      mapsPending.delete(cbId);
+      clearTimeout(timer);
+      reject(e);
+    }
+  });
+}
+
+/** 推 sessionchange 事件给引擎；事件 detail 必须带 targetId + snapshot */
+function mapsPushEvent(snapshot) {
+  if (!view || !view.hostCapabilitiesTarget) return;
+  try {
+    view.hostCapabilitiesTarget.dispatchEvent(new CustomEvent('maps.sessionchange', {
+      detail: { targetId: snapshot.targetId, snapshot: snapshot },
+    }));
+  } catch (e) {
+    log('[aiui-host] maps event fail: ' + e);
+  }
+}
+
+// ── 0.21 配套：geolocation.reverseGeocode（坐标 → 地址）──────────
+// 官方契约：钩子须 resolve 为地址对象或 null；字段全部 string|null（index.js
+// serializeGeocodeAddressResponse 逐字段校验）。抛错时 error.code 只认
+// UNAVAILABLE / TIMEOUT，其余会被引擎归为 PROVIDER_ERROR。
+// Lab 侧实现：手机端 reverse_geocode 工具（系统 Geocoder 优先 + 在线兜底），
+// 走与 maps 同款的 callTool + cbId 一次性通道（回调经 hostMessage(toolResult)
+// → geocodeResolveToolResult 认领，见消息拦截处的登记）。
+const geocodePending = new Map();
+let geocodeCbSeq = 0;
+
+function geocodeError(code, message) {
+  const err = new Error(message);
+  err.code = code;
+  return err;
+}
+
+function geocodeResolveToolResult(payload) {
+  const entry = geocodePending.get(payload && payload.cbId);
+  if (!entry) return false;
+  geocodePending.delete(entry.cbId);
+  clearTimeout(entry.timer);
+  if (payload.ok) entry.resolve(payload.result);
+  else entry.reject(geocodeError('UNAVAILABLE', payload.error || 'reverse_geocode failed'));
+  return true;
+}
+
+/** 工具结果 JSON → 官方地址对象；无任何有效字段返回 null（引擎约定 null = 查不到） */
+function geocodeNormalizeAddress(raw) {
+  let r = raw;
+  if (typeof r === 'string') {
+    try { r = JSON.parse(r); } catch (e) { return null; }
+  }
+  if (!r || typeof r !== 'object') return null;
+  const FIELDS = ['formattedAddress', 'country', 'countryCode', 'region', 'city',
+    'district', 'street', 'streetNumber', 'postalCode'];
+  const out = {};
+  let any = false;
+  for (const name of FIELDS) {
+    const v = r[name];
+    const ok = typeof v === 'string' && v.trim();
+    out[name] = ok ? v : null;
+    if (ok) any = true;
+  }
+  return any ? out : null;
+}
+
+/** 坐标 → 地址：手机端 reverse_geocode 工具的一次性 Promise 包装（同 mapsInvokeTool 手法） */
+function geocodeInvokeTool(latitude, longitude) {
+  return new Promise(function (resolve, reject) {
+    if (!window.Android || typeof window.Android.callTool !== 'function') {
+      reject(geocodeError('UNAVAILABLE', 'tool bridge unavailable'));
+      return;
+    }
+    const cbId = 'geo' + (++geocodeCbSeq) + '_' + Date.now();
+    const timer = setTimeout(function () {
+      geocodePending.delete(cbId);
+      reject(geocodeError('TIMEOUT', 'reverse_geocode timed out'));
+    }, 15000);
+    geocodePending.set(cbId, { cbId: cbId, resolve: resolve, reject: reject, timer: timer });
+    try {
+      window.Android.callTool(
+        'reverse_geocode',
+        JSON.stringify({ latitude: latitude, longitude: longitude, format: 'json' }),
+        cbId,
+      );
+    } catch (e) {
+      geocodePending.delete(cbId);
+      clearTimeout(timer);
+      reject(geocodeError('UNAVAILABLE', String(e)));
+    }
+  });
+}
+
+function buildGeolocationCapability() {
+  return {
+    // 请求坐标字段防御性读取：官方 d.ts 未内联本仓库，按 latitude/longitude
+    // 直传为主，兼容 coords/position 包裹（页面侧序列化形态万一多包一层）。
+    reverseGeocode: async function (req) {
+      const q = req || {};
+      const lat = Number(q.latitude != null ? q.latitude :
+        (q.coords && q.coords.latitude != null ? q.coords.latitude :
+          (q.position && q.position.coords && q.position.coords.latitude)));
+      const lon = Number(q.longitude != null ? q.longitude :
+        (q.coords && q.coords.longitude != null ? q.coords.longitude :
+          (q.position && q.position.coords && q.position.coords.longitude)));
+      if (!isFinite(lat) || !isFinite(lon) ||
+        lat < -90 || lat > 90 || lon < -180 || lon > 180) {
+        throw geocodeError('UNAVAILABLE', 'reverseGeocode requires valid latitude/longitude');
+      }
+      return geocodeNormalizeAddress(await geocodeInvokeTool(lat, lon));
+    },
+  };
+}
+
+function buildMapsCapability() {
+  return {
+    getCapabilities: function () {
+      // 工具桥不可用时如实报 unsupported，页面应降级到 Lab.callTool 或普通链接
+      const ready = !!(window.Android && typeof window.Android.callTool === 'function');
+      return { supported: ready, travelModes: ['walking', 'cycling', 'driving'] };
+    },
+    navigate: async function (req) {
+      const destination = mapsDestination(req);
+      const travelMode = req && req.travelMode;
+      const key = String((req && req.targetId) || '');
+      if (!key) throw mapsError('invalid-state', 'maps navigate requires targetId');
+      const existing = mapsSessions.get(key);
+      if (existing && existing.state !== 'ended') {
+        throw mapsError('invalid-state', 'only one active maps session per target is supported');
+      }
+      // sessionId 必须用引擎在 request 里给的：index.js 的 owners.set(targetId, request.sessionId)
+      // 是事件归属的唯一依据，宿主自造 id 会让 maps.sessionchange 被静默丢弃。
+      const snapshot = {
+        targetId: key,
+        sessionId: String((req && req.sessionId) || ('maps-' + (++mapsSessionSeq) + '-' + Date.now())),
+        version: 1,
+        state: 'starting',
+        destination: destination,
+        travelMode: travelMode,
+        endReason: null,
+        error: null,
+      };
+      mapsSessions.set(key, snapshot);
+      try {
+        await mapsInvokeTool(destination, travelMode);
+        snapshot.state = 'active';
+        snapshot.version = 2;
+      } catch (e) {
+        snapshot.state = 'ended';
+        snapshot.version = 2;
+        snapshot.endReason = 'error';
+        snapshot.error = { reason: 'service-unavailable', message: String((e && e.message) || e) };
+      }
+      mapsPushEvent(snapshot);
+      if (snapshot.state === 'ended') throw mapsError('service-unavailable',
+        snapshot.error.message);
+      return snapshot;
+    },
+    reroute: async function (req) {
+      const snapshot = mapsSnapshot(req);
+      if (snapshot.state !== 'active' && snapshot.state !== 'rerouting') {
+        throw mapsError('invalid-state', 'maps session is not active');
+      }
+      const destination = mapsDestination(req);
+      const travelMode = (req && req.travelMode) || snapshot.travelMode;
+      snapshot.state = 'rerouting';
+      snapshot.version += 1;
+      mapsPushEvent(snapshot);
+      try {
+        await mapsInvokeTool(destination, travelMode);
+        snapshot.destination = destination;
+        snapshot.travelMode = travelMode;
+        snapshot.state = 'active';
+        snapshot.version += 1;
+      } catch (e) {
+        // reroute 失败保留原路线（官方契约：failed reroute keeps previous route）
+        snapshot.state = 'active';
+        snapshot.version += 1;
+      }
+      mapsPushEvent(snapshot);
+      return snapshot;
+    },
+    end: function (req) {
+      const snapshot = mapsSnapshot(req);
+      if (snapshot.state === 'ended') return snapshot; // 幂等
+      snapshot.state = 'ending';
+      snapshot.version += 1;
+      mapsPushEvent(snapshot);
+      snapshot.state = 'ended';
+      snapshot.endReason = 'requested';
+      snapshot.version += 1;
+      // 终态保留在账本里：官方 getSession 应能查到已结束会话；新 navigate 走
+      // 「同 target 已有会话」分支拒绝，页面需先 end 后再开新的（与官方单会话约束一致）。
+      mapsPushEvent(snapshot);
+      return snapshot;
+    },
+    getSession: function (req) { return mapsSnapshot(req); },
+    onCloseRequested: function () { mapsSessions.clear(); },
+    onDestroy: function () { mapsSessions.clear(); },
+  };
+}
+
 // ── 传感器 hostCapabilities + TTS + permissions ────────────────
-/** hostCapabilities：四传感器 start/stop + speech（TTS 播报）+ permissions（宿主裁决） */
+/** hostCapabilities：四传感器 + speech + permissions + maps（0.21） */
 function buildHostCapabilities() {
   const caps = {};
   for (const cap of SENSOR_CAPS) {
@@ -700,7 +993,28 @@ function buildHostCapabilities() {
   caps.permissions = {
     request: function (req) { return requestHostPermissions(req); },
   };
+  // 0.21 系统导航：页面 navigator.maps.* → 手机 open_navigation 工具
+  caps.maps = buildMapsCapability();
+  // 0.21 逆地理编码：页面 geolocation.reverseGeocode → 手机 reverse_geocode 工具
+  // （getCurrentPosition 仍不接：眼镜无定位源，页面的定位一律走 Lab.callTool('get_location')）
+  caps.geolocation = buildGeolocationCapability();
   return caps;
+}
+
+/** 0.21 遥测：把引擎性能批次打进 logcat，供真机诊断；不进对话、不上报外部服务 */
+function attachTelemetry(v) {
+  if (!v || typeof v.setTelemetryProvider !== 'function') return;
+  try {
+    v.setTelemetryProvider({
+      onBatch: function (batch) {
+        try {
+          log('[aiui-telemetry] ' + JSON.stringify(batch));
+        } catch (e) { /* 批次不可序列化时丢弃，绝不让遥测打断渲染 */ }
+      },
+    });
+  } catch (e) {
+    log('[aiui-host] telemetry provider unavailable: ' + e);
+  }
 }
 
 /** Java 侧解包完成后调用 */
@@ -744,6 +1058,7 @@ async function boot(config) {
     };
     view = await createInkView(opts);
     activateView(view);
+    attachTelemetry(view);
     // 0.20 新增：宿主代页面向系统要权限（geolocation/camera/microphone）
     // d.ts: "Ask the host to decide undecided capture/location permissions"
     // —— permissionChecks 保持默认 false（不强制校验 manifest 声明，行为与 0.18 一致）。

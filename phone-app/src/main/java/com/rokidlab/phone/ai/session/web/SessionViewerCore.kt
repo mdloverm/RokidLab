@@ -10,8 +10,9 @@ import java.security.MessageDigest
 /**
  * 会话事件流 **Web/CLI 只读查看器**的路由核心（阶段四 4c-1，2026-12-01）。
  *
- * ★ 定位：手机起一个**只监听 127.0.0.1** 的极简 HTTP server（[SessionViewerServer]），
- *   PC 经 `adb forward tcp:<port> tcp:<port>` 后用浏览器/curl 消费。这是 DSH
+ * ★ 定位：手机起一个**绑定 0.0.0.0** 的极简 HTTP server（[SessionViewerServer]，
+ *   2026-12-05 用户要求改为局域网可达；此前只绑 127.0.0.1 需 adb forward），局域网内
+ *   PC 用浏览器/curl 直接消费。这是 DSH
  *   （deepseek-harness）`session-controller` 的「session/events 分页 + 访问控制」
  *   思路的 Kotlin 等价物，裁剪到本项目真正需要的三个面：
  *   - **会话清单**（哪些会话有事件流、多大、多新）；
@@ -22,17 +23,16 @@ import java.security.MessageDigest
  * ★ **写面只有一条**（4c-3 用户拍板）：`POST /run` 远程驱动一轮（text 经 UI 泳道，
  *   像用户手打一样出现在聊天里并正常落事件流）。除此之外仍是只读：事件流的写路径
  *   （append/压缩/裁剪）不因查看器在线而多出第二个入口 —— "看"绝不变成"改结构"。
- *   通道安全沿 4c-1 口径（127.0.0.1 + token，本机调试使用）。
+ *   通道安全沿 4c-1 口径升级为（0.0.0.0 + token，局域网可达）：token 是唯一访问防线。
  *
  * ★ **纯 JVM**（org.json 在单测里有真实现）：路由、认证、分页、投影全部在本类，
  *   Android 侧只剩 socket 接线（[SessionViewerServer]）与数据源装配。单测直接驱动本类。
  *
- * ## 认证（4c-1 定案的 localhost + token）
+ * ## 认证（0.0.0.0 + token；2026-12-05 局域网可达）
  *
  * token 由 server 启动时随机生成，**query 参数携带**（`?token=...`），完整 URL 打进
- * logcat。绑定 127.0.0.1 + adb forward 已经天然隔离了局域网；token 防的是同机上的
- * 其它 app/进程 —— 比较用 [MessageDigest.isEqual]（常数时间），不因为"只在 localhost"
- * 就用 `==` 写习惯。
+ * logcat。绑定 0.0.0.0 后局域网内任意设备都可触达本端口，token 是唯一访问防线 ——
+ * 比较用 [MessageDigest.isEqual]（常数时间），不因为"有 token"就用 `==` 写习惯。
  *
  * ⚠️ 会话 id 白名单校验在本层做（`[A-Za-z0-9_-]{1,128}`）：id 会拼进文件路径
  * （`SessionLog.fileFor`），不能让 HTTP 请求里的任何字符进到路径里。

@@ -99,6 +99,8 @@ class SkillFetcherLinkRewriteTest {
             "references/design/monochrome-green.md", "references/design/full-color.md",
             "references/apis/index.md", "references/apis/media.md", "references/apis/widget.md",
             "references/apis/agent-worker.md",
+            // 2026-12 官方新增：OPFS / Agent 会话（apis.md 与 framework.md 已引用）
+            "references/apis/opfs.md", "references/apis/agent-session.md",
         )
         assertTrue("映射表缺官方引用路径: " + referenced.filter { !upstream.contains(it) },
             upstream.containsAll(referenced))

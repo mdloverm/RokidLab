@@ -39,6 +39,7 @@ internal object InfoToolProvider : ToolProvider {
         "get_weather",
         "calculate",
         "get_location",
+        "reverse_geocode",
     )
 
     override fun tools(): List<ToolEntry> = listOf(
@@ -127,6 +128,37 @@ internal object InfoToolProvider : ToolProvider {
                 ),
             ),
         ),
+        ToolEntry(
+            name = "reverse_geocode",
+            group = ToolRegistry.DOMAIN_PHONE,
+            displayNameRes = R.string.ai_tool_reverse_geocode_name,
+            descriptionRes = R.string.ai_tool_reverse_geocode_desc,
+            risk = ToolRisk.READ_ONLY,
+            sideEffect = false,
+            statusText = "正在解析坐标…",
+            schema = toolSchema(
+                name = "reverse_geocode",
+                description = "把经纬度坐标解析成地址（省/市/区/街道）。用户或页面直接给出一组坐标" +
+                    "（「纬度30.25 经度120.16 是哪里」「这个坐标在哪儿」）需要查对应地址时调用本工具。" +
+                    "⚠️ 问「我在哪」请用 get_location（先定位再解析）；本工具只做「坐标 → 地址」这一步，" +
+                    "不会读取当前位置。",
+                parameters = mapOf(
+                    "type" to "object",
+                    "properties" to mapOf<String, Any>(
+                        "latitude" to mapOf("type" to "number", "description" to "纬度，-90~90，如 30.25"),
+                        "longitude" to mapOf("type" to "number", "description" to "经度，-180~180，如 120.16"),
+                        "format" to mapOf(
+                            "type" to "string",
+                            "enum" to listOf("text", "json"),
+                            "description" to "默认 text = 一句中文人话；json = 结构化地址对象 " +
+                                "{\"ok\":true,\"formattedAddress\":…,\"country\":…,…}，供 AIUI 页面直接 JSON.parse" +
+                                "（host.js 的 geolocation.reverseGeocode 钩子必须传 json）",
+                        ),
+                    ),
+                    "required" to listOf("latitude", "longitude"),
+                ),
+            ),
+        ),
     )
 
     override fun execute(context: Context, name: String, args: JSONObject): String {
@@ -159,7 +191,30 @@ internal object InfoToolProvider : ToolProvider {
 
             "get_location" -> LocationTools.getLocation(context, args.optString("format", "text"))
 
+            "reverse_geocode" -> reverseGeocodeByFormat(
+                args,
+                { lat, lon -> LocationTools.reverseGeocodeText(context, lat, lon) },
+                { lat, lon -> LocationTools.reverseGeocodeJson(context, lat, lon) },
+            )
+
         else -> throw IllegalArgumentException("未知工具: $name")
         }
     }
+}
+
+/**
+ * `reverse_geocode` 的 format 分流（与 get_location 同一契约）：
+ *  - `json` = 结构化地址对象，供 AIUI 页面（host.js geolocation.reverseGeocode）直接 JSON.parse；
+ *  - 缺省 / `text` = 人话文案不变，供模型转述。
+ *
+ * 抽成独立函数让 JVM 单测无需真 Context 即可覆盖分流与经纬度透传。
+ */
+internal fun reverseGeocodeByFormat(
+    args: JSONObject,
+    text: (Double, Double) -> String,
+    json: (Double, Double) -> String,
+): String {
+    val lat = args.optDouble("latitude", Double.NaN)
+    val lon = args.optDouble("longitude", Double.NaN)
+    return if (args.optString("format").equals("json", ignoreCase = true)) json(lat, lon) else text(lat, lon)
 }

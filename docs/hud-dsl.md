@@ -665,6 +665,88 @@ text 分支 marquee 位移+clipRect（渲染）同上手动同源：`HudDsl.kt`+
 **EXPR-SYNC 区间内**，逐字节门禁自动覆盖（区间内注释同样必须两端逐字一致）。
 （单测锁定解析契约：`HudTplDslTest`）。
 
+## v4 实验（2026-12-04，仅手机端——眼镜端未同步，勿下发）
+
+> 探索期单端试错（路线见 `docs/hud-dsl-v4-gaps.md`）：下列能力只在 Lab 的
+> `HudDsl.kt`/`HudRenderer.kt` 实现，供手机预览卡 + 模型自查帧条闭环使用。
+> **含下列语法的场景下发眼镜会被 fail-closed 拒绝**（眼镜端解析器不认识），v4 定稿
+> （M2 spec-first + conformance）后才双端同步。cheatsheet 不宣传、工具描述不提及，
+> 由「探索 → 反馈 → 定稿」的流程决定去留。
+
+### G1：group 组（v4-gap G1 探针证据：鸟/狼/海浪组运动全靠逐元素 expr 手拼）
+
+```json
+{"type":"group","x":80,"y":-120,"rot":15,"scale":1.2,"mirror":false,
+ "anim":{"type":"spin","period":8},
+ "window":[0,6],
+ "children":[
+   {"type":"polygon","x":0,"y":0,"pts":"0,-14 12,10 -12,10","stroke":2,"fillInk":1},
+   {"type":"dot","x":18,"y":6,"r":2,"stroke":3}
+ ]}
+```
+
+- `children`（1..16 个）：元素坐标**相对组定位点**（zone 中心 + x/y）；group 是展开期原语
+  （自身不产生元素），子元素照常支持动画/expr/bind。
+- 组级静态变换：`rot`（±360°）/`mirror`/`scale`（0.2..4）绕组定位点应用（canvas 变换）。
+- 组级动画 `anim`（单对象或数组 ≤2）：白名单 **spin/orbit/scale/fade/pulse**——canvas 变换/
+  整层透明度可对一组统一应用；`fall/marquee/dashFlow/glow` 是元素级语义（循环位移裁剪、
+  描边流光对一组不成立），解析期定向拒绝。ease 仅 linear。
+- 未知字段定向报错；**不支持嵌套 group**（组是最小编排单位；分层用宏打包）；rot/mirror
+  不与外层 use 变换叠加。组不占宏深度预算（children 与 group 同深度展开，组内宏照常用）。
+- 宏体里的 group 照常吃 `p.*` 参数替换（children 数组递归替换）。
+- 组级 `window` 作为全体子元素的缺省时间窗（子元素自带 window 优先）。
+
+### G2：时间窗 window + 循环次数 loop（v4-gap G2 探针证据：烟花只能开场放一次）
+
+```json
+{"type":"arc","x":0,"y":0,"r":60,"start":0,"sweep":90,"stroke":3,
+ "window":[2.5,7],          ← 仅播放第 2.5~7 秒区间可见（秒，0 ≤ t0 < t1 ≤ 300）
+ "anim":{"type":"spin","period":2,"loop":2}}   ← 播 2 个周期（4s）后冻结
+```
+
+- `window:[t0,t1]`（元素级或组级）：窗外整元素跳过；配合 delay/phase 即「时间轴编排」的
+  最小实现（烟花第一响 [0,3]、第二响 [3,6]、落幅 [6,10]）。
+- `anim.loop`：0 = 无限循环（缺省，历史行为不变）；N（1..60）= 播 N 个周期后冻结——
+  `once:true` 的泛化（once 等价 loop:1，两者互斥解析期拒绝）。spin/orbit 冻结在整圈落位，
+  pulse/fade 冻结回周期起点态。
+- ⚠️ 含 window 的场景 `hasAnim` 为真（时间函数需要 ticker 驱动）。
+
+### G3-lite：repeat 实例伪随机 p.r / p.r360（v4-gap G3 探针证据：星空烧掉 100% expr 预算）
+
+```json
+{"type":"repeat","mode":"grid","n":48,"x":-217,"y":-296,"cols":8,"dx":62,"dy":58,
+ "body":[{"type":"dot","x":"p.x","y":"p.y","r":1.8,"glow":2,"opacity":0.9,
+          "anim":{"type":"pulse","period":4,"amp":0.7,"phase":"p.r360"}}]}
+```
+
+- repeat 每轮注入 `p.r`(0..1) 与 `p.r360`(0..360) 两个**实例级确定性伪随机**值：
+  按实例索引播种的 StrictMath sin-hash，同一份 JSON 在任何解析器展开出同一组数值
+  （跨平台一致性是将来进 spec 的前提）。
+- **展开期替换成具体数值**——不消耗 expr 预算。逐星相位（`"phase":"p.r360"`）、
+  逐星亮度/大小抖动（`"r":"p.r"`、expr 内 `"p.r*3"` 子串替换）零成本可用。
+- `p.r` 与 `p.r360` 用两路独立 salt，相互独立；数值精度 3 位小数。
+- **不遮蔽外层同名宏参数**：use 显式传 `p.r` → 参数化覆盖（按需关闭随机）；
+  不传 → 实例随机生效。既有「宏参数 p.r 当半径」的场景零破坏。
+  `i/t/x/y/ang/col/row` 维持既有实例优先语义不变。
+- 双路随机示例：`"r":"p.r"`（半径抖动）+ `"phase":"p.r360"`（相位抖动）互不相关。
+
+### G4：fall.dir 任意向循环位移（v4-gap G4 探针证据：海浪无行波、鸟群无巡航）
+
+```json
+{"type":"path","x":0,"y":150,
+ "d":"M-800,0 Q-700,-14 -600,0 Q-500,-14 -400,0 ...",
+ "anim":{"type":"fall","dir":0,"speed":40}}      ← 波形整体向右平移循环（海浪行波）
+```
+
+- `fall` 新增 `dir`（屏幕数学角度，仅 fall 消费）：0=向右、**90=向下（缺省=历史行为逐位
+  不变）**、180=向左、270=向上，解析期钳 [0,360]。匀速前进、越过回绕距离后跳回起点。
+- 回绕距离：dir=90/270（垂直）=zoneH（历史不变）；其余方向=zone 对角线（保证元素完全
+  穿出屏幕后才回绕，避免中途瞬移）。做无缝行波时波形须以回绕距离为周期（如上例 200px
+  波峰间距 × 对角线取整）。
+- 鸟群巡航=dir:0 或 45 + 组/repeat 错峰；气泡上浮=dir:270；斜向飘雪=dir:30。
+- 与 fall 的全部既有护栏原样生效：marquee 互斥、arcR 拒绝、ease 拒绝（流动动画）、
+  speed 钳 [10,300]、group.anim 白名单不含 fall。非 fall 动画写了 dir 不读（解析宽容）。
+
 ## 示例（贾维斯轨道风）
 
 ```json

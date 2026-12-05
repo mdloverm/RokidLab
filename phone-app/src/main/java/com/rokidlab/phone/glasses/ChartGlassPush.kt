@@ -146,6 +146,11 @@ object ChartGlassPush {
      * @return 给模型的状态文本
      */
     fun pushBlocking(context: Context, source: String, caption: String): String {
+        // P0 显示调度：确认/选择题在场时先挡，省掉离屏渲染开销（本函数渲染很重）。
+        if (!GlassesDisplayGate.canShow(GlassesDisplayGate.Layer.CHART)) {
+            Log.i(TAG, "chart push held back by display gate (confirm active)")
+            return context.getString(R.string.chart_push_failed)
+        }
         val pngB64 = renderSnapshotBlocking(context, source)
             ?: return context.getString(R.string.chart_push_render_failed)
         val chartId = System.currentTimeMillis().toString()

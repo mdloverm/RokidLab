@@ -647,6 +647,10 @@ internal object WorkBuddyAuth {
      * 纯函数：解析积分响应，返回总剩余积分；读不到返回 null。
      * 包裹层级：`data.Response.Data.Accounts[]`（也兼容 `data.Accounts[]`）。
      * CapacityType==4 是月卡，用 CycleCapacityRemain；否则 CapacityRemain。负数归 0。
+     * ★ 只要上游返回了**非空账号清单**就给出余额（2026-12-05）：积分用完时所有
+     * remain 都是 0，原先 `remain > 0` 才计入的写法会让 found 永远为 false → 返回
+     * null → UI 显示 "--"，把「余额 0」误报成「查不到」。null 只留给清单缺失/为空
+     * （真·查不到）的情况。
      */
     internal fun parseQuota(json: String): Int? {
         return try {
@@ -655,19 +659,16 @@ internal object WorkBuddyAuth {
             val data = root.optJSONObject("data") ?: return null
             val resp = data.optJSONObject("Response")?.optJSONObject("Data") ?: data
             val accounts = resp.optJSONArray("Accounts") ?: return null
+            if (accounts.length() == 0) return null
             var total = 0.0
-            var found = false
-        for (i in 0 until accounts.length()) {
-            val a = accounts.optJSONObject(i) ?: continue
-            val monthly = a.optInt("CapacityType", 0) == 4
-            val remain = if (monthly) a.optDouble("CycleCapacityRemain", 0.0)
-            else a.optDouble("CapacityRemain", 0.0)
-            if (remain > 0) {
-                total += remain
-                found = true
+            for (i in 0 until accounts.length()) {
+                val a = accounts.optJSONObject(i) ?: continue
+                val monthly = a.optInt("CapacityType", 0) == 4
+                val remain = if (monthly) a.optDouble("CycleCapacityRemain", 0.0)
+                else a.optDouble("CapacityRemain", 0.0)
+                total += maxOf(remain, 0.0)
             }
-        }
-        if (!found) null else total.toInt()
+            total.toInt()
         } catch (e: Exception) {
             null
         }

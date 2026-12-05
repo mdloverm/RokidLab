@@ -5,6 +5,8 @@ import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
+import android.graphics.Paint
+import android.graphics.RectF
 import android.os.Handler
 import android.os.Looper
 import android.util.Base64
@@ -45,6 +47,8 @@ import java.util.Locale
  * `preview` 显式传了新 scene 时自动渲染一帧挂给模型自查（构图/密度/墨色层次）；
  * `look` 动作可随时主动取当前设计的渲染帧（可传 t 指定时刻）。帧只在模型能看图时
  * 附上（不许空头承诺）；收尾轮与 look_at_view/capture_screen 同规则被摘除。
+ * 动态帧条（2026-12-04）：场景有逐帧动画时自动升级为四相位 2×2 拼图——单帧看不到
+ * 运动，轨迹打架/节奏错位/相位重叠只有多帧才能暴露；半分辨率合成，总尺寸不变。
  *
  * 实现要点（继承 show_image 的教训）：
  *  - 工具跑在 worker 线程（ToolGateway.call），渲染/落盘在此线程做；ChatStateHolder 是
@@ -125,7 +129,7 @@ internal object GlassHudToolProvider : ToolProvider {
      *   并入契约①③④，物理纪律并入契约⑤。
      * 2026-10-25 三连修（用户实测反馈）：
      *   ① 「让做很多动画还是做不了/不会组合」⇒ 契约⑤的克制被模型当成硬顶，新增【动画编排】段：
-     *      预算明示（48 实例/256 元素/32000 字符）+ 组合模式（每元素≤2）+ 编排三法
+     *      预算明示（48 实例/256 元素/131072 字符护栏、手写建议 32000）+ 组合模式（每元素≤2）+ 编排三法
      *      （分组错峰/类型混搭/宏实例化）+ 明确「用户要求丰富时契约让位」；
      *   ② 「不主动找参考」⇒ 图片节增加主动参考工作流（search_web→fetch_webpage→hud_image）；
      *   ③ 「预览/保存跟设计有出入」⇒ 工具无状态（scene 每次重传、模型重新生成即漂移）⇒
@@ -158,15 +162,16 @@ internal object GlassHudToolProvider : ToolProvider {
 【语法（写错会被解析器拒绝并回传原因，修正后原样重试即可）】
 顶层：{"v":1,"bg":{"scanline":0.08,"grid":48,"gridOpacity":0.1},"macros":{"宏名":[元素...]},"scene":[元素...]}。
 zone 区域锚点（x,y 相对区域中心，缺省=区域中心）：top-center(图盒子224x133)/A(表盘左上)/B(表盘右上)/C(底部横带)/full(全屏,默认)。⚠️ 坐标空间＝中心原点：x,y 是元素定位点相对区域中心的偏移（full 画布中心=0,0；+x 向右，+y 向下；偏移可正可负，-150=中心左 150px），不是左上角绝对值——居中元素就写 x:0,y:0，不要换算成 240,320。定位规则所有元素一致：circle/dot/arc/polygon/ping=中心点；rect/image/brackets/ruler=框中心（极少数要左上角定位才加 "anchor":"topleft"）；line=(x,y)→(x2,y2) 两端；path 的 d 是以元素 x,y 为原点的局部坐标；text=基线锚点。
-元素 type 与专属字段：circle(r 或 rx/ry 椭圆,斜视角轨道) | arc(r,start,sweep) | line(x2,y2) | rect(w,h,radius圆角,anchor) | dot(r) | polygon(r,sides 或 pts:"x,y x,y ..." 任意顶点3-16个——局部坐标以元素x,y为原点同path.d,与sides二选一,scale呼吸围绕定位点缩放) | path(d：以元素 x,y 为原点的局部坐标,支持MLHVQCZA,A=SVG椭圆弧7参 A rx ry rot large-arc sweep x y,rot任意角度) | use(use=宏名,dx,dy,rot=整组旋转度,mirror=整组水平镜像,绕use定位点,不支持嵌套变换) | brackets(w,h,len,inset：以 x,y 为中心的四角角标框，w/h 缺省=全屏，len=臂长px，inset=框内缩px) | ruler(w,step,major：x,y=刻度行中心) | ping(r,interval,扩散脉冲) | text(content,size(8-48px,默认24),align(left/center)；x,y=文本基线锚点，content或bind必有其一；content 支持 \n 显式换行(≤4行,每行≤20字符,中文可用,行距=size*1.2),dir:"down" 逐字符纵排(不支持\n),hollow:true 空心字(描边填充,描边宽=size/14随字号缩放),mw:marquee滚动窗口宽40-480px(仅marquee动画消费,缺省滚到区域右缘,配marquee时单行上限放宽到60字),font:"mono|bold|italic|bolditalic"字体样式 或 "font:名字"自定义字体(需先把 ttf 投放到双端 filesDir/hud_fonts/名字.ttf,未投放回退默认),arcR:弧排半径px(24-400,正=顶弧外凸/负=底弧内凹,逐字符沿弧排布+切向旋转,表盘环形刻度字/弧排标语,与dir:down/marquee/fall互斥,align忽略);content 可内联插值 {expr:算式}——如 "FPS {expr:floor(t*10)%60}",每帧求值拼进文本,≤4段/源文≤40字符/单行,不与 bind as=text、marquee 共存) | image(id,w,h,anchor,mask:"circle|round"蒙版——circle 直径=min(w,h)随呼吸缩放/round 圆角矩形(圆角=min(w,h)/8),blend:"screen|add|multiply"位图与下层叠印——screen黑区透线亮区加亮/add加色/multiply压暗,引用hud_image登记的图,rot:自转度-360..360(绕框中心,mask/blend随转),frames:["帧id",...]帧序列2-4帧循环(frameMs:每帧ms默认250钳60-5000,与id二选一,帧id须已登记;场景引用的不同图id总数≤4——共享4槽缓存)。 | repeat(程序化阵列展开——少量代码生成上百元素,画密集结构必用:mode="ring|line|grid",n=重复次数1-64,body=[重复的元素模板1-8个]。每轮自动注入 p.x/p.y(阵列点相对repeat定位点的偏移,body里写 "x":"p.x","y":"p.y" 落到阵列点)、p.i(0起索引)、p.t(0..1进度)、p.ang(ring角度)、p.col/p.row(grid),可直接进 x/y 或 "expr:...p.t" 表达式。ring:x/y=圆心,r=半径,from/to=起止角度(默认0..360);line:x/y=起点,x2/y2=终点;grid:x/y=起点,cols=列数,dx/dy=步长。例:{"type":"repeat","mode":"ring","n":12,"x":0,"y":0,"r":60,"body":[{"type":"dot","x":"p.x","y":"p.y","r":1.5,"glow":2}]}=一圈12个光点。⚠️ body 必须显式写 x:"p.x",y:"p.y" 才落到阵列点(不写会全堆中心);body内不能再套repeat/use(深度护栏2);n×body元素数展开后仍受256总护栏。画电路节点环/走线阵列/网格/放射线用repeat,别手写几十个坐标。
+元素 type 与专属字段：circle(r 或 rx/ry 椭圆,斜视角轨道) | arc(r,start,sweep) | line(x2,y2) | rect(w,h,radius圆角,anchor) | dot(r) | polygon(r,sides 或 pts:"x,y x,y ..." 任意顶点3-16个——局部坐标以元素x,y为原点同path.d,与sides二选一,scale呼吸围绕定位点缩放) | path(d：以元素 x,y 为原点的局部坐标,支持MLHVQCZA,A=SVG椭圆弧7参 A rx ry rot large-arc sweep x y,rot任意角度) | use(use=宏名,dx,dy,rot=整组旋转度,mirror=整组水平镜像,绕use定位点,不支持嵌套变换) | brackets(w,h,len,inset：以 x,y 为中心的四角角标框，w/h 缺省=全屏，len=臂长px，inset=框内缩px) | ruler(w,step,major：x,y=刻度行中心) | ping(r,interval,扩散脉冲) | text(content,size(8-48px,默认24),align(left/center)；x,y=文本基线锚点，content或bind必有其一；content 支持 \n 显式换行(≤4行,每行≤20字符,中文可用,行距=size*1.2),dir:"down" 逐字符纵排(不支持\n),hollow:true 空心字(描边填充,描边宽=size/14随字号缩放),mw:marquee滚动窗口宽40-480px(仅marquee动画消费,缺省滚到区域右缘,配marquee时单行上限放宽到60字),font:"mono|bold|italic|bolditalic"字体样式 或 "font:名字"自定义字体(需先把 ttf 投放到双端 filesDir/hud_fonts/名字.ttf,未投放回退默认),arcR:弧排半径px(24-400,正=顶弧外凸/负=底弧内凹,逐字符沿弧排布+切向旋转,表盘环形刻度字/弧排标语,与dir:down/marquee/fall互斥,align忽略);content 可内联插值 {expr:算式}——如 "FPS {expr:floor(t*10)%60}",每帧求值拼进文本,≤4段/源文≤40字符/单行,不与 bind as=text、marquee 共存) | image(id,w,h,anchor,mask:"circle|round"蒙版——circle 直径=min(w,h)随呼吸缩放/round 圆角矩形(圆角=min(w,h)/8),blend:"screen|add|multiply"位图与下层叠印——screen黑区透线亮区加亮/add加色/multiply压暗,引用hud_image登记的图,rot:自转度-360..360(绕框中心,mask/blend随转),frames:["帧id",...]帧序列2-4帧循环(frameMs:每帧ms默认250钳60-5000,与id二选一,帧id须已登记;场景引用的不同图id总数≤4——共享4槽缓存)。 | repeat(程序化阵列展开——少量代码生成上百元素,画密集结构必用:mode="ring|line|grid",n=重复次数1-64,body=[重复的元素模板1-8个]。每轮自动注入 p.x/p.y(阵列点相对repeat定位点的偏移,body里写 "x":"p.x","y":"p.y" 落到阵列点)、p.i(0起索引)、p.t(0..1进度)、p.ang(ring角度)、p.col/p.row(grid),可直接进 x/y 或 "expr:...p.t" 表达式;v4 实验另有 p.r(0..1)/p.r360(0..360)实例级伪随机,展开期替换零 expr 预算——逐星相位 "phase":"p.r360"、逐星亮度 "r":"p.r",星空/雨滴不再吃 expr 墙,用法见下方④)。ring:x/y=圆心,r=半径,from/to=起止角度(默认0..360);line:x/y=起点,x2/y2=终点;grid:x/y=起点,cols=列数,dx/dy=步长。例:{"type":"repeat","mode":"ring","n":12,"x":0,"y":0,"r":60,"body":[{"type":"dot","x":"p.x","y":"p.y","r":1.5,"glow":2}]}=一圈12个光点。⚠️ body 必须显式写 x:"p.x",y:"p.y" 才落到阵列点(不写会全堆中心);body内不能再套repeat/use(深度护栏2);n×body元素数展开后仍受256总护栏。画电路节点环/走线阵列/网格/放射线用repeat,别手写几十个坐标。
 图片主视觉（两步式）：用户给了图（或要搜索/生成图当 HUD 中心视觉）→ 先调 hud_image 传图片地址拿到 id（最多 4 张，新登记顶掉最旧）→ 再在 scene 里引用 {"type":"image","id":"<返回的id>","x":0,"y":0,"w","h"}：x,y=框中心相对画面中心的偏移，**居中就写 x:0,y:0**（full 区域中心就是 0,0，不是 240,320）；w/h 是显示框，图按 contain 居中适配；支持 spin/scale/glow/pulse/fade 与 use 组变换，不支持 orbit/dashFlow；眼镜端图未送达时画虚线占位框。构图：image 放视觉重心，矢量元素做周围装饰与数据绑定。图片地址按优先级：①用户在对话里发过的图 —— 该轮用户消息会附带给它一个 file:// 本地路径，直接传路径（手机端自己读文件，别让用户重传 base64）；②http/https URL；③base64（仅前两者都不可得时）。主动找参考的工作流见技能 hud-design 第 4 节。
 数据绑定 bind：元素可加 {"bind":{"key":"数据键","as":"映射"}}，把实时数据映射到图形；as 可省略（arc→sweep、dot→count、text→text、其他→enum）。key 白名单：battery_glass/battery_phone(0-100，官方表盘已有电量，默认别用) | link(connected/disconnected) | ai_state(idle/busy) | music(playing/paused) | timer(剩余秒数) | calendar_next(距下一日程秒数) | unread(待读消息数) | gps_speed(km/h) | gps_bearing(度0-359,显示八方位N/NE/E/SE/S/SW/W/NW) | steps(今日步数) | head_yaw(转头角,右转=正,±90°,眼镜端IMU) | head_pitch(俯仰,低头=正与屏幕y同向,±90°,眼镜端IMU) | clock_h/clock_m/clock_s(时0-23/分0-59/秒0-59,本地时钟键不走数据通道,秒针arc配 sweep:"expr:v*6") | clock_hm(时:分"14:30",本地时钟) | date_short(月-日"10-30",本地时钟) | weekday(周几"周五",本地时钟) | music_pos(播放进度0-100,放歌时系统自动推,2s一档) | mouth(口型开合度0-100,AI语音播报时系统自动推~12Hz,无声=0闭嘴——数字人矢量嘴部:circle元素bind{"key":"mouth","as":"offset","max":100,"amp":1}+ry:"expr:1+v/12"随语音张合,用户要求做数字人形象/嘴动效果时用它) | tool_result(hud_display 工具写入的短文本) | ext.名字(动态数据键:小写字母开头,小写字母/数字/下划线≤16,如 ext.mood/ext.focus_min;值由 hud_display 的 data 参数写入{"短名":"值"},≤20字符,空串=清除;语义=数值或文本都行,写入方自定;推荐键名约定:ext.temp/ext.cond=天气温度℃/天况、ext.now_title/ext.now_artist=歌名/歌手——get_weather/get_now_playing 取数后经 data 写入,主题绑同名键即显示)。as=sweep(仅arc,值/满量程×360) / count(仅dot,光点数=值/满量程×容量) / bar(仅rect,比例填充条：填充宽=w×值/满量程,clip裁剪,填充墨色 barFill:0-3默认3,轨道用元素自身stroke/fillInk画) / progress(仅line,从(x,y)按值比例描绘到(x2,y2),静态轨道另画一条line) / enum(任意图形,on=connected/busy/playing=正常亮度+呼吸,off=0.3倍亮度无呼吸) / text(text内容替换：电量"87%"、ON/OFF、IDLE/BUSY、PLAY/PAUSE、MM:SS、日程"45m"/"1h05"、消息数、速度整数、八方位、步数、tool_result 原文；可加 "format":"{v} km/h" 显示模板——{v}=显示值（含"--"空态），仅 as=text，≤20字符，必须含{v}，除{v}外不允许花括号，如 {"key":"gps_speed","as":"text","format":"{v} km/h"}；替换后超20字符截断) / offset(数据位移,任意图形：值/满量程×amp 像素位移——key 绑主轴(axis 默认x)、key2 绑另一轴(数值键,须≠key),amp=满量程最大位移px(|amp|1..160,负值=反向,做反相视差用),number/head键须显式max(如 max:90)；缺数据的轴零位移=元素停在原位,手机预览无 head 键=静态、真机随 IMU 实时滚动。典型眼动眼芯：{"bind":{"key":"head_yaw","as":"offset","axis":"x","max":90,"amp":18,"key2":"head_pitch"}}；指针/速度位移：{"key":"gps_speed","as":"offset","axis":"x","max":120,"amp":40}) / spark(历史趋势折线,仅line：(x,y)-(x2,y2) bbox 为趋势区,每秒采样当前值入 32 点环形缓冲≈半分钟,窗口内自动 min/max 归一化,旧左新右,不需要也不接受 max;折线继承元素 stroke/width/dash;缺数据断线,<2 个样本不画——轨道可另配一条静态 line;适合速度/步数/电量等连续量的趋势展示,数值跳变大的用趋势比数字更直观;示例 {"type":"line","x":-80,"y":-120,"x2":80,"y2":-80,"stroke":2,"bind":{"key":"gps_speed","as":"spark"}})。满量程 max：比例映射(sweep/count/bar/progress/offset)的100%基准——percent键恒100(显式写max拒绝)；number键量程各异必须显式 "max":2..999999(如 {"key":"gps_speed","as":"bar","max":120}=120km/h满量程)；as=text/enum/spark 给max拒绝。无数据空态：text显示"--"、sweep=0、count=0、enum置暗、offset零位移、spark<2样本不画；bind弧/点阵建议配一条stroke 0的静态轨道。淡出 fadeMs：bind 元素可加 "fadeMs":100..10000(毫秒,任意as可用,缺省0=不淡出)——键值变化后元素线性淡出(alpha=1-(now-新值到达时刻)/fadeMs,新值到达即重新全亮)。歌词逐字流：放歌时系统每 250ms 把歌词字推进系统预留键 ext.lc0(最新字)~ext.lc7(最老字,播放停止自动清空,不占ext 24键名额,hud_display 别写它们会被覆写)；主题把 8 个 text 元素分别 bind {"key":"ext.lcN","as":"text","fadeMs":3000..5000} 摆进画面(位置随机/错落/纵排皆可,可配 spin/scale)即得「新字进、老字淡出」的歌词逐字特效。护栏：bind元素<=8。条件显隐：元素还可加 "bindOn":"link:connected"（enum键值匹配才显示，否则隐藏；反状态如 link:disconnected / ai_state:idle / music:paused 也合法）；数值键支持阈值 "bindOn":"timer:<300"（写法 key:比较符值，比较符 </<=/>/>=/==/!=；键限 battery_glass/battery_phone/timer/calendar_next/unread/gps_speed/gps_bearing/steps/music_pos/clock_h/clock_m/clock_s——如 battery_phone:<=20 低电量告警、unread:>0 有新消息才亮、timer:<300 倒计时紧迫态、gps_speed:>60 超速才亮；无数据时隐藏）。
 公共字段：zone,x,y,opacity(0-1),glow(霓虹光晕半径px 0-12默认0——主几何下叠一层低透明模糊同形,适合霓虹描边/发光点/辉光点,配 anim glow 亮度呼吸更佳,别整场景上光晕——模糊 pass 会倍增绘制开销),width(线宽px),stroke(墨色0暗-3亮,默认3),color(ok/warn/danger/info/accent1..4 或 "#RRGGBB"——彩色预留方案：彩屏硬件直用原色,当前单绿眼镜按亮度自动降级为明暗档,主题写一次两代硬件通用;未设=用stroke墨档,老主题零影响),fillInk(-1不填充),grad({"from":端点色,"to":端点色,"angle":度}线性填充渐变——端点色=墨档"0"-"3"或 token/#RRGGBB,angle=屏幕数学角:90=上→下(缺省)/0=左→右,渐变沿元素包围盒定向;存在即启用填充并覆盖fillInk平涂,描边不变;仅 rect/circle/dot/polygon/path;做表盘底光/进度条亮头/描边区域内部的深度感),dash([on,off]),anim,bindOn,eid(可选元素标识,如 "eid":"moon"——命名后 edit 可按 id 定位,解析/渲染两端均忽略)。
 anim：单对象或数组(最多2个组合)：{"type":"spin|orbit|pulse|fade|scale|glow|dashFlow|fall|marquee","period":秒,"phase":0-360错峰,"reverse":bool,"delay":秒(起始延迟,延迟期内元素停在首帧态,0-300),"once":bool(true=只播一个周期后冻结在终态——开机序列/入场动画),"ease":"linear|in|out|inout|back"(缓动:呼吸类pulse/fade/scale/glow=三角波整形循环无断裂;spin/orbit须配once——back可回弹落位,orbit越整圆无意义钳回;fall/marquee/dashFlow不支持)}；spin自转 orbit公转(orbitR:px) pulse/fade透明度呼吸 scale半径尺寸±amp呼吸(amp:0-0.9默认0.3,仅circle/dot/rect/polygon,rect绕自身中心) glow亮度±amp呼吸(amp:默认0.5) dashFlow蚂蚁线流动(speed:px/s默认30,需dash:[on,off],仅描边图形) fall匀速下落循环位移(speed:px/s默认90,出底回顶,数字雨/飘落类,任一元素可用) marquee跑马灯(仅text:水平循环滚动,speed:px/s默认60,默认右→左、reverse:true左→右;裁剪窗口=text新字段"mw"40-480px缺省滚到区域右缘;循环距离=文本宽+窗口宽无缝循环——尾滚出左缘瞬间头从右缘进入;忽略period/phase,delay/once可用;与dir:"down"/\n多行/fall互斥被拒;align忽略;单行字符上限放宽到60——长公告/滚动通知/bind短文本歌词用;bind as=text 时替换后文本仍按20字符截断,超长滚动用content)。入场编排：主体元素群用不同 delay 依次进场（如 0/0.5/1s）+ 一次性动画用 once，稳态循环动画不写 delay/once。
 v2 参数化与表达式（一套积木组合出效果，不再逐个加 type）：①宏参数：宏定义内字段值可写 "p.名字"(use 未提供即拒绝)或 "p.名字|缺省"（数值字段缺省写数字；枚举/颜色字段 color/font/mask/blend/grad.from/to 可写字符串，如 "p.c|info"），use 时 {"use":"名","p":{"名字":数字或字符串}}(≤6个)逐实例注入——同构不同值只定义一次；②属性表达式：几何字段(x/y/x2/y2/r/rx/ry/w/h/opacity/glow/size/start/sweep/stroke)值可写 "expr:算式" 随帧求值（x/y/x2/y2 的求值结果=相对区域中心的偏移，与静态值同语义；stroke 求值结果四舍五入钳0-3=墨色档随帧变化，闪烁/信号渐变/故障抖亮），变量 t(秒) i(元素序号) v(本元素 bind 键数值化,无绑定/非数值=0——数据×时间混合表达:秒针 sweep:"expr:v*6"、数据随值呼吸 opacity:"expr:0.3+0.7*v/100"、clock_h 分针 sweep:"expr:v/60*360") w/h(元素zone宽高) sw/sh(480/640)，函数 min/max/floor/abs/sin/cos(平滑波形,漂浮/波浪/心跳,均 StrictMath 跨设备逐位一致)/pow(a,b)(幂,加速落体/抛物线/缓动,如 pow(t%10,2)；NaN/Inf取0)/r01(n)(确定性伪随机0-1,100ms粒度,同帧同输出),运算 + - * / % 括号；expr 体内可引用宏参数 p.名字，如 "expr:(t*p.v0)%h"；③text 加 "dir":"down" 逐字符纵排。护栏：expr每条≤48字符、每元素≤3个、全场景≤48个、字面量≤6位、除零模零取0。
 部件库(part:)：设计中发现值得复用的元素组合→action=part_save（part=部件名[小写蛇形≤16]、elements=元素数组，字段值可写 "p.名字|缺省" 参数化）存为带参部件，用户积累、跨主题复用；场景里 {"type":"use","use":"part:名","p":{...}} 引用（use 的 p 注入/嵌套≤2/组变换全部通用，部件可套部件）；action=part_list 查看；部件随场景物化下发，眼镜端零感知，主题保存自动自包含。
-护栏：展开后元素<=256、动画实例<=48(组合每项算1,每元素<=2)、宏嵌套<=2、JSON<=32000字符、image元素<=4(引用的不同图片id也<=4)，超限会被拒绝。
+护栏：展开后元素<=256、动画实例<=48(组合每项算1,每元素<=2)、宏嵌套<=2、JSON<=131072字符(解析上限,装得下外部工具链产出的精细资产;但**模型单轮手写仍应<=32000**——超了会先撞模型输出上限被截断,大场景用 action=edit 增量)、image元素<=4(引用的不同图片id也<=4)，超限会被拒绝。
 修改设计（重要）：局部修改/微调一律 action=edit + ops——{"op":"set/remove/insert/move/bg",...} 按 eid 或 index 定位，只输出改动部分，不重传整段 scene（大场景整段重传会撞模型单轮输出上限，JSON 被截断必失败）。设计时给关键元素带 "eid":"名" 作编辑锚。
+⚠️ v4 实验语法（仅手机预览可用；**要下发/保存到眼镜的场景一律不用**，眼镜端不认识会被拒绝——预览探索类需求可用）：①组 group：{"type":"group","x":..,"y":..,"rot":±360,"scale":0.2-4,"mirror":bool,"anim":{"type":"spin|orbit|scale|fade|pulse","period":秒},"window":[t0,t1],"children":[元素...]}——children 坐标相对组定位点（zone 中心+x/y，1-16 个），组级变换/动画绕组定位点整体应用（鸟群/狼/剪影整体动起来不再逐元素 expr 手拼；不支持嵌套 group，fall/marquee/dashFlow/glow 不能放组级）；②时间窗 window:[t0,t1]（秒，0≤t0<t1≤300）：元素/组仅在播放区间 [t0,t1) 可见——分段编排（烟花第一响 [0,3]、第二响 [3,6]）；③anim.loop:N（0-60，默认0=无限）：播 N 个周期后冻结（once 的泛化，loop 与 once 互斥）——烟花放 3 响就停；④repeat 实例伪随机 p.r(0..1)/p.r360(0..360)：每轮展开期替换为确定性随机数值（StrictMath 播种，同 JSON 同数值），零 expr 预算消耗——密集阵列的逐实例相位/亮度/大小抖动用它不烧 expr 墙；不遮蔽外层同名宏参数（use 显式传 p.r 可关闭随机）；⑤fall 新增 dir（屏幕数学角 0=右/90=下缺省/180=左/270=上，仅 fall 消费）：任意向匀速循环位移——海浪行波 dir:0、鸟群巡航 dir:45、气泡上浮 dir:270、斜向飘雪 dir:30；垂直方向回绕距离=zoneH（历史不变），其余=zone 对角线（波形须以回绕距离为周期才无缝）。
 语法骨架（仅示范 JSON 形状，非设计参考）：{"v":1,"bg":{"scanline":0.08,"grid":48,"gridOpacity":0.1},"macros":{"名":[元素...]},"scene":[元素...]}"""
 
     override fun tools(): List<ToolEntry> = listOf(
@@ -449,8 +454,9 @@ v2 参数化与表达式（一套积木组合出效果，不再逐个加 type）
         rememberScene(context, json)
         postPreviewToChat(context, json)
         // 视觉闭环（2026-10-30 P0）：显式传了新 scene = 本轮有设计产出 ⇒ 自动附一帧给模型自查；
-        // 省略 scene（沿用上次设计）= 上次已看过，重复注入同一帧只烧 token 不产生信息
-        val lookNote = if (explicit) attachFrame(context, scene, lookTimeOf(args)) else ""
+        // 省略 scene（沿用上次设计）= 上次已看过，重复注入同一帧只烧 token 不产生信息。
+        // 2026-12-04：动态场景自动升级为四相位帧条（模型能看出运动），显式传 t 则仍出全分辨率单帧
+        val lookNote = if (explicit) attachFrame(context, scene, lookTimeOf(args), single = args.has("t")) else ""
         return "HUD 实时预览卡已生成（对话中的动画预览，480x640 真实比例，点击可放大；与眼镜渲染同源）。" +
             lookNote +
             "请等用户反馈：不满意就修改 scene 重新 preview；满意后用 action=try 推到眼镜试戴。"
@@ -463,52 +469,145 @@ v2 参数化与表达式（一套积木组合出效果，不再逐个加 type）
             return "还没有可看的设计：先 action=preview 设计一个，或显式传 scene。"
         }
         val (scene, _) = resolveAndParseScene(context, args) ?: return lastParseError ?: "缺 scene 字段"
+        val explicitT = args.has("t")
         val tSec = lookTimeOf(args)
-        val note = attachFrame(context, scene, tSec)
-        return if (note.isNotEmpty()) note +
-            "本次为 action=look 主动取帧：自查通过就直接答复用户；要调整就基于本设计改 scene 重新 preview。"
-        else "渲染帧已生成，但当前不能附图（未开启「图像理解」或模型不支持看图）——" +
+        val note = attachFrame(context, scene, tSec, single = explicitT)
+        return if (note.isNotEmpty()) {
+            if (explicitT) note +
+                "本次为 action=look 主动取帧：自查通过就直接答复用户；要调整就基于本设计改 scene 重新 preview。"
+            else note  // 帧条自带完整自查引导语
+        } else "渲染帧已生成，但当前不能附图（未开启「图像理解」或模型不支持看图）——" +
             "如实告诉用户你看不到画面内容即可，不要编造画面。"
     }
 
     /**
-     * 渲染一帧当前设计并挂给模型（视觉闭环 2026-10-30 P0，docs/hud-dsl-framework.md 决策 3）。
+     * 渲染当前设计并挂给模型（视觉闭环 2026-10-30 P0，docs/hud-dsl-framework.md 决策 3）。
      *
      * 渲染与预览卡完全同源（HudRenderer.renderFrame + hud_image 登记图 + HudDataHub 实时数据），
      * 即「模型看到的帧 = 用户预览卡/眼镜所见」；sparkSample=false 不污染 spark 趋势缓冲。
      *
+     * 动态帧条（2026-12-04）：单帧只能自查静态构图，动态问题（轨迹打架/节奏错位/相位重叠）
+     * 单帧无法暴露——场景有逐帧动画且调用方未指定时刻时，改附 2×2 四相位拼图（半分辨率，
+     * 总尺寸不变、token 不涨）；需要核对细节文字/精确构图再用 look+t 取全分辨率单帧。
+     *
+     * @param single true = 只出 [tSec] 一帧全分辨率（look 显式传 t，或静态场景）
      * @return 已附帧时的自查引导语；未附（模型不能看图）= 空串，调用方**不得**承诺图片
      */
-    private fun attachFrame(context: Context, scene: HudDsl.Scene, tSec: Float): String {
+    private fun attachFrame(context: Context, scene: HudDsl.Scene, tSec: Float, single: Boolean): String {
+        val stripTimes = if (single) null else motionStripTimes(scene)
         val attached = runCatching {
             // hud_image 登记图：miss 时 renderFrame 画占位虚线框（与眼镜端同语义）
             val images = scene.elements.mapNotNull { el ->
                 el.imageId?.let { id -> imageFor(id)?.let { id to it } }
             }.toMap()
-            val bmp = Bitmap.createBitmap(HudDsl.SCREEN_W, HudDsl.SCREEN_H, Bitmap.Config.ARGB_8888)
-            val canvas = Canvas(bmp)
-            // 环境模拟底（2026-10-30）：眼镜端透出真实环境、从不铺底色。自查帧若用黑底，
-            // 模型会按黑底的虚高对比度判断「墨色层次分明」，戴上去照样糊——所以自查帧
-            // 与预览卡共用同一套环境底（HudRenderer.drawEnvironmentBackdrop 单一实现）。
-            HudRenderer.drawEnvironmentBackdrop(canvas)
-            HudRenderer.renderFrame(
-                scene, tSec * 1000f, canvas,
-                data = HudDataHub.current(), anchors = HudDataHub.currentAnchors(),
-                images = images, sparkSample = false, opaqueBg = false,
-            )
-            val out = ByteArrayOutputStream()
-            bmp.compress(Bitmap.CompressFormat.JPEG, 85, out)
-            bmp.recycle()
-            VisionToolProvider.offerRenderFrame(context, out.toByteArray())
+            val data = HudDataHub.current()
+            val anchors = HudDataHub.currentAnchors()
+            val jpeg = if (stripTimes != null) renderStrip(scene, stripTimes, data, anchors, images)
+            else renderSingle(scene, tSec, data, anchors, images)
+            VisionToolProvider.offerRenderFrame(context, jpeg)
         }.getOrDefault(false)
         if (!attached) return ""
-        return "已附 t=${fmtT(tSec)}s 渲染帧。请先看图自查：" +
-            "构图与用户意象是否一致、元素有无重叠/越界、墨色层次是否分明、密度是否合适；" +
-            "有偏差就基于本设计修正 scene 重新 preview，没问题再交付。"
+        return if (stripTimes != null) {
+            "已附动态帧条：同一场景在 " + stripTimes.joinToString(" / ") { "t=${fmtT(it)}s" } +
+                " 的四帧（2×2 拼图，左上→右上→左下→右下，半分辨率，角标标注各帧时刻）。" +
+                "请先看图自查动态：各帧间运动轨迹有无互相穿插打架、动画节奏与相位是否错落有序、" +
+                "元素随时间的密度变化是否协调、有无越界出屏；构图与用户意象是否一致。" +
+                "需要核对细节文字/精确构图就用 action=look 传 t 取全分辨率单帧；" +
+                "有偏差就基于本设计修正 scene 重新 preview，没问题再交付。"
+        } else {
+            "已附 t=${fmtT(tSec)}s 渲染帧。请先看图自查：" +
+                "构图与用户意象是否一致、元素有无重叠/越界、墨色层次是否分明、密度是否合适；" +
+                "有偏差就基于本设计修正 scene 重新 preview，没问题再交付。"
+        }
+    }
+
+    /** 单帧全分辨率渲染（视觉闭环原路径；JPEG 85） */
+    private fun renderSingle(
+        scene: HudDsl.Scene,
+        tSec: Float,
+        data: Map<String, String>,
+        anchors: Map<String, Long>,
+        images: Map<String, Bitmap>,
+    ): ByteArray {
+        val bmp = Bitmap.createBitmap(HudDsl.SCREEN_W, HudDsl.SCREEN_H, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bmp)
+        // 环境模拟底（2026-10-30）：眼镜端透出真实环境、从不铺底色。自查帧若用黑底，
+        // 模型会按黑底的虚高对比度判断「墨色层次分明」，戴上去照样糊——所以自查帧
+        // 与预览卡共用同一套环境底（HudRenderer.drawEnvironmentBackdrop 单一实现）。
+        HudRenderer.drawEnvironmentBackdrop(canvas)
+        HudRenderer.renderFrame(
+            scene, tSec * 1000f, canvas,
+            data = data, anchors = anchors,
+            images = images, sparkSample = false, opaqueBg = false,
+        )
+        val out = ByteArrayOutputStream()
+        bmp.compress(Bitmap.CompressFormat.JPEG, 85, out)
+        bmp.recycle()
+        return out.toByteArray()
+    }
+
+    /**
+     * 动态帧条：四相位 2×2 拼图，每帧半分辨率缩放（总尺寸仍 480x640，token 与单帧同档），
+     * 每格左上角画 t 角标（暗色垫片保证在环境底上可读）。JPEG 82。
+     */
+    private fun renderStrip(
+        scene: HudDsl.Scene,
+        times: List<Float>,
+        data: Map<String, String>,
+        anchors: Map<String, Long>,
+        images: Map<String, Bitmap>,
+    ): ByteArray {
+        val cellW = HudDsl.SCREEN_W / 2
+        val cellH = HudDsl.SCREEN_H / 2
+        val sheet = Bitmap.createBitmap(HudDsl.SCREEN_W, HudDsl.SCREEN_H, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(sheet)
+        val scalePaint = Paint(Paint.ANTI_ALIAS_FLAG)
+        val labelBg = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0x66000000.toInt() }
+        val labelText = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = 0xFFFFFFFF.toInt()
+            textSize = 26f
+        }
+        times.forEachIndexed { idx, tSec ->
+            val frame = Bitmap.createBitmap(HudDsl.SCREEN_W, HudDsl.SCREEN_H, Bitmap.Config.ARGB_8888)
+            val fc = Canvas(frame)
+            HudRenderer.drawEnvironmentBackdrop(fc)
+            HudRenderer.renderFrame(
+                scene, tSec * 1000f, fc,
+                data = data, anchors = anchors,
+                images = images, sparkSample = false, opaqueBg = false,
+            )
+            val cx = (idx % 2) * cellW.toFloat()
+            val cy = (idx / 2) * cellH.toFloat()
+            canvas.drawBitmap(frame, null, RectF(cx, cy, cx + cellW, cy + cellH), scalePaint)
+            frame.recycle()
+            val label = "t=${fmtT(tSec)}s"
+            val lw = labelText.measureText(label)
+            canvas.drawRect(cx, cy, cx + lw + 12f, cy + 34f, labelBg)
+            canvas.drawText(label, cx + 6f, cy + 26f, labelText)
+        }
+        val out = ByteArrayOutputStream()
+        sheet.compress(Bitmap.CompressFormat.JPEG, 82, out)
+        sheet.recycle()
+        return out.toByteArray()
     }
 
     /** look/自查帧默认时刻（秒）：3s —— 多数场景已过入场 delay、接近稳态 */
     internal const val DEFAULT_LOOK_T = 3f
+
+    /**
+     * 动态帧条采样时刻（秒，2026-12-04 视觉闭环升级）：
+     *  - 有 anim 元素 ⇒ 取最慢周期 P（钳 1..60s）等分四点 [0, P/4, P/2, 3P/4] ——
+     *    覆盖一个完整周期的四个相位，模型才能看出轨迹走向、相位错落与密度变化；
+     *  - 仅 expr/ping/bindFade 驱动（无周期信息）⇒ 固定窗 [0,1,2,3]；
+     *  - 静态场景 ⇒ null（单帧足够，四帧拼图只会烧 token）。
+     * 纯函数（可单测）：解析期把宏/部件已展开，anims 即最终动画集。
+     */
+    internal fun motionStripTimes(scene: HudDsl.Scene): List<Float>? {
+        if (!scene.hasAnim) return null
+        val p = scene.elements.flatMap { it.anims }.maxOfOrNull { it.period }
+        val span = (p ?: 4f).coerceIn(1f, 60f)
+        return listOf(0f, span / 4f, span / 2f, span * 3f / 4f)
+    }
 
     /** 渲染帧时刻（秒）：缺省/解析失败=3s；钳 0..300（动画 period/delay 上限） */
     internal fun lookTimeOf(args: JSONObject): Float {
@@ -710,7 +809,7 @@ v2 参数化与表达式（一套积木组合出效果，不再逐个加 type）
      * 应用编辑操作到场景底稿（纯函数：返回编辑后的新串，不改入参；单测钉行为）。
      *
      * 存在的理由：glass_hud 修改设计的唯一途径曾经是「整段重传 scene」——护栏放开到
-     * 32000 字符/256 元素后，大主题重传逼近模型单轮输出上限，JSON 写到一半被截断
+     * 131072 字符/256 元素后，大主题重传逼近模型单轮输出上限，JSON 写到一半被截断
      * （用户实测「修改主题时说输出被截断」）。edit 让模型只输出**改动本身**：
      *
      *   {"op":"set","id":"moon","fields":{"opacity":0.6}}   按 eid 定位，fields 合并进元素
@@ -848,7 +947,7 @@ v2 参数化与表达式（一套积木组合出效果，不再逐个加 type）
         rememberScene(context, sendable)
         HudDataHub.setCollectorDemand(sendable)
         postPreviewToChat(context, sendable)
-        val lookNote = attachFrame(context, scene, lookTimeOf(args))
+        val lookNote = attachFrame(context, scene, lookTimeOf(args), single = args.has("t"))
         return "已按 ${ops.length()} 个操作更新场景，预览卡已刷新。" + lookNote +
             "要试戴用 action=try，满意后 action=apply 常驻（都无需重传 scene）。"
     }
@@ -1671,6 +1770,15 @@ v2 参数化与表达式（一套积木组合出效果，不再逐个加 type）
      * 未握手先 ensureGlassesLinkRunning 拉一次再重试 —— RokidLink 进程不在 = 指令石沉大海。
      */
     private fun sendToGlasses(context: Context, action: String, dslJson: String): GlassesPush {
+        // P0 显示调度：确认/选择题在场时压后 HUD 展示，避免盖住确认窗口。
+        // ⚠️ hide 必须放行 —— 清场动作本身走的就是本函数，挡住它等于自锁。
+        if (action != "hide" && !com.rokidlab.phone.glasses.GlassesDisplayGate.canShow(
+                com.rokidlab.phone.glasses.GlassesDisplayGate.Layer.HUD
+            )
+        ) {
+            Log.i(TAG, "hud push held back by display gate (action=$action)")
+            return GlassesPush.APP_NOT_READY
+        }
         var capSupport = GlassesHandshake.supports(LinkProtocol.Cap.HUD)
         if (capSupport == false) {
             Log.i(TAG, "glasses does not support hud_ctrl (old build)")

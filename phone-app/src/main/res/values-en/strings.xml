@@ -545,7 +545,7 @@
     <string name="chat_events_cat_lifecycle">Lifecycle</string>
     <string name="chat_events_web_start">Web viewer</string>
     <string name="chat_events_web_stop">Stop web</string>
-    <string name="chat_events_web_started">Web viewer started. The URL has been copied to the clipboard (run adb forward on the PC first; the full URL is also in logcat). Tap again to stop.</string>
+    <string name="chat_events_web_started">Web viewer started (LAN reachable). The URL has been copied to the clipboard — open it directly in a browser on any PC in the same network (the full URL is also in logcat). Do not share the URL: it contains the token. Tap again to stop.</string>
     <string name="chat_events_web_stopped">Web viewer stopped.</string>
     <string name="chat_events_web_failed">Failed to start — see logcat for details.</string>
     <string name="chat_trace_cost_tokens">Tokens: %1$s</string>
@@ -623,6 +623,7 @@
     <string name="chat_run_card_done">Finished</string>
     <string name="chat_send">Send</string>
     <string name="chat_stop">Stop</string>
+    <string name="chat_stopping">Stopping…</string>
     <string name="chat_generating_gate_hint">Still generating — tap stop first, then send</string>
     <!-- Busy-send chooser (borrowed from DSH Go: queue / stop-and-send) -->
     <string name="chat_busy_send_title">Still generating — send this how?</string>
@@ -1695,6 +1696,8 @@
     <string name="ai_tool_get_phone_status_desc">Phone battery, volume and brightness</string>
     <string name="ai_tool_get_location_name">My Location</string>
     <string name="ai_tool_get_location_desc">Current location</string>
+    <string name="ai_tool_reverse_geocode_name">Coords to Address</string>
+    <string name="ai_tool_reverse_geocode_desc">Resolve coordinates into an address</string>
     <string name="ai_tool_set_phone_volume_name">Phone Volume</string>
     <string name="ai_tool_set_phone_volume_desc">Adjust phone media volume</string>
     <string name="ai_tool_get_agent_status_name">Runtime Self-Check</string>
@@ -2654,6 +2657,11 @@
     <string name="tool_confirm_always_allow">Always allow</string>
     <string name="tool_confirm_deny">Cancel</string>
     <string name="tool_confirm_expired">This confirmation timed out; no action was taken</string>
+    <!-- One-line hint for the glasses-side nod confirmation: tool name only, never the full
+         command/arguments. The raw text belongs to the phone approval card; the glasses screen
+         cannot fit it and the user cannot read it before nodding. -->
+    <string name="tool_confirm_glass_hint">Run %1$s</string>
+    <string name="tool_confirm_glass_hint_fallback">Perform an action</string>
 
     <!-- ask_user option card (AskUserActivity): shown when the AI needs the user to make
          a choice; answers flow back to the model via AskUserChannel. -->

@@ -616,9 +616,8 @@ internal class RokidLinkController(private val activity: MainActivity) {
      * 仅在引导已完成（GuideStep.READY）且尚未运行/未手动启动时尝试 launchApp，
      * 成功回调后置 rokidLinkAutoRunning，避免重复拉起。
      *
-     * 接线说明（2026-10-26）：本方法自 v3.5 重构拆出后一直是死代码（全仓库无调用点），
-     * 导致「Lab 冷启动只探测不拉起眼镜端 Link」（QA 文档 CONN-03 已知约束的根因）。
-     * 现由 MainActivity.onResume 在 ADB 探活之后调用。
+     * 接线：由 MainActivity.onResume 在 ADB 探活之后调用（2026-10-26 修复了此前
+     * 「Lab 冷启动只探测不拉起眼镜端 Link」的问题，见 QA 文档 CONN-03）。
      *
      * 新增两道护栏：
      * - rokidLinkUserStopped：用户点过「停止」后本会话不再自动拉起（否则下次 onResume

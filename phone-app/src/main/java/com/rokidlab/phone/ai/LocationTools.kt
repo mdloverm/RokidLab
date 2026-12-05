@@ -265,8 +265,16 @@ object LocationTools {
 
     // ═══════════════════════════ 坐标 → 地址 ═══════════════════════════
 
-    /** 逆地理编码：系统 Geocoder 优先（本地化），失败退回在线服务；都失败返回 null */
-    private fun reverseGeocode(context: Context, lat: Double, lon: Double): String? {
+    /**
+     * 逆地理编码**字段级核心**（唯一产地）：系统 Geocoder 优先（本地化），失败退回在线服务；
+     * 都失败返回 null。get_location 与 reverse_geocode 两个工具共用此实现 —— 两条路的
+     * 降级行为不漂移（地址口径只维护这一份）。
+     *
+     * 字段口径对齐 ink 0.21 官方地址对象（geolocation.reverseGeocode 的结果约定）：
+     * formattedAddress / country / countryCode / region / city / district / street /
+     * streetNumber / postalCode。缺的字段写 JSONObject.NULL（页面按可空处理）。
+     */
+    private fun reverseGeocodeFields(context: Context, lat: Double, lon: Double): JSONObject? {
         // 1) 系统 Geocoder：中文环境下直接返回中文地址，无需第三方服务
         try {
             if (Geocoder.isPresent()) {
@@ -274,13 +282,20 @@ object LocationTools {
                 val addresses = Geocoder(context, Locale.getDefault()).getFromLocation(lat, lon, 1)
                 val a = addresses?.firstOrNull()
                 if (a != null) {
-                    val parts = listOfNotNull(
-                        a.adminArea,                                  // 省/直辖市
-                        a.locality ?: a.subAdminArea,                 // 市 / 区
-                        a.subLocality,                                // 街道办/街道
-                        a.thoroughfare,                               // 道路
-                    ).map { it.trim() }.filter { it.isNotEmpty() }.distinct()
-                    if (parts.isNotEmpty()) return parts.joinToString(" ")
+                    val line = a.getAddressLine(0)?.trim()?.takeIf { it.isNotEmpty() }
+                    val streetNumber = a.subThoroughfare?.trim()?.takeIf { it.isNotEmpty() }
+                    val o = JSONObject()
+                    o.put("formattedAddress", line ?: JSONObject.NULL)
+                    o.put("country", a.countryName?.trim()?.takeIf { it.isNotEmpty() } ?: JSONObject.NULL)
+                    o.put("countryCode", a.countryCode?.trim()?.takeIf { it.isNotEmpty() } ?: JSONObject.NULL)
+                    o.put("region", a.adminArea?.trim()?.takeIf { it.isNotEmpty() } ?: JSONObject.NULL)
+                    o.put("city", (a.locality ?: a.subAdminArea)?.trim()?.takeIf { it.isNotEmpty() } ?: JSONObject.NULL)
+                    o.put("district", a.subLocality?.trim()?.takeIf { it.isNotEmpty() } ?: JSONObject.NULL)
+                    o.put("street", a.thoroughfare?.trim()?.takeIf { it.isNotEmpty() } ?: JSONObject.NULL)
+                    o.put("streetNumber", streetNumber ?: JSONObject.NULL)
+                    o.put("postalCode", a.postalCode?.trim()?.takeIf { it.isNotEmpty() } ?: JSONObject.NULL)
+                    // 系统编码器命中但连 formattedAddress 都没有（空壳 Address）→ 继续走在线兜底
+                    if (line != null) return o
                 }
             }
         } catch (e: Exception) {
@@ -291,18 +306,100 @@ object LocationTools {
         return try {
             val url = "https://api.bigdatacloud.net/data/reverse-geocode-client" +
                 "?latitude=$lat&longitude=$lon&localityLanguage=zh"
-            val o = JSONObject(HttpClient.getString(url, readTimeout = GEOCODE_TIMEOUT_MS))
-            val parts = listOfNotNull(
-                o.optString("principalSubdivision").takeIf { it.isNotBlank() },
-                o.optString("city").takeIf { it.isNotBlank() },
-                o.optString("locality").takeIf { it.isNotBlank() },
-            ).distinct()
-            parts.joinToString(" ").ifBlank { null }
+            val bdc = JSONObject(HttpClient.getString(url, readTimeout = GEOCODE_TIMEOUT_MS))
+            val country = bdc.optString("countryName").takeIf { it.isNotBlank() }
+            val region = bdc.optString("principalSubdivision").takeIf { it.isNotBlank() }
+            val city = bdc.optString("city").takeIf { it.isNotBlank() }
+            val district = bdc.optString("locality").takeIf { it.isNotBlank() }
+            val street = bdc.optString("street").takeIf { it.isNotBlank() }
+            val streetNumber = bdc.optString("streetNumber").takeIf { it.isNotBlank() }
+            val formatted = listOfNotNull(country, region, city, district, street)
+                .distinct().joinToString(" ").takeIf { it.isNotBlank() }
+                ?: return null
+            JSONObject().apply {
+                put("formattedAddress", formatted)
+                put("country", country ?: JSONObject.NULL)
+                put("countryCode", bdc.optString("countryCode").takeIf { it.isNotBlank() } ?: JSONObject.NULL)
+                put("region", region ?: JSONObject.NULL)
+                put("city", city ?: JSONObject.NULL)
+                put("district", district ?: JSONObject.NULL)
+                put("street", street ?: JSONObject.NULL)
+                put("streetNumber", streetNumber ?: JSONObject.NULL)
+                put("postalCode", JSONObject.NULL)
+            }
         } catch (e: Exception) {
             Log.w(TAG, "online reverse geocode failed: ${e.message}")
             null
         }
     }
+
+    /** 逆地理编码（人话版）：get_location 旧路径 —— 省/市/街道拼一句中文；查不到返回 null */
+    private fun reverseGeocode(context: Context, lat: Double, lon: Double): String? {
+        val o = reverseGeocodeFields(context, lat, lon) ?: return null
+        return listOfNotNull(
+            o.optString("region").takeIf { it.isNotBlank() },   // 省/直辖市
+            o.optString("city").takeIf { it.isNotBlank() },     // 市
+            o.optString("district").takeIf { it.isNotBlank() }, // 街道办/区
+            o.optString("street").takeIf { it.isNotBlank() },   // 道路
+        ).distinct().joinToString(" ").ifBlank { null }
+    }
+
+    /**
+     * AI 工具 `reverse_geocode` 的执行体：把**任意坐标**解析成地址（人话一句）。
+     *
+     * 与 get_location 的分工：get_location 是"先定位再解析"（查"我在哪"）；
+     * 本工具只做"坐标 → 地址"这一步（用户/页面直接给了一组坐标）。
+     * 坐标非法（缺参/NaN/超出经纬度范围）返回带原因的说明，不静默失败。
+     */
+    fun reverseGeocodeText(context: Context, lat: Double, lon: Double): String {
+        if (!lat.isFinite() || !lon.isFinite() ||
+            lat < -90.0 || lat > 90.0 || lon < -180.0 || lon > 180.0
+        ) {
+            return "无法解析：需要合法的经纬度（纬度 -90~90，经度 -180~180），" +
+                "如 {\"latitude\":30.25,\"longitude\":120.16}"
+        }
+        val addr = reverseGeocode(context, lat, lon)
+        val coord = String.format(Locale.US, "%.5f, %.5f", lat, lon)
+        return if (addr.isNullOrBlank()) {
+            "坐标 ($coord) 查不到对应地址（系统与在线逆地理编码都失败），请稍后重试"
+        } else {
+            "坐标 ($coord) 对应地址：$addr"
+        }
+    }
+
+    /**
+     * 逆地理编码**结构化版**（ink 0.21 geolocation.reverseGeocode 宿主钩子专用）。
+     * 字段口径见 [reverseGeocodeFields]；失败返回 `{"ok":false,"error":"…"}`
+     * （页面可原样显示，也可据此分支）。
+     */
+    fun reverseGeocodeJson(context: Context, lat: Double, lon: Double): String {
+        val o = JSONObject()
+        // 与 text 版同款坐标校验：非法坐标直接返回结构化失败，不发起无意义的网络请求。
+        if (!lat.isFinite() || !lon.isFinite() ||
+            lat < -90.0 || lat > 90.0 || lon < -180.0 || lon > 180.0
+        ) {
+            o.put("ok", false)
+            o.put("error", "无法解析：需要合法的经纬度（纬度 -90~90，经度 -180~180）")
+            return o.toString()
+        }
+        val fields = reverseGeocodeFields(context, lat, lon)
+        if (fields == null) {
+            o.put("ok", false)
+            o.put("error", "坐标查不到地址（系统与在线逆地理编码都失败）")
+            return o.toString()
+        }
+        o.put("ok", true)
+        o.put("latitude", lat)
+        o.put("longitude", lon)
+        for (name in FORMATTED_ADDRESS_FIELDS) o.put(name, fields.opt(name) ?: JSONObject.NULL)
+        return o.toString()
+    }
+
+    /** ink 官方地址对象的字段全集（reverseGeocodeJson 输出口径与之一致） */
+    private val FORMATTED_ADDRESS_FIELDS = listOf(
+        "formattedAddress", "country", "countryCode", "region", "city",
+        "district", "street", "streetNumber", "postalCode",
+    )
 
     // ═══════════════════════════ IP 定位兜底 ═══════════════════════════
 

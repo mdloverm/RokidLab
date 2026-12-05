@@ -348,6 +348,31 @@ class ChatStateHolderTraceTest {
     private fun firstStep(key: String): AgentStep =
         messages.first { m -> m.trace.any { it.key == key } }.trace.first { it.key == key }
 
+    /** 2026-12-04：入口「替上一轮收尾」绝不能碰刚建立的状态行（拍照答题 10-17 坑的回归） */
+    @Test
+    fun `入口抢占收尾不碰状态行`() {
+        ChatStateHolder.add(isUser = true, content = "拍题")
+        ChatStateHolder.updateStatusTrace("正在生成答案…")
+
+        ChatStateHolder.finishTrace(failed = true, includeStatus = false)
+
+        val status = messages.last().trace.first { it.key == AgentStep.STATUS_STEP_KEY }
+        assertEquals("入口抢占误杀状态行会让那颗转圈点永留", AgentStep.State.RUNNING, status.state)
+    }
+
+    /** 2026-12-04：用户叫停后没有 reply 走 finalizeTraceReply，状态行必须在这里落终态 */
+    @Test
+    fun `用户叫停时状态行必须结清`() {
+        ChatStateHolder.add(isUser = true, content = "拍题")
+        ChatStateHolder.updateStatusTrace("正在生成答案…")
+        assertEquals(AgentStep.State.RUNNING, messages.last().trace.first().state)
+
+        ChatStateHolder.finishTrace(failed = true, includeStatus = true)
+
+        val status = messages.last().trace.first { it.key == AgentStep.STATUS_STEP_KEY }
+        assertEquals("叫停后状态行没有别的出口，必须在这里落终态", AgentStep.State.FAILED, status.state)
+    }
+
     private fun think(round: Int, state: AgentStep.State) =
         AgentStep.thinking(round = round, detail = "", state = state)
 

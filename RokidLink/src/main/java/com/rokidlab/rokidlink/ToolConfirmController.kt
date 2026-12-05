@@ -48,12 +48,25 @@ internal class ToolConfirmController(
             val id = f.getOrNull(0)?.takeIf { it.isNotBlank() } ?: return
             val tool = f.getOrNull(1) ?: ""
             val summary = f.getOrNull(2) ?: ""
+            // 2026-12-04 选择题模式：第 4 字段 mode="choice" 时，第 5/6 字段是 A/B 选项。
+            // 尾部可选 —— 旧手机端只发 3 个字段，这里读到 null 自动走二值放行，零改动兼容。
+            val isChoice = f.getOrNull(3) == LinkProtocol.CONFIRM_MODE_CHOICE
+            val optA = f.getOrNull(4).orEmpty()
+            val optB = f.getOrNull(5).orEmpty()
             core.mainHandler.post {
                 clear()
                 pendingToolConfirmId = id
-                overlays.showLyricOverlay("⚠ $summary\n[点头]允许  [摇头]取消")
-                if (summary.isNotBlank()) {
-                    runCatching { TtsPlaybackHelper.play(service, "是否$summary？点头允许，摇头取消") }
+                if (isChoice && optA.isNotBlank() && optB.isNotBlank()) {
+                    // 选择题：TTS 念"A 或 B"，点头=A、摇头=B（手机侧按 id 前缀分流作答）
+                    overlays.showLyricOverlay("$summary\n[点头] $optA    [摇头] $optB")
+                    runCatching {
+                        TtsPlaybackHelper.play(service, "$summary？点头$optA，摇头$optB")
+                    }
+                } else {
+                    overlays.showLyricOverlay("⚠ $summary\n[点头]允许  [摇头]取消")
+                    if (summary.isNotBlank()) {
+                        runCatching { TtsPlaybackHelper.play(service, "是否$summary？点头允许，摇头取消") }
+                    }
                 }
                 toolConfirmTimeoutRunnable = Runnable {
                     Log.i(TAG, "tool confirm timeout (id=$id) -> deny")
@@ -78,7 +91,11 @@ internal class ToolConfirmController(
             if (b != null) {
                 val caps = Caps()
                 caps.write(id)
-                caps.write(if (allowed) "yes" else "no")
+                // 2026-12-04：超时单独标记为 "timeout"，不再冒充 "no"。
+                // 工具确认侧：timeout 与 no 都按"没问到/拒绝"处理（安全）；
+                // ask_user 选择题侧：timeout 必须区别于"摇头选B"——否则用户没作答被
+                // 臆测成选了 B，违反"不许替用户猜选择"的契约。
+                caps.write(if (timeout) "timeout" else if (allowed) "yes" else "no")
                 val r = b.sendMessage(LinkProtocol.TOPIC_TOOL_CONFIRM_RESULT, caps)
                 Log.i(TAG, "toolConfirm respond(id=$id, allowed=$allowed, timeout=$timeout) -> $r")
             } else {
