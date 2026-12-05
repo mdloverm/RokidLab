@@ -94,6 +94,59 @@ class AiMainLoopContractTest {
             .findAll(body).count())
     }
 
+    /**
+     * Step 2b 主循环外提的专属契约：34 个循环状态 var 必须构造时传入、返回后逐个抄回；
+     * 34 个只读依赖与构造实参一一对应；两处轮边界退出必须以 exitTurn=true 交给调用点。
+     * 漏抄一个状态字段 = 主循环改动在下一轮"消失"（最隐蔽的静默裁切形态）。
+     */
+    @Test
+    fun `主循环状态回传与依赖实参一一对应`() {
+        val src = serviceSource().readText(Charsets.UTF_8)
+        val stStart = src.indexOf("private class AgentLoopState(")
+        assertTrue("AgentLoopState 声明消失", stStart >= 0)
+        val stEnd = src.indexOf("\n    )", stStart)
+        val stFields = Regex("""var (\w+):""")
+            .findAll(src.substring(stStart, stEnd))
+            .map { it.groupValues[1] }
+            .toSet()
+        assertEquals("循环状态字段数漂移", 34, stFields.size)
+
+        val depStart = src.indexOf("private class AgentLoopDeps(")
+        assertTrue("AgentLoopDeps 声明消失", depStart >= 0)
+        val depEnd = src.indexOf("\n    )", depStart)
+        val depFields = Regex("""val (\w+):""")
+            .findAll(src.substring(depStart, depEnd))
+            .map { it.groupValues[1] }
+            .toSet()
+        assertEquals("主循环依赖字段数漂移", 34, depFields.size)
+
+        val callStart = src.indexOf("val loopSt = AgentLoopState(")
+        assertTrue("runAgentLoop 调用点消失", callStart >= 0)
+        val callEnd = src.indexOf("if (loopResult.exitTurn)", callStart)
+        assertTrue("exitTurn 判断消失", callEnd > callStart)
+        val seg = src.substring(callStart, callEnd)
+        val stArgs = Regex("""^\s{20}(\w+) = \w+,$""", RegexOption.MULTILINE)
+            .findAll(seg).map { it.groupValues[1] }.toSet()
+        assertEquals("状态构造实参与字段不一致：缺=${stFields - stArgs} 多=${stArgs - stFields}", stFields, stArgs)
+        val depArgs = Regex("""^\s{24}(\w+) = \w+,$""", RegexOption.MULTILINE)
+            .findAll(seg).map { it.groupValues[1] }.toSet()
+        assertEquals("依赖实参与字段不一致：缺=${depFields - depArgs} 多=${depArgs - depFields}", depFields, depArgs)
+
+        val copyBack = Regex("""^\s{16}(\w+) = loopSt\.\w+$""", RegexOption.MULTILINE)
+            .findAll(src.substring(callEnd, callEnd + 3000))
+            .map { it.groupValues[1] }.toSet()
+        assertEquals("状态抄回点与字段不一致：缺=${stFields - copyBack} 多=${copyBack - stFields}", stFields, copyBack)
+
+        val fnStart = src.indexOf("private fun runAgentLoop(")
+        val fnEnd = src.indexOf("internal fun sendAiTextViaLink(", fnStart)
+        val body = src.substring(fnStart, fnEnd)
+        assertEquals("主循环残留标签 return", 0, occurrences(body, "return@launchAiGeneration"))
+        assertEquals("轮边界退出点数漂移", 2,
+            Regex("""^\s*return AgentLoopOutcome\(exitTurn = true\)$""", RegexOption.MULTILINE)
+                .findAll(body).count())
+        assertEquals("正常出口数漂移", 1, occurrences(body, "exitTurn = false"))
+    }
+
     /** 两泳道骨架仍在：局部 fun 可以搬家，但这些语义块不能消失。 */
     @Test
     fun `关键控制流锚点仍存在`() {
@@ -108,20 +161,21 @@ class AiMainLoopContractTest {
 
         /**
          * Step 2a 基线调整：`isSuperseded` 26→31、`readOnlyTools` 52→57。
-         * 差值来自 `AgentTurnPrepareDeps` 的显式依赖接线（字段声明 + 别名 + 两处实参），
-         * 不是逻辑增减；正文逐字审计 820 行零差异。其余 10 个标记保持原值。
+         * Step 2b 基线调整：`isSuperseded` 31→36、`pauseHitRef` 3→8、`readOnlyTools` 57→62。
+         * 两次差值都来自显式依赖接线（deps/st 字段声明 + 别名 + 两处实参），不是逻辑增减；
+         * 正文逐字审计（2a 820 行、2b 1585 行）零差异。其余 9 个标记保持原值。
          */
         val MARK_COUNTS = mapOf(
             "[NEED_TOOLS]" to 54,
-            "isSuperseded" to 31,
+            "isSuperseded" to 36,
             "onTrace?.invoke" to 38,
             "onResult?.invoke" to 30,
             "agentTurn?.finish" to 8,
             "sendCustomCmd" to 105,
             "visionRejectedRef" to 5,
-            "pauseHitRef" to 3,
+            "pauseHitRef" to 8,
             "heartbeatStop" to 4,
-            "readOnlyTools" to 57,
+            "readOnlyTools" to 62,
             "runSummaryPhase" to 4,
             "ToolRepetitionTracker" to 7,
         )
@@ -132,7 +186,7 @@ class AiMainLoopContractTest {
             "drainInbox", "executeToolWithApproval", "interject", "isAiBusy", "isReadOnlyTool",
             "isReplyEcho", "launchAiGeneration", "launchDedicatedLane", "notifyLongTaskDone",
             "rememberPickedTools", "requestGlassesContinueDialog", "requestGlassesOpenAi",
-            "requestPause", "prepareAgentTurn", "residentNames", "runPtcProgram", "runSummaryPhase", "runToolInTurn",
+            "requestPause", "prepareAgentTurn", "residentNames", "runAgentLoop", "runPtcProgram", "runSummaryPhase", "runToolInTurn",
             "sendAiTextMessage", "sendAiTextViaLink", "sendGlassesProcessLine",
             "sendGlassesProgress", "setAgentTraceSink", "setGlassesAiUiCallbacks",
             "speakNodeOnGlass", "stopSpeak", "syncPickedHistorySession", "toolArgProgressText",
@@ -150,7 +204,7 @@ class AiMainLoopContractTest {
             "fun residentNames(", "fun projectRules(", "fun neutralizeMenuTail(",
             "fun codeFileTargetOf(", "fun artifactBaseDirOf(", "fun saveCodeArtifact(",
             "fun callModel(", "fun runToolWorker(", "fun sendTtsPlay(",
-            "fun sendTtsPlayWithRetry(", "fun prepareAgentTurn(", "for (round in", "runSummaryPhase(",
+            "fun sendTtsPlayWithRetry(", "fun prepareAgentTurn(", "fun runAgentLoop(", "for (round in", "runSummaryPhase(",
             "while (!heartbeatStop.get())", "synchronized(aiSendLock)",
         )
 
