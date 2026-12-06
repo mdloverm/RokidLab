@@ -45,9 +45,9 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
-import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.systemGestureExclusion
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.core.Animatable
@@ -187,6 +187,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.math.cos
 import kotlin.math.sin
 import kotlin.math.sqrt
@@ -3276,15 +3277,6 @@ private fun ChatInputField(
             modifier = Modifier
                 .fillMaxWidth()
                 .heightIn(min = 38.dp)
-                // 长按（仅空框）= 语音输入：pointerInput(key) 只在空/非空翻转时重启，
-                // 闭包里的 isEmpty 恒与 UI 一致；非空时长按仍归文本选择手势管
-                .pointerInput(input.isEmpty()) {
-                    detectTapGestures(
-                        onLongPress = {
-                            if (input.isEmpty()) startVoiceInput()
-                        },
-                    )
-                }
                 // 进入编辑态时自动聚焦（否则键盘不弹，用户还得再点一下输入框）
                 .focusRequester(inputFocus),
             textStyle = TextStyle(color = BrewTextBright, fontSize = 18.sp, lineHeight = 25.sp),
@@ -3312,6 +3304,46 @@ private fun ChatInputField(
                         )
                     }
                     inner()
+                    // ── 长按（仅空框）= 语音输入 ──
+                    // ⚠️ 2026-12-06 真机首验「长按没反应」的根因：长按手势不能挂在 BasicTextField
+                    // 自己的 modifier 链上——field 内部的选择手势是更内层节点，Main pass 先处理
+                    // 并消费事件，外层 detectTapGestures 的 awaitFirstDown(requireUnconsumed) 永远
+                    // 等不到。正解：空框时盖一层透明 overlay，在 **Initial pass** 自写长按——
+                    // Initial 先于一切 Main 消费者，结构性免疫 field 抢事件。
+                    // 点击不消费（overlay 无 onTap）⇒ 照常落到输入框聚焦/弹键盘；
+                    // 非空框 overlay 消失，长按归还文本选择手势（零冲突设计不变）。
+                    if (input.isEmpty()) {
+                        Box(
+                            modifier = Modifier
+                                .matchParentSize()
+                                .pointerInput(Unit) {
+                                    awaitEachGesture {
+                                        val down = awaitFirstDown(
+                                            requireUnconsumed = false,
+                                            pass = PointerEventPass.Initial,
+                                        )
+                                        // 手写「等抬起」循环：本 Compose 版本的
+                                        // waitForUpOrCancellation/awaitAllPointersUp 不带 pass 参数。
+                                        // 超时内抬起 = 普通点击（overlay 不消费，落到输入框聚焦）。
+                                        val longPress = withTimeoutOrNull(viewConfiguration.longPressTimeoutMillis) {
+                                            var up = false
+                                            while (!up) {
+                                                val event = awaitPointerEvent(pass = PointerEventPass.Initial)
+                                                up = event.changes.none { it.pressed }
+                                            }
+                                            false  // 超时内抬起 → 不是长按
+                                        } ?: true  // 超时未抬起 = 长按成立
+                                        if (longPress) {
+                                            // 在 Initial 阶段消费，field 的 Main-pass 手势看到已消费自动退出
+                                            down.consume()
+                                            startVoiceInput()
+                                        }
+                                        // 触发后不再等抬起：识别浮层是独立窗口，事件流会停；
+                                        // 留着的下沉序列由 awaitEachGesture 下一轮兜住
+                                    }
+                                },
+                        )
+                    }
                 }
             },
         )
