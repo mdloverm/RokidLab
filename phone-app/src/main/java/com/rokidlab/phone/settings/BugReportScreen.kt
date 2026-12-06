@@ -277,10 +277,13 @@ internal object BugReportUploader {
                 }
                 val title = buildTitle(description)
                 val body = buildBody(ctx, description, imageUrls)
-                val resp = httpJson(
-                    "$GITEE_API_BASE/repos/$BUGREPO_OWNER/$BUGREPO/issues?access_token=$GITEE_TOKEN",
+                // ⚠️ Gitee 建 Issue 的端点是 /repos/{owner}/issues + 表单参数 repo
+                //（2026-12-06 实测：/repos/{owner}/{repo}/issues 会 400，
+                //  JSON body 也不吃——必须 application/x-www-form-urlencoded，201 验证通过）
+                val resp = httpForm(
+                    "$GITEE_API_BASE/repos/$BUGREPO_OWNER/issues?access_token=$GITEE_TOKEN",
                     "POST",
-                    JSONObject().put("title", title).put("body", body).toString(),
+                    mapOf("repo" to BUGREPO, "title" to title, "body" to body),
                 )
                 if (resp.first !in 200..299) {
                     Log.e(TAG, "issue create failed: ${resp.first} ${resp.second.take(300)}")
@@ -407,6 +410,29 @@ internal object BugReportUploader {
             conn.doOutput = true
             OutputStreamWriter(conn.outputStream).use { it.write(body) }
         }
+        val code = conn.responseCode
+        val text = if (code in 200..299) conn.inputStream.bufferedReader().readText()
+        else conn.errorStream?.bufferedReader()?.readText() ?: "Unknown"
+        conn.disconnect()
+        return code to text
+    }
+
+    /**
+     * 表单编码请求（建 Issue 专用）：Gitee 该端点只吃
+     * application/x-www-form-urlencoded，JSON 一律 400。
+     */
+    private fun httpForm(urlStr: String, method: String, fields: Map<String, String>): Pair<Int, String> {
+        val conn = URL(urlStr).openConnection() as HttpURLConnection
+        conn.requestMethod = method
+        conn.connectTimeout = 15_000
+        conn.readTimeout = 20_000
+        conn.doOutput = true
+        val form = fields.entries.joinToString("&") {
+            val k = java.net.URLEncoder.encode(it.key, "UTF-8")
+            val v = java.net.URLEncoder.encode(it.value, "UTF-8")
+            "$k=$v"
+        }
+        OutputStreamWriter(conn.outputStream).use { it.write(form) }
         val code = conn.responseCode
         val text = if (code in 200..299) conn.inputStream.bufferedReader().readText()
         else conn.errorStream?.bufferedReader()?.readText() ?: "Unknown"
