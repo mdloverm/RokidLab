@@ -262,7 +262,9 @@ internal object PhoneToolProvider : ToolProvider {
             summarize = { args -> "打开手机应用 ${args.optString("app_name").takeIf { it.isNotBlank() } ?: ""}".trim() },
             schema = toolSchema(
                 name = "open_phone_app",
-                description = "打开**手机上**安装的应用（微信/支付宝/相机等）。当用户说「打开手机上的微信」「帮我打开支付宝」且对象是手机应用时调用；打开**眼镜上**的应用请用 launch_glasses_app。⚠️「打开 XX」手机与眼镜都有对应工具，用户**没说哪一端时先问一句**「是在手机上打开还是眼镜上打开？」，不要自行选一端。",
+                description = "打开**手机上**安装的应用（微信/支付宝/相机等）。当用户说「打开手机上的微信」「帮我打开支付宝」且对象是手机应用时调用；打开**眼镜上**的应用请用 launch_glasses_app。⚠️「打开 XX」手机与眼镜都有对应工具，用户**没说哪一端时先问一句**「是在手机上打开还是眼镜上打开？」，不要自行选一端。" +
+                    "⚠️ 本工具只完成「拉起应用」：用户要求「打开 X 搜索 Y」「在 X 里查/点/输入 Y」这类**打开后还要操作**的复合任务时，" +
+                    "打开后用屏幕操作域继续（read_screen 读界面 → tap_screen 点目标 → type_text 填内容），不要只打开就回复完成。",
                 parameters = mapOf(
                     "type" to "object",
                     "properties" to mapOf(

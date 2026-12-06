@@ -160,6 +160,22 @@ class QuickActionRouterTest {
         assertNull(plan("打开眼镜上的相册"))
     }
 
+    /**
+     * 🚨 2026-12-06 真机 bug 回归：复合指令被 OPEN_APP 整句吞掉，只开 App、
+     * 后半截动作（搜索）被静默丢弃。必须落回完整 Agent 循环交给模型规划。
+     */
+    @Test fun `open app with second action falls through`() {
+        assertNull(plan("打开手机的夸克浏览器搜索驱动之家"))
+        assertNull(plan("打开夸克并搜索天气"))
+        assertNull(plan("打开微信查一下余额"))
+        assertNull(plan("打开支付宝帮我查账单"))
+        // 正向对照：纯打开（带修饰、不含第二动作）仍直办
+        assertEquals("夸克浏览器", plan("打开夸克浏览器")!!.args.optString("appName"))
+        assertEquals("手机的夸克浏览器", plan("打开手机的夸克浏览器")!!.args.optString("appName"))
+        // 真实应用名含「音乐/新闻」这类名词不能被误伤（只收动词性片段）
+        assertEquals("网易云音乐", plan("打开网易云音乐")!!.args.optString("appName"))
+    }
+
     // ── 纯算式 ──
 
     @Test fun `math expression passthrough`() {
