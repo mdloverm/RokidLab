@@ -614,9 +614,9 @@
     <string name="chat_image_save_failed">Failed to save image: %1$s</string>
     <string name="chat_title">LeQi Chat</string>
     <string name="chat_subtitle">Chat · Spoken on Glasses</string>
-    <string name="chat_input_hint">Ask anything. Hold to speak…</string>
+    <string name="chat_input_hint">Ask anything. Long-press for voice input…</string>
     <string name="chat_input_hint_program">Input goes to the %1$s program…</string>
-    <string name="chat_voice_listening_title">Listening… release to send</string>
+    <string name="chat_voice_listening_title">Listening… text fills in when you finish</string>
     <string name="chat_voice_cancel">Cancel</string>
     <string name="chat_voice_unavailable">No speech recognition engine available on this phone</string>
     <string name="chat_voice_failed">Didn\'t catch that. Try again.</string>
