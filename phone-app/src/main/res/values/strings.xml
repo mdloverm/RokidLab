@@ -616,8 +616,14 @@
     <string name="chat_image_save_failed">图片保存失败：%1$s</string>
     <string name="chat_title">乐奇聊天</string>
     <string name="chat_subtitle">文字对话 · 眼镜播报</string>
-    <string name="chat_input_hint">输入消息...</string>
+    <string name="chat_input_hint">有问题尽管问，长按可语音输入…</string>
     <string name="chat_input_hint_program">输入将发给 %1$s 程序…</string>
+    <string name="chat_voice_listening_title">正在听，说完自动填入…</string>
+    <string name="chat_voice_cancel">取消</string>
+    <string name="chat_voice_unavailable">这台手机没有可用的语音识别引擎</string>
+    <string name="chat_voice_failed">没有听清，请再试一次</string>
+    <string name="chat_voice_silent">没检测到说话，请再试一次</string>
+    <string name="chat_voice_need_mic">语音输入需要麦克风权限</string>
     <string name="chat_program_mode_connect">%1$s 程序正在运行 · 点这里在聊天框里直接操作它</string>
     <string name="chat_program_mode_banner">正在与 %1$s 程序交互 · 输入将直接发给它</string>
     <string name="chat_program_mode_exit">退出</string>
