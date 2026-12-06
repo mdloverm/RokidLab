@@ -48,6 +48,7 @@ import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.systemGestureExclusion
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.AwaitPointerEventScope
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.core.Animatable
@@ -3185,6 +3186,8 @@ private fun ChatInputField(
         if (text.isNotEmpty()) onInputChange(text)
     }
     fun startVoiceInput() {
+        // 识别中重复触发（长按抖动/浮层未收）直接忽略，否则 running 标志被反复重置
+        if (voiceInput.running) return
         // 录音权限走唯一申请入口（D2：禁自写「请去设置开启」类文案）
         PermissionBridge.ensure(ctx, ctx.getString(R.string.chat_voice_need_mic), AppPermission.MIC)?.let { pending ->
             Toast.makeText(ctx, pending, Toast.LENGTH_LONG).show()
@@ -3197,7 +3200,14 @@ private fun ChatInputField(
                 onPartial = { voicePartial = it },
                 onDone = { text ->
                     voiceActive = false
-                    if (text != null) onInputChange(text)
+                    // 「按住说话、松手出字并发送」（2026-12-06 用户明确的交互预期）：
+                    // 先写回输入框再 send —— onInputChange 是同步赋值，随后的 send() 读到的
+                    // 就是这段文字；即使 send 因「AI 回复中」弹了排队菜单，文字也留在输入框里，
+                    // 不会出现「说了话却凭空消失」。
+                    if (text != null) {
+                        onInputChange(text)
+                        onSend()
+                    }
                 },
                 onError = { msg -> Toast.makeText(ctx, msg, Toast.LENGTH_SHORT).show() },
             )
@@ -3207,6 +3217,18 @@ private fun ChatInputField(
                 runCatching { systemAsrLauncher.launch(intent) }.isSuccess
             if (!launched) {
                 Toast.makeText(ctx, ctx.getString(R.string.chat_voice_unavailable), Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+    // 总时长兜底：个别 ROM 在 stopListening 后不回调 onResults/onError ⇒ 浮层会永久挂住。
+    // 60 秒远大于正常「按住说话」时长，只在引擎彻底失联时兜底收尾。
+    LaunchedEffect(voiceActive) {
+        if (voiceActive) {
+            kotlinx.coroutines.delay(60_000)
+            if (voiceActive) {
+                voiceInput.destroy()
+                voiceActive = false
+                Toast.makeText(ctx, ctx.getString(R.string.chat_voice_failed), Toast.LENGTH_SHORT).show()
             }
         }
     }
@@ -3262,6 +3284,19 @@ private fun ChatInputField(
             }
         }
     }
+    Column(modifier = Modifier.fillMaxWidth()) {
+        // 语音输入状态条：**必须内联渲染在同一窗口**（不能用 Dialog/Popup，见 ChatVoiceListeningBar KDoc）。
+        // 放在输入框上方而不是覆盖输入框：录音中还能看见自己说的话，松手后文字直接进框发送。
+        if (voiceActive) {
+            ChatVoiceListeningBar(
+                partial = voicePartial,
+                onCancel = {
+                    voiceInput.destroy()
+                    voiceActive = false
+                },
+                modifier = Modifier.padding(bottom = 6.dp),
+            )
+        }
     Box(modifier = Modifier.fillMaxWidth()) {
         BasicTextField(
             value = input,
@@ -3308,10 +3343,15 @@ private fun ChatInputField(
                     // ⚠️ 2026-12-06 真机首验「长按没反应」的根因：长按手势不能挂在 BasicTextField
                     // 自己的 modifier 链上——field 内部的选择手势是更内层节点，Main pass 先处理
                     // 并消费事件，外层 detectTapGestures 的 awaitFirstDown(requireUnconsumed) 永远
-                    // 等不到。正解：空框时盖一层透明 overlay，在 **Initial pass** 自写长按——
+                    // 等不到。正解：空框时盖一层透明 overlay，在 **Initial pass** 自写手势——
                     // Initial 先于一切 Main 消费者，结构性免疫 field 抢事件。
                     // 点击不消费（overlay 无 onTap）⇒ 照常落到输入框聚焦/弹键盘；
                     // 非空框 overlay 消失，长按归还文本选择手势（零冲突设计不变）。
+                    //
+                    // 交互（用户口径）：**按住 → 录音；松手 → 结束收音并发送**。
+                    // 所以长按成立后不能立刻结束本轮手势，必须继续等抬起再 stopListening；
+                    // overlay 的显示条件因此**只看 input.isEmpty()**，不能掺 voiceActive
+                    // （否则一开始录音就重组掉 Box，pointerInput 协程被取消，松手事件丢失）。
                     if (input.isEmpty()) {
                         Box(
                             modifier = Modifier
@@ -3322,24 +3362,19 @@ private fun ChatInputField(
                                             requireUnconsumed = false,
                                             pass = PointerEventPass.Initial,
                                         )
-                                        // 手写「等抬起」循环：本 Compose 版本的
-                                        // waitForUpOrCancellation/awaitAllPointersUp 不带 pass 参数。
-                                        // 超时内抬起 = 普通点击（overlay 不消费，落到输入框聚焦）。
-                                        val longPress = withTimeoutOrNull(viewConfiguration.longPressTimeoutMillis) {
-                                            var up = false
-                                            while (!up) {
-                                                val event = awaitPointerEvent(pass = PointerEventPass.Initial)
-                                                up = event.changes.none { it.pressed }
-                                            }
-                                            false  // 超时内抬起 → 不是长按
-                                        } ?: true  // 超时未抬起 = 长按成立
-                                        if (longPress) {
-                                            // 在 Initial 阶段消费，field 的 Main-pass 手势看到已消费自动退出
+                                        // 阶段一：等长按阈值。期间抬起 = 普通点击（不消费，落到输入框）
+                                        val isLongPress = withTimeoutOrNull(viewConfiguration.longPressTimeoutMillis) {
+                                            awaitUpInInitialPass()
+                                        } == null
+                                        if (isLongPress) {
+                                            // 长按成立：消费按下事件，field 的 Main-pass 手势自动退出
                                             down.consume()
                                             startVoiceInput()
+                                            // 阶段二：继续等松手 → 停止收音（引擎收尾出最终结果）。
+                                            // 若识别器已被取消/引擎自己先结束，这里等到的抬起也无害。
+                                            awaitUpInInitialPass()
+                                            voiceInput.stopListening()
                                         }
-                                        // 触发后不再等抬起：识别浮层是独立窗口，事件流会停；
-                                        // 留着的下沉序列由 awaitEachGesture 下一轮兜住
                                     }
                                 },
                         )
@@ -3629,17 +3664,22 @@ private fun ChatInputField(
                 }
             }
         }
-        // 语音输入进行中：浮层显示实时文本；点遮罩/取消 = 放弃（识别器随 onDone/onError 自毁，
-        // 这里关闭浮层前若还在跑要显式停掉，否则麦克风指示灯不灭）
-        if (voiceActive) {
-            ChatVoiceListeningDialog(
-                partial = voicePartial,
-                onCancel = {
-                    voiceInput.destroy()
-                    voiceActive = false
-                },
-            )
-        }
+        // 语音输入状态（已上移到 Column 顶部渲染：内联，不能用独立窗口）
+    }
+    }
+}
+
+/**
+ * 在 **Initial pass** 等所有指针抬起。
+ *
+ * 为什么手写而不是用 `waitForUpOrCancellation`：本 Compose 版本的 foundation 手势助手
+ * 没有 `pass` 参数（只能走 Main pass），而语音输入的长按判定必须在 Initial pass 才能
+ * 抢在 BasicTextField 内部的选择手势之前。返回值无意义，仅用于「挂起直到松手」。
+ */
+private suspend fun AwaitPointerEventScope.awaitUpInInitialPass() {
+    while (true) {
+        val event = awaitPointerEvent(pass = PointerEventPass.Initial)
+        if (event.changes.none { it.pressed }) return
     }
 }
 

@@ -9,12 +9,12 @@ import android.speech.SpeechRecognizer
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.clickable
 import androidx.compose.material.icons.Icons
@@ -27,10 +27,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.window.Dialog
 import com.rokidlab.phone.R
 import com.rokidlab.phone.design.BrewBorder
 import com.rokidlab.phone.design.BrewChat
@@ -124,8 +123,23 @@ internal class ChatVoiceInput(private val context: Context) {
 
     /** 释放识别器（幂等）——所有退出路径都要走到这里，否则麦克风指示灯不灭 */
     fun destroy() {
+        running = false
         runCatching { recognizer?.destroy() }
         recognizer = null
+    }
+
+    /**
+     * 「松开手指」→ 停止收音，让引擎把已收到的音频收尾成最终结果。
+     *
+     * 与 [destroy] 的区别：destroy 是放弃（不给结果），stopListening 是**正常收尾**——
+     * 引擎随后回调 onResults/onError。这是「按住说话、松手出字」的关键一步：
+     * 不调它就只能干等引擎的静音超时（约 5 秒），用户会看到「没有听清」。
+     *
+     * ⚠️ 部分 ROM（含个别小米/讯飞版本）在 stopListening 后仍可能不回调，
+     * 调用方（UI 层）必须配一个总超时兜底，不能只等回调。
+     */
+    fun stopListening() {
+        runCatching { recognizer?.stopListening() }
     }
 
     /** 错误码 → 用户能懂的一句话（错误③口径：原因 + 下一步） */
@@ -155,49 +169,56 @@ internal class ChatVoiceInput(private val context: Context) {
 }
 
 /**
- * 语音输入进行中的浮层：麦克风图标 + 实时部分文本 + 取消。
+ * 语音输入进行中的**内联**状态条（⚠️ 不能用 Dialog/Popup）。
+ *
+ * 🚨 2026-12-06 真机教训：第一版做成了 `Dialog`，结果「长按说话」永远识别不到内容 ——
+ * Dialog 是**独立窗口**，一弹出输入框所在窗口就失去触摸焦点，外层用来检测「手指松开」
+ * 的 pointerInput 直接被取消 ⇒ 松手事件丢失 ⇒ 引擎只能干等静音超时 ⇒ 用户看到
+ * 「没有听清」。任何「按住说话、松手结束」的交互都必须留在同一窗口内渲染。
+ *
  * 视觉走 Lab 全局规范（边框 1dp / 圆角 BrewShapeLarge / padding 16dp，见 UI-DESIGN.md §1.3/§1.4）。
  */
 @Composable
-internal fun ChatVoiceListeningDialog(
+internal fun ChatVoiceListeningBar(
     partial: String,
     onCancel: () -> Unit,
+    modifier: Modifier = Modifier,
 ) {
     val ctx = LocalContext.current
-    Dialog(onDismissRequest = onCancel) {
-        Column(
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(BrewShapeLarge)
+            .background(BrewPanel)
+            .border(1.dp, BrewBorder, shape = BrewShapeLarge)
+            .padding(horizontal = 12.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(
+            imageVector = Icons.Filled.Mic,
+            contentDescription = null,
+            tint = BrewChat,
+            modifier = Modifier.size(20.dp),
+        )
+        Spacer(Modifier.width(10.dp))
+        Text(
+            // 没说出口时显示「正在听，松开结束」，说了之后实时替换为部分识别文本
+            text = partial.ifBlank { ctx.getString(R.string.chat_voice_listening_title) },
+            color = if (partial.isBlank()) BrewMuted else BrewTextBright,
+            fontSize = 15.sp,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        Spacer(Modifier.width(8.dp))
+        Box(
             modifier = Modifier
-                .fillMaxWidth()
-                .clip(BrewShapeLarge)
-                .background(BrewPanel)
-                .border(1.dp, BrewBorder, shape = BrewShapeLarge)
-                .padding(16.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
+                .clip(RoundedCornerShape(10.dp))
+                .clickable { onCancel() }
+                .padding(horizontal = 10.dp, vertical = 4.dp),
+            contentAlignment = Alignment.Center,
         ) {
-            Icon(
-                imageVector = Icons.Filled.Mic,
-                contentDescription = null,
-                tint = BrewChat,
-                modifier = Modifier.size(40.dp),
-            )
-            Spacer(Modifier.height(12.dp))
-            Text(
-                // 没说出口时显示「正在听」，说了之后实时替换为部分识别文本
-                text = partial.ifBlank { ctx.getString(R.string.chat_voice_listening_title) },
-                color = if (partial.isBlank()) BrewMuted else BrewTextBright,
-                fontSize = 16.sp,
-                textAlign = TextAlign.Center,
-            )
-            Spacer(Modifier.height(12.dp))
-            Box(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(12.dp))
-                    .clickable { onCancel() }
-                    .padding(horizontal = 16.dp, vertical = 8.dp),
-                contentAlignment = Alignment.Center,
-            ) {
-                Text(text = stringResource(R.string.chat_voice_cancel), color = BrewMuted, fontSize = 13.sp)
-            }
+            Text(text = stringResource(R.string.chat_voice_cancel), color = BrewMuted, fontSize = 12.sp)
         }
     }
 }
