@@ -139,41 +139,62 @@ class QuickActionRouterTest {
         assertEquals("read_clipboard", plan("剪贴板里有什么")!!.tool)
     }
 
-    // ── 打开应用 ──
+    // ── 打开应用（结构性白名单：plan 不再直办，由 openAppCandidate + resolveOpenApp 裁决）──
+
+    /** 模拟一台装了几典型应用的手机（与 launcher label 同形状） */
+    private val labels = listOf("微信", "企业微信", "支付宝", "夸克浏览器", "网易云音乐", "看看新闻", "设置")
+
+    /** 测试管道：候选提取 → 结构性裁决，等价 execute() 里的前半段（去掉 Context 依赖） */
+    private fun resolveOpen(text: String): String? =
+        QuickActionRouter.openAppCandidate(text)?.let {
+            QuickActionRouter.resolveOpenApp(it, labels)?.args?.optString("appName")
+        }
 
     @Test fun `open app by name`() {
-        val p = plan("打开微信")!!
-        assertEquals("open_phone_app", p.tool)
-        assertEquals("微信", p.args.optString("appName"))
-        assertEquals("支付宝", plan("启动支付宝")!!.args.optString("appName"))
+        assertEquals("微信", resolveOpen("打开微信"))
+        assertEquals("支付宝", resolveOpen("启动支付宝"))
+        // 全等优先于包含：不能被「企业微信」抢走
+        assertEquals("微信", resolveOpen("打开微信"))
+    }
+
+    @Test fun `open app with filler decorations resolves`() {
+        // 填充词修饰（手机的前缀 / 尾巴）剥掉后必须被应用名完整解释
+        assertEquals("夸克浏览器", resolveOpen("打开手机的夸克浏览器"))
+        assertEquals("夸克浏览器", resolveOpen("打开那个夸克浏览器"))
+        // 短名包含于长标签（旧快路的口语习惯：打开夸克 = 夸克浏览器）
+        assertEquals("夸克浏览器", resolveOpen("打开夸克"))
     }
 
     @Test fun `open device settings word falls through`() {
-        // 打开蓝牙/WiFi 不是开应用，是系统设置 → 交给模型走正确工具
-        assertNull(plan("打开蓝牙"))
-        assertNull(plan("打开WiFi"))
+        // 「蓝牙」不是任何应用名 → 结构性落回循环（交给模型走系统设置工具）
+        assertNull(resolveOpen("打开蓝牙"))
+        assertNull(resolveOpen("打开WiFi"))
         // 对照组：打开手电筒必须命中专属动作（不能被 open_phone_app 吞掉）
         assertEquals("set_flashlight", plan("打开手电筒")!!.tool)
     }
 
     @Test fun `open glasses app falls through`() {
-        assertNull(plan("打开眼镜上的相册"))
+        assertNull(QuickActionRouter.openAppCandidate("打开眼镜上的相册"))
     }
 
     /**
-     * 🚨 2026-12-06 真机 bug 回归：复合指令被 OPEN_APP 整句吞掉，只开 App、
-     * 后半截动作（搜索）被静默丢弃。必须落回完整 Agent 循环交给模型规划。
+     * 🚨 2026-12-06 真机 bug 回归（设计定稿：结构性白名单取代动词黑名单）：
+     * 复合指令的 rest 无法被任何应用名完整解释 → 一律落回完整 Agent 循环，
+     * 交给模型规划「打开→读屏→点击→输入」。**不再维护任何动词清单**。
      */
     @Test fun `open app with second action falls through`() {
-        assertNull(plan("打开手机的夸克浏览器搜索驱动之家"))
-        assertNull(plan("打开夸克并搜索天气"))
-        assertNull(plan("打开微信查一下余额"))
-        assertNull(plan("打开支付宝帮我查账单"))
-        // 正向对照：纯打开（带修饰、不含第二动作）仍直办
-        assertEquals("夸克浏览器", plan("打开夸克浏览器")!!.args.optString("appName"))
-        assertEquals("手机的夸克浏览器", plan("打开手机的夸克浏览器")!!.args.optString("appName"))
-        // 真实应用名含「音乐/新闻」这类名词不能被误伤（只收动词性片段）
-        assertEquals("网易云音乐", plan("打开网易云音乐")!!.args.optString("appName"))
+        assertNull(resolveOpen("打开手机的夸克浏览器搜索驱动之家"))
+        assertNull(resolveOpen("打开夸克并搜索天气"))
+        assertNull(resolveOpen("打开微信查一下余额"))
+        assertNull(resolveOpen("打开支付宝帮我查账单"))
+        assertNull(resolveOpen("打开微信发送你好到那个群"))
+        assertNull(resolveOpen("打开应用宝下载微信"))
+    }
+
+    @Test fun `real app names are not misjudged as compound`() {
+        // 名词型应用名（音乐/新闻）在白名单方案下天然安全——不再依赖「别收名词」的纪律
+        assertEquals("网易云音乐", resolveOpen("打开网易云音乐"))
+        assertEquals("看看新闻", resolveOpen("打开看看新闻"))
     }
 
     // ── 纯算式 ──

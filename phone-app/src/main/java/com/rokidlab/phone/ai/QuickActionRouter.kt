@@ -96,36 +96,76 @@ internal object QuickActionRouter {
     private val VOLUME_PCT = Regex("^(请|帮我)?(把)?(媒体)?音量(调到|设为|设置成|开到)?(\\d{1,3})(%|％)?(吧|呀)?$")
 
     /**
-     * 打开应用：rest 作为 appName 交给 open_phone_app（label 模糊匹配由工具做，
-     * 匹配不到返回诚实的失败文案）。三类守卫：
-     *  - **设备词排除**：「打开蓝牙/打开 WiFi」不是开应用，是系统设置 —— 交给模型走
-     *    正确工具（快路硬办只会得到「没有找到应用」的误导性失败）；
-     *  - **眼镜排除**：「打开眼镜上的 xx」是眼镜端应用域，不是手机端；
-     *  - **应用名长度/句读**：超长或含句读 = 不是应用名。
+     * 打开应用：rest 必须能被**一个真实安装的应用名完整解释**才直办（结构性白名单，2026-12-06 定稿）。
+     *
+     * ## 为什么不再用「复合句线索词」黑名单
+     * 旧实现靠枚举动词（然后/搜索/发送…）挡复合句，真机连续漏：「打开手机的夸克浏览器搜索驱动之家」
+     * 「打开微信发送你好到那个群」先后被整句吞掉、只开 App、后半截动作静默丢失 —— 打地鼠收不完。
+     * **用户拍板的设计原则**：只有「明确单个、单工具能直接执行」的句子才走快路；
+     * 其余一律落回完整 Agent 循环由模型规划。
+     *
+     * ## 结构性判据（取代动词清单，也取代设备词清单）
+     * 快路拿得到安装应用名清单（launcher label，[execute] 注入），裁决规则见 [resolveOpenApp]：
+     * rest 必须恰好被**一个应用名**完整解释（全等 / 填充词修饰 / 短名含于长标签），否则 null → 落回循环。
+     * 「打开蓝牙」（蓝牙不是任何应用名）、「打开微信发送你好」（应用名解释不了整句）都结构性地进不来，
+     * 不需要再维护任何黑名单。
      */
     private val OPEN_APP = Regex("^(请|帮我|给我)?(打开|启动|开一下|开启)(一下)?(.+?)(这个)?(应用|app|APP)?(吧|呀)?$")
-    private val OPEN_APP_DEVICE_WORDS = setOf(
-        "蓝牙", "wifi", "wlan", "无线", "热点", "手电筒", "闪光灯", "手电",
-        "飞行模式", "音量", "亮度", "静音", "nfc", "定位", "gps", "震动",
+    private const val MAX_APP_NAME_LEN = 24
+
+    /** 「手机的夸克浏览器」里修饰应用名的填充词——剥离后剩余必须为空才算被应用名完整解释 */
+    private val APP_NAME_FILLERS = setOf(
+        "手机的", "手机上的", "手机上", "手机", "我的", "我们的", "那个", "这个", "一个", "软件", "程序", "平台",
     )
+
+    /** 提取「打开 X」句式的 rest 候选（纯提取，不判真伪；null = 不是该句式/含句读/点名眼镜端） */
+    internal fun openAppCandidate(text: String): String? {
+        val t = text.trim()
+        if (t.isEmpty() || t.length > MAX_LEN || t.contains('\n') || t.contains('\r')) return null
+        val m = OPEN_APP.matchEntire(t) ?: return null
+        val app = m.groupValues[4].trim()
+        if (app.isEmpty() || app.length > MAX_APP_NAME_LEN) return null
+        if (app.contains("眼镜")) return null // 眼镜端应用域，见 launch_glasses_app
+        if (app.any { it in "。！？；;…" }) return null
+        return app
+    }
+
     /**
-     * 复合句线索（与 MusicDirectAction 同款纪律）：rest 里带连接词/第二动作动词 = 不是应用名。
+     * 结构性裁决：rest 能否被 [labels] 里的一个应用名**完整解释**。
+     * 能 → 返回直办计划（appName 归一为 canonical label，后续 openPhoneApp 精确命中）；
+     * 不能 → null（落回完整循环）。纯函数，labels 由 execute 注入，单测钉全部边界。
      *
-     * 🚨 2026-12-06 真机 bug：「打开手机的夸克浏览器搜索驱动之家」整句命中 OPEN_APP，
-     * rest=「手机的夸克浏览器搜索驱动之家」恰好不含旧线索词、长度也没超，
-     * 直办 open_phone_app 靠模糊匹配把夸克打开了 —— **「搜索驱动之家」被静默丢弃**
-     * （用户视角：只会打开不会搜索）。补上第二动作动词：命中即弃、落回完整
-     * Agent 循环让模型规划「打开→读屏→点搜索框→输入」的链路。
-     * 漏放只多花一次完整循环（维持原状），误放是「说了 A 只做了 B」——按纪律宁漏放。
-     * ⚠️ 别把「音乐/新闻」这类**名词**收进来（「打开网易云音乐」「打开看看新闻」是真实应用名）；
-     *   这里只收动词性片段，误伤真实应用名时代价也只是落回完整循环、行为仍正确。
+     * 三档优先级（先精确后模糊，避免「打开微信」被「企业微信」抢走）：
+     *  ① rest 与某应用名全等；
+     *  ② rest 以应用名开头/结尾、剥掉填充词后剩余为空（「手机的夸克浏览器」）；
+     *  ③ 短名包含于长标签（「夸克」⊂「夸克浏览器」，保留旧快路的口语习惯）。
      */
-    private val OPEN_APP_COMPOUND_HINTS = listOf(
-        "然后", "接着", "顺便", "还有", "以及", "再帮", "再查", "再设", "对了",
-        "搜索", "搜一下", "搜一搜", "搜个", "查一下", "查查", "查询", "帮我查",
-        "并", "帮我找", "帮我打开", "帮我看",
-    )
-    private const val MAX_APP_NAME_LEN = 16
+    internal fun resolveOpenApp(rest: String, labels: Collection<String>): Plan? {
+        val r = rest.trim()
+        if (r.isEmpty()) return null
+        labels.firstOrNull { it.equals(r, ignoreCase = true) }?.let { return toOpenAppPlan(it) }
+        labels.firstOrNull {
+            r.startsWith(it, ignoreCase = true) && stripFillers(r.substring(it.length)).isEmpty()
+        }?.let { return toOpenAppPlan(it) }
+        labels.firstOrNull {
+            r.endsWith(it, ignoreCase = true) && stripFillers(r.substring(0, r.length - it.length)).isEmpty()
+        }?.let { return toOpenAppPlan(it) }
+        labels.firstOrNull { it.contains(r, ignoreCase = true) }?.let { return toOpenAppPlan(it) }
+        return null
+    }
+
+    /** 从候选串两端反复剥离填充词（「手机的那个夸克浏览器」剥两层） */
+    private fun stripFillers(s: String): String {
+        var t = s.trim()
+        while (t.isNotEmpty()) {
+            val f = APP_NAME_FILLERS.firstOrNull { t.endsWith(it) || t.startsWith(it) } ?: break
+            t = (if (t.endsWith(f)) t.removeSuffix(f) else t.removePrefix(f)).trim()
+        }
+        return t
+    }
+
+    private fun toOpenAppPlan(label: String) =
+        Plan("open_phone_app", JSONObject().put("appName", label))
 
     /** 计时器：「5分钟后提醒我喝水」「设个10分钟倒计时」（相对时长直办；固定时刻交给模型） */
     private val TIMER_REMIND = Regex("^(请|帮我)?(半|\\d+(?:\\.\\d+)?)个?(小时|分钟|秒)后提醒我(.*)$")
@@ -209,19 +249,9 @@ internal object QuickActionRouter {
         if (BATTERY_QUERY.matches(t)) return Plan("get_phone_status", JSONObject())
         if (CLIPBOARD_QUERY.matches(t)) return Plan("read_clipboard", JSONObject())
 
-        // 打开应用（rest 宽，放查询之后）
-        OPEN_APP.matchEntire(t)?.let { m ->
-            val app = m.groupValues[4].trim()
-            if (app.isEmpty() || app.length > MAX_APP_NAME_LEN) return null
-            if (app.contains("眼镜")) return null
-            // 设备词/复合句守卫用 contains：rest 可能带尾巴（「手电筒然后查天气」）
-            if (OPEN_APP_DEVICE_WORDS.any { app.lowercase().contains(it) || app.contains(it) }) return null
-            if (OPEN_APP_COMPOUND_HINTS.any { app.contains(it) }) return null
-            if (app.any { it in "。！？；;…" }) return null
-            return Plan("open_phone_app", JSONObject().put("appName", app))
-        }
-
         // 纯算式（放最后：字符集宽，绝不能抢在语义句之前）；行尾等号/问号先剥再匹配
+        // ⚠️ 打开应用不在这里直办：它需要安装应用名清单做结构性校验（见 execute/resolveOpenApp），
+        //    而 plan 是纯函数拿不到 Context。「打开 X」由 execute() 单独前置裁决。
         val exprSrc = t.trimEnd('=', '＝', '?', '？', '。')
         if (MATH_EXPR.matches(exprSrc) && exprSrc.any { it.isDigit() } &&
             exprSrc.any { it in "+-*/%^×÷" } && !DATE_LIKE.containsMatchIn(exprSrc)
@@ -254,11 +284,35 @@ internal object QuickActionRouter {
      *   异常如实变成失败文案，不假装成功（「说做了没动」比报错更糟）。
      */
     fun execute(context: Context, text: String): String? {
+        // 「打开 X」前置裁决：rest 必须能被真实安装的应用名完整解释（结构性白名单）。
+        // 解释不了 = 复合任务/不是开应用 → null 落回完整循环，绝不硬办。
+        openAppCandidate(text)?.let { rest ->
+            val labels = runCatching { launcherLabels(context) }.getOrDefault(emptyList())
+            if (labels.isEmpty()) return null // 拿不到清单 → fail-closed，交给模型
+            val p = resolveOpenApp(rest, labels) ?: return null
+            return gatedRun(context, p)
+        }
         val p = plan(text) ?: return null
+        return gatedRun(context, p)
+    }
+
+    /** 装配门禁 + 统一分发（plan/打开应用两条路共用） */
+    private fun gatedRun(context: Context, p: Plan): String? {
         if (!ToolRegistry.isEnabled(context, p.tool)) return null
         if (ChatStateHolder.currentGroupToolScope()?.excludes(p.tool) == true) return null
         return runCatching {
             ToolRegistry.execute(context, p.tool, p.args.toString())
         }.getOrElse { "执行失败：${it.message ?: it.javaClass.simpleName}，请稍后再试" }
+    }
+
+    /** launcher 可见应用名清单（与 [com.rokidlab.phone.ai.PhoneTools.openPhoneApp] 同一匹配集合） */
+    private fun launcherLabels(context: Context): List<String> {
+        val pm = context.packageManager
+        val intent = android.content.Intent(android.content.Intent.ACTION_MAIN)
+            .addCategory(android.content.Intent.CATEGORY_LAUNCHER)
+        return pm.queryIntentActivities(intent, 0)
+            .mapNotNull { runCatching { it.loadLabel(pm).toString() }.getOrNull() }
+            .filter { it.isNotBlank() }
+            .distinct()
     }
 }
