@@ -21,7 +21,8 @@ import kotlinx.coroutines.withContext
  * 开发者模式：收纳仅开发/排障用的入口（主设置页保持简洁）。
  *
  * 当前条目：查看眼镜状态、当前线路（WiFi/蓝牙隧道探测）、提交应用到商店
- * （进入 [DeveloperScreen] 表单）、导出日志、导出兼容性诊断。
+ * （进入 [DeveloperScreen] 表单）、问题反馈（[BugReportScreen]，2026-12-06
+ * 合并了原「导出日志」「导出兼容性诊断」两张卡）。
  *
  * ⚠️ 「本机执行环境」曾经长在这里（当时它没有正式入口，而"下载→解压→跑通 python"
  * 这条链必须在真机上验证过才算数）。链路验证通过后已迁到 [LocalExecScreen]，
@@ -39,6 +40,13 @@ internal fun DeveloperModeScreen(
     var showSubmitScreen by remember { mutableStateOf(false) }
     if (showSubmitScreen) {
         DeveloperScreen(onBack = { showSubmitScreen = false })
+        return
+    }
+
+    // 二级页：统一问题反馈（2026-12-06 合并原「导出日志」+「导出兼容性诊断」）
+    var showBugReport by remember { mutableStateOf(false) }
+    if (showBugReport) {
+        BugReportScreen(onBack = { showBugReport = false })
         return
     }
 
@@ -103,21 +111,13 @@ internal fun DeveloperModeScreen(
         )
         Spacer(modifier = Modifier.height(12.dp))
 
-        // 导出日志
+        // 问题反馈（合并原「导出日志」「导出兼容性诊断」：直推 Gitee Issue，
+        // 自动附带日志 + 兼容性诊断，支持文字描述 + 可选截图；页内有系统分享兜底）
         SettingsCard(
-            title = ctx.getString(R.string.export_log),
-            content = ctx.getString(R.string.export_log_desc),
+            title = ctx.getString(R.string.bug_report),
+            content = ctx.getString(R.string.bug_report_desc),
             color = BrewMagenta,
-            onClick = actions.onExportLog,
-        )
-        Spacer(modifier = Modifier.height(12.dp))
-
-        // 导出兼容性诊断
-        SettingsCard(
-            title = ctx.getString(R.string.export_compat_diag),
-            content = ctx.getString(R.string.export_compat_diag_desc),
-            color = BrewInfo,
-            onClick = actions.onExportCompatDiagnostics,
+            onClick = { showBugReport = true },
         )
         Spacer(modifier = Modifier.height(48.dp))
     }

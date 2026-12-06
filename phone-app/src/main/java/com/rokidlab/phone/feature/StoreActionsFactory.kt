@@ -92,8 +92,6 @@ internal fun MainActivity.buildStoreActions(): StoreActions = StoreActions(
         onSettingsReinstallRokidLink = { reinstallRokidLinkOnGlasses() },
         // 排障入口：主动拉眼镜端状态页（WiFi IP / ADB）。常规流程不弹。
         onSettingsOpenGlassesStatus = { openRokidLinkOnGlasses() },
-        onExportLog = { showExportLogDialog() },
-        onExportCompatDiagnostics = { exportCompatDiagnostics() },
         onToggleKeepAlive = { toggleKeepAlive() },
         onLaunchGlassAppViaSdk = { pkg, activity ->
             // 放 IO：launchApp 首段 session.cleanup() 为阻塞 IO，主线程同步调用会 ANR

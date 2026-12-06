@@ -2388,12 +2388,24 @@
     <!-- Developer Tools -->
     <string name="developer_title">Developer Tools</string>
     <string name="developer_subtitle">Submit apps to the RokidLab Store</string>
-    <string name="export_log">Export Log</string>
-    <string name="export_log_desc">Export runtime logs for issue reports</string>
+    <string name="bug_report">Report an Issue</string>
+    <string name="bug_report_desc">Submit to a Gitee Issue; logs and diagnostics attached automatically</string>
+    <string name="bug_report_desc_title">Describe the issue</string>
+    <string name="bug_report_hint">What did you do, what did you expect, and what actually happened? The more specific, the better.</string>
+    <string name="bug_report_auto_note">Device info, compatibility diagnostics and recent error logs are attached automatically; no personal identity data is included</string>
+    <string name="bug_report_images">Screenshots (optional, %1$d/%2$d selected)</string>
+    <string name="bug_report_add_image">Add screenshot</string>
+    <string name="bug_report_remove_image">Remove screenshot</string>
+    <string name="bug_report_submit">Submit Feedback</string>
+    <string name="bug_report_submitting">Submitting…</string>
+    <string name="bug_report_export">Export as File (fallback)</string>
+    <string name="bug_report_success">Submitted! Track progress on the Gitee issue: %1$s</string>
+    <string name="bug_report_failed">Submit failed: %1$s (use "Export as File" below to send feedback to the developer)</string>
+    <string name="bug_report_need_desc">Please describe the issue first</string>
+    <string name="bug_report_image_failed">Failed to read screenshot, skipped</string>
     <string name="save_log">Save Log</string>
     <string name="save_log_done">Log saved</string>
     <string name="save_log_failed">Failed to save log</string>
-    <string name="export_compat_diag">Compatibility Report</string>
     <!-- Voice management (chat reply voice) -->
     <string name="voice_manage_title">Voice</string>
     <string name="voice_manage_desc">Synced on glasses &amp; phone</string>
@@ -2433,8 +2445,6 @@
     <string name="demo_err_pull">Failed to pull video</string>
     <string name="demo_err_compose">Failed to compose</string>
     <string name="demo_notification_text">Recording phone screen and microphone</string>
-    <string name="save_compat_done">Compatibility diagnostics exported</string>
-    <string name="save_compat_failed">Failed to export compatibility diagnostics</string>
     <!-- On-device execution environment (self-hosted proot + Ubuntu rootfs): settings page -->
     <string name="settings_local_exec">On-device Environment</string>
     <string name="settings_local_exec_subtitle">Run Linux commands and scripts on the phone</string>

@@ -2407,12 +2407,24 @@
     <!-- 开发者工具 -->
     <string name="developer_title">开发者工具</string>
     <string name="developer_subtitle">提交应用到 RokidLab 商店</string>
-    <string name="export_log">导出日志</string>
-    <string name="export_log_desc">导出运行日志，便于反馈问题</string>
+    <string name="bug_report">问题反馈</string>
+    <string name="bug_report_desc">一键提交到 Gitee Issue，自动附带日志与兼容性诊断</string>
+    <string name="bug_report_desc_title">问题描述</string>
+    <string name="bug_report_hint">请描述你遇到的问题：做了什么操作、期望什么、实际发生了什么（越具体越好）</string>
+    <string name="bug_report_auto_note">提交时自动附带设备信息、兼容性诊断和最近的错误日志；不含任何个人身份信息</string>
+    <string name="bug_report_images">截图（可选，已选 %1$d/%2$d）</string>
+    <string name="bug_report_add_image">添加截图</string>
+    <string name="bug_report_remove_image">移除截图</string>
+    <string name="bug_report_submit">提交反馈</string>
+    <string name="bug_report_submitting">提交中…</string>
+    <string name="bug_report_export">导出文件分享（备用）</string>
+    <string name="bug_report_success">提交成功！可在 Gitee Issue 查看进展：%1$s</string>
+    <string name="bug_report_failed">提交失败：%1$s（可点下方「导出文件分享」把反馈发给开发者）</string>
+    <string name="bug_report_need_desc">请先简单描述问题</string>
+    <string name="bug_report_image_failed">截图读取失败，已跳过</string>
     <string name="save_log">保存日志</string>
     <string name="save_log_done">日志已保存</string>
     <string name="save_log_failed">日志保存失败</string>
-    <string name="export_compat_diag">兼容性诊断</string>
     <!-- 音色管理（对话播报音色） -->
     <string name="voice_manage_title">音色管理</string>
     <string name="voice_manage_desc">眼镜与手机同步发音</string>
@@ -2452,8 +2464,6 @@
     <string name="demo_err_pull">拉取视频失败</string>
     <string name="demo_err_compose">合成失败</string>
     <string name="demo_notification_text">正在录制手机画面与麦克风</string>
-    <string name="save_compat_done">兼容性诊断已导出</string>
-    <string name="save_compat_failed">兼容性诊断导出失败</string>
     <!-- 本机执行环境（自持 proot + Ubuntu rootfs）：正式设置页 -->
     <string name="settings_local_exec">本机执行环境</string>
     <string name="settings_local_exec_subtitle">在手机上运行 Linux 命令与脚本</string>

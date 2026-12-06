@@ -43,7 +43,8 @@ import java.util.Base64
 private const val TAG = "DeveloperScreen"
 private const val GITEE_OWNER = "dlover1314"
 private const val GITEE_REPO = "RokidBrew-Registry"
-private const val GITEE_API_BASE = "https://gitee.com/api/v5"
+/** internal：问题反馈页（BugReportScreen）共用同一个 API 端点与令牌 */
+internal const val GITEE_API_BASE = "https://gitee.com/api/v5"
 private const val APPS_JSON_PATH = "dist/apps.v1.json"
 
 /**
@@ -53,10 +54,10 @@ private const val APPS_JSON_PATH = "dist/apps.v1.json"
  * 生成方式：Gitee → 设置 → 私人令牌 → 生成新令牌（勾选 projects 权限）。
  *
  * 明文常量：属主（用户）确认本 token 为**官方允许明码**，仅操作自家仓库
- * RokidBrew-Registry（2026-10-18 拍板，S1 注入方案回退）。
+ * （2026-10-18 拍板，S1 注入方案回退；2026-12-06 起同时服务问题反馈页的 Issue 提交）。
  * 已加进 `checkNoHardcodedSecrets` 的 `allowedPlaintextTokens` 白名单。
  */
-private const val GITEE_TOKEN = "f79578621ec9da315fa31a80b6c8da8c"
+internal const val GITEE_TOKEN = "f79578621ec9da315fa31a80b6c8da8c"
 
 // ── 表单持久化 ──
 private const val PREFS_NAME = "developer_form"

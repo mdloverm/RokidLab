@@ -160,10 +160,6 @@ internal data class StoreActions(
     val onSettingsOpenGlassesStatus: () -> Unit = {},
     // 设置页 — 语言切换
     val onSwitchLanguage: (String) -> Unit,
-    // 设置页 — 导出日志
-    val onExportLog: () -> Unit,
-    // 设置页 — 导出兼容性诊断（ROM 指纹 / 蓝牙栈 / 投屏降级档位）
-    val onExportCompatDiagnostics: () -> Unit = {},
     // 设置页 — 后台保活开关
     val onToggleKeepAlive: () -> Unit = {},
     // ADB 工具 — 通过 SDK 启动眼镜端应用（替代 ADB shell）

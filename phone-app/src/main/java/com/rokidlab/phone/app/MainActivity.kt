@@ -877,29 +877,6 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    /**
-     * 导出兼容性诊断报告并分享。
-     *
-     * 与「导出日志」的区别：日志回答「刚才发生了什么」，诊断报告回答「这台机器是什么配置、
-     * 走到了哪一档」。投屏黑屏 / 手柄无响应这类问题，后者才是定位所需的输入，
-     * 也是把「用户说不行」变成可复现线索的最短路径。
-     */
-    internal fun exportCompatDiagnostics() {
-        runCatching {
-            val report = com.rokidlab.phone.util.RomFingerprint.compatReport(this@MainActivity)
-            val intent = LogCollector.createTextShareIntent(this@MainActivity, "RokidLab_Compat", report)
-            if (intent != null) {
-                startActivity(Intent.createChooser(intent, getString(R.string.export_compat_diag)))
-                Toast.makeText(this@MainActivity, getString(R.string.save_compat_done), Toast.LENGTH_SHORT).show()
-            } else {
-                Toast.makeText(this@MainActivity, getString(R.string.save_compat_failed), Toast.LENGTH_SHORT).show()
-            }
-        }.onFailure {
-            LogCollector.e("RokidLab", "exportCompatDiagnostics failed", it)
-            Toast.makeText(this@MainActivity, getString(R.string.save_compat_failed), Toast.LENGTH_SHORT).show()
-        }
-    }
-
     // ════════════════════════════════════════════════════════════════
     //  运行前置条件（权限 / 蓝牙 / 待执行操作）
     // ════════════════════════════════════════════════════════════════
