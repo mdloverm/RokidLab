@@ -87,9 +87,6 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import android.speech.RecognizerIntent
-import com.rokidlab.phone.permission.AppPermission
-import com.rokidlab.phone.permission.PermissionBridge
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -3167,48 +3164,6 @@ private fun ChatInputField(
     programLabel: String?,
 ) {
     val ctx = LocalContext.current
-    // ── 长按语音输入（ChatVoiceInput，2026-12-06）──
-    // 仅「输入框为空」时长按触发：非空时长按是选择/复制手势，不能抢；
-    // 空框时长按本来没有任何作用 ⇒ 零冲突。placeholder 文案同步提示了这个能力。
-    // 兜底链：系统引擎（SpeechRecognizer）→ 系统识别弹窗 → 如实提示不可用（见 ChatVoiceInput KDoc）。
-    var voiceActive by remember { mutableStateOf(false) }
-    var voicePartial by remember { mutableStateOf("") }
-    val voiceInput = remember { ChatVoiceInput(ctx) }
-    DisposableEffect(Unit) { onDispose { voiceInput.destroy() } }
-    val systemAsrLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.StartActivityForResult(),
-    ) { res ->
-        val text = res.data
-            ?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
-            ?.firstOrNull()?.trim().orEmpty()
-        if (text.isNotEmpty()) onInputChange(text)
-    }
-    fun startVoiceInput() {
-        // 录音权限走唯一申请入口（D2：禁自写「请去设置开启」类文案）
-        PermissionBridge.ensure(ctx, ctx.getString(R.string.chat_voice_need_mic), AppPermission.MIC)?.let { pending ->
-            Toast.makeText(ctx, pending, Toast.LENGTH_LONG).show()
-            return
-        }
-        if (ChatVoiceInput.isEngineAvailable(ctx)) {
-            voicePartial = ""
-            voiceActive = true
-            voiceInput.start(
-                onPartial = { voicePartial = it },
-                onDone = { text ->
-                    voiceActive = false
-                    if (text != null) onInputChange(text)
-                },
-                onError = { msg -> Toast.makeText(ctx, msg, Toast.LENGTH_SHORT).show() },
-            )
-        } else {
-            val intent = ChatVoiceInput.systemDialogIntent()
-            val launched = intent != null &&
-                runCatching { systemAsrLauncher.launch(intent) }.isSuccess
-            if (!launched) {
-                Toast.makeText(ctx, ctx.getString(R.string.chat_voice_unavailable), Toast.LENGTH_SHORT).show()
-            }
-        }
-    }
     var atDismissed by remember { mutableStateOf(false) }
     var kbDocs by remember { mutableStateOf<List<KbDocInfo>>(emptyList()) }
     LaunchedEffect(input.endsWith("@")) {
@@ -3276,15 +3231,6 @@ private fun ChatInputField(
             modifier = Modifier
                 .fillMaxWidth()
                 .heightIn(min = 38.dp)
-                // 长按（仅空框）= 语音输入：pointerInput(key) 只在空/非空翻转时重启，
-                // 闭包里的 isEmpty 恒与 UI 一致；非空时长按仍归文本选择手势管
-                .pointerInput(input.isEmpty()) {
-                    detectTapGestures(
-                        onLongPress = {
-                            if (input.isEmpty()) startVoiceInput()
-                        },
-                    )
-                }
                 // 进入编辑态时自动聚焦（否则键盘不弹，用户还得再点一下输入框）
                 .focusRequester(inputFocus),
             textStyle = TextStyle(color = BrewTextBright, fontSize = 18.sp, lineHeight = 25.sp),
@@ -3596,17 +3542,6 @@ private fun ChatInputField(
                     )
                 }
             }
-        }
-        // 语音输入进行中：浮层显示实时文本；点遮罩/取消 = 放弃（识别器随 onDone/onError 自毁，
-        // 这里关闭浮层前若还在跑要显式停掉，否则麦克风指示灯不灭）
-        if (voiceActive) {
-            ChatVoiceListeningDialog(
-                partial = voicePartial,
-                onCancel = {
-                    voiceInput.destroy()
-                    voiceActive = false
-                },
-            )
         }
     }
 }
