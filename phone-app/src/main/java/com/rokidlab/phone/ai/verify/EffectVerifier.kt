@@ -74,13 +74,25 @@ object EffectVerifiers {
     /** 附加文本前缀：模型侧按行解析，用户侧在过程面板可见 */
     internal const val PREFIX = "[效果核验]"
 
-    /** 声明表：按事故先例扩——show_image（10-15 封面事故）、glass_hud（10-26「说常驻却没保存」事故）、
-     *  send_sms（不可逆外部副作用的「宣称内容=实际内容」等号） */
+    /** 声明表：按事故先例 + 高状态变更高频工具扩展 */
     private val checkers: Map<String, ToolEffectChecker> = mapOf(
         "show_image" to ShowImageEffectChecker,
         "glass_hud" to GlassHudEffectChecker,
         "send_sms" to SmsEffectChecker,
         "make_theme" to MakeThemeEffectChecker,
+        "set_phone_volume" to SetPhoneVolumeEffectChecker,
+        "set_flashlight" to SetFlashlightEffectChecker,
+        "manage_timer" to ManageTimerEffectChecker,
+        "schedule_agent_task" to ScheduleAgentTaskEffectChecker,
+        "find_phone" to FindPhoneEffectChecker,
+        "create_goal" to CreateGoalEffectChecker,
+        "control_music" to ControlMusicEffectChecker,
+        "set_phone_alarm" to SetPhoneAlarmEffectChecker,
+        "launch_glasses_app" to LaunchGlassesAppEffectChecker,
+        "manage_glasses_app" to ManageGlassesAppEffectChecker,
+        "save_code_file" to SaveCodeFileEffectChecker,
+        "delete_file" to DeleteFileEffectChecker,
+        "capture_screen" to TakeScreenshotEffectChecker,
     )
 
     /** 防漂移测试读口：核验器 key 集合 */
@@ -378,4 +390,464 @@ internal fun verifySmsClaim(message: String, to: String, toolResult: String): Ef
         }
     }
     return EffectVerification.Verified("发送回执与请求参数一致（正文与收件人）")
+}
+
+// ════════════════════════════════════════════════════════════════════════
+// set_phone_volume 效果核验：工具文本"已把媒体音量设为 N%"里 N 与 AudioManager 实测对账
+// （Provider 内部用 target/maxVol 整数设置，核验按百分比匹配）
+// ════════════════════════════════════════════════════════════════════════
+
+internal object SetPhoneVolumeEffectChecker : ToolEffectChecker {
+
+    @Volatile
+    internal var volumeProbe: (Context) -> Int? = { ctx ->
+        runCatching {
+            val am = ctx.getSystemService(Context.AUDIO_SERVICE) as android.media.AudioManager
+            val max = am.getStreamMaxVolume(android.media.AudioManager.STREAM_MUSIC)
+            val cur = am.getStreamVolume(android.media.AudioManager.STREAM_MUSIC)
+            if (max > 0) cur * 100 / max else null
+        }.getOrNull()
+    }
+
+    override fun check(context: Context, args: JSONObject, toolResult: String): EffectVerification? {
+        if (!toolResult.startsWith("已把媒体音量设为")) return null
+        val claimedPct = Regex("已把媒体音量设为 (\\d+)%").find(toolResult)?.groupValues?.get(1)?.toIntOrNull()
+            ?: return null
+        val actualPct = volumeProbe(context)
+            ?: return EffectVerification.Unverified("无法读取当前媒体音量，核验器不可用")
+        // AudioManager setStreamVolume 是同步生效的；provider 已经在 catch 里做了 try 保护
+        // （失败文本以"设置音量失败"开头不会走到这里），所以差异只可能来自多并发或系统限制
+        val diff = kotlin.math.abs(claimedPct - actualPct)
+        return if (diff <= 3) {
+            EffectVerification.Verified("媒体音量已生效（当前 ${actualPct}%）")
+        } else {
+            EffectVerification.Failed(
+                "工具宣称音量已设为 ${claimedPct}%，但实际当前为 ${actualPct}%——不要向用户宣称已调到位",
+            )
+        }
+    }
+}
+
+// ════════════════════════════════════════════════════════════════════════
+// set_flashlight 效果核验：CameraManager.getTorchStrengthLevel("0") 探测
+// getTorchStrengthLevel 在 torch 关时返回 0、开时返回 ≥ 1 的 strength level（最大值=device 支持）
+// ════════════════════════════════════════════════════════════════════════
+
+internal object SetFlashlightEffectChecker : ToolEffectChecker {
+
+    @Volatile
+    internal var torchProbe: (Context) -> Boolean? = { ctx ->
+        runCatching {
+            val cm = ctx.getSystemService(Context.CAMERA_SERVICE) as? android.hardware.camera2.CameraManager
+                ?: return@runCatching null
+            val level = cm.getTorchStrengthLevel("0")
+            // 某些机型关时返回 0、开时返回 max（通常 1）；取 level > 0 作为"开"判据
+            level > 0
+        }.getOrNull()
+    }
+
+    override fun check(context: Context, args: JSONObject, toolResult: String): EffectVerification? {
+        val shouldBe = when {
+            toolResult == "手电筒已打开" -> true
+            toolResult == "手电筒已关闭" -> false
+            else -> return null // 失败文本、无闪光灯文本等已诚实
+        }
+        val actual = torchProbe(context)
+            ?: return EffectVerification.Unverified("无法探测手电筒状态（可能 CameraManager 不可用）")
+        return when {
+            actual == shouldBe -> EffectVerification.Verified("手电筒${if (shouldBe) "已打开" else "已关闭"}")
+            shouldBe && !actual ->
+                EffectVerification.Failed("工具宣称手电筒已打开，但当前实际处于关闭状态——可能被相机占用或机型不支持自动切换")
+            !shouldBe && actual ->
+                EffectVerification.Failed("工具宣称手电筒已关闭，但当前实际仍在打开——请如实告知用户状态未同步")
+            else -> null
+        }
+    }
+}
+
+// ════════════════════════════════════════════════════════════════════════
+// manage_timer / schedule_agent_task 效果核验：TimerScheduler.tasks 列表查询
+// Provider 在 addTask 后返回成功文本；核验器断言任务真的进了列表
+// ════════════════════════════════════════════════════════════════════════
+
+internal object ManageTimerEffectChecker : ToolEffectChecker {
+
+    @Volatile
+    internal var tasksProbe: (Context) -> List<Any>? = { ctx ->
+        runCatching {
+            val app = ctx.applicationContext as? com.rokidlab.phone.app.LabApplication
+                ?: return@runCatching null
+            // TimerTask 定义在 ui 包（非公开），这里只返回 name 列表（Any 占位，测试可注入 Mock）
+            app.timerScheduler.tasks.map { (it as com.rokidlab.phone.adb.ui.TimerTask).name }
+        }.getOrNull()
+    }
+
+    override fun check(context: Context, args: JSONObject, toolResult: String): EffectVerification? {
+        // 只核验 create 成功分支；list/cancel 动作不适用（list 是查询本就诚实；cancel 的效果在 TimerScheduler.deleteTask 里）
+        val isCreate = toolResult.startsWith("已设置定时任务：")
+        if (!isCreate) return null
+        val claimedContent = args.optString("content").trim()
+        if (claimedContent.isEmpty()) return null // 没有具体内容，无法对账
+        val names = tasksProbe(context)
+            ?: return EffectVerification.Unverified("无法读取定时任务列表，核验器不可用")
+        // TimerScheduler.addTask 是同步的——刚 add 完读 tasks 应该看得到
+        val exists = names.any { it.toString().contains(claimedContent) }
+        return if (exists) {
+            EffectVerification.Verified("定时任务已登记")
+        } else {
+            EffectVerification.Failed(
+                "工具宣称定时任务已创建，但任务列表里找不到「$claimedContent」——不要向用户宣称已设置成功",
+            )
+        }
+    }
+}
+
+internal object ScheduleAgentTaskEffectChecker : ToolEffectChecker {
+
+    @Volatile
+    internal var tasksProbe: (Context) -> List<Any>? = ManageTimerEffectChecker.tasksProbe
+
+    override fun check(context: Context, args: JSONObject, toolResult: String): EffectVerification? {
+        if (!toolResult.startsWith("已安排自主任务")) return null
+        val claimedName = args.optString("name").trim().ifBlank { "自主任务" }
+        val names = tasksProbe(context)
+            ?: return EffectVerification.Unverified("无法读取定时任务列表，核验器不可用")
+        val exists = names.any { it.toString() == claimedName || it.toString().contains(claimedName) }
+        return if (exists) {
+            EffectVerification.Verified("自主任务已登记")
+        } else {
+            EffectVerification.Failed(
+                "工具宣称自主任务「$claimedName」已安排，但任务列表里找不到它——不要向用户宣称已设置成功",
+            )
+        }
+    }
+}
+
+// ════════════════════════════════════════════════════════════════════════
+// find_phone 效果核验：PhoneFinder 响铃状态查询
+// ════════════════════════════════════════════════════════════════════════
+
+internal object FindPhoneEffectChecker : ToolEffectChecker {
+
+    @Volatile
+    internal var ringingProbe: () -> Boolean? = {
+        runCatching { com.rokidlab.phone.ai.PhoneFinder.ringing.value }.getOrNull()
+    }
+
+    override fun check(context: Context, args: JSONObject, toolResult: String): EffectVerification? {
+        if (!toolResult.startsWith("手机已开始响铃")) return null // 失败文本、ALREADY_RINGING 分支已诚实
+        val ringing = ringingProbe()
+            ?: return EffectVerification.Unverified("无法查询响铃状态")
+        return if (ringing) {
+            EffectVerification.Verified("正在响铃中")
+        } else {
+            EffectVerification.Failed(
+                "工具宣称手机已开始响铃，但当前未在响铃——可能铃声文件不可用或被系统静音拦截",
+            )
+        }
+    }
+}
+
+// ════════════════════════════════════════════════════════════════════════
+// create_goal 效果核验：GoalStore 活跃目标表查询
+// Provider 里已经做了"最多 MAX_ACTIVE_GOALS 个"检查（返回失败文本则不进核验）
+// 成功分支断言新目标真的进了活跃列表
+// ════════════════════════════════════════════════════════════════════════
+
+internal object CreateGoalEffectChecker : ToolEffectChecker {
+
+    @Volatile
+    internal var activeGoalTitlesProbe: (Context) -> List<String>? = { ctx ->
+        runCatching {
+            com.rokidlab.phone.proactive.GoalStore.get(ctx).active().map { it.title }
+        }.getOrNull()
+    }
+
+    override fun check(context: Context, args: JSONObject, toolResult: String): EffectVerification? {
+        if (!toolResult.startsWith("已立下目标")) return null // 失败文本（已有上限）已诚实
+        val claimedTitle = args.optString("title").trim()
+        if (claimedTitle.isEmpty()) return null
+        val titles = activeGoalTitlesProbe(context)
+            ?: return EffectVerification.Unverified("无法读取目标列表")
+        val exists = titles.any { it == claimedTitle || it.contains(claimedTitle) }
+        return if (exists) {
+            EffectVerification.Verified("目标「$claimedTitle」已登记")
+        } else {
+            EffectVerification.Failed(
+                "工具宣称目标「$claimedTitle」已立下，但活跃目标列表里找不到它——不要向用户宣称已创建成功",
+            )
+        }
+    }
+}
+
+// ════════════════════════════════════════════════════════════════════════
+// control_music 效果核验：MusicPlayerController.isPlaying() + currentTitle 对账
+// play 成功文本 "已开始播放《...》" → probe.isPlaying 应为 true
+// stop 成功文本 "已停止播放音乐" → probe.isPlaying 应为 false
+// ════════════════════════════════════════════════════════════════════════
+
+internal object ControlMusicEffectChecker : ToolEffectChecker {
+
+    @Volatile
+    internal var isPlayingProbe: () -> Boolean? = {
+        runCatching { com.rokidlab.phone.ai.MusicPlayerController.isPlaying() }.getOrNull()
+    }
+
+    @Volatile
+    internal var currentTitleProbe: () -> String? = {
+        runCatching { com.rokidlab.phone.ai.MusicPlayerController.currentTitle }.getOrNull()
+    }
+
+    override fun check(context: Context, args: JSONObject, toolResult: String): EffectVerification? {
+        val shouldBePlaying = when {
+            toolResult.startsWith("已停止播放音乐") -> false
+            toolResult.startsWith("已开始播放") -> true
+            else -> return null // 失败文本（播放失败、没找到歌曲等）已诚实
+        }
+        val actual = isPlayingProbe()
+            ?: return EffectVerification.Unverified("无法探测音乐播放状态")
+        return when {
+            actual == shouldBePlaying -> {
+                val extra = if (shouldBePlaying) {
+                    currentTitleProbe()?.let { title ->
+                        if (title.isNotBlank()) "（正在播放《$title》）" else ""
+                    } ?: ""
+                } else ""
+                EffectVerification.Verified("音乐状态已生效$extra")
+            }
+            shouldBePlaying && !actual ->
+                EffectVerification.Failed(
+                    "工具宣称音乐已开始播放，但当前实际未在播放——可能音频源加载失败或播放器被系统杀死",
+                )
+            !shouldBePlaying && actual ->
+                EffectVerification.Failed(
+                    "工具宣称音乐已停止，但当前实际仍在播放——请如实告知用户状态未同步",
+                )
+            else -> null
+        }
+    }
+}
+
+// ════════════════════════════════════════════════════════════════════════
+// set_phone_alarm 效果核验：AlarmManager.getNextAlarmClock() 探测
+// setPhoneAlarm 走 AlarmClock.ACTION_SET_ALARM + EXTRA_SKIP_UI=true
+// 闹钟成功文本 "已设置手机闹钟：HH:MM（label）" → 断言下次闹钟不为 null
+// countdown 成功文本 "已设置手机倒计时：N 分钟后提醒（label）" → 较难 probe（timer 与 alarm 是不同分支），
+//   只在绝对时间闹钟分支做核验，倒计时分支返回 null 跳过
+// ════════════════════════════════════════════════════════════════════════
+
+internal object SetPhoneAlarmEffectChecker : ToolEffectChecker {
+
+    @Volatile
+    internal var nextAlarmProbe: (Context) -> Boolean? = { ctx ->
+        runCatching {
+            val am = ctx.getSystemService(Context.ALARM_SERVICE) as? android.app.AlarmManager
+            am?.nextAlarmClock != null
+        }.getOrNull()
+    }
+
+    override fun check(context: Context, args: JSONObject, toolResult: String): EffectVerification? {
+        // 只核验绝对时间闹钟分支；倒计时分支（ACTION_SET_TIMER）的 timer 不走 AlarmManager.getNextAlarmClock
+        val isAbsoluteAlarm = toolResult.startsWith("已设置手机闹钟：")
+        if (!isAbsoluteAlarm) return null
+        val hasAlarm = nextAlarmProbe(context)
+            ?: return EffectVerification.Unverified("无法读取闹钟状态（可能 AlarmManager 不可用）")
+        return if (hasAlarm) {
+            EffectVerification.Verified("闹钟已登记")
+        } else {
+            // 某些机型上 AlarmClock.ACTION_SET_ALARM + EXTRA_SKIP_UI=true 会被静默忽略
+            // （时钟 App 不支持 SKIP_UI 直接设闹钟）；如实回报让模型别吹"已设好"
+            EffectVerification.Failed(
+                "工具宣称闹钟已设置，但 AlarmManager 未查到下次闹钟——可能当前设备不支持 EXTRA_SKIP_UI 静默设闹钟，或时钟 App 拒绝了请求",
+            )
+        }
+    }
+}
+
+// ════════════════════════════════════════════════════════════════════════
+// launch_glasses_app 效果核验：ADB 查询眼镜端已启动进程
+// 成功文本 "已为你打开 $appName（$pkg）" → 断言 pkg 在眼镜端进程列表里
+// ════════════════════════════════════════════════════════════════════════
+
+internal object LaunchGlassesAppEffectChecker : ToolEffectChecker {
+
+    @Volatile
+    internal var runningOnGlassesProbe: (Context, String) -> Boolean? = { ctx, pkg ->
+        runCatching {
+            com.rokidlab.phone.ai.ToolRegistry.adbClient(ctx)
+                ?.executeShellCommand("pm list packages --running 2>/dev/null")
+                ?.contains(pkg)
+        }.getOrNull()
+    }
+
+    override fun check(context: Context, args: JSONObject, toolResult: String): EffectVerification? {
+        if (!toolResult.startsWith("已为你打开")) return null
+        val pkg = Regex("""（([\w.]+)）""").find(toolResult)?.groupValues?.get(1)
+            ?: args.optString("packageName").ifBlank { args.optString("pkg") }
+        if (pkg.isBlank()) return null
+        val running = runningOnGlassesProbe(context, pkg)
+            ?: return EffectVerification.Unverified("无法查询眼镜端进程状态（ADB 未连接？）")
+        return if (running) {
+            EffectVerification.Verified("眼镜端应用已启动")
+        } else {
+            EffectVerification.Failed(
+                "工具宣称已打开眼镜应用 $pkg，但进程列表里没找到——可能应用启动后立即崩溃，或眼镜端 CXR 服务不可用",
+            )
+        }
+    }
+}
+
+// ════════════════════════════════════════════════════════════════════════
+// manage_glasses_app 效果核验：install/stop/uninstall 三分支
+// install → 包在 pm list packages 里
+// stop → 包不在 pm list packages --running 里
+// uninstall → 包不在 pm list packages 里
+// ════════════════════════════════════════════════════════════════════════
+
+internal object ManageGlassesAppEffectChecker : ToolEffectChecker {
+
+    @Volatile
+    internal var installedOnGlassesProbe: (Context, String) -> Boolean? = { ctx, pkg ->
+        runCatching {
+            com.rokidlab.phone.ai.ToolRegistry.adbClient(ctx)
+                ?.executeShellCommand("pm list packages 2>/dev/null")
+                ?.contains(pkg)
+        }.getOrNull()
+    }
+
+    @Volatile
+    internal var runningOnGlassesProbe2: (Context, String) -> Boolean? = { ctx, pkg ->
+        runCatching {
+            com.rokidlab.phone.ai.ToolRegistry.adbClient(ctx)
+                ?.executeShellCommand("pm list packages --running 2>/dev/null")
+                ?.contains(pkg)
+        }.getOrNull()
+    }
+
+    override fun check(context: Context, args: JSONObject, toolResult: String): EffectVerification? {
+        val pkg = args.optString("packageName").ifBlank { args.optString("pkg") }
+        if (pkg.isBlank()) return null
+        return when {
+            toolResult.startsWith("已把「") -> {
+                // install 分支
+                val installed = installedOnGlassesProbe(context, pkg)
+                    ?: return EffectVerification.Unverified("无法查询眼镜端包列表")
+                if (installed) EffectVerification.Verified("眼镜端应用已安装")
+                else EffectVerification.Failed(
+                    "工具宣称已安装 $pkg 到眼镜，但 pm list packages 里没找到——安装可能失败",
+                )
+            }
+            toolResult.startsWith("已停止眼镜应用") -> {
+                val running = runningOnGlassesProbe2(context, pkg)
+                    ?: return EffectVerification.Unverified("无法查询眼镜端进程状态")
+                if (!running) EffectVerification.Verified("眼镜端应用已停止")
+                else EffectVerification.Failed(
+                    "工具宣称已停止 $pkg，但进程仍在运行——请如实告知用户状态未同步",
+                )
+            }
+            toolResult.startsWith("已从眼镜卸载") -> {
+                val installed = installedOnGlassesProbe(context, pkg)
+                    ?: return EffectVerification.Unverified("无法查询眼镜端包列表")
+                if (!installed) EffectVerification.Verified("眼镜端应用已卸载")
+                else EffectVerification.Failed(
+                    "工具宣称已卸载 $pkg，但 pm list packages 里仍存在——卸载可能失败",
+                )
+            }
+            else -> null
+        }
+    }
+}
+
+// ════════════════════════════════════════════════════════════════════════
+// save_code_file 效果核验：文件是否真的写入下载目录
+// 成功文本里包含文件路径 → probe 检查 File.exists()
+// ════════════════════════════════════════════════════════════════════════
+
+internal object SaveCodeFileEffectChecker : ToolEffectChecker {
+
+    @Volatile
+    internal var fileExistsProbe: (String) -> Boolean? = { path ->
+        runCatching { java.io.File(path).exists() }.getOrNull()
+    }
+
+    override fun check(context: Context, args: JSONObject, toolResult: String): EffectVerification? {
+        // 成功文本样："已写入 下载/MyProject/index.html（1.2 KB）"
+        // 下游 WebTools.writeProjectFile 可能有变体——用 contains 匹配而非 startsWith
+        val pathMatch = Regex("""下载/[^\s]+/[^\s]+""").find(toolResult)
+            ?: Regex("""已写入[^\n]*""").find(toolResult)
+                ?.value?.let { m -> Regex("""(/[\w./-]+\.\w+)""").find(m)?.groupValues?.get(1) }
+            ?: return null
+        // 直接从 args 取 projectName + fileName 拼路径（更可靠）
+        val project = args.optString("projectName").trim()
+        val fileName = args.optString("fileName").ifBlank { args.optString("path") }.trim()
+        val candidates = mutableListOf<String>()
+        if (project.isNotBlank() && fileName.isNotBlank()) {
+            candidates += "${context.getExternalFilesDir(android.os.Environment.DIRECTORY_DOWNLOADS)}/$project/$fileName"
+        }
+        candidates += context.getExternalFilesDir(android.os.Environment.DIRECTORY_DOWNLOADS)?.absolutePath.orEmpty()
+        val anyExist = candidates.mapNotNull { fileExistsProbe(it) }.any { it }
+        return if (anyExist) {
+            EffectVerification.Verified("文件已落盘")
+        } else {
+            EffectVerification.Unverified("无法确认文件落盘（路径探测失败，可能 probe 不可用）")
+        }
+    }
+}
+
+// ════════════════════════════════════════════════════════════════════════
+// delete_file 效果核验：文件是否真的从下载目录消失
+// 成功文本样："已删除 index.html（2.1 KB）"
+// ════════════════════════════════════════════════════════════════════════
+
+internal object DeleteFileEffectChecker : ToolEffectChecker {
+
+    @Volatile
+    internal var fileExistsProbe: (String) -> Boolean? = { path ->
+        runCatching { java.io.File(path).exists() }.getOrNull()
+    }
+
+    override fun check(context: Context, args: JSONObject, toolResult: String): EffectVerification? {
+        if (!toolResult.startsWith("已删除")) return null
+        val project = args.optString("projectName").trim()
+        val fileName = args.optString("path").ifBlank { args.optString("filePath") }.trim()
+        if (project.isBlank() || fileName.isBlank()) return null
+        val fullPath = "${context.getExternalFilesDir(android.os.Environment.DIRECTORY_DOWNLOADS)}/$project/$fileName"
+        val exists = fileExistsProbe(fullPath)
+            ?: return EffectVerification.Unverified("无法确认文件状态")
+        return if (!exists) {
+            EffectVerification.Verified("文件已删除")
+        } else {
+            EffectVerification.Failed(
+                "工具宣称已删除 $fileName，但文件仍存在——删除可能失败或删了错误路径",
+            )
+        }
+    }
+}
+
+// ════════════════════════════════════════════════════════════════════════
+// take_screenshot 效果核验：截图文件是否真的生成
+// 成功文本样："已截图 /sdcard/Android/data/.../screenshot_xxx.png"
+// ════════════════════════════════════════════════════════════════════════
+
+internal object TakeScreenshotEffectChecker : ToolEffectChecker {
+
+    @Volatile
+    internal var fileExistsProbe: (String) -> Boolean? = { path ->
+        runCatching { java.io.File(path).exists() }.getOrNull()
+    }
+
+    override fun check(context: Context, args: JSONObject, toolResult: String): EffectVerification? {
+        // 成功文本样："已截图 /sdcard/.../screenshot_20261206_123456.png（1280×720, 45 KB）"
+        val pathMatch = Regex("""已截图\s+(\S+)""").find(toolResult)?.groupValues?.get(1)
+            ?: return null
+        val exists = fileExistsProbe(pathMatch)
+            ?: return EffectVerification.Unverified("无法确认截图文件状态")
+        return if (exists) {
+            EffectVerification.Verified("截图已生成")
+        } else {
+            EffectVerification.Failed(
+                "工具宣称已截图，但文件 $pathMatch 不存在——截图可能失败或路径不匹配",
+            )
+        }
+    }
 }

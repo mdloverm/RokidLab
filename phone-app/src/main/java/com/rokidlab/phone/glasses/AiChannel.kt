@@ -766,12 +766,16 @@ object AiChannel {
     const val CMD_PROCESS_DONE = "process_done"
 
     /**
-     * 一条过程步骤帧（眼镜端渲染的最小数据集：覆盖键 + 短名 + 摘要 + 状态名 + 步骤类型名）
+     * 一条过程步骤帧（眼镜端渲染的最小数据集：覆盖键 + 短名 + 摘要 + 状态名 + 步骤类型名 + 图标名）
      *
      * [kind] = 手机端 `AgentStep.Kind` 枚举名（字符串契约，与 [state] 同套约定：双端各映射
-     * 字形，不共享枚举）。眼镜端据此在状态圆点后画**步骤类型图标**（Material Outlined 字形，
-     * 与手机过程卡片同一套，字体子集见 [ProcessTimelineController.stepIconCodepoint]）；
+     * 字形，不共享枚举）。眼镜端据此在状态圆点后画**步骤类型图标**；
      * 空串 = 未知类型 → 不画图标（不猜）。
+     *
+     * [icon] = 手机端选定的图标名（v4.10 尾部可选新增，`StepIconMap.iconIdOf` 的产物，
+     * 对应眼镜端 `res/drawable/ic_step_<icon>.xml`）。v4.9 只传 kind 时图标由 kind 决定；
+     * v4.10 TOOL 按工具域细分后一个 kind 对应多个图标，kind 已不够用 ⇒ **图标选择权收归
+     * 手机端**，眼镜端只认 icon 名渲染。空串 = 旧手机端 → 眼镜端按 kind 兜底。
      */
     data class ProcessStepFrame(
         val key: String,
@@ -779,15 +783,16 @@ object AiChannel {
         val detail: String,
         val state: String,
         val kind: String = "",
+        val icon: String = "",
     )
 
     /**
-     * 编码 process_step：[cmd, version, key, label, detail, state, kind?]
+     * 编码 process_step：[cmd, version, key, label, detail, state, kind?, icon?]
      *
-     * ⚠️ [kind] 是**尾部可选字段**，故意不升 SCHEMA_VERSION：
+     * ⚠️ [kind] / [icon] 是**尾部可选字段**，故意不升 SCHEMA_VERSION：
      *  - 位置 0–5 完全不变 ⇒ 已装的旧手机端/旧眼镜按原偏移解析照常工作（只是没图标），
      *    而升版会让旧端对**所有** cmd（含 ai_config）返回 null 丢弃 —— 爆炸半径远大于收益；
-     *  - 反向兼容：旧手机端下发 6 字段帧时 [kind] 为 null → 兜底空串 → 不画图标。
+     *  - 反向兼容：旧手机端下发 6/7 字段帧时 [kind]/[icon] 为 null → 兜底空串。
      * 未来若要改位置 0–5 内的字段，才必须 +1。
      */
     fun encodeProcessStep(
@@ -796,8 +801,9 @@ object AiChannel {
         detail: String,
         state: String,
         kind: String = "",
+        icon: String = "",
     ): List<String> =
-        listOf(CMD_PROCESS_STEP, SCHEMA_VERSION.toString(), key, label, detail, state, kind)
+        listOf(CMD_PROCESS_STEP, SCHEMA_VERSION.toString(), key, label, detail, state, kind, icon)
 
     /**
      * 解析 process_step 载荷。
@@ -813,6 +819,7 @@ object AiChannel {
             detail = fields[4].orEmpty(),
             state = fields[5]?.takeIf { it.isNotBlank() } ?: "RUNNING",
             kind = fields.getOrNull(6)?.takeIf { it.isNotBlank() } ?: "",
+            icon = fields.getOrNull(7)?.takeIf { it.isNotBlank() } ?: "",
         )
     }
 

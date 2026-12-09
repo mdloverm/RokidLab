@@ -3,6 +3,7 @@ package com.rokidlab.phone.store
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -34,6 +35,10 @@ import com.rokidlab.phone.design.BrewChat
 import com.rokidlab.phone.design.BrewCoral
 import com.rokidlab.phone.design.BrewMuted
 import com.rokidlab.phone.design.BrewPanel
+import com.rokidlab.phone.guide.TourKey
+import com.svenjacobs.reveal.RevealShape
+import com.svenjacobs.reveal.RevealState
+import com.svenjacobs.reveal.revealable
 
 /**
  * 标题栏图标的统一尺寸。
@@ -73,6 +78,8 @@ internal fun ChatHeader(
     /** 当前会话标题（取代固定的「乐奇聊天」：多会话下用户需要知道自己在哪个对话里） */
     sessionTitle: String,
     onOpenSessions: () -> Unit,
+    /** 使用教学聚光灯状态 */
+    revealState: RevealState,
 ) {
     Row(
         modifier = Modifier
@@ -88,6 +95,12 @@ internal fun ChatHeader(
             modifier = Modifier
                 .weight(1f)
                 .clickable { onOpenSessions() }
+                .revealable(
+                    key = TourKey.CHAT_TITLE,
+                    state = revealState,
+                    shape = RevealShape.RoundRect(12.dp),
+                    padding = PaddingValues(4.dp),
+                )
                 .padding(vertical = 2.dp),
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -128,7 +141,12 @@ internal fun ChatHeader(
         // 空座零宽，四个原生图标按钮不受影响（"让位但不夺权"，见 DshSeatHost KDoc 的已知差异）。
         ChatHeaderUtilitiesSeat()
         // 本机模式：图标本身就是状态（眼镜=走眼镜播报 / 手机=只在本机跑，不连眼镜也能聊）
-        IconButton(onClick = onToggleLocalOnly, modifier = Modifier.size(ICON_BUTTON_SIZE)) {
+        IconButton(
+            onClick = onToggleLocalOnly,
+            modifier = Modifier
+                .size(ICON_BUTTON_SIZE)
+                .revealable(TourKey.CHAT_LOCAL_ONLY, revealState, RevealShape.Circle, PaddingValues(2.dp)),
+        ) {
             if (localOnly) {
                 Icon(
                     imageVector = Icons.Filled.PhoneAndroid,
@@ -148,7 +166,12 @@ internal fun ChatHeader(
         // 环境音持续录入：图标本身就是状态（开=琥珀「聆听模式」/ 关=与其他三钮同色同大小）。
         // Hearing 字形比自绘 ic_glasses 视觉偏大，用 20dp 与另外三钮视觉平衡。
         // 开启后眼镜远场麦听到的每句话自动作为新消息进对话；默认关、不持久（App 重启回到关闭态）。
-        IconButton(onClick = onToggleAmbient, modifier = Modifier.size(ICON_BUTTON_SIZE)) {
+        IconButton(
+            onClick = onToggleAmbient,
+            modifier = Modifier
+                .size(ICON_BUTTON_SIZE)
+                .revealable(TourKey.CHAT_AMBIENT, revealState, RevealShape.Circle, PaddingValues(2.dp)),
+        ) {
             Icon(
                 imageVector = Icons.Filled.Hearing,
                 contentDescription = stringResource(R.string.chat_ambient_listen),
@@ -156,7 +179,12 @@ internal fun ChatHeader(
                 modifier = Modifier.size(20.dp),
             )
         }
-        IconButton(onClick = onClearChat, modifier = Modifier.size(ICON_BUTTON_SIZE)) {
+        IconButton(
+            onClick = onClearChat,
+            modifier = Modifier
+                .size(ICON_BUTTON_SIZE)
+                .revealable(TourKey.CHAT_CLEAR, revealState, RevealShape.Circle, PaddingValues(2.dp)),
+        ) {
             Icon(
                 imageVector = Icons.Filled.DeleteSweep,
                 contentDescription = stringResource(R.string.chat_clear),
@@ -164,7 +192,12 @@ internal fun ChatHeader(
                 modifier = Modifier.size(ICON_SIZE),
             )
         }
-        IconButton(onClick = onOpenSettings, modifier = Modifier.size(ICON_BUTTON_SIZE)) {
+        IconButton(
+            onClick = onOpenSettings,
+            modifier = Modifier
+                .size(ICON_BUTTON_SIZE)
+                .revealable(TourKey.CHAT_AI_SETTINGS, revealState, RevealShape.Circle, PaddingValues(2.dp)),
+        ) {
             Icon(
                 imageVector = Icons.Filled.Settings,
                 contentDescription = stringResource(R.string.chat_settings),

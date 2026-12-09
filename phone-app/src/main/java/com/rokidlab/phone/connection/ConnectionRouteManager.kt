@@ -276,6 +276,38 @@ class ConnectionRouteManager(private val context: Context) {
         }
 
     /**
+     * 返回访问眼镜 [port] 的**全部**可用 HTTP 端点（WiFi 优先 + 蓝牙隧道兜底），保序去重。
+     *
+     * 为什么需要它（2026-12-07 AIUI「更新重装」双线路失败驱动，别改回去）：
+     * [resolveHttpEndpoint] 只挑一条线路。一旦 WiFi 探不到就选蓝牙隧道，调用方
+     * 「失败降级」再调 [tunnelTo] 拿到的还是同一条隧道 —— 等于没有兜底。
+     * 两条线路（WiFi 回环中继 / 蓝牙转发）的终点都是眼镜 8848 WebServer，
+     * 但起点物理独立，任一可用即应能上传。这里显式把两条都列出来，
+     * 交给调用方逐一尝试、任一成功即可。
+     *
+     * 只读探测，不写线路缓存、不改失败计数：WiFi 可达性用 adbd 5555 常驻探针
+     * （[probeWifiHost]，8848 按需自毁不能拿来判主机可达），蓝牙只要能建隧道即算一条。
+     * WiFi 地址走与 [resolveHttpEndpoint] 相同的明文白名单合规处理。
+     */
+    suspend fun allHttpEndpoints(wifiIp: String, port: Int): List<HttpEndpoint> =
+        withContext(Dispatchers.IO) {
+            val out = ArrayList<HttpEndpoint>()
+            if (wifiIp.isNotBlank() && !looksLikeOwnAddress(wifiIp) && probeWifiHost(wifiIp)) {
+                val wifiEp = if (wifiIp in CLEARTEXT_ALLOWED_HOSTS) {
+                    HttpEndpoint(wifiIp, port)
+                } else {
+                    HttpEndpoint("127.0.0.1", wifiRelay.endpointFor(wifiIp, port))
+                }
+                if (wifiEp !in out) out.add(wifiEp)
+            }
+            tunnelTo(port)?.let { btPort ->
+                val btEp = HttpEndpoint("127.0.0.1", btPort)
+                if (btEp !in out) out.add(btEp)
+            }
+            out
+        }
+
+    /**
      * 最近一次「WiFi 线路连接失败」的时间戳（WiFi 断线信号）。
      *
      * 与 [BtTunnelClient.lastConnectFailureAt] 对称：命中缓存的 WiFi 线路据此立即失效，

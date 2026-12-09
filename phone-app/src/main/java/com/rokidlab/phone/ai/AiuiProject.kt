@@ -47,6 +47,18 @@ object AiuiProject {
     private const val GLASSES_WEB_PORT = 8848
 
     /**
+     * 眼镜 WebServer 的开关落点（2026-12-07 反编译 AssistServer 1.30.012 实证）。
+     *
+     * `WebServerService.configWebServer()` 读 `Settings.Global` 的这个键：为 1 才绑 8848。
+     * 键名与组件名属固件内部约定，若 OTA 后拉起失效，按同法重新反编译
+     * `/product/app/RokidSpriteAssistServer/RokidSpriteAssistServer.apk` 核对
+     * `WebServerService.configWebServer` 里的 const-string。
+     */
+    private const val GLASSES_WS_SETTING_KEY = "rokid_er_remote_transmission"
+    private const val GLASSES_WS_COMPONENT =
+        "com.rokid.os.sprite.assistserver/com.rokid.glass.webserver.WebServerService"
+
+    /**
      * 官方 AIUI（REMOTE_SYNC 策略）在眼镜上的落盘目录。
      *
      * 2026-10-04 抓「陀螺战士」官方下载实测确认：商店同步的包落
@@ -369,31 +381,28 @@ object AiuiProject {
      */
     fun pullAixFromGlasses(context: Context, remotePath: String, localFile: File): String? {
         val app = context.applicationContext as? LabApplication ?: return "应用上下文异常"
-        // 8848 WebServer 按需启动 / 空闲 90s 自毁，先广播拉起再选线路
+        // 8848 WebServer 按需启动 / 空闲 90s 自毁，先探活+按需拉起
         ensureGlassesWebServer(app)
-        runCatching { if (localFile.exists()) localFile.delete() }
         localFile.parentFile?.mkdirs()
-        val wifiIp = app.glassesIp
-        // 2026-10-31 修复：WiFi 线路走 resolveHttpEndpoint（真实 IP 不在 NSC 明文白名单时
-        // 自动换回环中继）。旧实现直连真实 IP 被 CleartextNotPermitted 拒 → 降级蓝牙，
-        // 而选路探测永远乐观选 WiFi → 每次都白探一遍再降级，「连了 WiFi 也全走蓝牙」。
-        val endpoint = runBlocking { app.routeManager.resolveHttpEndpoint(wifiIp, GLASSES_WEB_PORT) }
-        return when {
-            endpoint != null -> try {
-                postAixDownload(remotePath, endpoint.host, endpoint.port, localFile)
-            } catch (e: IOException) {
-                // WiFi 端点失败（8848 未监听 ECONNREFUSED / 眼镜离网）一律降级蓝牙隧道重试
-                Log.w(
-                    TAG,
-                    "download via ${endpoint.host}:${endpoint.port} failed " +
-                        "(${e.javaClass.simpleName}: ${e.message}), 降级蓝牙隧道重试",
-                )
-                app.routeManager.noteWifiFailure()
-                val localPort = app.routeManager.tunnelTo(GLASSES_WEB_PORT) ?: throw e
-                postAixDownload(remotePath, "127.0.0.1", localPort, localFile)
-            }
-            else -> "无法连接到眼镜（WiFi 与蓝牙隧道均不可用），请先确认手机与眼镜已连接"
+        // 与上传同款双线路兜底：WiFi 回环中继 + 蓝牙隧道逐一试（见 uploadAcrossRoutes 注释）。
+        // 每条线路重试前先删掉上次可能写入的半截文件，避免失败残留被当成功。
+        val endpoints = runBlocking(Dispatchers.IO) {
+            app.routeManager.allHttpEndpoints(app.glassesIp, GLASSES_WEB_PORT)
         }
+        if (endpoints.isEmpty()) return "no route（WiFi 与蓝牙隧道均不可用）"
+        val failures = mutableListOf<String>()
+        for (ep in endpoints) {
+            runCatching { if (localFile.exists()) localFile.delete() }
+            val err = try {
+                postAixDownload(remotePath, ep.host, ep.port, localFile)
+            } catch (e: IOException) {
+                "${e.javaClass.simpleName}: ${e.message}"
+            }
+            if (err == null) return null
+            failures += "${ep.host}:${ep.port} $err"
+            Log.w(TAG, "download via ${ep.host}:${ep.port} failed: $err")
+        }
+        return failures.joinToString("; ").ifEmpty { "下载失败（无明细）" }
     }
 
     /** 单次 HTTP 文件下载（不换线路）；null = 成功，否则为失败原因 */
@@ -453,6 +462,23 @@ object AiuiProject {
         val hasBareScript = Regex("<script\\s*>").containsMatchIn(content) ||
             Regex("<script>").containsMatchIn(content)
         return when {
+            hasWechatMethodsWrapper(content) ->
+                "页面用了微信小程序的 `methods: { ... }` 包裹方法，ink 运行时不认这个结构：" +
+                    "方法必须平铺在 export default 顶层（data/onLoad/onKeyDown/onTapItem/tick… 都是顶层字段）。" +
+                    "否则 this.xxx() 全部是 undefined，onLoad 第一句就抛 `TypeError: not a function`，" +
+                    "整页永远停在 data 的初始占位值（真机实测 today-news：时间 --:--、定位中、无新闻）。" +
+                    "请把 methods 块整体删掉、里面的方法直接移到 export default 对象里（见 lab-runtime §6）"
+            undefinedThisMethods(content).isNotEmpty() -> {
+                val names = undefinedThisMethods(content).joinToString("、")
+                "页面里调用了 this.$names() 但这些方法没有定义（真机实测 today-news v3：整页重写时漏掉 enter()/back()，" +
+                    "单击/双击直接抛 TypeError: not a function 没反应）。请把这些方法补成 export default 顶层的方法；" +
+                    "若是框架内置方法（如 setData）请保留原名不要改。"
+            }
+            hasLocalDateClock(content) ->
+                "页面用 `new Date()` 取时间，但 ink wasm 里的 Date 被虚拟化（真机实测 today-news v3：显示 9月2日 22:15，" +
+                    "而真实是 12月7日 11:01）。取真实时间必须调用工具 `globalThis.Lab.callTool('get_current_time', {}, cb)`，" +
+                    "从回执「当前时间：2026年12月7日 星期一 11:01」里解析时刻与日期。" +
+                    "（需要相对计时/节流间隔时用 Date.now()，它不受影响。）"
             hasTemplate && !hasPage ->
                 "不能使用 <template> 作为页面根标签（这是 Vue 写法）。" +
                     "请按 AIUI .ink 四块结构重写：<script def>（页面配置 JSON）+ <script setup>（export default 逻辑）+ <page>（WXML 模板根）+ <style>（样式）"
@@ -469,6 +495,65 @@ object AiuiProject {
                 "缺少 <script def> 页面配置块（JSON：navigationBarTitleText 等）。请补上 <script def>…</script>"
             else -> null
         }
+    }
+
+    /**
+     * 检测微信小程序风格的 `methods: { ... }` 包裹（ink 运行时不支持，2026-12-07 today-news 真机事故）。
+     *
+     * ink 的页面对象就是普通对象：data / onLoad / onKeyDown / 业务方法全部平铺在 export default 顶层。
+     * 一旦把方法塞进 `methods:` 子对象，引擎不会把它们挂到页面实例上，`this.tick()` 即为 undefined
+     * → onLoad 首句抛 `TypeError: not a function`，后续取数全部中断，页面停在初始占位值。
+     *
+     * 误报防御：只认 `methods` 后紧跟 `:` 与 `{` 的对象字面量形态，且先剥掉行注释/块注释与字符串字面量，
+     * 避免「文档注释里提到 methods:{}」或「文案里有 methods: {」被误杀（宁可漏放，不可错拦合法生成）。
+     */
+    internal fun hasWechatMethodsWrapper(content: String): Boolean {
+        return Regex("""\bmethods\s*:\s*\{""").containsMatchIn(stripCommentsAndStrings(content))
+    }
+
+    /**
+     * 剥掉 JS 注释与字符串字面量后再做静态匹配，避免「注释里提到某写法」或「文案里有该字样」误杀。
+     * 宁可漏放，不可错拦合法生成（拦错会阻断 agent 的工具循环）。
+     */
+    private fun stripCommentsAndStrings(content: String): String = content
+        .replace(Regex("""/\*[\s\S]*?\*/"""), " ")
+        .replace(Regex("""//[^\n]*"""), " ")
+        .replace(Regex("""'(?:\\.|[^'\\])*'"""), "''")
+        .replace(Regex("""\u0022(?:\\.|[^"\\])*\u0022"""), "''")
+        .replace(Regex("""`(?:\\.|[^`\\])*`"""), "''")
+
+    /**
+     * 检测页面里用 `new Date()` 取真实时间（2026-12-07 today-news v3 事故：显示 9月2日 22:15）。
+     *
+     * ink wasm 里的 Date 被虚拟化，拿到的时刻/日期完全错；真实时间只能走 get_current_time 工具。
+     * ⚠️ 只拦 `new Date(...)`，不拦 `Date.now()`——后者用于节流/双击时间窗的相对时间差，仍然有效。
+     */
+    internal fun hasLocalDateClock(content: String): Boolean =
+        Regex("""\bnew\s+Date\s*\(""").containsMatchIn(stripCommentsAndStrings(content))
+
+    /**
+     * 检测 `this.xxx()` 调用了但页面对象里没有定义 xxx（2026-12-07 today-news v3 事故：
+     * 整页重写时 enter()/back() 只有调用没有定义 → this.enter() 抛 TypeError，单击没反应）。
+     *
+     * 做法：在 <script setup> 里取所有 `this.M()` 调用名，减去所有顶层 `M(...) {` 定义名与框架内置白名单。
+     * 差集非空即返回（按出现顺序）。字符串/注释先剥离；白名单覆盖 setData 等宿主注入方法。
+     * 保守原则：只认 setup 块内的显式调用，拿不准的（别名 self.x()/间接调用）不拦。
+     */
+    internal fun undefinedThisMethods(content: String): List<String> {
+        val setup = Regex("""<script\s+setup[^>]*>([\s\S]*?)</script>""")
+            .find(content)?.groupValues?.get(1) ?: return emptyList()
+        val clean = stripCommentsAndStrings(setup)
+        val builtin = setOf(
+            "setData", "getData", "triggerEvent", "selectComponent", "createSelectorQuery",
+            "callTool", "onHostMessage", "hasOwnProperty", "toString", "valueOf"
+        )
+        // 顶层方法定义：data/onLoad/enter() { ... } 形态（含带参）
+        val defined = Regex("""(?:^|[,{\s])([A-Za-z_][\w]*)\s*\([^)]*\)\s*\{""")
+            .findAll(clean).map { it.groupValues[1] }.toSet() + builtin
+        // 调用名（保持出现顺序、去重）
+        val called = Regex("""this\.([A-Za-z_][\w]*)\s*\(""")
+            .findAll(clean).map { it.groupValues[1] }.distinct()
+        return called.filterNot { it in defined }.toList()
     }
 
     /**
@@ -857,19 +942,44 @@ object AiuiProject {
 
     /** [uploadAixToGlasses] 的实际逻辑（已在 IO 线程执行） */
     private fun doUploadAixToGlasses(context: Context, app: LabApplication, file: File): String? {
-        // 眼镜开发者 WebServer（AssistServer 内 WebServerService，8848）空闲约 90s 会
-        // 自动 onDestroy 释放端口；若未运行，蓝牙隧道转发目标 8848 会 ECONNREFUSED
-        // （眼镜日志：BtTunnelServer Connection failed /127.0.0.1:8848 ECONNREFUSED）
-        // → 隧道关闭 → 手机端 unexpected end of stream / EOFException size=0。
-        // 上传前先广播拉起；失败再拉起一次重试。
-        ensureGlassesWebServer(app)
-        var lastErr = uploadOnce(context, app, file)
-        if (lastErr != null) {
-            Log.w(TAG, "uploadAixToGlasses first attempt failed: $lastErr; retry after ensuring webserver")
-            ensureGlassesWebServer(app)
-            lastErr = uploadOnce(context, app, file)
+        // 眼镜开发者 WebServer（AssistServer 内 WebServerService，8848）空闲约 90s 自毁；
+        // 未运行时两条线路终点都 ECONNREFUSED → 手机端 EOFException size=0。
+        // 先探活+按需拉起，再在 WiFi/蓝牙两条线路上逐一上传；首轮失败则 force 重拉起重试。
+        var ready = ensureGlassesWebServer(app)
+        var err = uploadAcrossRoutes(app, file)
+        if (err == null) return null
+
+        Log.w(TAG, "uploadAixToGlasses first attempt failed: $err; force re-ensure webserver and retry")
+        ready = ready or ensureGlassesWebServer(app, force = true)
+        err = uploadAcrossRoutes(app, file)
+        if (err == null) return null
+
+        return aixUploadHint(ready, err)
+    }
+
+    /**
+     * 在全部可用线路（WiFi 回环中继 + 蓝牙隧道）上逐一上传 .aix，任一成功即返回 null。
+     *
+     * 与旧 uploadOnce 只走 resolve 选中的单条线路不同：两条线路物理独立，
+     * 一条的 8848 转发失败不代表另一条也失败（虽然终点同为 8848，起点可达性不同）。
+     * 失败时把每条线路的报错拼进 err，供 aixUploadHint 分流。
+     */
+    private fun uploadAcrossRoutes(app: LabApplication, file: File): String? {
+        val endpoints = runBlocking(Dispatchers.IO) {
+            app.routeManager.allHttpEndpoints(app.glassesIp, GLASSES_WEB_PORT)
         }
-        return lastErr
+        if (endpoints.isEmpty()) return "no route（WiFi 与蓝牙隧道均不可用）"
+        val failures = mutableListOf<String>()
+        for (ep in endpoints) {
+            try {
+                val err = postAixUpload(file, ep.host, ep.port)
+                if (err == null) return null
+                failures += "${ep.host}:${ep.port} $err"
+            } catch (e: IOException) {
+                failures += "${ep.host}:${ep.port} ${e.javaClass.simpleName}: ${e.message}"
+            }
+        }
+        return failures.joinToString("; ").ifEmpty { "上传失败（无明细）" }
     }
 
     /** [deleteOnce] 结果：成功 / 文件不存在（继续试下一候选路径） */
@@ -916,25 +1026,24 @@ object AiuiProject {
      */
     private fun deleteOnce(app: LabApplication, path: String): String {
         return try {
-            // 与 uploadOnce 同款线路解析（resolveHttpEndpoint：WiFi 走明文白名单合规端点），失败回落蓝牙隧道
-            val wifiIp = app.glassesIp
-            val endpoint = runBlocking { app.routeManager.resolveHttpEndpoint(wifiIp, GLASSES_WEB_PORT) }
-            when {
-                endpoint != null -> try {
-                    postAixDelete(path, endpoint.host, endpoint.port)
-                } catch (e: IOException) {
-                    // WiFi 端点失败（8848 未监听 / 眼镜离网）一律降级蓝牙隧道重试
-                    Log.w(
-                        TAG,
-                        "delete via ${endpoint.host}:${endpoint.port} failed " +
-                            "(${e.javaClass.simpleName}: ${e.message}), 降级蓝牙隧道重试",
-                    )
-                    app.routeManager.noteWifiFailure()
-                    val localPort = app.routeManager.tunnelTo(GLASSES_WEB_PORT) ?: throw e
-                    postAixDelete(path, "127.0.0.1", localPort)
-                }
-                else -> return "无法连接到眼镜（WiFi 与蓝牙隧道均不可用）"
+            // 与上传/下载同款双线路兜底（allHttpEndpoints）：WiFi 与蓝牙逐一试。
+            val endpoints = runBlocking(Dispatchers.IO) {
+                app.routeManager.allHttpEndpoints(app.glassesIp, GLASSES_WEB_PORT)
             }
+            if (endpoints.isEmpty()) return "无法连接到眼镜（WiFi 与蓝牙隧道均不可用）"
+            var lastErr = ""
+            for (ep in endpoints) {
+                val r = try {
+                    postAixDelete(path, ep.host, ep.port)
+                } catch (e: IOException) {
+                    "${e.javaClass.simpleName}: ${e.message}"
+                }
+                // 成功或「文件不存在」（业务结论，换线路也无意义）直接返回
+                if (r == DEL_OK || r == DEL_NOT_FOUND) return r
+                lastErr = "${ep.host}:${ep.port} $r"
+                Log.w(TAG, "delete via ${ep.host}:${ep.port} failed: $r")
+            }
+            lastErr.ifEmpty { "删除请求失败（无明细）" }
         } catch (e: Exception) {
             Log.e(TAG, "deleteAixOnGlasses failed: $path", e)
             "删除请求失败：${e.message ?: e.javaClass.simpleName}"
@@ -972,68 +1081,134 @@ object AiuiProject {
         }
     }
 
-    /** 上次 ensureGlassesWebServer 成功广播的时间戳（节流用） */
+    /** 上次 ensureGlassesWebServer 探活/广播的时间戳（节流用） */
     @Volatile
     private var lastWebServerEnsureAt = 0L
 
+    /** 上次 ensureGlassesWebServer 是否真的探到 8848 活着（节流只认成功，失败不吞重试） */
+    @Volatile
+    private var lastWebServerAlive = false
+
     /**
-     * 通过 ADB-over-蓝牙隧道在眼镜上发广播拉起开发者 WebServer（8848）。
-     * 广播 action/cmd 与眼镜端 AssistServer 的 WebServerService 约定一致
-     * （com.rokid.glass.er.webserver.command / running_start）；
-     * 服务已在运行时该命令幂等（仅复用已绑定端口，不重复 bind）。
+     * 把上传/探活阶段的一堆错误文本归类成可直接给用户看的提示。
+     * 纯函数（无 Android 依赖），供 JVM 单测覆盖三种失败形态。
      *
-     * 30s 内已确保过则直接跳过（连续拉多个包时不重复广播 + 白等 2.5s）。
+     * 判据来自 2026-12-07 真机日志：8848 未就绪时两条线路都是
+     * `unexpected end of stream` / `EOFException size=0`；线路本身不通时
+     * `allHttpEndpoints` 直接返回空（no route）。
      */
-    private fun ensureGlassesWebServer(app: LabApplication) {
-        if (System.currentTimeMillis() - lastWebServerEnsureAt < 30_000) return
-        val cmd = "am broadcast -a com.rokid.glass.er.webserver.command --es cmd running_start"
+    internal fun aixUploadHint(webServerReady: Boolean, errText: String): String {
+        val t = errText.lowercase()
+        val downSignals = listOf(
+            "unexpected end of stream", "eofexception", "end of stream",
+            "size=0", "connection refused", "econnrefused", "reset by peer",
+        )
+        val noRouteSignals = listOf("no route", "没有可用线路", "均不可用", "timeout", "timed out")
+        return when {
+            !webServerReady && downSignals.any { t.contains(it) } ->
+                "眼镜端开发者服务（8848）未就绪，已尝试自动拉起仍失败。" +
+                    "请确认眼镜 AssistServer 已启动后重试。原文：$errText"
+            !webServerReady || noRouteSignals.any { t.contains(it) } ->
+                "连不上眼镜：WiFi 与蓝牙隧道均不可用，请确认眼镜已配对并连接。" +
+                    "原文：$errText"
+            else -> "上传到眼镜失败：$errText"
+        }
+    }
+
+    /**
+     * 真实探活眼镜 8848 WebServer：在**所有**可用线路上发一个轻量 GET，
+     * 只要拿到任意 HTTP 响应码就说明服务在监听（GET / 即使 404 也算活着）。
+     * 走 allHttpEndpoints 双线路，任一通即可。
+     */
+    private fun probeWebServerAlive(app: LabApplication): Boolean {
+        val endpoints = runBlocking(Dispatchers.IO) {
+            app.routeManager.allHttpEndpoints(app.glassesIp, GLASSES_WEB_PORT)
+        }
+        for (ep in endpoints) {
+            var conn: HttpURLConnection? = null
+            try {
+                conn = URL("http://${ep.host}:${ep.port}/").openConnection() as HttpURLConnection
+                conn.requestMethod = "GET"
+                conn.connectTimeout = 2500
+                conn.readTimeout = 2500
+                conn.responseCode // 任意状态码都证明 8848 有 HTTP 服务在监听
+                Log.i(TAG, "probeWebServerAlive: 8848 up via ${ep.host}:${ep.port}")
+                return true
+            } catch (e: Exception) {
+                Log.d(TAG, "probeWebServerAlive via ${ep.host}:${ep.port} failed: ${e.message}")
+            } finally {
+                conn?.disconnect()
+            }
+        }
+        return false
+    }
+
+    /**
+     * 在眼镜上真正拉起 8848 WebServer（经 ADB-over-蓝牙/WiFi 隧道执行 shell）。
+     *
+     * ⚠️ 2026-12-07 真机 + 反编译实证，**别再改回纯广播**：
+     *  1. 旧协议 `am broadcast -a com.rokid.glass.er.webserver.command --es cmd running_start`
+     *     在当前固件（systemVersion 1.30.012）已是**死代码**：`WebCmdReceiver` 类还在、
+     *     onReceive 里也认 running_start，但它的注册方法 `regest()` 在整个 APK 里
+     *     **没有任何调用点**（dexdump 全量核对）⇒ 接收器从未注册 ⇒ 广播 result=0 却
+     *     无人处理，8848 永远起不来。这就是「广播成功但上传 EOF size=0」的真因。
+     *  2. 真正的开关是 `Settings.Global` 的 `rokid_er_remote_transmission`：
+     *     `WebServerService.configWebServer()` 在 FROM_INIT 时读它，为 1 才 `startWebServer()`
+     *     （绑 8848，并回写 1）。
+     *  3. 但 `onDestroy()` 会走 `stopWebServer()` 把该键**写回 0**。所以必须
+     *     「stopservice → 立刻 put 1 → startservice」**在同一条 shell 里原子执行**，
+     *     让新实例 onCreate 读到 1；否则旧实例销毁时会把刚写的 1 冲掉（已踩）。
+     */
+    private fun startWebServerOnGlasses(app: LabApplication) {
+        val cmd = "am stopservice -n $GLASSES_WS_COMPONENT; " +
+            "settings put global $GLASSES_WS_SETTING_KEY 1; " +
+            "am startservice -n $GLASSES_WS_COMPONENT"
         runCatching {
             val adb = app.cxrL.getAdbShellClient()
             if (adb == null) {
                 Log.w(TAG, "ensureGlassesWebServer: AdbShellClient unavailable (tunnel route down)")
             } else {
-                val out = adb.executeShellCommand(cmd, timeoutMs = 8000)
-                Log.i(TAG, "ensureGlassesWebServer: broadcast -> ${out.take(200)}")
+                val out = adb.executeShellCommand(cmd, timeoutMs = 12_000)
+                Log.i(TAG, "ensureGlassesWebServer: restart webserver -> ${out.take(300)}")
             }
-        }.onFailure { Log.w(TAG, "ensureGlassesWebServer failed", it) }
-        // WebServerService onStartCommand → NanoHTTPD bind 很快，留 2.5s 余量等端口就绪
-        Thread.sleep(2500)
-        lastWebServerEnsureAt = System.currentTimeMillis()
+        }.onFailure { Log.w(TAG, "ensureGlassesWebServer restart failed", it) }
     }
 
-    /** 单次上传尝试；null = 成功，否则为失败原因 */
-    private fun uploadOnce(context: Context, app: LabApplication, file: File): String? {
-        return try {
-            // 复用 ADB 同款线路探测：先试用户配置的眼镜 WiFi IP，失败自动回落到蓝牙隧道。
-            // 2026-10-31 修复：WiFi 线路走 resolveHttpEndpoint（真实 IP 不在 NSC 明文白名单时
-            // 自动换回环中继）。旧实现直连真实 IP 被 CleartextNotPermitted 拒 → 永远降级蓝牙。
-            val wifiIp = app.glassesIp
-            val endpoint = runBlocking { app.routeManager.resolveHttpEndpoint(wifiIp, GLASSES_WEB_PORT) }
-            when {
-                endpoint != null -> try {
-                    postAixUpload(file, endpoint.host, endpoint.port)
-                } catch (e: IOException) {
-                    // WiFi 端点但用不了 → 降级蓝牙隧道重试一次。
-                    //
-                    // 降级条件必须是「任何 IOException」，不能只认某类错误：
-                    // 8848 WebServer 按需启动 / 空闲 90s 自毁，WiFi 上极可能 ECONNREFUSED；
-                    // 蓝牙隧道是稳定的兜底。
-                    Log.w(
-                        TAG,
-                        "upload via ${endpoint.host}:${endpoint.port} failed " +
-                            "(${e.javaClass.simpleName}: ${e.message}), 降级蓝牙隧道重试",
-                    )
-                    app.routeManager.noteWifiFailure()
-                    val localPort = app.routeManager.tunnelTo(GLASSES_WEB_PORT) ?: throw e
-                    postAixUpload(file, "127.0.0.1", localPort)
-                }
-                else ->
-                    return "无法连接到眼镜（WiFi 与蓝牙隧道均不可用），请先确认手机与眼镜已连接"
-            }
-        } catch (e: Exception) {
-            Log.e(TAG, "uploadAixToGlasses failed", e)
-            "上传到眼镜失败：${e.message ?: e.javaClass.simpleName}"
+    /**
+     * 确保眼镜 8848 WebServer 就绪，返回是否探活成功。
+     *
+     * 与旧实现的三处关键不同（2026-12-07 双线路上传失败驱动，别改回去）：
+     *  1. 拉起后**真实 HTTP 探活**，不再盲 sleep 2.5s 就当成功；
+     *  2. 探活失败**退避重拉起**最多 3 轮（启动慢/隧道抖动都能兜住）；
+     *  3. 节流只认「上次探活成功 + 30s 内」，失败不吞重试；force=true 供重试强制重来。
+     *
+     * 拉起方式见 [startWebServerOnGlasses]：当前固件上**广播已是死代码**，改走
+     * Settings.Global(`rokid_er_remote_transmission`) + 原子重启 WebServerService。
+     */
+    private fun ensureGlassesWebServer(app: LabApplication, force: Boolean = false): Boolean {
+        val now = System.currentTimeMillis()
+        if (!force && lastWebServerAlive && now - lastWebServerEnsureAt < 30_000) return true
+
+        // 服务可能已被别的模块拉起，先探活，避免无谓重启
+        if (probeWebServerAlive(app)) {
+            lastWebServerEnsureAt = System.currentTimeMillis()
+            lastWebServerAlive = true
+            return true
         }
+        // 没起来 → 原子重启服务 + 退避重探
+        val delays = longArrayOf(2500L, 2000L, 2000L)
+        for (delay in delays) {
+            startWebServerOnGlasses(app)
+            Thread.sleep(delay)
+            if (probeWebServerAlive(app)) {
+                lastWebServerEnsureAt = System.currentTimeMillis()
+                lastWebServerAlive = true
+                return true
+            }
+        }
+        lastWebServerEnsureAt = System.currentTimeMillis()
+        lastWebServerAlive = false
+        return false
     }
 
     /** 单次 HTTP multipart 上传（不换线路）；null = 成功，否则为失败原因 */

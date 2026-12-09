@@ -31,18 +31,12 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
+import androidx.compose.material.icons.filled.ChevronLeft
+import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.MoreHoriz
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
-import androidx.compose.material.icons.outlined.Build
 import androidx.compose.material.icons.outlined.Checklist
-import androidx.compose.material.icons.outlined.Compress
-import androidx.compose.material.icons.outlined.Flag
-import androidx.compose.material.icons.automirrored.outlined.MenuBook
-import androidx.compose.material.icons.outlined.Psychology
-import androidx.compose.material.icons.outlined.Report
-import androidx.compose.material.icons.outlined.Settings
-import androidx.compose.material.icons.outlined.Storage
 import androidx.compose.material.icons.outlined.Terminal
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -82,6 +76,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.rokidlab.phone.R
 import com.rokidlab.phone.ai.AgentStep
+import com.rokidlab.phone.ai.FailedStepRetry
+import com.rokidlab.phone.ai.StepIconMap
 import com.rokidlab.phone.ai.ToolRegistry
 import com.rokidlab.phone.ai.tools.GlassHudToolProvider
 import com.rokidlab.phone.design.BrewAmber
@@ -146,11 +142,6 @@ internal fun ChatBubble(
      */
     nerv: Boolean = false,
     /**
-     * 纯闲聊（无过程步骤）且正文尚未开始流式时显示三点打字指示。
-     * 有过程步骤时不为 true —— TraceBlock 的「正在思考」行是更具体的反馈。
-     */
-    typing: Boolean = false,
-    /**
      * 本条是**最新一轮且该轮已完成**（第十二批）：插件「回合尾巴」seat 的挂载判据。
      *
      * 为什么要外部传：ChatBubble 不知道"哪条在流式"（它只看单条消息）。
@@ -167,6 +158,19 @@ internal fun ChatBubble(
      * 由 ChatScreen 按本轮事件流的 partial 状态传入；默认 false = 旧行为不变。
      */
     partial: Boolean = false,
+    /**
+     * 版本翻页回调（P2b ‹N/N›）：AI 回复有多个重新生成版本时，气泡下方显示翻页器，
+     * 参数 = 目标版本位置（0..versions.size，versions.size = 最新一版）。
+     * 传 null 不显示（用户消息 / 旧调用点）。
+     */
+    onSwitchVersion: ((Int) -> Unit)? = null,
+    /**
+     * C2 失败步骤单步重试：点失败工具行上的「重试」时回调，参数 = 那一步。
+     * 传 null 不显示重试入口（只有只读工具的失败步骤会显示，判定在同文件内做）。
+     */
+    onRetryStep: ((AgentStep) -> Unit)? = null,
+    /** 正在重试的步骤 key（该行显示「重试中」并禁用按钮，防重复点） */
+    retryingKey: String? = null,
 ) {
     val ctx = LocalContext.current
     // HUD 预览卡「关闭」用：收起眼镜端是 Binder 下行（可能含拉活等待），必须离开主线程
@@ -220,8 +224,18 @@ internal fun ChatBubble(
             //   （ChatScreen 的 [PlanChip] + [PlanSheet]），这里剔掉它，避免同一条计划出现两份、
             //   也避免「计划步骤」在"过程 · N 步"里被当成一次工具调用计数。
             val traceSteps = if (isUser) emptyList() else msg.trace.filterNot { it.kind == AgentStep.Kind.PLAN }
-            if (traceSteps.isNotEmpty()) {
-                TraceBlock(msg.id, traceSteps, msg.usage, expandTrace, failed = msg.failed)
+            // ★ C1 计划进度置顶（2026-12-08）：计划步骤仍不进时间线（完整清单在输入框上方
+            //   的 PlanChip/PlanSheet），但这里单独取出来喂过程卡顶部的进度条 —— 用户在看
+            //   "AI 做了什么"时第一眼要看到"任务做到第几步了"（v0 "Task 1 of 7" 的预期感）。
+            //   取**最后一条** PLAN：同 key 覆盖让一条消息里的计划更新只留终态，但历史消息
+            //   可能有多条不同 key 的计划步骤，取最新那条才与底栏 latestPlanStep 口径一致。
+            val planStep = if (isUser) null else msg.trace.lastOrNull { it.kind == AgentStep.Kind.PLAN }
+            if (traceSteps.isNotEmpty() || planStep != null) {
+                TraceBlock(
+                    msg.id, traceSteps, msg.usage, expandTrace,
+                    planStep = planStep, failed = msg.failed,
+                    onRetryStep = onRetryStep, retryingKey = retryingKey,
+                )
                 Spacer(Modifier.height(6.dp))
             }
             // 工具执行阶段正文还是空的：此时只显示过程卡片，等正文开始流式生成再出现气泡，
@@ -258,10 +272,6 @@ internal fun ChatBubble(
                     //   `imageUrl?.let{…} ?: filePath?.let{…}` 串联 ⇒ 有图时文件卡被整个吞掉
                     //   （用户上传「图片 + 说明文件」时文件凭空消失）。改为各自独立渲染，caption 只出一次。
                     val hasAttachment = msg.imageUrl != null || msg.filePath != null
-                    // 首 token 前的等待期：三点打字指示（只有纯闲聊会走到这里，Agent 轮次有过程行）
-                    if (typing) {
-                        TypingDots()
-                    }
                     // 图片消息：先渲染图片卡片（仅手机端；眼镜端 TTS/显示不受影响）
                     msg.imageUrl?.let { url ->
                         ChatImageCard(
@@ -394,6 +404,17 @@ internal fun ChatBubble(
                     }
                 }
             }
+            // 重新生成版本翻页器（P2b，对标 ChatGPT ‹N/N›）：挂在气泡正下方、
+            // 不进气泡 —— 它不属于任何一版回答的内容，是"这一轮有 N 版"的元信息。
+            // 放在气泡 Column 内而不是 Row 外：与气泡左对齐（右对齐的是用户气泡，不适用）。
+            if (!isUser && msg.versions.isNotEmpty() && onSwitchVersion != null) {
+                Spacer(Modifier.height(3.dp))
+                VersionPager(
+                    selected = msg.versionIndex,
+                    total = msg.versions.size + 1,
+                    onSelect = onSwitchVersion,
+                )
+            }
         }
     }
 }
@@ -402,33 +423,37 @@ internal fun ChatBubble(
 private const val MAX_VISIBLE_STEPS = 6
 
 /**
- * 三点打字指示（首 token 前的等待反馈，对标专业产品的 typing dots）。
- *
- * 一个无限转动的相位 [0,1) 驱动三个点：点 i 的亮度 = 1 - |相位*3 - i 折返| 的距离，
- * 波峰依次扫过三点 —— 与"逐点各自跑动画"相比只创建一个 InfiniteTransition，开销最小。
+ * 版本翻页器（P2b）：‹ 2/3 ›。selected ∈ 0..total-1，两端箭头各自禁用。
+ * 位置数字是唯一常显文本（位置本身就是语义）；箭头带无障碍描述，弱色禁用态。
  */
 @Composable
-private fun TypingDots() {
-    val transition = rememberInfiniteTransition(label = "typingDots")
-    val phase by transition.animateFloat(
-        initialValue = 0f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(tween(durationMillis = 900, easing = LinearEasing)),
-        label = "typingPhase",
-    )
+private fun VersionPager(selected: Int, total: Int, onSelect: (Int) -> Unit) {
+    val canPrev = selected > 0
+    val canNext = selected < total - 1
     Row(verticalAlignment = Alignment.CenterVertically) {
-        repeat(3) { i ->
-            val local = ((phase * 3f - i) % 3f).let { if (it < 0f) it + 3f else it }
-            val alpha = (1f - kotlin.math.abs(local - 1f)).coerceIn(0.25f, 1f)
-            Box(
-                modifier = Modifier
-                    .padding(horizontal = 2.5.dp)
-                    .graphicsLayer { this.alpha = alpha }
-                    .size(6.dp)
-                    .clip(CircleShape)
-                    .background(BrewMuted),
-            )
-        }
+        Icon(
+            imageVector = Icons.Filled.ChevronLeft,
+            contentDescription = stringResource(R.string.chat_version_prev),
+            tint = if (canPrev) BrewMuted else BrewDim.copy(alpha = 0.4f),
+            modifier = Modifier
+                .size(16.dp)
+                .clickable(enabled = canPrev) { onSelect(selected - 1) },
+        )
+        Text(
+            text = "${selected + 1}/$total",
+            color = BrewMuted,
+            fontSize = 10.sp,
+            fontWeight = FontWeight.Medium,
+            modifier = Modifier.padding(horizontal = 4.dp),
+        )
+        Icon(
+            imageVector = Icons.Filled.ChevronRight,
+            contentDescription = stringResource(R.string.chat_version_next),
+            tint = if (canNext) BrewMuted else BrewDim.copy(alpha = 0.4f),
+            modifier = Modifier
+                .size(16.dp)
+                .clickable(enabled = canNext) { onSelect(selected + 1) },
+        )
     }
 }
 
@@ -455,7 +480,12 @@ private fun TraceBlock(
     steps: List<AgentStep>,
     usage: MsgUsage?,
     expandByDefault: Boolean,
+    /** C1：本轮的计划步骤（`Kind.PLAN`）；null = 本轮没有计划，进度条不出现 */
+    planStep: AgentStep? = null,
     failed: Boolean = false,
+    /** C2：失败步骤重试回调 / 正在重试的 key（见 ChatBubble 同名字段注释） */
+    onRetryStep: ((AgentStep) -> Unit)? = null,
+    retryingKey: String? = null,
 ) {
     // 没单独动过这张卡 ⇒ 跟随设置页默认值；动过 ⇒ 以用户点的为准
     // ★ 审计修 2026-10-26：remember(msgId) 在 LazyColumn 回收组合后丢失（滚出屏幕再滚回来
@@ -475,6 +505,14 @@ private fun TraceBlock(
     val running = steps.any {
         it.state == AgentStep.State.RUNNING || it.state == AgentStep.State.AWAITING_CONFIRM
     }
+    // ★ 三层拆分（2026-12-08 B 期）：主视图只留**动作**，框架自我调节（重试/降载/预算/
+    //   授权留痕）与成本收进「详情」抽屉。大厂（Claude Code 的 Ctrl+O、Codex）都这么分层：
+    //   动作是新闻、机制是历史 —— 混在一起就不是"过程"而是"日志"（用户原话："乱七八糟"）。
+    //   计数口径用**行**而不是步：30 次内层调用折叠成 1 行摘要后，"4 个动作"才是用户
+    //   真正看到的东西（"30 步"只会让人以为界面坏了）。
+    val rows = traceRows(visibleTraceSteps(steps, showAll), showAll = showAll)
+    val mainRows = rows.filterNot { it.isDetailOnly() }
+    val failedRows = mainRows.count { it.hasFailure() }
     // DSH Go 借鉴（2026-11-22）：任务做完后中间过程**自动折叠成一行** —— running 由 true 转
     // false（本轮收尾）且用户没手动动过这张卡时收起，长对话不被工具调用刷屏。
     // 摘要行始终在（"过程 · N 步"），想回看点开即可；wasRunning 用普通 remember 足够 ——
@@ -535,7 +573,7 @@ private fun TraceBlock(
             )
             Spacer(Modifier.width(6.dp))
             Text(
-                text = stringResource(R.string.chat_trace_steps, steps.size),
+                text = stringResource(R.string.chat_trace_actions, mainRows.size),
                 color = BrewDim,
                 fontSize = 11.sp,
             )
@@ -563,11 +601,27 @@ private fun TraceBlock(
                 }
             }
             Spacer(Modifier.weight(1f))
+            // 本轮**真实墙钟**（2026-12-08）：收起/展开都在标题行右端给一个总时长 ——
+            // 每一步的 durationMs 只说明"那一步多久"，用户要的是"这轮到底花了多久"。
+            // 取 usage.elapsedMs（服务端与本机共同结算），拿不到就不显示，不编数字。
+            usage?.elapsedMs?.takeIf { it > 0 }?.let {
+                Text(text = fmtElapsed(it), color = BrewDim, fontSize = 11.sp)
+                Spacer(Modifier.width(6.dp))
+            }
             if (running) {
                 CircularProgressIndicator(
                     modifier = Modifier.size(12.dp),
                     strokeWidth = 1.5.dp,
                     color = BrewAmber,
+                )
+            } else if (failedRows > 0) {
+                // 有失败**步骤**时给具体条数（2026-12-08）：只说"失败"用户得展开翻
+                // 才知道是哪个动作挂了；`1 失败` 与行内红色行一一对应得上。
+                Text(
+                    text = stringResource(R.string.chat_trace_failed_count, failedRows),
+                    color = BrewRed,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Medium,
                 )
             } else if (failed) {
                 // DSH Go 摘要行借鉴（2026-11-22）：收起状态也要能看出这轮失败了，
@@ -578,6 +632,50 @@ private fun TraceBlock(
                     fontSize = 11.sp,
                     fontWeight = FontWeight.Medium,
                 )
+            }
+        }
+        // ★ C1 计划进度条（2026-12-08）：**收起/展开都常驻**在标题行下方 —— 它回答的是
+        //   "任务做到第几步了"，是先看预期再看的动作（v0 "Task 1 of 7"）。不塞进详情抽屉，
+        //   因为进度是**当下状态**不是历史机制；也不跟折叠态叙事行合并 —— 那个回答"此刻在干嘛"。
+        //   数据取自 planStep.planSteps（update_plan 的结构化产物），不另造第二份。
+        if (planStep != null && planStep.planSteps.isNotEmpty()) {
+            PlanProgressLine(planStep)
+        }
+        // ★ 折叠态叙事行（2026-12-08 对标 ChatGPT Deep Research / Claude Code 的
+        //   Progress Ledger 模式）：收起且还在跑时，标题行下补一行"它此刻在干嘛"。
+        //   旧行为收起态只有转圈 + token 数 —— 用户分不出"在干活"和"卡死了"；
+        //   大厂的共识是收起状态永远显示**当前子任务**的一句话（状态行即进度叙事）。
+        //   文案 = stepText（正在思考 / 当前时间 / 等你确认）+ detail（此刻具体内容：
+        //   思考步骤经 compactTail 后正是**最新推理尾巴**，折叠行因此自带 ticker）。
+        //   展开时不显示 —— 步骤明细就在下面，再来一行是重复。
+        if (!expanded && running) {
+            steps.lastOrNull {
+                it.state == AgentStep.State.RUNNING || it.state == AgentStep.State.AWAITING_CONFIRM
+            }?.let { current ->
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    // 缩进对齐标题文字（箭头 16dp + 间距 4dp）
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 4.dp)
+                        .padding(start = 20.dp),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(6.dp)
+                            .clip(CircleShape)
+                            .background(BrewAmber),
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        text = currentNarrativeText(current),
+                        color = BrewMuted,
+                        fontSize = 11.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
             }
         }
         if (expanded) {
@@ -605,17 +703,267 @@ private fun TraceBlock(
                         .padding(start = 22.dp, top = 2.dp, bottom = 2.dp),
                 )
             }
-            shown.forEach { step ->
-                when {
+            mainRows.forEach { row ->
+                when (row) {
                     // 计划步骤在 [ChatBubble] 里已被剔除（入口在输入框上方），这里只是 when 穷尽
-                    step.kind == AgentStep.Kind.PLAN -> Unit
-                    // ★ 命令类工具走专用命令卡（shell 图标 + monospace 命令 + 状态徽标 + 可展开输出），
-                    //   判据是 command 非空 —— 旧历史（本字段落地前）为 null ⇒ 自动退回通用行。
-                    step.command != null -> CommandStepCard(step)
-                    else -> TraceStepRow(step)
+                    is TraceRow.Single -> when {
+                        row.step.kind == AgentStep.Kind.PLAN -> Unit
+                        // ★ 命令类工具走专用命令卡（shell 图标 + monospace 命令 + 状态徽标 + 可展开输出），
+                        //   判据是 command 非空 —— 旧历史（本字段落地前）为 null ⇒ 自动退回通用行。
+                        row.step.command != null -> CommandStepCard(row.step)
+                        else -> TraceStepRow(
+                            row.step,
+                            onRetry = if (onRetryStep != null && FailedStepRetry.isRetryable(row.step)) {
+                                { onRetryStep(row.step) }
+                            } else null,
+                            retrying = retryingKey == row.step.key,
+                        )
+                    }
+                    // 折叠的只读/命令组：一行摘要，点开看明细
+                    is TraceRow.Group -> TraceGroupRow(row.items)
                 }
             }
-            TraceCostLine(usage)
+            // ★ 详情抽屉（2026-12-08 B 期）：框架自我调节 + 成本行的唯一出口。
+            //   主视图不再直接铺成本行 —— 它是最宽最显眼的一行，会把"过程"读成"账单"。
+            TraceDetailSection(msgId, steps, usage)
+        }
+    }
+}
+
+/**
+ * 计划进度条（C1，2026-12-08）：过程卡标题行下方常驻的一行 —— `3/5 已做` + 分段进度。
+ *
+ * ## 为什么要它
+ * 大厂共识（v0 "Task 1 of 7" / ChatGPT Deep Research 的 checklist）：先给用户"做到哪了"
+ * 的预期，再给动作明细。收起态尤其需要 —— 用户从聊天列表扫过去，一行进度就能判断
+ * "快做完了"还是"才刚开始"，比转圈动画有效。
+ *
+ * ## 数据源唯一
+ * 只读 [AgentStep.planSteps]（update_plan 的结构化产物），与输入框上方的 [PlanSheet] 同源。
+ * 这里**不**显示步骤标题（那是完整清单的职责，重复会撑爆收起态卡片）—— 只给计数 +
+ * 分段条；想看全清单点底栏的计划图标。
+ */
+@Composable
+private fun PlanProgressLine(step: AgentStep) {
+    val steps = step.planSteps
+    if (steps.isEmpty()) return
+    val done = steps.count { it.status == "done" }
+    val live = isPlanLive(step)
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = 6.dp, start = 20.dp),
+    ) {
+        Icon(
+            imageVector = Icons.Outlined.Checklist,
+            contentDescription = null,
+            tint = if (done == steps.size) BrewSuccess else BrewDim,
+            modifier = Modifier.size(12.dp),
+        )
+        Spacer(Modifier.width(6.dp))
+        Text(
+            text = stringResource(R.string.chat_trace_plan_progress, done, steps.size),
+            color = if (done == steps.size) BrewSuccess else BrewMuted,
+            fontSize = 11.sp,
+            maxLines = 1,
+        )
+        Spacer(Modifier.width(8.dp))
+        // 分段条：一步一段（2~6 段，不会撑开）；done 实心 / 进行中琥珀 / 待做弱色。
+        // 用 weight 等分而非固定宽度 —— 不同步数下都刚好填满剩余空间。
+        steps.forEach { ps ->
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .height(3.dp)
+                    .clip(RoundedCornerShape(BrewRadiusSmall))
+                    .background(
+                        when {
+                            ps.status == "done" -> BrewSuccess
+                            ps.status == "in_progress" && live -> BrewAmber
+                            else -> BrewBorder
+                        },
+                    ),
+            )
+            Spacer(Modifier.width(2.dp))
+        }
+    }
+}
+
+/**
+ * 折叠组行：一行摘要 + 可点开明细（2026-12-08 B 期）。
+ *
+ * ## 为什么要折叠，而不是全铺开
+ * PTC 程序内一轮可能有几十次只读/命令调用。它们**单条都没有决策价值**
+ * （"读了 a.kt"、"读了 b.kt"…），但有两条信息值得留：**做了多少**（进度感）
+ * 和**能点开核对**（信任）。Claude Code 的 `Ran 3 tools: Bash ×2, Read` 就是这个折中：
+ * 主视图一行，`Ctrl+O` 看明细。
+ *
+ * ⚠️ 写文件 / 失败 / 取消的调用**不进这个组**（见 [groupRunSubs]）：
+ * 前者要带产物芯片和「恢复」入口，后者要留红色的可重试行 —— 都不能被摘要吞掉。
+ */
+@Composable
+private fun TraceGroupRow(items: List<AgentStep>) {
+    // 组内第一条的 key 稳定（`ptc:<父>:<子>`），用作展开状态的身份
+    var open by rememberSaveable(items.firstOrNull()?.key ?: "trace-group") { mutableStateOf(false) }
+    val anyRunning = items.any {
+        it.state == AgentStep.State.RUNNING || it.state == AgentStep.State.AWAITING_CONFIRM
+    }
+    val totalMs = items.sumOf { it.durationMs ?: 0L }
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(BrewRadiusSmall))
+                .clickable { open = !open }
+                .padding(top = 3.dp, bottom = 3.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(5.dp)
+                    .clip(CircleShape)
+                    .background(if (anyRunning) BrewAmber else BrewDim),
+            )
+            Spacer(Modifier.width(6.dp))
+            Icon(
+                imageVector = if (open) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore,
+                contentDescription = stringResource(
+                    if (open) R.string.chat_trace_collapse else R.string.chat_trace_expand
+                ),
+                tint = BrewDim,
+                modifier = Modifier.size(12.dp),
+            )
+            Spacer(Modifier.width(2.dp))
+            Text(
+                text = groupSummaryText(items),
+                color = BrewMuted,
+                fontSize = 11.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            if (totalMs > 0) {
+                Spacer(Modifier.width(6.dp))
+                Text(text = fmtElapsed(totalMs), color = BrewDim, fontSize = 10.sp)
+            }
+        }
+        if (open) {
+            Column(modifier = Modifier.padding(start = 12.dp)) {
+                items.forEach { s ->
+                    if (s.command != null) CommandStepCard(s) else TraceStepRow(s)
+                }
+            }
+        }
+    }
+}
+
+/**
+ * 折叠组的摘要文案（"读了 7 个文件 · 跑了 6 条命令"）。
+ *
+ * 读取按**去重后的文件数**算，不按调用次数 —— 同一个文件被读三遍，用户关心的是
+ * "它翻了几个文件"，不是"它读了几次"。命令按条数（每条命令都是独立动作）。
+ * 两类都没有时如实说"其他 N 步"，不编一个漂亮的说法。
+ */
+@Composable
+private fun groupSummaryText(items: List<AgentStep>): String {
+    val readFiles = items
+        .flatMap { s -> s.artifacts.filter { it.action == AgentStep.Action.READ }.map { it.path } }
+        .distinct()
+    val readSteps = items.count { s -> s.artifacts.any { it.action == AgentStep.Action.READ } }
+    val commandCount = items.count { it.command != null }
+    val otherCount = items.size - readSteps - commandCount
+    val parts = ArrayList<String>(3)
+    if (readFiles.isNotEmpty()) {
+        parts.add(stringResource(R.string.chat_trace_group_reads, readFiles.size))
+    } else if (readSteps > 0) {
+        parts.add(stringResource(R.string.chat_trace_group_reads_no_path, readSteps))
+    }
+    if (commandCount > 0) {
+        parts.add(stringResource(R.string.chat_trace_group_commands, commandCount))
+    }
+    if (otherCount > 0) {
+        parts.add(stringResource(R.string.chat_trace_group_others, otherCount))
+    }
+    return if (parts.isEmpty()) {
+        stringResource(R.string.chat_trace_group_others, items.size)
+    } else {
+        parts.joinToString(" · ")
+    }
+}
+
+/**
+ * 「详情」抽屉（2026-12-08 B 期）。
+ *
+ * ## 收什么
+ * [AgentStep.Kind.FRAMEWORK] 的**已完成**步骤（授权留痕"已获你确认：run_shell"、
+ * 路由降载、预算追加、重试记录）+ 本轮的 token 成本行。
+ *
+ * ## 为什么这些不该在主视图（用户 2026-12-08 实测："框架处理、已获你确认这些我看不懂"）
+ * 它们是**框架对自己做的事**，不是 AI 对用户的事。Claude Code 把等价内容放在 `Ctrl+O`
+ * 的记录视图里；主视图只留"读了什么、改了什么、跑到哪一步"。
+ * 但**不能删** —— 排查"为什么它擅自执行了 shell"时必须能查到那一次授权，
+ * 所以给一个默认收起的抽屉，而不是丢掉。
+ *
+ * ⚠️ 进行中的框架步骤（正在重试）**不进这里**，由 [TraceRow.isDetailOnly] 留在主视图 ——
+ * 那时它是"新闻"不是"历史"。
+ */
+@Composable
+private fun TraceDetailSection(msgId: Long, steps: List<AgentStep>, usage: MsgUsage?) {
+    val fw = steps.filter {
+        it.kind == AgentStep.Kind.FRAMEWORK &&
+            it.state != AgentStep.State.RUNNING &&
+            it.state != AgentStep.State.AWAITING_CONFIRM
+    }
+    // 没有框架记录、也没有用量 ⇒ 整个抽屉不出现（不给"点开是空的"的假入口）
+    if (fw.isEmpty() && usage == null) return
+    var open by rememberSaveable(msgId) { mutableStateOf(false) }
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(top = 6.dp)
+                .clip(RoundedCornerShape(BrewRadiusSmall))
+                .clickable { open = !open }
+                .padding(vertical = 2.dp),
+        ) {
+            Icon(
+                imageVector = if (open) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore,
+                contentDescription = stringResource(
+                    if (open) R.string.chat_trace_collapse else R.string.chat_trace_expand
+                ),
+                tint = BrewDim,
+                modifier = Modifier.size(12.dp),
+            )
+            Spacer(Modifier.width(2.dp))
+            Text(
+                text = stringResource(R.string.chat_trace_detail),
+                color = BrewDim,
+                fontSize = 10.sp,
+            )
+            if (fw.isNotEmpty()) {
+                Spacer(Modifier.width(5.dp))
+                Text(
+                    text = stringResource(R.string.chat_trace_detail_hidden, fw.size),
+                    color = BrewDim,
+                    fontSize = 10.sp,
+                )
+            }
+        }
+        if (open) {
+            Column(modifier = Modifier.padding(start = 14.dp, top = 2.dp)) {
+                fw.forEach { s ->
+                    Text(
+                        text = s.detail,
+                        color = BrewDim,
+                        fontSize = 10.sp,
+                        lineHeight = 14.sp,
+                        modifier = Modifier.padding(bottom = 2.dp),
+                    )
+                }
+                TraceCostLine(usage)
+            }
         }
     }
 }
@@ -638,6 +986,153 @@ internal fun visibleTraceSteps(steps: List<AgentStep>, showAll: Boolean = false)
     if (showAll || steps.size <= MAX_VISIBLE_STEPS) return steps
     val keepFrom = steps.size - MAX_VISIBLE_STEPS
     return steps.filterIndexed { i, step -> i >= keepFrom || step.artifacts.isNotEmpty() }
+}
+
+// ═══════════ 过程卡「渲染行」（2026-12-08 三层拆分 B 期）═══════════
+
+/**
+ * 过程卡里的一**渲染行**。
+ *
+ * ## 为什么要在「步骤」之外再造一层「行」
+ * PTC 架构下模型一轮只直调 `run_code`，真实工作全在程序内嵌套发生 —— 一轮 30 次调用
+ * 就是 30 条 [AgentStep]。若一条一步地铺开，过程卡会变成 30 行日志，用户根本读不完
+ * （2026-12-08 真机："这个过程看上去乱七八糟"）。但**只按最近 N 条截断**也不对：
+ * 被截掉的往往是"改了哪个文件"，那正是用户最想看的（[visibleTraceSteps] 的教训）。
+ *
+ * ⇒ 引入「行」：**有意义的动作各自成行**（写文件、失败），**连读的只读/命令折叠成一行
+ * 摘要**（"读了 7 个文件 · 跑了 6 条命令"）—— 这正是 Claude Code 的折叠纪律
+ * （`Ran 3 tools: Bash ×2, Read`），也是它被评价为"读起来像 changelog"的原因。
+ */
+internal sealed class TraceRow {
+    abstract val steps: List<AgentStep>
+
+    /** 一行一步：动作、思考、或未被折叠的内层调用 */
+    class Single(val step: AgentStep) : TraceRow() {
+        override val steps: List<AgentStep> get() = listOf(step)
+    }
+
+    /** 折叠成一行摘要的一组内层调用（点开看明细） */
+    class Group(val items: List<AgentStep>) : TraceRow() {
+        override val steps: List<AgentStep> get() = items
+    }
+}
+
+/** 写型动作：产物落在磁盘上、能被「恢复」找回 ⇒ 值得独占一行 */
+internal val WRITE_LIKE_ACTIONS = setOf(
+    AgentStep.Action.WRITE,
+    AgentStep.Action.CREATE,
+    AgentStep.Action.DELETE,
+    AgentStep.Action.MOVE,
+)
+
+/** run_code 的外层工具名（PTC 唯一具名工具） */
+private const val RUN_CODE_TOOL_NAME = com.rokidlab.phone.ai.ptc.PtcRunCode.RUN_CODE_NAME
+
+/**
+ * 该行是否只属于「详情」（框架自我调节：重试 / 降载 / 预算追加 / 授权留痕）。
+ *
+ * ## 判据为什么带 state
+ * 已完成的框架行为是**历史**（"重试过 2 次"），收进详情才不会把主视图灌满；
+ * 但**进行中**的框架行为是**新闻**（"正在第 2 次重试"）—— 那时主视图只剩一个转圈点，
+ * 藏起来用户就不知道它在等什么。⇒ RUNNING/AWAITING_CONFIRM 一律留在主视图。
+ */
+internal fun TraceRow.isDetailOnly(): Boolean =
+    steps.isNotEmpty() && steps.all { s ->
+        s.kind == AgentStep.Kind.FRAMEWORK &&
+            s.state != AgentStep.State.RUNNING &&
+            s.state != AgentStep.State.AWAITING_CONFIRM
+    }
+
+/** 该行是否含失败步骤（摘要行的"N 失败"用它，不用消息级的 failed 标志） */
+internal fun TraceRow.hasFailure(): Boolean =
+    steps.any { it.state == AgentStep.State.FAILED }
+
+/**
+ * 步骤 → 渲染行（纯函数，可 JVM 单测）。
+ *
+ * 三条规则：
+ * 1. **连续同父的内层调用**（`ptc:<外层>:<内层>` 且父 id 相同）归为一组，组内再按
+ *    [groupRunSubs] 把只读/命令折叠成摘要行 —— 有写产物或失败的仍各自成行。
+ * 2. **外层 run_code 行**只在"程序本身"失败/取消时保留：JS 语法错误、超时这类信息
+ *    子行讲不出来；正常结束则不再显示「运行程序」—— 它只是承载这些调用的容器，
+ *    留着就是那个让用户觉得"乱"的黑盒（30 次调用说成一条 204ms）。
+ * 3. 其余步骤原样一行一步。
+ *
+ * @param showAll 用户已点开"看全部" ⇒ 不做组内折叠，逐个显示（逃生口）
+ */
+internal fun traceRows(steps: List<AgentStep>, showAll: Boolean = false): List<TraceRow> {
+    // ★「这个父调用到底派发过子调用吗」用**全表**判断，不看相邻位置：
+    //   父行与第一条子行之间可能插进框架步骤（授权留痕 / 代码生成进度 / 计划更新），
+    //   按 `steps[i + 1]` 判相邻会让这些轮次的黑盒重新冒出来 —— 而且只在这些轮次冒，
+    //   是最难复现的那类 bug。全表判断与位置无关，插多少条都不影响。
+    val parentsWithChildren = steps.mapNotNullTo(HashSet(steps.size)) {
+        AgentStep.runSubParentOf(it.key)
+    }
+    val out = ArrayList<TraceRow>(steps.size)
+    var i = 0
+    while (i < steps.size) {
+        val s = steps[i]
+        val parent = AgentStep.runSubParentOf(s.key)
+        if (parent != null) {
+            // 连续同父内层行（顺序即派发顺序，同线程串行产生）
+            val subs = ArrayList<AgentStep>(4)
+            var j = i
+            while (j < steps.size && AgentStep.runSubParentOf(steps[j].key) == parent) {
+                subs.add(steps[j])
+                j++
+            }
+            if (showAll) subs.forEach { out.add(TraceRow.Single(it)) } else out.addAll(groupRunSubs(subs))
+            i = j
+            continue
+        }
+        val outerCallId = runCodeCallIdOf(s)
+        if (outerCallId != null && outerCallId in parentsWithChildren) {
+            if (s.state == AgentStep.State.FAILED || s.state == AgentStep.State.CANCELLED) {
+                out.add(TraceRow.Single(s))
+            }
+            i++
+            continue
+        }
+        out.add(TraceRow.Single(s))
+        i++
+    }
+    return out
+}
+
+/** run_code 外层行的 callId（从覆盖键 `tool:<callId>` 反解）；不是则 null */
+private fun runCodeCallIdOf(step: AgentStep): String? =
+    if (step.kind == AgentStep.Kind.TOOL &&
+        step.title == RUN_CODE_TOOL_NAME &&
+        step.key.startsWith("tool:")
+    ) {
+        step.key.removePrefix("tool:")
+    } else {
+        null
+    }
+
+/**
+ * 一组内层调用 → 行：有写产物 / 失败 / 取消的各自成行，其余折叠成**一个**摘要行。
+ *
+ * 摘要行插在「第一个被折叠项」的位置，保持时间顺序可读（不把噪音统一挪到末尾）。
+ */
+internal fun groupRunSubs(subs: List<AgentStep>): List<TraceRow> {
+    fun isOwnRow(s: AgentStep): Boolean =
+        s.state == AgentStep.State.FAILED ||
+            s.state == AgentStep.State.CANCELLED ||
+            s.artifacts.any { it.action in WRITE_LIKE_ACTIONS }
+
+    val noise = subs.filterNot { isOwnRow(it) }
+    // ★ 只有 0~1 项要折叠时**没有"折叠"可言**：摘要行「读取 1 个文件」比那一行本身
+    //   信息更少 —— 它把文件名藏起来了。而程序只派发一两次调用是常见形态（改个名、
+    //   查一次天气），此时逐行显示既清楚又不长。⇒ 项数 ≤1 一律不折叠。
+    if (noise.size <= 1) return subs.map { TraceRow.Single(it) }
+    val firstNoise = subs.indexOfFirst { !isOwnRow(it) }
+    val out = ArrayList<TraceRow>(subs.size)
+    subs.forEachIndexed { idx, s ->
+        if (idx == firstNoise) out.add(TraceRow.Group(noise))
+        if (isOwnRow(s)) out.add(TraceRow.Single(s))
+    }
+    return out
 }
 
 /**
@@ -767,9 +1262,48 @@ private fun rememberRunningSeconds(state: AgentStep.State, key: String): Int? {
     return elapsed.takeIf { it >= 5 }
 }
 
+/**
+ * 折叠态叙事行文案（2026-12-08）：标签说动作，detail 补"此刻具体内容"。
+ *
+ * - 思考：`正在思考 · <最新推理尾巴>`（服务层 RUNNING 预览走 compactTail，见 AgentStep.thinking）
+ * - 工具：`当前时间 · 参数摘要`；等你确认的步骤 detail 末尾本就带"等你确认"类说明
+ * - detail 为空（框架短步骤早期历史）退化为纯标签，不输出悬空的 ` · `
+ *
+ * ⚠️ 这里**只读已有字段**，不引 Context、不查 ToolRegistry 之外的表 —— 叙事行每秒
+ * 都可能随流式更新重组，必须保持便宜。
+ */
+@Composable
+private fun currentNarrativeText(step: AgentStep): String {
+    val label = stepText(step)
+    val extra = traceHeadline(step.detail)
+    return if (extra.isBlank()) label else "$label · $extra"
+}
+
+/**
+ * 过程行 detail 的**一句话口径**（2026-12-08 用户：\"大厂过程很简单，一句话说明白\"）。
+ *
+ * `AgentStep.tool()` 把终态 detail 拼成 `参数 → 结果`（240 字符上限），
+ * 主视图再整段铺 3 行 —— 用户看到的是 `url: https://… → 标题 · 正文前 200 字…`，
+ * 读到第二个箭头已经不知道重点。
+ *
+ * 这里只做**展示层收窄**：默认显示箭头前的对象句（`url: https://…`），
+ * 结果原文留给展开区（[TraceStepRow] 的 `detailExpanded`）。
+ * - 无箭头（产物行 / 只读行 / 老历史）原样返回，不误伤本来就是一句话的 detail。
+ * - **纯函数、零落盘改动**：历史消息自动跟着变简洁，眼镜端读的是原始 detail，不受影响。
+ */
+internal fun traceHeadline(detail: String): String {
+    val text = detail.trim()
+    return text.substringBefore(" → ", text).trim()
+}
+
 /** 过程时间线中的一步：状态色圆点 + 图标 + 标题（工具名/思考文案）+ 摘要 */
 @Composable
-private fun TraceStepRow(step: AgentStep) {
+private fun TraceStepRow(
+    step: AgentStep,
+    /** C2：失败步骤的重试入口；null = 不可重试（非只读工具 / 无回调） */
+    onRetry: (() -> Unit)? = null,
+    retrying: Boolean = false,
+) {
     val color = when (step.state) {
         AgentStep.State.RUNNING -> BrewAmber
         // ★ 与 RUNNING 同色（进行中），但文案不同 —— 关键区别是"现在轮到你"而不是"我在忙"
@@ -816,25 +1350,9 @@ private fun TraceStepRow(step: AgentStep) {
             val waitSec = rememberRunningSeconds(step.state, step.key)
             Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
                 Icon(
-                    imageVector = when (step.kind) {
-                        AgentStep.Kind.THINKING -> Icons.Outlined.Psychology
-                        // 知识库检索：书 —— 一眼区分"模型调了工具"和"App 自己先查了你的文档"
-                        AgentStep.Kind.KNOWLEDGE -> Icons.AutoMirrored.Outlined.MenuBook
-                        AgentStep.Kind.TOOL -> Icons.Outlined.Build
-                        // PLAN 不走进时间线（入口在输入框上方，见 PlanChip），这里仅为 when 穷尽
-                        // 压缩历史：用"压缩"图标（与「思考」「工具」不同，
-                        // 用户需要区分"它在想" vs"框架改了我的上下文"）
-                        AgentStep.Kind.COMPRESS -> Icons.Outlined.Compress
-                        AgentStep.Kind.PLAN -> Icons.Outlined.Checklist
-                        // 收尾：旗子 —— "框架在补跑落盘"，不是模型在思考
-                        AgentStep.Kind.SUMMARY -> Icons.Outlined.Flag
-                        // 框架行为：设置齿轮 —— 是**框架**在重试/降载，不是模型决定的
-                        AgentStep.Kind.FRAMEWORK -> Icons.Outlined.Settings
-                        // 上下文注入：数据库 —— 回答"它凭什么知道这些"
-                        AgentStep.Kind.MEMORY -> Icons.Outlined.Storage
-                        // 自省：报表图标 —— "框架发现它自己有问题"，必须显眼
-                        AgentStep.Kind.REFLECT -> Icons.Outlined.Report
-                    },
+                    // 图标映射唯一产地：StepIconMap（Kind 一级 + TOOL 按域二级，
+                    // 与眼镜端 iconId 契约同源，见 StepIconMap 类注释）
+                    imageVector = StepIconMap.iconOf(step.kind, step.title),
                     contentDescription = null,
                     tint = color,
                     modifier = Modifier.size(13.dp),
@@ -868,6 +1386,23 @@ private fun TraceStepRow(step: AgentStep) {
                         )
                     }
                 }
+                // ★ C2 单步重试入口（2026-12-08）：只有只读工具的失败行才有 onRetry。
+                //   "重试中"时禁用，防同一行被连点两次跑出两个副作用请求。
+                if (onRetry != null) {
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        text = stringResource(
+                            if (retrying) R.string.chat_step_retrying else R.string.chat_step_retry
+                        ),
+                        color = if (retrying) BrewDim else BrewChat,
+                        fontSize = 10.sp,
+                        maxLines = 1,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(BrewRadiusSmall))
+                            .clickable(enabled = !retrying) { onRetry() }
+                            .padding(horizontal = 6.dp, vertical = 1.dp),
+                    )
+                }
             }
             if (expandable) {
                 Text(
@@ -893,15 +1428,44 @@ private fun TraceStepRow(step: AgentStep) {
                         .clickable { thinkExpanded = !thinkExpanded },
                 )
             } else if (step.detail.isNotBlank()) {
+                // ★ TOOL/其他步骤 detail 也需要展开（2026-12-07 用户反馈：运行程序的
+                // description 被 3 行截断，看不到完整 console 输出/程序说明）。
+                // 与 THINKING 步骤同构：默认 3 行预览，点开展开到 30 行。
+                // ★ 仅终态给展开入口（2026-12-08）：RUNNING/AWAITING_CONFIRM 的 detail
+                //   只是参数/推理**预览**（背后没有更多内容），点"展开"只会把同一段
+                //   文本换个大行数重排一遍 —— 假按钮。终态才有结果摘要可展开。
+                var detailExpanded by remember(step.key) { mutableStateOf(false) }
+                val waiting = step.state == AgentStep.State.RUNNING ||
+                    step.state == AgentStep.State.AWAITING_CONFIRM
+                // ★ 2026-12-08 一句话口径：默认只显示箭头前的对象句，结果原文点开才看。
+                //   有结果段（含 " → "）也算可展开 —— 否则用户没法核对工具返回的细节。
+                val headline = traceHeadline(step.detail)
+                val hasResult = headline != step.detail.trim()
+                val detailExpandable = !waiting &&
+                    (step.detail.length > 80 || step.detail.contains('\n') || hasResult)
                 Text(
-                    text = step.detail,
+                    text = if (detailExpanded) step.detail else headline,
                     color = BrewMuted,
                     fontSize = 11.sp,
                     lineHeight = 15.sp,
-                    maxLines = 3,
+                    maxLines = if (detailExpanded) 30 else 1,
                     overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.padding(top = 2.dp),
+                    modifier = Modifier
+                        .padding(top = 2.dp)
+                        .then(if (detailExpandable) Modifier.clickable { detailExpanded = !detailExpanded } else Modifier),
                 )
+                if (detailExpandable) {
+                    Text(
+                        text = stringResource(
+                            if (detailExpanded) R.string.chat_think_collapse else R.string.chat_think_expand
+                        ),
+                        color = BrewDim,
+                        fontSize = 10.sp,
+                        modifier = Modifier
+                            .padding(top = 2.dp)
+                            .clickable { detailExpanded = !detailExpanded },
+                    )
+                }
             }
             // ★ 文件产物（2026-10-10）：可点开预览的文件芯片。
             //   放在 detail **之后**而不是之前：detail 是"这一步发生了什么"，

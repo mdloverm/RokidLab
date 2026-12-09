@@ -495,6 +495,10 @@ internal class RememberedApprovalGuard : ToolGuard {
         if (ctx.unattended) return null
         if (ctx.failClosedConfirmation) return null
         if (!ApprovedToolMemory.canRemember(ctx.name)) return null
+        // 先查进程内 session memory（「本轮允许」），再查 prefs 持久化（「总是允许」）。
+        // 两者互斥写入：session memory 在 ToolConfirmActivity 点「本轮允许」时登记；
+        // prefs 在 PhoneToolConfirmChannel.confirmOutcomeImpl 点「总是允许」时登记。
+        if (SessionApprovedToolMemory.contains(ctx.name)) return ToolDecision.Allow
         if (!ApprovedToolMemory.contains(ctx.name)) return null
         return ToolDecision.Allow
     }

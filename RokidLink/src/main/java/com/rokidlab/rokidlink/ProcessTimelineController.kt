@@ -11,6 +11,7 @@ import android.view.Gravity
 import android.view.View
 import android.view.WindowManager
 import android.widget.LinearLayout
+import android.widget.ImageView
 import android.widget.TextView
 import com.rokid.cxr.Caps
 
@@ -33,11 +34,13 @@ import com.rokid.cxr.Caps
  *  - 标题与手机端过程卡片**同源**：手机侧 labelOf 取 phone-app 的
  *    `R.string.chat_trace_*`（同一资源），PLAN 步骤两端都不显示。
  *
- * ## 步骤类型图标（v4.9）
- * 与手机端过程卡片 `ChatBubble.kt` 用**同一套 Material Outlined 字形**（手机 Compose
- * `Icons.Outlined.X`，本APK 打包子集字体 `res/font/mat_step_icons.ttf`，2660 字节 / 9 字形）。
- * 字体与字形映射见 [STEP_ICON_CODEPOINTS] 与 [stepIconCodepoint]。
- * ⚠️ kind 是协议**尾部可选**字段：旧手机端不下发时退化为纯文字卡（不画图标，不报错）。
+ * ## 步骤类型图标（v4.10 起：手机端下发 iconId + VectorDrawable）
+ * 手机端 `StepIconMap.iconIdOf` 选定图标名随 process_step 第 8 字段下发（尾部可选），
+ * 本端只认 icon 名渲染 `res/drawable/ic_step_*.xml`（Material Outlined 同源矢量，
+ * 运行时按 state 着色）——加图标 = 加一个 XML，不再维护子集字体。
+ * v4.9 的 9 字形字体（`mat_step_icons.ttf`）已退役删除。
+ * ⚠️ icon 字段尾部可选：旧手机端不下发时按 kind 兜底推图标（见 [stepIconId]），
+ * 两级都未知才退化为纯文字卡（不画图标，不报错）。
  *
  * ## 位置（用户 2026-10-14 实拍指定）
  * 坐在官方对话页底部功能行（「滑动翻页 / 双击退出」，uiautomator 实测
@@ -118,70 +121,94 @@ internal class ProcessTimelineController(
         /** 文字区最大宽度（dp）：单行卡随文字变宽的封顶，超过即省略号（不出屏） */
         private const val TEXT_MAX_WIDTH_DP = 150f
 
-        // ── 步骤类型图标（Material Outlined 子集字体，2026-10-15 新增）──
+        // ── 步骤类型图标（Material Outlined 矢量 drawable，v4.10 起）──
 
         /**
-         * 步骤类型 → Material Outlined 字形 codepoint。
+         * 图标名（手机端下发的 iconId）→ drawable 资源。
          *
-         * 与手机端过程卡片 `ChatBubble.kt` 的 `Kind → Icons.Outlined.X` **逐项对应**，
-         * 改一处必须改另一处（两端各映射字形、不共享枚举，靠这张表 + 手机端那张 when 对齐）。
-         * PLAN 不进帧（手机端 [AiChannel.ProcessStepFrame] 侧已过滤），此处保留仅为穷尽防御。
+         * v4.9 曾用 9 字形子集字体（`res/font/mat_step_icons.ttf`）按 kind 画图标；
+         * v4.10 手机端 TOOL 按工具域细分后一个 kind 对应多个图标，kind 不够用 ⇒
+         * 协议第 8 字段直接下发 iconId（手机端 `StepIconMap.iconIdOf` 选定），本端只认
+         * icon 名渲染——加图标 = 加一个 `ic_step_*.xml`，不再维护字体子集。
          *
-         * codepoint 取自官方 `MaterialIconsOutlined-Regular`（upem 512），已子集化进
-         * `res/font/mat_step_icons.ttf`（**只含这 9 个字形，2660 字节**）。
-         * ⚠️ 子集外不得新增条目 —— 字形不在字体里会画出豆腐块（空框），
-         * 宁可 [stepIconCodepoint] 返回 null 不画。
+         * ⚠️ 键集合 = 手机端 `StepIconMap.ALL_IDS`（双端契约，两端单测各钉一份）；
+         * 表外 iconId 不得新增条目——`res/drawable` 里没有对应资源会静默失败。
          */
-        private val STEP_ICON_CODEPOINTS = mapOf(
-            "THINKING" to 0xEA4A,   // psychology   思考
-            "KNOWLEDGE" to 0xEA19,  // menu_book    知识库
-            "TOOL" to 0xE869,       // build        工具
-            "COMPRESS" to 0xE94D,   // compress     压缩
-            "PLAN" to 0xE6B1,       // checklist    计划
-            "SUMMARY" to 0xE153,    // flag         收尾
-            "FRAMEWORK" to 0xE8B8,  // settings     框架
-            "MEMORY" to 0xE1DB,     // storage      上下文注入
-            "REFLECT" to 0xE160,    // report       自省
+        private val STEP_ICONS: Map<String, Int> = mapOf(
+            "auto_awesome" to R.drawable.ic_step_auto_awesome,
+            "menu_book" to R.drawable.ic_step_menu_book,
+            "build" to R.drawable.ic_step_build,
+            "compress" to R.drawable.ic_step_compress,
+            "checklist" to R.drawable.ic_step_checklist,
+            "check_circle" to R.drawable.ic_step_check_circle,
+            "settings" to R.drawable.ic_step_settings,
+            "storage" to R.drawable.ic_step_storage,
+            "report" to R.drawable.ic_step_report,
+            "search" to R.drawable.ic_step_search,
+            "web" to R.drawable.ic_step_web,
+            "folder_open" to R.drawable.ic_step_folder_open,
+            "terminal" to R.drawable.ic_step_terminal,
+            "music_note" to R.drawable.ic_step_music_note,
+            "alarm" to R.drawable.ic_step_alarm,
+            "visibility" to R.drawable.ic_step_visibility,
+            "smartphone" to R.drawable.ic_step_smartphone,
+            "image" to R.drawable.ic_step_image,
+            "photo_camera" to R.drawable.ic_step_photo_camera,
+            "mic" to R.drawable.ic_step_mic,
+            "science" to R.drawable.ic_step_science,
+            "smart_toy" to R.drawable.ic_step_smart_toy,
+            "track_changes" to R.drawable.ic_step_track_changes,
+            "info" to R.drawable.ic_step_info,
+            "cast" to R.drawable.ic_step_cast,
+            "extension" to R.drawable.ic_step_extension,
         )
 
         /**
-         * 图标字号（sp）：v5.1（2026-10-15 实拍反馈）「图标改大一点」——比 label 9sp
-         * 大一档到 11sp，Material Outlined 字形全高绘制，视觉上明显大于文字。
+         * 旧手机端兜底（帧无 icon 字段时按 kind 推图标）：与手机端 [StepIconMap]
+         * 非 TOOL 分支的映射**逐项同源**，PLAN 不进帧但仍保留防御项。
          */
-        private const val ICON_SP = 11f
-        /** 图标最小宽度（dp）：给线性布局一个稳定占位（随 ICON_SP 同步放大），避免文字抖动 */
+        private val KIND_FALLBACK_ICON: Map<String, String> = mapOf(
+            "THINKING" to "auto_awesome",
+            "KNOWLEDGE" to "menu_book",
+            "TOOL" to "build",
+            "COMPRESS" to "compress",
+            "PLAN" to "checklist",
+            "SUMMARY" to "check_circle",
+            "FRAMEWORK" to "settings",
+            "MEMORY" to "storage",
+            "REFLECT" to "report",
+        )
+
+        /** 图标最小宽度（dp）：给线性布局一个稳定占位，避免文字抖动 */
         private const val ICON_WIDTH_DP = 11f
         /** 图标与状态圆点的间距（dp）：v5.2「圆点跟图标空 8dp」 */
         private const val DOT_ICON_GAP_DP = 8f
 
         /**
-         * 步骤类型名 → 图标 codepoint；未知/空类型返回 null（**不画图标**，不猜兜底图标）。
+         * 帧图标位解析：iconId 在表内 → 用它；iconId 缺失/非法（旧手机端或手机端比本端新、
+         * 图标资源还没跟上）→ 按 kind 兜底；两级都未知 → null（**不画图标，不猜兜底**）。
          *
-         * 放companion（与 [STEP_ICON_CODEPOINTS] 同域）以便单测直接静态断言这张表，
-         * 不必构造 [KeyButtonService] 依赖。
-         *
-         * 空 kind 是**正常**情况：旧版手机端下发的帧没有第 7 字段（协议尾部可选，见
-         * [AiChannel.decodeProcessStep]），此时卡片退化成 v4.8 的纯文字形态，不报错、不显示豆腐块。
+         * 放 companion 以便单测直接静态断言（不必构造 [KeyButtonService] 依赖）。
+         * icon 为空是**正常**情况：旧版手机端下发的帧没有第 8 字段（协议尾部可选），
+         * 此时按 kind 推图标，与 v4.9 行为等价。
          */
-        fun stepIconCodepoint(kind: String?): Int? =
-            if (kind.isNullOrBlank()) null else STEP_ICON_CODEPOINTS[kind]
+        fun stepIconId(icon: String?, kind: String?): String? {
+            if (!icon.isNullOrBlank() && STEP_ICONS.containsKey(icon)) return icon
+            if (!kind.isNullOrBlank()) {
+                val byKind = KIND_FALLBACK_ICON[kind]
+                if (byKind != null && STEP_ICONS.containsKey(byKind)) return byKind
+            }
+            return null
+        }
     }
 
     private var box: View? = null
     private var windowParams: WindowManager.LayoutParams? = null
     private var statusDot: View? = null
-    private var iconView: TextView? = null
+    private var iconView: ImageView? = null
     private var textView: TextView? = null
     private var confirmView: TextView? = null
     private var wm: WindowManager? = null
-
-    /**
-     * 子集字体懒加载缓存（`res/font/mat_step_icons.ttf`，9 个 Material Outlined 字形）。
-     * 首次用到时才 `resources.getFont`：Typeface 是重量级对象，且创建面板时未必已知 kind。
-     * 加载失败 → null → 图标退化为不显示（文字照常），绝不因此崩掉过程卡片。
-     */
-    private var stepIconTypeface: android.graphics.Typeface? = null
-    private var stepIconTypefaceLoaded = false
 
     private val collapseRunnable = Runnable { hide() }
     private val density = service.resources.displayMetrics.density
@@ -226,8 +253,8 @@ internal class ProcessTimelineController(
         box?.background = panelBackground(frame.state == "AWAITING_CONFIRM")
         // 单状态圆点随帧 state 着色（RUNNING 亮实心 / 确认态亮圆环 / 其余暗）
         statusDot?.background = statusDotDrawable(frame.state)
-        // 步骤类型图标：圆点与文字之间。未知 kind / 字体缺失 → 隐藏（不留空占位）。
-        applyStepIcon(frame.kind, frame.state)
+        // 步骤类型图标：圆点与文字之间。未知 icon/kind / 资源缺失 → 隐藏（不留空占位）。
+        applyStepIcon(frame.icon, frame.kind, frame.state)
         textView?.text = bodyText(frame)
 
         if (frame.state == "AWAITING_CONFIRM") {
@@ -258,40 +285,34 @@ internal class ProcessTimelineController(
     // ──────────────────────────────────────────────
 
     /**
-     * 把当前步骤的类型图标写进圆点后的图标位。
+     * 把当前步骤的类型图标写进圆点后的图标位（v4.10：VectorDrawable，替代子集字体）。
      *
      * 三种「不画」的情况都收敛到 [View.GONE]（不留空白、也不留豆腐块）：
-     * 1. [kind] 为空/未知（[stepIconCodepoint] 返回 null）；
-     * 2. 子集字体加载失败（装机漏打包 res/font 等）；
-     * 3. codepoint 恰好不在子集内（加表时忘了重跑子集化）——**宁可少画，不画错**。
+     * 1. [stepIconId] 返回 null（icon 与 kind 都未知）；
+     * 2. drawable 加载失败（装机漏打包 ic_step_*.xml 等）；
+     * 3. iconId 不在 [STEP_ICONS] 表内（手机端比本端新、资源没跟上）——退回 kind 兜底。
      *
      * 颜色随 [state]：运行中/确认态亮绿，完成与失败暗绿（与状态圆点同一套语义）。
      */
-    private fun applyStepIcon(kind: String, state: String) {
+    private fun applyStepIcon(icon: String, kind: String, state: String) {
         val v = iconView ?: return
-        val cp = stepIconCodepoint(kind)
-        val tf = if (cp != null) loadStepIconTypeface() else null
-        if (cp == null || tf == null) {
+        val id = stepIconId(icon, kind) ?: run {
             v.visibility = View.GONE
             return
         }
-        v.typeface = tf
-        v.text = String(Character.toChars(cp))
-        v.setTextColor(if (state == "RUNNING" || state == "AWAITING_CONFIRM") COLOR_TEXT else COLOR_DIM)
-        v.visibility = View.VISIBLE
-    }
-
-    /** 懒加载并缓存子集字体；失败只告警一次（不刷日志、不抛）。 */
-    private fun loadStepIconTypeface(): android.graphics.Typeface? {
-        if (stepIconTypefaceLoaded) return stepIconTypeface
-        stepIconTypefaceLoaded = true
-        stepIconTypeface = runCatching {
+        val drawable = runCatching {
             @Suppress("DiscouragedApi")
-            service.resources.getFont(R.font.mat_step_icons)
+            service.resources.getDrawable(STEP_ICONS.getValue(id), service.theme)
         }.onFailure {
-            Log.e(TAG, "step icon font load failed; icons disabled", it)
-        }.getOrNull()
-        return stepIconTypeface
+            Log.e(TAG, "step icon drawable load failed: $id", it)
+        }.getOrNull() ?: run {
+            v.visibility = View.GONE
+            return
+        }
+        v.setImageDrawable(drawable)
+        val color = if (state == "RUNNING" || state == "AWAITING_CONFIRM") COLOR_TEXT else COLOR_DIM
+        v.setColorFilter(color, android.graphics.PorterDuff.Mode.SRC_IN)
+        v.visibility = View.VISIBLE
     }
 
     /**
@@ -403,17 +424,15 @@ internal class ProcessTimelineController(
                 dp(STATUS_DOT_DP).toInt(),
             )
         }
-        // 步骤类型图标：Material Outlined 子集字形；初始 GONE（首个帧到达才按 kind 显示）。
-        // ⚠️ 放在 GONE 而非 INVISIBLE：无图标时完全不占宽（空 kind 是正常情况，见 applyStepIcon）。
-        val icon = TextView(service).apply {
-            textSize = ICON_SP
-            includeFontPadding = false
-            setTextColor(COLOR_TEXT)
-            gravity = Gravity.CENTER
+        // 步骤类型图标：Material Outlined 矢量 drawable（v4.10 起）；初始 GONE
+        //（首个帧到达才按 icon/kind 显示）。⚠️ 放在 GONE 而非 INVISIBLE：
+        // 无图标时完全不占宽（icon 缺失是正常情况，见 applyStepIcon）。
+        val icon = ImageView(service).apply {
+            scaleType = ImageView.ScaleType.FIT_CENTER
             visibility = View.GONE
             layoutParams = LinearLayout.LayoutParams(
                 dp(ICON_WIDTH_DP).toInt(),
-                LinearLayout.LayoutParams.WRAP_CONTENT,
+                dp(ICON_WIDTH_DP).toInt(),
             ).apply { marginStart = dp(DOT_ICON_GAP_DP).toInt() }
         }
         val text = TextView(service).apply {

@@ -13,7 +13,11 @@ import com.rokidlab.phone.adb.AdbShellClient
 import com.rokidlab.phone.app.LabApplication
 import com.rokidlab.phone.demo.DemoRecordManager
 import com.rokidlab.phone.design.*
+import com.rokidlab.phone.guide.TourKey
 import com.rokidlab.phone.permission.AppPermission
+import com.svenjacobs.reveal.RevealShape
+import com.svenjacobs.reveal.RevealState
+import com.svenjacobs.reveal.revealable
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -56,6 +60,7 @@ internal fun LeqiToolsModule(
     state: StoreUiState,
     actions: StoreActions,
     app: LabApplication,
+    revealState: RevealState,
 ) {
     val ctx = LocalContext.current
     val isCasting = state.phoneMirrorState.isMirroring
@@ -142,20 +147,38 @@ internal fun LeqiToolsModule(
         SectionLabel(ctx.getString(R.string.section_mirror), BrewCyan)
 
         // 屏幕镜像：进入子 Activity 全屏，按 ← / 返回键退出；子 Activity 期间该模块不可见
-        BrutalButton(
-            label = ctx.getString(R.string.start_mirror),
-            color = BrewCyan,
-            onClick = actions.onScreenMirrorStart,
-        )
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .revealable(
+                    TourKey.TOOLS_MIRROR, revealState,
+                    RevealShape.RoundRect(12.dp), PaddingValues(3.dp),
+                ),
+        ) {
+            BrutalButton(
+                label = ctx.getString(R.string.start_mirror),
+                color = BrewCyan,
+                onClick = actions.onScreenMirrorStart,
+            )
+        }
         Spacer(modifier = Modifier.height(8.dp))
 
         // 手机投屏：onPhoneMirrorStart 已是 toggle（点 1 次开始 / 再点 1 次停止）
-        BrutalButton(
-            label = if (isCasting) "■ ${ctx.getString(R.string.stop_mirror)}"
-                    else ctx.getString(R.string.start_cast),
-            color = if (isCasting) BrewRed else BrewPurple,
-            onClick = actions.onPhoneMirrorStart,
-        )
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .revealable(
+                    TourKey.TOOLS_CAST, revealState,
+                    RevealShape.RoundRect(12.dp), PaddingValues(3.dp),
+                ),
+        ) {
+            BrutalButton(
+                label = if (isCasting) "■ ${ctx.getString(R.string.stop_mirror)}"
+                        else ctx.getString(R.string.start_cast),
+                color = if (isCasting) BrewRed else BrewPurple,
+                onClick = actions.onPhoneMirrorStart,
+            )
+        }
         if (isCasting && state.phoneMirrorState.connectionStatus.isNotEmpty()) {
             Spacer(modifier = Modifier.height(8.dp))
             Text(
@@ -167,50 +190,77 @@ internal fun LeqiToolsModule(
 
         // 双端录像：眼镜 screenrecord + 手机录屏同录，合成「左眼镜 / 右手机」拼屏视频
         Spacer(modifier = Modifier.height(8.dp))
-        DemoRecordButton(ctx)
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .revealable(
+                    TourKey.TOOLS_RECORD, revealState,
+                    RevealShape.RoundRect(12.dp), PaddingValues(3.dp),
+                ),
+        ) {
+            DemoRecordButton(ctx)
+        }
 
         Spacer(modifier = Modifier.height(24.dp))
 
         // ────────── 文件 ──────────
         SectionLabel(ctx.getString(R.string.section_file), BrewAmber)
 
-        BrutalButton(
-            label = ctx.getString(R.string.open_file_manager),
-            color = BrewAmber,
-            onClick = actions.onFileManagerConnect,
-        )
-        Spacer(modifier = Modifier.height(8.dp))
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .revealable(
+                    TourKey.TOOLS_FILES, revealState,
+                    RevealShape.RoundRect(12.dp), PaddingValues(3.dp),
+                ),
+        ) {
+            BrutalButton(
+                label = ctx.getString(R.string.open_file_manager),
+                color = BrewAmber,
+                onClick = actions.onFileManagerConnect,
+            )
+            Spacer(modifier = Modifier.height(8.dp))
 
-        BrutalButton(
-            label = if (state.isInstallingLocalApk) {
-                when {
-                    state.localApkInstallProgress > 0 -> ctx.getString(R.string.installing_with_progress, state.localApkInstallProgress)
-                    state.localApkInstallStatus.isNotEmpty() -> state.localApkInstallStatus
-                    else -> ctx.getString(R.string.installing_apk)
-                }
-            } else {
-                ctx.getString(R.string.install_local_apk)
-            },
-            color = if (state.isInstallingLocalApk) BrewCoral else BrewInfo,
-            onClick = actions.onInstallApk,
-            enabled = !state.isInstallingLocalApk,
-        )
+            BrutalButton(
+                label = if (state.isInstallingLocalApk) {
+                    when {
+                        state.localApkInstallProgress > 0 -> ctx.getString(R.string.installing_with_progress, state.localApkInstallProgress)
+                        state.localApkInstallStatus.isNotEmpty() -> state.localApkInstallStatus
+                        else -> ctx.getString(R.string.installing_apk)
+                    }
+                } else {
+                    ctx.getString(R.string.install_local_apk)
+                },
+                color = if (state.isInstallingLocalApk) BrewCoral else BrewInfo,
+                onClick = actions.onInstallApk,
+                enabled = !state.isInstallingLocalApk,
+            )
+        }
 
         Spacer(modifier = Modifier.height(24.dp))
 
         // ────────── ADB 工具 ──────────
         SectionLabel(ctx.getString(R.string.section_adb), BrewTeal)
 
-        com.rokidlab.phone.adb.ui.AdbToolsScreen(
-            // 不在本页缓存 client：每次打开弹窗都走共享会话（存活时是本地即时校验，无额外耗时）
-            client = null,
-            connected = false,
-            scope = scope,
-            getOrConnect = { cb -> getOrConnect(cb) },
-            onDisconnect = { },
-            onLaunchAppViaSdk = actions.onLaunchGlassAppViaSdk,
-            onSendKeyButtonConfig = actions.onSendKeyButtonConfig,
-        )
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .revealable(
+                    TourKey.TOOLS_ADB, revealState,
+                    RevealShape.RoundRect(12.dp), PaddingValues(3.dp),
+                ),
+        ) {
+            com.rokidlab.phone.adb.ui.AdbToolsScreen(
+                // 不在本页缓存 client：每次打开弹窗都走共享会话（存活时是本地即时校验，无额外耗时）
+                client = null,
+                connected = false,
+                scope = scope,
+                getOrConnect = { cb -> getOrConnect(cb) },
+                onDisconnect = { },
+                onLaunchAppViaSdk = actions.onLaunchGlassAppViaSdk,
+                onSendKeyButtonConfig = actions.onSendKeyButtonConfig,
+            )
+        }
 
         Spacer(modifier = Modifier.height(24.dp))
     }

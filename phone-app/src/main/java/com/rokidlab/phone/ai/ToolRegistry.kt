@@ -168,6 +168,37 @@ object ToolRegistry {
     /** 主 Agent 会话（眼镜语音/手机聊天，在线模型）装配的工具域 */
     val SESSION_AGENT_DOMAINS: Set<String> = DOMAIN_ALL
 
+    /**
+     * 平台自管理工具（第⑤层宿主内置，2026-12-07）：Agent 自省/运维/会话调试类。
+     *
+     * ## 为什么不发给模型（大厂共识：平台能力不走模型 schema）
+     *
+     * 这 8 个工具是「关于 Agent 自身/平台」的管理面：自检状态、读日志、清任务、
+     * 会话回放、MCP 服务器清单、主动提醒配置。留在全量 schema 的真实代价：
+     *  - 每轮 ~1.5k token 的 schema 成本；
+     *  - 「看见即诱导」——闲聊/任务轮模型看到 session_trace 就可能手痒去调，
+     *    把管理面误当用户能力（它们描述里全是内部概念，调了也答不出用户要的东西）。
+     *
+     * ## 暴露口径（唯一权威表）
+     *  - 普通 schema 装配（[schemasFor] 默认 / [toolMenu] / [entriesInDomain]）：**不可见**；
+     *  - PTC 轮 SDK 声明段（[schemasFor] `includeManagement=true`）：guest 程序内可用；
+     *  - 执行与审批（[execute] / ApprovalGate）：照常 —— 收窄的只是模型直调面，
+     *    工具本体与风险闸门不变。
+     *
+     * ⚠️ 刻意不含 `search_past_conversations`（用户会说「我们之前聊过啥」，留模型面 +
+     * 意图路由）与 `research_subtask`/`execute_subtask`（子代理编排是任务能力）。
+     */
+    val MANAGEMENT_ONLY_TOOLS: Set<String> = setOf(
+        "get_agent_status",
+        "read_recent_logs",
+        "clear_agent_task",
+        "list_sessions",
+        "read_session",
+        "session_trace",
+        "list_mcp_servers",
+        "manage_proactive",
+    )
+
     /** 本地轻量会话装配的工具域：空集 —— 本地小模型背不动数十个工具 Schema，
      * 每轮全量下发只会拖慢 prefill 且小模型调用工具本就不可靠；
      * 设备/联网等能力由用户切回在线 Agent 时提供。 */
@@ -423,7 +454,7 @@ object ToolRegistry {
      * 设置页禁用的工具不会被展开进来，因为 schemasFor 每轮读 prefs 校验）。
      */
     internal fun entriesInDomain(group: String): List<com.rokidlab.phone.ai.tools.ToolEntry> =
-        entries.filter { it.group == group }
+        entries.filter { it.group == group && it.name !in MANAGEMENT_ONLY_TOOLS }
 
     /**
      * 全量目录（静态 provider + MCP 动态 provider）的 schema 形状问题（空 = 全部合规）。
@@ -534,9 +565,16 @@ object ToolRegistry {
             ?: PSEUDO_DISPLAY_RES[name]?.let { ctx.getString(it) }
             ?: name
 
-    /** 确认摘要：查 [com.rokidlab.phone.ai.tools.ToolEntry.summarize]，未声明走兜底 */
+    /**
+     * 确认摘要：查 [com.rokidlab.phone.ai.tools.ToolEntry.summarize]，未声明走兜底。
+     *
+     * 兜底**只返回工具名**（如 `send_sms`），不拼中文前缀：本函数在纯函数判定链里
+     * （两个 ToolGuard 调用，[ToolCallContext] 刻意不带 Context 以便 JVM 单测），
+     * 拿不到 Context 走 strings 资源。硬编码中文会让英文环境漏中文；直接用工具名
+     * 语言无关，也对齐大厂确认框的做法（Claude 显示 `Bash` / `Write` / `Edit`）。
+     */
     internal fun summarizeToolCall(name: String, args: JSONObject): String =
-        entryByName[name]?.summarize?.invoke(args) ?: "执行操作 $name"
+        entryByName[name]?.summarize?.invoke(args) ?: name
 
     /**
      * ADB 工具串行锁：ADB 工具共享同一常驻 client（app.cxrL.getAdbShellClient()），
@@ -916,6 +954,8 @@ object ToolRegistry {
         val domains: Set<String>,
         val version: Int,
         val groupId: String,
+        /** 管理工具是否随装配（仅 PTC SDK 声明段为 true，见 [MANAGEMENT_ONLY_TOOLS]） */
+        val includeManagement: Boolean = false,
     )
 
     private data class SchemaCacheValue(
@@ -968,19 +1008,24 @@ object ToolRegistry {
         domains: Set<String>,
         excludeGlassesTools: Boolean = false,
         groupScope: GroupToolScope? = null,
+        includeManagement: Boolean = false,
     ): List<JSONObject> {
         val prefs = context.getSharedPreferences(TOOL_PREFS, Context.MODE_PRIVATE)
         val tools = toolList
         val snapshot = HashMap<String, Boolean>(tools.size)
         tools.forEach { snapshot[it.name] = prefs.getBoolean(KEY_PREFIX + it.name, true) }
         // 版本号也参与 key：单靠 snapshot 捕获不了"工具名不变但 schema 变了"（见 schemaCache 注释）
-        val cacheKey = SchemaCacheKey(domains, tableVersion, groupScope?.groupId ?: "")
+        val cacheKey = SchemaCacheKey(domains, tableVersion, groupScope?.groupId ?: "", includeManagement)
         val cached = schemaCache[cacheKey]?.let { entry ->
             // 双重校验：开关快照相等 **且** 分组收窄范围相等（data class 按内容比）才命中
             if (entry.snapshot == snapshot && entry.groupScope == groupScope) entry.schemas else null
         }
         val result = cached ?: tools
-            .filter { visibleInAssembly(it, snapshot, domains, groupScope) }
+            .filter {
+                visibleInAssembly(it, snapshot, domains, groupScope) &&
+                    // 第⑤层平台自管理工具：普通装配恒排除，仅 PTC SDK 声明段随装配
+                    (includeManagement || it.name !in MANAGEMENT_ONLY_TOOLS)
+            }
             .map { buildSchema(it) }
             .also { schemaCache[cacheKey] = SchemaCacheValue(snapshot, groupScope, it) }
         return if (excludeGlassesTools) {
@@ -1024,6 +1069,8 @@ object ToolRegistry {
             tools
                 // DOMAIN_ALL：菜单本来就是全域清单（不按会话域子集裁剪，那是指令路由层的职责）
                 .filter { visibleInAssembly(it, snapshot, DOMAIN_ALL, groupScope) }
+                // 第⑤层平台自管理工具不进菜单（模型点名面与直调面同源，见 MANAGEMENT_ONLY_TOOLS）
+                .filter { it.name !in MANAGEMENT_ONLY_TOOLS }
                 .filter { !(excludeGlassesTools && it.name in GLASSES_REQUIRED_TOOLS) }
                 .map { meta ->
                     MenuEntry(meta.name, meta.group, whenToUseOf(meta.description(context)))

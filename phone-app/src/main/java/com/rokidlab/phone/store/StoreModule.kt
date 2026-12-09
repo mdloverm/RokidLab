@@ -40,6 +40,10 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.rokidlab.phone.guide.TourKey
+import com.svenjacobs.reveal.RevealShape
+import com.svenjacobs.reveal.RevealState
+import com.svenjacobs.reveal.revealable
 import java.util.Locale
 
 private const val COLLAPSED_APP_COUNT = 5
@@ -78,22 +82,38 @@ private fun LazyListScope.appListItems(
     onInstall: (BrewApp, String) -> Unit,
     onCancelDownload: (String) -> Unit,
     topPadding: Int,
+    revealState: RevealState?,
 ) {
     val displayCount = if (expanded) apps.size else minOf(apps.size, COLLAPSED_APP_COUNT)
     
-    itemsIndexed(apps.take(displayCount), key = { _, app -> app.id }) { _, app ->
-        AppListItem(
-            app = app,
-            iconLoader = iconLoader,
-            mediaLoader = mediaLoader,
-            busy = busy,
-            progress = progress,
-            phoneInstallState = phoneInstallStates[app.artifactFor("phone")?.packageName.orEmpty()],
-            glassesInstallState = glassesInstallStates[app.artifactFor("glasses")?.packageName.orEmpty()],
-            onOpen = { onOpen(app) },
-            onInstall = { target -> onInstall(app, target) },
-            onCancelDownload = onCancelDownload,
-        )
+    itemsIndexed(apps.take(displayCount), key = { _, app -> app.id }) { index, app ->
+        val row: @Composable () -> Unit = {
+            AppListItem(
+                app = app,
+                iconLoader = iconLoader,
+                mediaLoader = mediaLoader,
+                busy = busy,
+                progress = progress,
+                phoneInstallState = phoneInstallStates[app.artifactFor("phone")?.packageName.orEmpty()],
+                glassesInstallState = glassesInstallStates[app.artifactFor("glasses")?.packageName.orEmpty()],
+                onOpen = { onOpen(app) },
+                onInstall = { target -> onInstall(app, target) },
+                onCancelDownload = onCancelDownload,
+            )
+        }
+        // 教学「应用详情与安装」：高亮应用列表首行（不是上面的精选）
+        if (index == 0 && revealState != null) {
+            Box(
+                Modifier
+                    .fillMaxWidth()
+                    .revealable(
+                        TourKey.STORE_DETAIL, revealState,
+                        RevealShape.RoundRect(12.dp), PaddingValues(3.dp),
+                    ),
+            ) { row() }
+        } else {
+            row()
+        }
     }
     
     if (showToggle && apps.size > COLLAPSED_APP_COUNT) {
@@ -285,6 +305,8 @@ internal fun StoreModule(
     linkUpdateAvailable: Boolean = false,
     onUpdateRokidLink: (() -> Unit)? = null,
     onDismissLinkUpdate: (() -> Unit)? = null,
+    /** 使用教学聚光灯状态 */
+    revealState: RevealState,
 ) {
     val ctx = LocalContext.current
     val isRefreshing = state.refreshing
@@ -360,6 +382,7 @@ internal fun StoreModule(
                 onInstall = actions.onInstall,
                 onCancelDownload = actions.onCancelDownload,
                 topPadding = 0,
+                revealState = revealState,
             )
         } else {
             item(key = "header") {
@@ -431,7 +454,8 @@ internal fun StoreModule(
             if (lists.featuredApps.isNotEmpty()) {
                 item(key = "featured-section-header") {
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
@@ -501,7 +525,8 @@ internal fun StoreModule(
                 item(key = "categories") {
                     Row(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        modifier = Modifier
+                            .horizontalScroll(rememberScrollState()),
                     ) {
                         Box(
                             modifier = Modifier
@@ -584,6 +609,7 @@ internal fun StoreModule(
                 onInstall = actions.onInstall,
                 onCancelDownload = actions.onCancelDownload,
                 topPadding = 24,
+                revealState = revealState,
             )
         }
         }

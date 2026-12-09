@@ -79,6 +79,8 @@
     <string name="settings_subtitle">App Configuration</string>
     <string name="app_version">App Version</string>
     <string name="host_app">Host App</string>
+    <string name="host_app_global">Rokid AI Global</string>
+    <string name="host_app_china">Rokid AI CN</string>
     <string name="update_status">Update Status</string>
     <string name="developer">Developer</string>
     <string name="language">Language</string>
@@ -211,7 +213,7 @@
     <string name="mirror_github">GitHub</string>
     <string name="mirror_github_desc">Official GitHub mirror source</string>
     <string name="mirror_gitee">Gitee</string>
-    <string name="mirror_gitee_desc">Gitee source (Bruce provides base app source)</string>
+    <string name="mirror_gitee_desc">Gitee source</string>
 
     <!-- Guide -->
     <string name="guide_welcome">Welcome to Rokid Lab</string>
@@ -564,11 +566,6 @@
     <string name="chat_msg_copied">Copied</string>
     <string name="chat_msg_edit">Edit and resend</string>
     <string name="chat_msg_regenerate">Regenerate</string>
-    <string name="chat_msg_feedback_helpful">Helpful</string>
-    <string name="chat_msg_feedback_unhelpful">Not helpful</string>
-    <string name="chat_msg_feedback_helpful_done">Marked helpful (tap again to undo)</string>
-    <string name="chat_msg_feedback_unhelpful_done">Marked not helpful (tap again to undo)</string>
-    <string name="chat_msg_feedback_hint">Feedback is stored locally only</string>
     <string name="chat_msg_delete">Delete message</string>
     <string name="chat_msg_delete_title">Delete this message?</string>
     <string name="chat_msg_delete_message">This cannot be undone.</string>
@@ -774,8 +771,10 @@
     <string name="chat_slash_cmd_new">New session</string>
     <string name="chat_slash_cmd_clear">Clear current session</string>
     <string name="chat_slash_cmd_summary">Summarize conversation</string>
+    <string name="chat_slash_cmd_plan">Plan the task</string>
     <string name="chat_slash_clear_empty">No messages to clear</string>
     <string name="chat_slash_summary_prompt">Please summarize our conversation so far</string>
+    <string name="chat_slash_plan_prompt">Please first create a step-by-step plan for this task using the update_plan tool with 2 to 6 steps. Do NOT execute any tools yet - I will confirm the plan before you start. If I already described what to do earlier in this chat, build the plan from that context.</string>
     <string name="chat_slash_skill_insert">Use the %1$s skill: </string>
     <string name="chat_slash_plugin_cmd_decl_only">"%1$s" is a plugin command with no execution handler; filled into the input</string>
     <string name="chat_slash_plugin_cmd_no_options">"%1$s" offered no options</string>
@@ -811,7 +810,27 @@
     <!-- Chat - AI process (thinking / tool calls) timeline -->
     <string name="chat_trace_title">Steps</string>
     <string name="chat_trace_steps">%1$d steps</string>
+    <string name="chat_trace_actions">%1$d actions</string>
     <string name="chat_trace_failed">Failed</string>
+    <string name="chat_trace_failed_count">%1$d failed</string>
+    <string name="chat_trace_detail">Details</string>
+    <string name="chat_trace_detail_hidden">%1$d framework notes</string>
+    <string name="chat_trace_plan_progress">%1$d/%2$d done</string>
+    <string name="chat_trace_group_reads">Read %1$d files</string>
+    <string name="chat_trace_group_reads_no_path">Read %1$d times</string>
+    <string name="chat_trace_group_commands">Ran %1$d commands</string>
+    <string name="chat_trace_group_others">%1$d other steps</string>
+    <!-- C2 single-step retry of a failed step (2026-12-08): read-only tools only, result does not enter model context -->
+    <string name="chat_step_retry">Retry</string>
+    <string name="chat_step_retrying">Retrying</string>
+    <string name="chat_step_manual_retry">Manual retry</string>
+    <string name="chat_step_retry_no_args">No replayable arguments for this step</string>
+    <string name="chat_step_retry_ok">Retry succeeded — added to the activity list (the AI will not continue)</string>
+    <string name="chat_step_retry_no_call_id">Could not locate the call id of this step</string>
+    <string name="chat_step_retry_not_readonly">This action cannot be retried on its own (it may repeat side effects)</string>
+    <string name="chat_step_retry_bad_args">Invalid arguments: %1$s</string>
+    <string name="chat_step_retry_approval_failed">Approval not granted: %1$s</string>
+    <string name="chat_step_retry_exec_failed">Execution failed</string>
     <string name="chat_trace_live_tokens">%1$s tokens</string>
     <string name="chat_trace_thinking">Thinking</string>
     <string name="chat_trace_thought">Done thinking</string>
@@ -840,6 +859,14 @@
     <string name="chat_trace_artifact_move">Moved</string>
     <string name="chat_trace_artifact_touch">Touched</string>
     <string name="chat_trace_artifact_restore">Restore</string>
+    <!-- Restore dialog (2026-12-08 P2a: pick a backup and confirm instead of silently reverting) -->
+    <string name="chat_artifact_restore_title">Restore file</string>
+    <string name="chat_artifact_restore_pick">Pick a backup to restore to. The current content is backed up first and can be restored again.</string>
+    <string name="chat_artifact_restore_empty">No backups available. Backups are created automatically before a file is modified or deleted; newly created files have none.</string>
+    <string name="chat_artifact_restore_cancel">Cancel</string>
+    <!-- Version pager (2026-12-08 P2b: regenerate version nav ‹N/N›, a11y labels for arrows) -->
+    <string name="chat_version_prev">Previous version</string>
+    <string name="chat_version_next">Next version</string>
     <string name="chat_artifact_preview_title">File preview</string>
     <string name="chat_artifact_close">Close preview</string>
     <string name="chat_artifact_too_large">File is large, showing the first %1$d lines</string>
@@ -2662,10 +2689,19 @@
     <!-- Tool confirmation dialog (phone-side confirm channel): used when the glasses are
          unavailable, so external-side-effect tools (e.g. sending SMS) can still ask once. -->
     <string name="tool_confirm_title">Confirmation needed</string>
-    <string name="tool_confirm_message">%1$s\n\nThis action needs your approval before the AI runs it.</string>
+    <string name="tool_confirm_message">%1$s</string>
+    <string name="tool_confirm_raw_show">View full input</string>
+    <string name="tool_confirm_raw_hide">Hide details</string>
     <string name="tool_confirm_allow">Allow</string>
+    <string name="tool_confirm_allow_once">Allow once</string>
     <string name="tool_confirm_always_allow">Always allow</string>
-    <string name="tool_confirm_deny">Cancel</string>
+    <string name="tool_confirm_session_allow">Allow this session</string>
+    <string name="tool_confirm_more">More</string>
+    <string name="tool_confirm_deny">Deny</string>
+    <string name="tool_confirm_back">Back</string>
+    <string name="tool_confirm_scope_title">Allow scope</string>
+    <string name="tool_confirm_session_desc">Future calls to this tool during this chat will skip confirmation. Cleared after app restart.</string>
+    <string name="tool_confirm_always_desc">All future calls to this tool auto-allow. Saved in settings.</string>
     <string name="tool_confirm_expired">This confirmation timed out; no action was taken</string>
     <!-- One-line hint for the glasses-side nod confirmation: tool name only, never the full
          command/arguments. The raw text belongs to the phone approval card; the glasses screen
@@ -2724,4 +2760,134 @@
     <string name="shake_sleep_enable">Enable shake to sleep</string>
     <string name="shake_sleep_enable_desc">Detects head shakes only while the screen is on; wake it again with head-up</string>
     <string name="shake_sleep_saved">Saved (on phone)</string>
+
+    <!-- Quick tour: spotlight walkthrough on the real UI (reveal); once after guide + replay in Settings -->
+    <string name="tutorial_settings_entry">Quick tour</string>
+    <string name="tutorial_settings_desc">Feature overview</string>
+
+    <string name="tour_step_chat_title">Chat with Leqi</string>
+    <string name="tour_step_chat_desc">Say what you need. Leqi plans the steps, calls tools and speaks the result on your glasses.</string>
+    <string name="tour_step_store_title">App store</string>
+    <string name="tour_step_store_desc">Tap Install on any app to put it on your glasses, or just ask Leqi to do it.</string>
+    <string name="tour_step_tools_title">Leqi tools</string>
+    <string name="tour_step_tools_desc">Casting, file manager and ADB tools live here, ready for your glasses.</string>
+    <string name="tour_step_settings_title">Settings</string>
+    <string name="tour_step_settings_desc">Theme, language and developer options. Replay this tour here anytime.</string>
+    <string name="tour_step_counter">%1$d / %2$d</string>
+    <string name="tour_tap_hint">Tap anywhere to continue</string>
+    <string name="tour_tap_next">Tap for the next page</string>
+    <string name="tour_chapter_welcome">Start</string>
+    <string name="tour_chapter_ending">Done</string>
+    <string name="tour_welcome_pill">Tour · %1$d steps</string>
+    <string name="tour_welcome_title">Welcome to RokidLab</string>
+    <string name="tour_welcome_desc">One minute to see what each page can do</string>
+    <string name="tour_welcome_item_chat_title">Leqi chat Agent</string>
+    <string name="tour_welcome_item_chat_desc">Model source / memory / tools / skills</string>
+    <string name="tour_welcome_item_store_title">App store</string>
+    <string name="tour_welcome_item_store_desc">Install to phone and glasses</string>
+    <string name="tour_welcome_item_tools_title">Leqi tools</string>
+    <string name="tour_welcome_item_tools_desc">Mirror / record / files / ADB</string>
+    <string name="tour_welcome_item_gamepad_title">Bluetooth gamepad</string>
+    <string name="tour_welcome_item_gamepad_desc">Buttons + mouse and keyboard</string>
+    <string name="tour_welcome_start">Get started</string>
+    <string name="tour_welcome_skip">Skip for now</string>
+    <string name="tour_ending_pill">Wrap-up · all done</string>
+    <string name="tour_ending_title">That\'s it - start using it</string>
+    <string name="tour_ending_desc">All four pages covered</string>
+    <string name="tour_ending_item_replay_title">Watch again</string>
+    <string name="tour_ending_item_replay_desc">Settings → Feature overview, anytime</string>
+    <string name="tour_ending_item_connect_title">Connect glasses</string>
+    <string name="tour_ending_item_connect_desc">Phone and glasses on the same WiFi</string>
+    <string name="tour_ending_item_help_title">Troubleshooting</string>
+    <string name="tour_ending_item_help_desc">Connection status and logs in Settings</string>
+    <string name="tour_ending_done">Done</string>
+    <string name="tour_ending_replay">Watch again</string>
+    <string name="tour_skip_chapter">Skip section</string>
+
+    <string name="tour_chapter_chat">Leqi Chat</string>
+    <string name="tour_chapter_store">App Store</string>
+    <string name="tour_chapter_tools">Leqi Tools</string>
+    <string name="tour_chapter_gamepad">Bluetooth Gamepad</string>
+    <string name="tour_chapter_settings">Settings</string>
+    <string name="tour_step_gamepad_title">Bluetooth gamepad</string>
+    <string name="tour_step_gamepad_desc">Turn your phone into a controller for the glasses: pair once, then just open it.</string>
+
+    <string name="tour_chat_side_panel_title">Quick side panel</string>
+    <string name="tour_chat_side_panel_desc">Swipe right from the left edge (or tap the pet in the corner) to pull out the panel: past chats, tasks, skills and plugins all live here.</string>
+    <string name="tour_swipe_right_hint">Swipe right</string>
+    <string name="tour_chat_sessions_title">Multiple chats</string>
+    <string name="tour_chat_sessions_desc">Tap the title to open your chat list: new chat, search, groups and rename. Old chats stay safe.</string>
+    <string name="tour_chat_local_title">Phone-only mode</string>
+    <string name="tour_chat_local_desc">Chat without the glasses: switch to phone mode and everything runs on your phone.</string>
+    <string name="tour_chat_ambient_title">Ambient listening</string>
+    <string name="tour_chat_ambient_desc">With this on, the glasses mic keeps listening and nearby speech becomes new messages.</string>
+    <string name="tour_chat_clear_title">Clear chat</string>
+    <string name="tour_chat_clear_desc">Start this chat over. While a reply is generating it asks first, so nothing is lost by accident.</string>
+    <string name="tour_chat_ai_title">AI settings</string>
+    <string name="tour_chat_ai_desc">Tap it for AI settings: model, image understanding, dialog behavior, memory and tools, MCP and skills, AIUI and voice - 6 pages ahead.</string>
+    <string name="tour_chat_provider_title">Switch model</string>
+    <string name="tour_chat_provider_desc">Official, local or your own API key - switch with one tap and compare.</string>
+    <string name="tour_chat_think_title">Thinking depth</string>
+    <string name="tour_chat_think_desc">Auto, deep or off. Hard questions get more thought, easy ones answer faster.</string>
+    <string name="tour_chat_photo_title">Ask with a photo</string>
+    <string name="tour_chat_photo_desc">Snap what is in front of you with the glasses or phone, then ask about it.</string>
+    <string name="tour_chat_kb_title">Knowledge base</string>
+    <string name="tour_chat_kb_desc">Import documents and reference them with @; build a semantic index for better answers.</string>
+    <string name="tour_chat_proactive_title">Proactive</string>
+    <string name="tour_chat_proactive_desc">Morning greetings, daily briefings and follow-ups - let it reach out, or turn it off anytime.</string>
+    <string name="tour_chat_attach_title">Attachments</string>
+    <string name="tour_chat_attach_desc">Send files, images or photos. You can see character and context usage before sending.</string>
+    <string name="tour_chat_send_title">Say it, it does the work</string>
+    <string name="tour_chat_send_desc">Leqi can use 80+ tools: install apps, play music, set reminders, take screenshots, read the screen and search the web. Tap again while replying to queue or stop; long-press to pause.</string>
+
+    <string name="tour_store_intro_title">App store</string>
+    <string name="tour_store_intro_desc">Search, categories, featured picks and the full list all live on this page. Tap any app card to open its details.</string>
+    <string name="tour_store_detail_title">App details and install</string>
+    <string name="tour_store_detail_desc">Tap any app card to open its details page; the pages below walk through what is inside.</string>
+    <string name="tour_store_hint_info_title">Details</string>
+    <string name="tour_store_hint_info_desc">Screenshots, rating, description and changelog all live here - check before installing.</string>
+    <string name="tour_store_hint_install_title">Install to phone / glasses</string>
+    <string name="tour_store_hint_install_desc">Two install buttons for phone and glasses; download and install progress shows on the button.</string>
+    <string name="tour_store_hint_manage_title">Open and uninstall</string>
+    <string name="tour_store_hint_manage_desc">Once installed the button becomes Open; the top-right menu uninstalls from phone or glasses separately.</string>
+
+    <string name="tour_tools_mirror_title">Screen mirror</string>
+    <string name="tour_tools_mirror_desc">See the glasses screen on your phone in real time.</string>
+    <string name="tour_tools_cast_title">Phone cast</string>
+    <string name="tour_tools_cast_desc">Cast your phone screen to the glasses; tap again to stop.</string>
+    <string name="tour_tools_record_title">Dual recording</string>
+    <string name="tour_tools_record_desc">Record glasses and phone together, auto-combined into a side-by-side video.</string>
+    <string name="tour_tools_files_title">Files and local APK</string>
+    <string name="tour_tools_files_desc">Browse glasses files, or install an APK from your phone to the glasses.</string>
+    <string name="tour_tools_adb_title">ADB tools</string>
+    <string name="tour_tools_adb_desc">System info, app manager, timer, keys and Shell for advanced users.</string>
+
+    <string name="tour_gamepad_connect_title">Connect the gamepad</string>
+    <string name="tour_gamepad_connect_desc">Check the connection state, then tap a device in the paired list. Pair it in system Bluetooth first.</string>
+    <string name="tour_gamepad_inside_title">Enter controller</string>
+    <string name="tour_gamepad_inside_desc">Once connected, open the full-screen controller here; the pages below cover what is inside.</string>
+    <string name="tour_gamepad_hint_layout_title">Gamepad tab</string>
+    <string name="tour_gamepad_hint_layout_desc">A/B/X/Y, D-pad and joystick live here; tap Customize to drag buttons around.</string>
+    <string name="tour_gamepad_hint_mouse_title">Mouse tab + keyboard</string>
+    <string name="tour_gamepad_hint_mouse_desc">Move the cursor on the touchpad, tap to left-click, long-press to drag; left/middle/right buttons at the bottom, and the keyboard sends phone text to the glasses.</string>
+
+    <string name="tour_settings_lang_title">Language</string>
+    <string name="tour_settings_lang_desc">Switch between Chinese and English anytime; it applies immediately.</string>
+    <string name="tour_settings_theme_title">Theme</string>
+    <string name="tour_settings_theme_desc">Several color themes - pick the one you like.</string>
+    <string name="tour_settings_sponsor_title">Sponsor</string>
+    <string name="tour_settings_sponsor_desc">Support the project here if you find it useful; community contributors are listed too.</string>
+
+    <string name="tour_ai_hint_model_title">Model and image input</string>
+    <string name="tour_ai_hint_model_desc">Model source can be official Leqi, local Ollama or your own API key; below you can check model capabilities and toggle image understanding.</string>
+    <string name="tour_ai_hint_dialog_title">Dialog behavior</string>
+    <string name="tour_ai_hint_dialog_desc">Trace display controls whether thinking is shown; continuous dialog skips repeated wake-up; key quiz customizes glasses key reply commands.</string>
+    <string name="tour_ai_hint_memory_title">Memory and tools</string>
+    <string name="tour_ai_hint_memory_desc">Agent session memory keeps chat context; AI tools let you toggle tools and set auto-run permissions one by one.</string>
+    <string name="tour_ai_hint_mcp_title">MCP and skills</string>
+    <string name="tour_ai_hint_mcp_desc">Connect external MCP servers for more capabilities, install custom skills, and manage third-party plugins in the plugin center.</string>
+    <string name="tour_ai_hint_aiui_title">AIUI and appearance</string>
+    <string name="tour_ai_hint_aiui_desc">Generate or import AIUI agent apps, pick HUD themes, and change the chat wallpaper.</string>
+    <string name="tour_ai_hint_voice_title">Voice and glasses</string>
+    <string name="tour_ai_hint_voice_desc">Manage reply voice (phone and glasses in sync); the persistent image switch pins an image on the glasses.</string>
 </resources>

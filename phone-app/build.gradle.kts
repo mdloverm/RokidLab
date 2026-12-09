@@ -104,8 +104,8 @@ android {
         applicationId = "com.rokidlab.phone"
         minSdk = 29
         targetSdk = 34
-        versionCode = 46
-        versionName = "6.0"
+        versionCode = 47
+        versionName = "6.1"
         manifestPlaceholders["cleartextTrafficPermitted"] = "false"
 
         // 本地 OCR（onnxruntime + opencv）体积较大，只保留主流真机 ABI
@@ -922,6 +922,8 @@ dependencies {
     implementation(libs.androidx.compose.material3)
     implementation("androidx.compose.material:material-icons-extended")
     implementation("androidx.compose.material:material")
+    // 新手引导：真实界面聚光灯遮罩（3.1.0 对应 Kotlin 2.0.21 / Compose 1.7，与当前构建链一致）
+    implementation(libs.reveal.core)
     debugImplementation("androidx.compose.ui:ui-tooling")
 
     // 本地 OCR（PP-OCRv4，ONNX Runtime 推理，无需联网/无 GMS 依赖）。

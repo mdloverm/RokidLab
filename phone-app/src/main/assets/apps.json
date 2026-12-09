@@ -1,20 +1,20 @@
 {
     "schemaVersion":  1,
-    "generatedAt":  "2026-12-03T00:00:00.000Z",
-    "brewVersion":  "6.0",
-    "brewVersionCode":  46,
+    "generatedAt":  "2026-12-09T00:00:00.000Z",
+    "brewVersion":  "6.1",
+    "brewVersionCode":  47,
     "brewIconUrl":  "",
-    "brewApkUrl":  "https://gitee.com/dlover1314/RokidLab/releases/download/v6.0/RokidLab-v6.0-release.apk",
-    "brewReleaseUrl":  "https://gitee.com/dlover1314/RokidLab/releases/tag/v6.0",
-    "brewNotes":  "Agent 工作站四阶段 + LabLink 折叠态直连修复 + 本机模式 TTS 兜底",
+    "brewApkUrl":  "https://gitee.com/dlover1314/RokidLab/releases/download/v6.1/RokidLab-v6.1-release.apk",
+    "brewReleaseUrl":  "https://gitee.com/dlover1314/RokidLab/releases/tag/v6.1",
+    "brewNotes":  "失败步骤单步重试 + 本轮授权档 + 新手功能导览 + 内嵌眼镜端 6.1",
     "brewChanges":  [
-                        "Agent 内核：终态分类、轮内压缩预检、并行工具有界滚动池、子代理摘要隔离",
-                        "思考预算：三档语义升级、任务级跨段总闸、消耗可见化进度",
-                        "PTC 执行引擎：quickjs 沙箱 + 工具绑定桥 + DSH 语义对齐",
-                        "远程驱动：会话事件流 Web/CLI 只读查看器、SSE 实时跟随、POST /run",
-                        "LabLink：令牌持久化引导，折叠态可直连 AUTH，镜腿折叠/展开 WEAR 上报",
-                        "本机模式 TTS 兜底：折叠时点播回落手机扬声器",
-                        "内嵌眼镜端更新为 6.0（需重装眼镜端生效）"
+                        "失败步骤单步重试：只读工具失败可在过程卡手动重放，结果独立成行、不进模型上下文",
+                        "工具授权补「本轮允许」中间档：同进程内不再反复弹窗，重启即失效",
+                        "动作后效果核验增强：EffectVerifier 扩展校验维度，核验失败如实交回模型不自动重试",
+                        "步骤图标由字体改为矢量资源；聊天消息删除加二次确认，避免误删",
+                        "首次使用功能导览：分章节自动播放 + 控件圈选 + 手势提示",
+                        "问题反馈直推 Gitee Issue；打开应用快路改结构性白名单，复合指令不再被整句吞掉",
+                        "内嵌眼镜端更新为 6.1（需重装眼镜端生效）"
                     ],
     "apps":  [
                  {

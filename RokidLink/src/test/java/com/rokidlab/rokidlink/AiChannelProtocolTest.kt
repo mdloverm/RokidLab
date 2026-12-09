@@ -89,63 +89,86 @@ class AiChannelProtocolTest {
         assertFalse(AiChannel.decodeImageHide(listOf(AiChannel.CMD_IMAGE_HIDE, "9")))
     }
 
-    // ── 过程时间线：kind 字段（尾部可选，v4.9 步骤类型图标）──
+    // ── 过程时间线：kind / icon 字段（尾部可选，v4.9 kind / v4.10 icon）──
 
     @Test
-    fun `process_step 携带 kind 往返`() {
-        val encoded = AiChannel.encodeProcessStep("k1", "正在思考", "", "RUNNING", "THINKING")
+    fun `process_step 携带 kind+icon 往返`() {
+        val encoded = AiChannel.encodeProcessStep("k1", "正在思考", "", "RUNNING", "THINKING", "auto_awesome")
         assertEquals(
-            listOf(AiChannel.CMD_PROCESS_STEP, "1", "k1", "正在思考", "", "RUNNING", "THINKING"),
+            listOf(AiChannel.CMD_PROCESS_STEP, "1", "k1", "正在思考", "", "RUNNING", "THINKING", "auto_awesome"),
             encoded,
         )
         val f = AiChannel.decodeProcessStep(encoded)!!
         assertEquals("k1", f.key)
         assertEquals("RUNNING", f.state)
         assertEquals("THINKING", f.kind)
+        assertEquals("auto_awesome", f.icon)
     }
 
     @Test
-    fun `process_step 旧端 6 字段帧仍可解析且 kind 兜底空串`() {
-        // 反向兼容锁：旧手机端（未升级）只发 6 字段，眼镜端必须照常渲染（只是没图标）
-        val f = AiChannel.decodeProcessStep(
+    fun `process_step 旧端 6 或 7 字段帧仍可解析且 kind icon 兜底空串`() {
+        // 反向兼容锁：旧手机端（未升级）只发 6/7 字段，眼镜端必须照常渲染（icon 走 kind 兜底）
+        val legacy6 = AiChannel.decodeProcessStep(
             listOf(AiChannel.CMD_PROCESS_STEP, "1", "k1", "正在思考", "d", "OK"),
         )!!
-        assertEquals("正在思考", f.label)
-        assertEquals("OK", f.state)
-        assertEquals("", f.kind)
+        assertEquals("正在思考", legacy6.label)
+        assertEquals("OK", legacy6.state)
+        assertEquals("", legacy6.kind)
+        assertEquals("", legacy6.icon)
+        val legacy7 = AiChannel.decodeProcessStep(
+            listOf(AiChannel.CMD_PROCESS_STEP, "1", "k1", "正在思考", "d", "OK", "THINKING"),
+        )!!
+        assertEquals("THINKING", legacy7.kind)
+        assertEquals("", legacy7.icon)
         // 显式空串/空白串同样归为空（不画图标，不猜兜底）
         assertEquals("", AiChannel.decodeProcessStep(AiChannel.encodeProcessStep("k", "l", "", "OK", ""))!!.kind)
         assertEquals("", AiChannel.decodeProcessStep(AiChannel.encodeProcessStep("k", "l", "", "OK", "  "))!!.kind)
+        assertEquals("", AiChannel.decodeProcessStep(AiChannel.encodeProcessStep("k", "l", "", "OK", "TOOL", " "))!!.icon)
     }
 
     @Test
     fun `process_step 关键字段缺失与未知版本仍整体丢弃`() {
-        assertNull(AiChannel.decodeProcessStep(listOf(AiChannel.CMD_PROCESS_STEP, "9", "k", "l", "d", "OK", "TOOL")))
+        assertNull(AiChannel.decodeProcessStep(listOf(AiChannel.CMD_PROCESS_STEP, "9", "k", "l", "d", "OK", "TOOL", "search")))
         assertNull(AiChannel.decodeProcessStep(listOf(AiChannel.CMD_PROCESS_STEP, "1", "", "l", "d", "OK", "TOOL")))
         assertNull(AiChannel.decodeProcessStep(listOf(AiChannel.CMD_PROCESS_STEP, "1", "k")))
         assertNull(AiChannel.decodeProcessStep(emptyList()))
     }
 
     @Test
-    fun `步骤类型图标映射 覆盖全部 kind 且未知返回 null`() {
-        // 必须覆盖手机端 AgentStep.Kind 的每个枚举名（PLAN 不进帧但仍保留防御项）
-        val expected = setOf(
+    fun `步骤图标解析 覆盖全部 kind 兜底且未知返回 null`() {
+        // kind 兜底表必须覆盖手机端 AgentStep.Kind 的每个枚举名（PLAN 不进帧但仍保留防御项）
+        val kinds = setOf(
             "THINKING", "KNOWLEDGE", "TOOL", "COMPRESS",
             "PLAN", "SUMMARY", "FRAMEWORK", "MEMORY", "REFLECT",
         )
-        val mapped = expected.mapNotNull { ProcessTimelineController.stepIconCodepoint(it) }
-        // 每个已知 kind 都必须有码位（少一个 = 某类步骤静默丢图标）
-        assertEquals(expected.size, mapped.size)
-        // 码位互不相同（否则两类步骤画同一个图标，等于没区分）
+        val mapped = kinds.mapNotNull { ProcessTimelineController.stepIconId(null, it) }
+        // 每个已知 kind 都必须能推出图标（少一个 = 某类步骤静默丢图标）
+        assertEquals(kinds.size, mapped.size)
+        // 推出的图标互不相同（否则两类步骤画同一个图标，等于没区分）
         assertEquals(mapped.size, mapped.toSet().size)
-        // 未知/空类型不画图标，且**不猜兜底码位**
-        assertNull(ProcessTimelineController.stepIconCodepoint(null))
-        assertNull(ProcessTimelineController.stepIconCodepoint(""))
-        assertNull(ProcessTimelineController.stepIconCodepoint("   "))
-        assertNull(ProcessTimelineController.stepIconCodepoint("NOT_A_KIND"))
-        // 锚定具体码位：改映射表必须同步改这里（否则换图标无声漂移）
-        assertEquals(0xEA4A, ProcessTimelineController.stepIconCodepoint("THINKING")) // psychology
-        assertEquals(0xE869, ProcessTimelineController.stepIconCodepoint("TOOL"))      // build
-        assertEquals(0xEA19, ProcessTimelineController.stepIconCodepoint("KNOWLEDGE")) // menu_book
+        // 手机端 iconId 契约集合（= phone-app StepIconMap.ALL_IDS，改任一端必须同步另一端）
+        val contract = setOf(
+            "auto_awesome", "menu_book", "build", "compress", "checklist",
+            "check_circle", "settings", "storage", "report",
+            "search", "web", "folder_open", "terminal", "music_note",
+            "alarm", "visibility", "smartphone", "image", "photo_camera",
+            "mic", "science", "smart_toy", "track_changes", "info",
+            "cast", "extension",
+        )
+        // 契约内每个 iconId 都必须解析成功（漏一个 = 手机端新图标在眼镜端静默消失）
+        assertEquals(contract.size, contract.mapNotNull { ProcessTimelineController.stepIconId(it, null) }.size)
+        // 优先用下发的 iconId；iconId 缺失/非法时按 kind 兜底
+        assertEquals("search", ProcessTimelineController.stepIconId("search", "TOOL"))
+        assertEquals("auto_awesome", ProcessTimelineController.stepIconId(null, "THINKING"))
+        assertEquals("auto_awesome", ProcessTimelineController.stepIconId("not_in_table", "THINKING"))
+        // 未知/空不画图标，且不猜兜底
+        assertNull(ProcessTimelineController.stepIconId(null, null))
+        assertNull(ProcessTimelineController.stepIconId("", ""))
+        assertNull(ProcessTimelineController.stepIconId("   ", "   "))
+        assertNull(ProcessTimelineController.stepIconId("not_in_table", "NOT_A_KIND"))
+        // 锚定具体映射：改兜底表必须同步改这里（否则换图标无声漂移）
+        assertEquals("auto_awesome", ProcessTimelineController.stepIconId(null, "THINKING")) // 星芒（原 psychology）
+        assertEquals("build", ProcessTimelineController.stepIconId(null, "TOOL"))            // 扳手兜底
+        assertEquals("check_circle", ProcessTimelineController.stepIconId(null, "SUMMARY"))  // 对勾圆（原 flag）
     }
 }

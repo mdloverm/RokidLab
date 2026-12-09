@@ -80,6 +80,51 @@ class AgentStepTest {
         assertEquals("", AgentStep.thinking(0, detail = "x", state = AgentStep.State.OK).title)
     }
 
+    // ── 思考 ticker（2026-12-08 对标 ChatGPT/Claude：RUNNING 预览显示最新推理）──
+
+    @Test
+    fun `思考运行中的预览保留最新推理而不是开头`() {
+        // 流式推进时用户要看的是"此刻在算什么"：头截断会让预览永远停在开头几十个字
+        val latest = "正在对比两种缓存策略"
+        val buf = "旧".repeat(300) + latest
+        val step = AgentStep.thinking(0, detail = buf, state = AgentStep.State.RUNNING)
+        assertTrue("RUNNING 预览要以最新内容结尾", step.detail.endsWith(latest))
+        assertTrue("被截掉的头部要有省略号示意", step.detail.startsWith("…"))
+    }
+
+    @Test
+    fun `思考终态预览保留开头`() {
+        // 终态摘要行应该从推理的开头读起（全文在 fullText，点击展开可看全部）
+        val head = "本轮推理从这开始"
+        val step = AgentStep.thinking(0, detail = head + "x".repeat(500), state = AgentStep.State.OK)
+        assertTrue("终态预览仍是头截断", step.detail.startsWith(head))
+    }
+
+    @Test
+    fun `思考运行中的短预览不加省略号`() {
+        // 框架代发的短文案（"计划未完成，继续执行…"）不超限，两个截断方向结果一致
+        val step = AgentStep.thinking(0, detail = "计划未完成，继续执行…", state = AgentStep.State.RUNNING)
+        assertEquals("计划未完成，继续执行…", step.detail)
+    }
+
+    @Test
+    fun `思考尾截断不切断UTF16 代理对`() {
+        val emoji = "\uD83D\uDE00"
+        val buf = "字".repeat(300) + emoji.repeat(10)
+        val step = AgentStep.thinking(0, detail = buf, state = AgentStep.State.RUNNING)
+        assertFalse(
+            "末字符不能是孤立的高代理项",
+            step.detail.isNotEmpty() && Character.isHighSurrogate(step.detail[step.detail.length - 1]),
+        )
+    }
+
+    @Test
+    fun `思考终态可带真实耗时而运行中不带`() {
+        // 「Thought for Ns」口径：终态回填、运行中恒 null（等待秒数由 UI 计时）
+        assertNull(AgentStep.thinking(0).durationMs)
+        assertEquals(12_000L, AgentStep.thinking(0, state = AgentStep.State.OK, durationMs = 12_000L).durationMs)
+    }
+
     // ── 摘要压缩 ──
 
     @Test

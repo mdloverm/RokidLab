@@ -110,6 +110,9 @@ internal fun SessionRecordsDialog(
     var keyword by remember { mutableStateOf("") }
     var selectedSeq by remember { mutableStateOf<Long?>(null) }
     var expandedSeq by remember { mutableStateOf<Long?>(null) }
+    // 待确认删除的消息（2026-12-08 审计修：原来点「删除」即删，记录图里的历史节点
+    // 删掉就找不回来了 —— 先挂起，等用户在确认框里点第二次）
+    var pendingDelete by remember { mutableStateOf<ChatMsg?>(null) }
 
     val fullGraph = remember(meta.id) {
         runCatching { AgentSessionManager.graphOf(ctx, meta.id) }
@@ -290,8 +293,8 @@ internal fun SessionRecordsDialog(
                         onDeleteMessage = {
                             val msg = node.turn?.let { ChatStateHolder.messageOfTurn(it, node.isUserMessage) }
                             if (msg != null) {
-                                onDeleteMessage(msg)
-                                selectedSeq = null
+                                // 不直接删：先挂起，弹确认框（删了不可恢复）
+                                pendingDelete = msg
                             } else {
                                 Toast.makeText(
                                     ctx,
@@ -303,6 +306,17 @@ internal fun SessionRecordsDialog(
                     )
                 }
             }
+        }
+        // 删除二次确认：叠在记录图之上（不卸载记录图，保住选中态与滚动位置）
+        pendingDelete?.let { msg ->
+            ConfirmDeleteMessageDialog(
+                onConfirm = {
+                    pendingDelete = null
+                    selectedSeq = null
+                    onDeleteMessage(msg)
+                },
+                onDismiss = { pendingDelete = null },
+            )
         }
     }
 }

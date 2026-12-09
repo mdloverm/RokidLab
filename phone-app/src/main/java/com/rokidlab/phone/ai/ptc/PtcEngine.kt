@@ -89,15 +89,18 @@ object PtcEngine {
             guest.maxStackSize?.let { quickJs.maxStackSize = it }
 
             // console 绑定（DSH RESERVED_BINDING_GLOBALS 的第一项）：guest 的
-            // console.log/error 进 logcat + [RunOutcome.logs]，真机排障与模型回填同源
+            // console.log/error 进 logcat + [RunOutcome.logs]，真机排障与模型回填同源。
+            // ⚠️ JS console.log 支持多参数（空格拼接语义），必须全部 join；
+            // 2026-12-07 真机事故：agent 写 console.log("loc:", loc) → 我们只抓
+            // args[0] → 日志只有 "loc:" → 误判 loc 为空。
             quickJs.define("console") {
                 function("log") { args: Array<Any?> ->
-                    val line = PtcMarshalling.argToJson(args.getOrNull(0))
+                    val line = args.joinToString(" ") { PtcMarshalling.argToJson(it) }
                     Log.i(TAG, "guest: $line")
                     logs.add(line)
                 }
                 function("error") { args: Array<Any?> ->
-                    val line = PtcMarshalling.argToJson(args.getOrNull(0))
+                    val line = args.joinToString(" ") { PtcMarshalling.argToJson(it) }
                     Log.w(TAG, "guest error: $line")
                     logs.add(line)
                 }
@@ -110,10 +113,13 @@ object PtcEngine {
                 }
             }
 
+            val rawSource = guest.source
             val code = toolsNamespacePrelude(bindings.keys) + when (guest.format) {
                 PtcFormat.FUNCTION_BODY -> PtcGuestSource.wrapFunctionBody(guest.source)
                 PtcFormat.SCRIPT -> guest.source
             }
+            Log.i(TAG, "guest eval: sourceLen=${rawSource.length} wrappedLen=${code.length} " +
+                "bindings=${bindings.keys}")
             // 超时 = 取消 evaluate 协程（quickjs-kt 经 JS interrupt handler 中断执行）。
             // TimeoutCancellationException 必须先于 CancellationException 捕获：
             // 它是后者的子类，但语义是「本引擎的执行超时」而非「调用方取消」。
@@ -135,10 +141,17 @@ object PtcEngine {
                 logs = logs.toList(),
             )
         } catch (e: QuickJsException) {
-            Log.w(TAG, "guest evaluation failed: ${e.message}")
+            // ★ 必须把实际执行的代码一并打出来——SyntaxError at line 1 无法定位；
+            // 截断前 2000 字符防日志刷屏（DSH run_code 程序上限 128KB，已够排障）。
+            val srcPreview = guest.source.take(2000)
+            Log.w(TAG, "guest evaluation failed: ${e.message}\nSOURCE_PREVIEW:\n$srcPreview")
             return RunOutcome(
                 resultJson = null,
-                error = e.message ?: "quickjs error",
+                error = buildString {
+                    append(e.message ?: "quickjs error")
+                    append("\n-- source preview (first 2000 chars) --\n")
+                    append(srcPreview)
+                },
                 timeout = false,
                 logs = logs.toList(),
             )
@@ -163,13 +176,24 @@ object PtcEngine {
      * 绑定注册为**全局 async 函数**（4b-1 验证过的通道），前奏把它们的引用收进一个
      * 冻结的 `tools` 对象——guest 按 DSH 约定 `await tools.<名字>(args)` 调用。
      *
-     * 放在 guest 源码**之前** evaluate：function-body 的 IIFE 体内 `tools` 经全局作用域
-     * 链解析到它。工具名是 snake_case 标识符（ToolRegistry 注册纪律），可直接做对象键。
+     * ⚠️ **MCP 工具名含 `-`**（如 `mcp__mcp-d6bac7be__bing_search`），JS 对象字面量
+     * 的裸标识符键不接受 `-`，必须用字符串键 + globalThis["..."] 引用值。
+     * 这是 2026-12-07 真机事故的根因：全量绑定 90+ 个含 MCP 工具时，prelude 本身
+     * 就 SyntaxError，guest 代码即使完全合法也会在 ptc-guest.js:1 炸掉。
      */
     private fun toolsNamespacePrelude(bindingNames: Set<String>): String =
         if (bindingNames.isEmpty()) {
             ""
         } else {
-            "globalThis.tools = Object.freeze({${bindingNames.joinToString(",") { "$it: $it" }}});\n"
+            buildString {
+                append("globalThis.tools = Object.freeze({")
+                bindingNames.forEachIndexed { i, name ->
+                    if (i > 0) append(", ")
+                    // 字符串键总是合法；值通过 globalThis["name"] 取全局绑定
+                    append('"').append(name).append('"')
+                    append(": globalThis[").append('"').append(name).append('"').append(']')
+                }
+                append("});\n")
+            }
         }
 }

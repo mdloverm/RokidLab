@@ -426,11 +426,13 @@ internal fun ToolBarIcon(
     description: String,
     onClick: () -> Unit,
     enabled: Boolean = true,
+    modifier: Modifier = Modifier,
     icon: @Composable () -> Unit,
 ) {
     Box(
         modifier = Modifier
             .size(ToolBarIconSize)
+            .then(modifier)
             .clip(BrewShapeStandard)
             .background(if (selected) accent.copy(alpha = 0.18f) else BrewPanelHi)
             .border(
@@ -462,11 +464,13 @@ internal fun ToolBarCircleButton(
     description: String,
     onClick: () -> Unit,
     enabled: Boolean = true,
+    modifier: Modifier = Modifier,
     icon: @Composable () -> Unit,
 ) {
     Box(
         modifier = Modifier
             .size(ToolBarIconSize)
+            .then(modifier)
             .clip(CircleShape)
             .background(if (selected) accent.copy(alpha = 0.18f) else BrewPanelHi)
             .border(

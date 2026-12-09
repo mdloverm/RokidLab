@@ -6,7 +6,7 @@
 
 1. 本须知全文已在 load_skill 返回中，优先级最高。
 2. 写代码前用 load_skill_section(name="aiui-dev", section=…) 读官方章节，不要凭印象写 SFC：写 .ink 读 framework.md 的 SFC 章节，按键/生命周期查 events.md，组件查 components.md，样式查 wxss.md，API 先查 apis.md 索引再进对应域（wx.* → apis-wx.md），交付前过一遍 checklist.md。
-3. 本技能快照基于官方 main（2026-12-04 同步，运行时 ink v0.21.1，双端共用 assets/ink）。可用：`<streamdown>`/`<table>`/`<video>` 流式渲染、自定义组件、OPFS 持久化、流式 fetch、Web Audio、Widgets、Agent Workers（app.json 用 `agentWorkers`，**`workers` 已废弃**）、TS 入口（`.ts` 与 `.js` 同路径二选一）、`navigator.maps` 导航（见 §9.01）。⚠️ 页面若用 0.16+ API，在老固件眼镜的官方通道可能渲染不出，不确定时优先基础档（0.14）。⚠️ 官方**超前**于本 runtime：`navigator.geolocation` 未配置（调用抛 `Host capability … not configured`，见 §9.01）；`geolocation.reverseGeocode` 未接（手机端无"按任意坐标查地址"对等工具），坐标反查走工具口。API 存疑以本文为准。
+3. 快照基于官方 main（2026-12-04，ink v0.21.1，双端共用 assets/ink）。可用：`<streamdown>`/`<table>`/`<video>` 流式渲染、自定义组件、OPFS、流式 fetch、Web Audio、Widgets、Agent Workers（app.json 用 `agentWorkers`，**`workers` 已废弃**）、TS 入口（`.ts`/`.js` 二选一）、`navigator.maps`（§9.01）。⚠️ 用 0.16+ API 在老固件眼镜可能渲染不出，拿不准用基础档（0.14）。⚠️ 官方**超前**于本 runtime：`navigator.geolocation` 未配置（见 §9.01）；`geolocation.reverseGeocode` 未接，坐标反查走工具口。API 存疑以本文为准。
 4. ⚠️ **同步覆盖边界（改技能前必读）**：官方文件（SKILL.md / checklist.md / framework / components / wxss / design-system-green / apis*）会被官方同步**整文件覆盖**（SkillFetcher.OFFICIAL_AIUI_DEV_FILES），**Lab 特有规则只准写在本文**（LOCAL_COMPANION_SKILL_FILES 管辖、同步天然保留，冲突以本文为准）——需要改官方行为时写在本文并声明覆盖，**禁止直接改官方文件**（改了会在下次同步时静默丢失）。由此派生两条无条件规则，不依赖官方文件是否提及：
    - 用户明确说"彩色/全彩/带颜色" ⇒ 直接按 §2.4 走（页面写全彩 + open_aiui_app(target=phone,color=true)，两步缺一不可）；
    - 彩色项目交付自检 ⇒ §8 的彩色项。
@@ -94,7 +94,36 @@ onKeyDown(e) {
 
 键值映射：↑↓←→→`ArrowUp/Down/Left/Right`；Select/Start→`Enter`；A/B/C→`KeyZ/KeyX/KeyC`；X/Y/Z→`KeyA/KeyS/KeyD`；L/R→`KeyQ/KeyW`；眼镜 BACK/Esc→`Backspace`/`Escape`；镜腿物理键→`GlobalHook`。
 
-> 自检口诀：写完页面搜一遍 `onKey`、`keyCode` 两个词——出现即错，必须改成 `onKeyDown` + `e.code`。
+### 4.1 眼镜实机按键契约（2026-12-07 抓 `AiuiLink` 日志核对，别凭猜测写）
+
+| 手势 | 实际派发顺序 | 语义 |
+|---|---|---|
+| 轻触一次 | `GlobalHook`（有时同义发 `Enter`） | 确认 / 进入 |
+| 轻触两次 | `GlobalHook` ×2 → 约 300ms 后补一个 `Backspace` | 返回上一层 |
+| 触摸条滑动 | **先 `GlobalHook`**，+85~130ms 后接 `ArrowUp/Down/Left/Right` | 选择 / 滚动 |
+
+1. **`GlobalHook` = 手指接触触摸条，不等于点击**：滑动开头也会发一个。把它无条件当确认，就会出现「滑一下反而进了详情」。**正解：收到 `Arrow*` 时立刻撤销尚未执行的单击**（`clearTimeout` 单击定时器 + 清掉双击基准时间）。
+2. **`Backspace` 只出现在双击末尾**，不是每次操作的附赠键。它是「返回」主信号，无条件吞掉＝双击返回永久失效（已踩）。
+3. **`GlobalHook` 才是触控确认源**；只认 `Enter` 在真机上「按了没反应」（手机预览走 Enter，别只信手机）。
+4. 双击会连发 `GlobalHook`×2 ⇒ 确认必须带 **300~400ms 时间窗**：窗内第二次＝双击（返回），否则延时执行单击；双击处理过之后 700ms 内的 `Backspace` 要忽略，否则连退两层。
+
+```js
+onKeyUp(e) {
+  e.preventDefault && e.preventDefault();
+  var k = e.code;
+  if (k === 'Backspace') {                     // 双击收尾 / 系统返回
+    if (Date.now() - (this._lastDoubleAt || 0) > 700) this.backOrExit();
+    return true;
+  }
+  if (k === 'GlobalHook' || k === 'Enter' || k === 'KeyZ') this.confirmWithWindow();
+  return true;
+},
+onKeyDown(e) {                                 // 滑动 → 撤销待执行的单击
+  if (/^Arrow/.test(e.code || '')) { clearTimeout(this._singleTimer); this.lastClickAt = 0; }
+},
+```
+
+> 宿主 `AiuiLinkActivity` 另有逃生逻辑：**1.5s 内两次 `KEYCODE_BACK` 直接 `finish()`**（在注入页面之前判定，页面拦不住）。真机上莫名退回桌面先怀疑这里。
 
 ## 5. 手柄语义标准
 
@@ -107,7 +136,8 @@ onKeyDown(e) {
 ## 6. 页面硬性规范（保存前自检，缺一块会被拒收）
 
 1. `<script def>` 页面级 JSON 配置（navigationBarTitleText）。
-2. `<script setup>` 唯一逻辑区，export default 页面对象（data/onLoad/onShow/方法/setData）；**禁止 `onReady`**（本引擎不派发）。禁止裸 `<script>`。
+2. `<script setup>` 唯一逻辑区，export default 页面对象（data/onLoad/onShow/方法/setData）；**方法平铺顶层，禁 `methods:{}`**（ink 不认，this.xxx() 抛 TypeError 整页占位）。**禁 `onReady`**（不派发）。禁裸 `<script>`。
+2b. **落盘拒收（save_code_file）：①`this.xxx()` 调用的方法都须顶层定义**（漏 enter/back 抛 TypeError、单击没反应）；②**禁 `new Date()`**（wasm 时钟假，真实时间走 `get_current_time` 解析回执；间隔用 `Date.now()`）
 3. `<page>` 根标签，禁止 `<template>`。
 4. `<style>` class 样式。
 5. 用到的每键在 onKeyDown/onKeyUp 都处理；每键动作即时反馈（setData 刷新文字）。
@@ -280,9 +310,9 @@ globalThis.Lab.callTool('control_head_motion', {action:'stop', owner:'dualimu'},
   - ❌ 禁止 `await globalThis.Lab.callTool(...)` / `.then(...)` / `Promise.all` —— 未验证，页面会卡死。
   - 必须写 `globalThis.Lab` 或 `window.Lab`（裸 `Lab` 在页面 realm 不可用）。
   - 页面**必须**在 `onMessage` 里调 `globalThis.Lab.onHostMessage(e)`，否则永远收不到结果。
-- 📌 旧结论「定时器回调零执行」来自 2026-09-17 的 **ink 0.13**；0.18 已真机复测可用（上面几条）。**别把 0.13 的结论套到 0.18。**
+- 📌 「定时器零执行」是 ink 0.13 旧结论；0.18 已复测可用，别套用。
 
-**手机预览（AiuiDemoActivity）**：同款 wasm ink 跑在普通 WebView，定时器可用（未单独复测，与自托管宿主同引擎）；拿不准就用 `open_aiui_app(target=phone)` 装 `ink-loop-probe.aix` 跑一次三态判据。
+**手机预览（AiuiDemoActivity）**：同款 wasm ink 跑在 WebView，定时器可用（未单独复测）；可用 `open_aiui_app(target=phone)` 装 `ink-loop-probe.aix` 跑三态判据。
 
 ### 9.0.1 官方实时游戏范式（《闪电战机》实包解析）
 - 主循环 `setInterval(tick, FRAME_MS)`，`onHide` 时 `clearInterval`。渲染用 `<canvas>` + 2d context 逐帧重绘；`setData` 只管 UI 状态，不放帧循环（Lab 宿主放帧循环也能重绘，见 §9.0）。

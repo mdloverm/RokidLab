@@ -20,12 +20,15 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Description
+import androidx.compose.material.icons.filled.Restore
 import androidx.compose.material3.Icon
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -94,13 +97,19 @@ import java.io.File
 internal fun ArtifactChips(artifacts: List<AgentStep.Artifact>, modifier: Modifier = Modifier) {
     if (artifacts.isEmpty()) return
     var preview by remember { mutableStateOf<AgentStep.Artifact?>(null) }
+    // ★ 恢复对话框目标（2026-12-08 P2a）：点"恢复"不再**静默执行**（旧版一键回退最近
+    //   备份，用户既不知道有几份备份、恢复到了哪个时间点，也不知道当前内容会被覆盖），
+    //   改为先弹对话框列出全部备份（时间戳倒序）、选择后确认执行。
+    var restoreTarget by remember { mutableStateOf<AgentStep.Artifact?>(null) }
 
     Column(
         modifier = modifier.padding(top = 4.dp),
         verticalArrangement = Arrangement.spacedBy(3.dp),
     ) {
         artifacts.forEach { a ->
-            ArtifactRow(a) { preview = a }
+            // 可恢复判据只算一处（RESTORABLE_ACTIONS + 路径能反推出项目），行内不再重复
+            val restore = restorePathOf(a)?.let { t -> { restoreTarget = a } }
+            ArtifactRow(a, onRestore = restore, onClick = { preview = a })
         }
     }
 
@@ -110,6 +119,22 @@ internal fun ArtifactChips(artifacts: List<AgentStep.Artifact>, modifier: Modifi
             onClose = { preview = null },
         )
     }
+    restoreTarget?.let { target ->
+        ArtifactRestoreDialog(
+            artifact = target,
+            onDismiss = { restoreTarget = null },
+        )
+    }
+}
+
+/**
+ * 产物可恢复时反推 [ProjectPath]（恢复执行体 [FileWorkspace.restoreFile] 只支持
+ * AIUI 项目镜像内的文件 —— 与工具边界一致，不假装下载目录文件也能恢复）。
+ * 不可恢复（动作不在 [RESTORABLE_ACTIONS]、路径不在项目内）返回 null ⇒ 不显示按钮。
+ */
+private fun restorePathOf(a: AgentStep.Artifact): ProjectPath? {
+    if (a.action !in RESTORABLE_ACTIONS) return null
+    return analyzeProjectPath(a.path)
 }
 
 /**
@@ -131,7 +156,11 @@ private val ARTIFACT_ACTION_GAP = 6.dp
  * 完整路径/内容交给点开的预览框，行内只保留"是哪个项目的哪个文件"这一条能一眼扫读的信息。
  */
 @Composable
-private fun ArtifactRow(a: AgentStep.Artifact, onClick: () -> Unit) {
+private fun ArtifactRow(
+    a: AgentStep.Artifact,
+    onRestore: (() -> Unit)?,
+    onClick: () -> Unit,
+) {
     val tint = when (a.action) {
         AgentStep.Action.READ -> BrewMuted
         AgentStep.Action.WRITE -> BrewAmber
@@ -150,12 +179,6 @@ private fun ArtifactRow(a: AgentStep.Artifact, onClick: () -> Unit) {
             AgentStep.Action.TOUCH -> R.string.chat_trace_artifact_touch
         }
     )
-    val context = LocalContext.current
-    val scope = rememberCoroutineScope()
-    // 从绝对路径反推 project + relPath：项目根固定在 filesDir/aiui_projects/<name>/
-    val pathAnalysis = analyzeProjectPath(a.path)
-    // 有备份可恢复的动作 + 能解析出 project 的绝对路径时才显示恢复按钮
-    val canRestore = a.action in RESTORABLE_ACTIONS && pathAnalysis != null
     Row(
         verticalAlignment = Alignment.Top,
         modifier = Modifier
@@ -183,29 +206,10 @@ private fun ArtifactRow(a: AgentStep.Artifact, onClick: () -> Unit) {
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.weight(1f),
         )
-        if (canRestore) {
+        // 可恢复 = 调用方（[restorePathOf]）判定通过；点击弹**恢复对话框**而不是直接执行
+        if (onRestore != null) {
             val restoreLabel = stringResource(R.string.chat_trace_artifact_restore)
-            TextButton(
-                onClick = {
-                    scope.launch(Dispatchers.IO) {
-                        LogCollector.i(
-                            "ArtifactRestore",
-                            "user-requested restore: project=${pathAnalysis.project} path=${pathAnalysis.relPath}",
-                        )
-                        val result = FileWorkspace.restoreFile(
-                            context, pathAnalysis.project, pathAnalysis.relPath, backupName = "",
-                        )
-                        LogCollector.i(
-                            "ArtifactRestore",
-                            "restore result: ${result.take(200)}",
-                        )
-                        withContext(Dispatchers.Main) {
-                            Toast.makeText(context, result, Toast.LENGTH_SHORT).show()
-                        }
-                    }
-                },
-                modifier = Modifier,
-            ) {
+            TextButton(onClick = onRestore, modifier = Modifier) {
                 Text(
                     text = restoreLabel,
                     color = BrewMuted,
@@ -215,6 +219,240 @@ private fun ArtifactRow(a: AgentStep.Artifact, onClick: () -> Unit) {
         }
     }
 }
+
+/**
+ * 恢复对话框的加载态（备份清单是 IO 查询，先有态再渲染）。
+ */
+private sealed interface RestoreState {
+    data object Loading : RestoreState
+
+    /** 没有任何备份（新建文件没改过 / 备份已被清理）—— 如实说明，不显示假列表 */
+    data object Empty : RestoreState
+
+    /** 备份清单（时间戳新 → 旧，与 [FileWorkspace.listBackupsForRestore] 同序） */
+    data class Ready(val backups: List<FileWorkspace.BackupEntry>) : RestoreState
+}
+
+/**
+ * 恢复对话框（2026-12-08 P2a 增强）。
+ *
+ * ## 为什么要先选再确认，而不是旧版的一键静默恢复
+ * 旧版点"恢复"直接执行 `restoreFile(backupName="")`（回退最近一份）：用户既看不到
+ * 有几份备份、恢复到了哪个时间点，也不知道当前内容会被覆盖 —— 虽然 [FileWorkspace.restoreFile]
+ * 恢复前会把当前版本再备份（可再退回），但"被覆盖了才知道能退"是事后教育，不是事前知情。
+ * 现在：列出全部备份（新 → 旧）供选择 + 明示"当前内容会先自动备份"。
+ *
+ * 执行体仍走 [FileWorkspace.restoreFile]（同一条恢复语义，UI 不另写第二套落盘逻辑）。
+ */
+@Composable
+private fun ArtifactRestoreDialog(
+    artifact: AgentStep.Artifact,
+    onDismiss: () -> Unit,
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    // 与芯片行的可恢复判据同一条纯函数（[restorePathOf]）；到这里必然非空，仍防一手
+    val target = remember(artifact.path) { analyzeProjectPath(artifact.path) }
+    var state by remember(artifact.path) { mutableStateOf<RestoreState>(RestoreState.Loading) }
+    var selectedIdx by remember(artifact.path) { mutableIntStateOf(0) }
+    var restoring by remember(artifact.path) { mutableStateOf(false) }
+
+    LaunchedEffect(artifact.path) {
+        state = withContext(Dispatchers.IO) {
+            val list = target
+                ?.let { FileWorkspace.listBackupsForRestore(context, it.project, it.relPath) }
+                .orEmpty()
+            if (list.isEmpty()) RestoreState.Empty else RestoreState.Ready(list)
+        }
+    }
+
+    Dialog(onDismissRequest = { if (!restoring) onDismiss() }) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(16.dp))
+                .background(BrewPanel)
+                .border(1.dp, BrewBorder, RoundedCornerShape(16.dp))
+                .padding(16.dp),
+        ) {
+            // ── 标题栏：恢复意图 + 文件名 + 关闭 ──
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(
+                    imageVector = Icons.Filled.Restore,
+                    contentDescription = null,
+                    tint = BrewMuted,
+                    modifier = Modifier.size(16.dp),
+                )
+                Spacer(Modifier.width(6.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = stringResource(R.string.chat_artifact_restore_title),
+                        color = BrewText,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
+                    Text(
+                        text = artifact.label,
+                        color = BrewMuted,
+                        fontSize = 11.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                Icon(
+                    imageVector = Icons.Filled.Close,
+                    contentDescription = stringResource(R.string.chat_artifact_close),
+                    tint = BrewMuted,
+                    modifier = Modifier
+                        .size(20.dp)
+                        .clickable { if (!restoring) onDismiss() },
+                )
+            }
+            Spacer(Modifier.height(10.dp))
+            Box(
+                Modifier
+                    .fillMaxWidth()
+                    .height(1.dp)
+                    .background(BrewBorder),
+            )
+            Spacer(Modifier.height(10.dp))
+
+            when (val s = state) {
+                RestoreState.Loading -> Text(
+                    text = stringResource(R.string.chat_file_reading),
+                    color = BrewDim,
+                    fontSize = 12.sp,
+                )
+
+                RestoreState.Empty -> Text(
+                    text = stringResource(R.string.chat_artifact_restore_empty),
+                    color = BrewMuted,
+                    fontSize = 12.sp,
+                    lineHeight = 17.sp,
+                )
+
+                is RestoreState.Ready -> {
+                    Text(
+                        text = stringResource(R.string.chat_artifact_restore_pick),
+                        color = BrewMuted,
+                        fontSize = 11.sp,
+                        lineHeight = 15.sp,
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f, fill = false)
+                            .heightIn(max = 280.dp)
+                            .verticalScroll(rememberScrollState()),
+                    ) {
+                        Column {
+                            s.backups.forEachIndexed { i, b ->
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .clickable { selectedIdx = i }
+                                        .padding(horizontal = 2.dp, vertical = 2.dp),
+                                ) {
+                                    RadioButton(
+                                        selected = i == selectedIdx,
+                                        onClick = { selectedIdx = i },
+                                    )
+                                    Spacer(Modifier.width(4.dp))
+                                    Text(
+                                        text = formatBackupTime(b.timestampMs),
+                                        color = if (i == selectedIdx) BrewText else BrewMuted,
+                                        fontSize = 12.sp,
+                                    )
+                                    Spacer(Modifier.width(8.dp))
+                                    Text(
+                                        text = formatBackupSize(b.sizeBytes),
+                                        color = BrewDim,
+                                        fontSize = 10.sp,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.End,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        if (restoring) {
+                            Text(
+                                text = stringResource(R.string.chat_file_reading),
+                                color = BrewDim,
+                                fontSize = 11.sp,
+                            )
+                            Spacer(Modifier.width(8.dp))
+                        }
+                        TextButton(
+                            onClick = onDismiss,
+                            enabled = !restoring,
+                        ) {
+                            Text(
+                                text = stringResource(R.string.chat_artifact_restore_cancel),
+                                color = BrewMuted,
+                                fontSize = 12.sp,
+                            )
+                        }
+                        TextButton(
+                            onClick = {
+                                val backup = s.backups.getOrNull(selectedIdx) ?: return@TextButton
+                                val t = target ?: return@TextButton
+                                restoring = true
+                                scope.launch(Dispatchers.IO) {
+                                    LogCollector.i(
+                                        "ArtifactRestore",
+                                        "user-requested restore: project=${t.project} " +
+                                            "path=${t.relPath} backup=${backup.backupName}",
+                                    )
+                                    val result = FileWorkspace.restoreFile(
+                                        context, t.project, t.relPath, backupName = backup.backupName,
+                                    )
+                                    LogCollector.i(
+                                        "ArtifactRestore",
+                                        "restore result: ${result.take(200)}",
+                                    )
+                                    withContext(Dispatchers.Main) {
+                                        restoring = false
+                                        Toast.makeText(context, result, Toast.LENGTH_SHORT).show()
+                                        onDismiss()
+                                    }
+                                }
+                            },
+                            enabled = !restoring,
+                        ) {
+                            Text(
+                                text = stringResource(R.string.chat_trace_artifact_restore),
+                                color = BrewChat,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/** 备份时间戳 → 人话（对话框窄，只留月日时分秒） */
+private fun formatBackupTime(ms: Long): String =
+    java.text.SimpleDateFormat("MM-dd HH:mm:ss", java.util.Locale.getDefault())
+        .format(java.util.Date(ms))
+
+/** 备份体积 → 人话（<1KB 显示字节，否则 KB） */
+private fun formatBackupSize(bytes: Long): String =
+    if (bytes < 1024) {
+        "${bytes}B"
+    } else {
+        String.format(java.util.Locale.US, "%.1fKB", bytes / 1024f)
+    }
 
 /**
  * 从 [AgentStep.Artifact.path]（绝对路径）反推项目名 + 相对路径。

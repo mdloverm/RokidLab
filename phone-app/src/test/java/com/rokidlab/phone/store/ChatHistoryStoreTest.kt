@@ -31,7 +31,6 @@ class ChatHistoryStoreTest {
         isStatus: Boolean = false,
         imageUrl: String? = null,
         trace: List<AgentStep> = emptyList(),
-        feedback: Int? = null,
         partial: Boolean = false,
     ) = ChatMsg(
         id = id,
@@ -41,7 +40,6 @@ class ChatHistoryStoreTest {
         isStatus = isStatus,
         imageUrl = imageUrl,
         trace = trace,
-        feedback = feedback,
         partial = partial,
     )
 
@@ -472,23 +470,91 @@ class ChatHistoryStoreTest {
     }
 
     @Test
-    fun `半截标记与反馈往返保留`() {
-        val partial = msg(7, "写了半截", partial = true, feedback = -1)
+    fun `半截标记往返保留`() {
+        val partial = msg(7, "写了半截", partial = true)
         val line = ChatHistoryStore.toLine(partial)
         assertTrue("半截为 true 必须落键", line.contains("\"partial\":true"))
-        assertTrue("反馈必须落键", line.contains("\"fb\":-1"))
         val back = ChatHistoryStore.parse(line).single()
         assertTrue("半截标记必须能读回", back.partial)
-        assertEquals(-1, back.feedback)
 
-        // 旧历史：无 partial 键 ⇒ 完整回复（不是半截），无 fb 键 ⇒ 未标记
+        // 旧历史：无 partial 键 ⇒ 完整回复（不是半截）
         val legacy = ChatHistoryStore.parse(ChatHistoryStore.toLine(msg(8, "完整"))).single()
         assertFalse("老历史默认完整", legacy.partial)
-        assertNull(legacy.feedback)
+    }
+
+    @Test
+    fun `老历史的 fb 反馈键被忽略且不炸`() {
+        // 2026-12-08 删除反馈功能：老记录里残留的 fb 键必须能正常打开，不能被当成未知字段崩掉。
+        val oldLine = """{"id":9,"content":"老回复","isUser":false,"fb":-1}"""
+        val back = ChatHistoryStore.parse(oldLine).single()
+        assertEquals("老回复", back.content)
+        assertFalse(back.partial)
     }
 
     @Test
     fun `半截为 false 时不落键`() {
         assertFalse(ChatHistoryStore.toLine(msg(9, "完整")).contains("partial"))
+    }
+
+    // ── 重新生成的历史版本（P2b ‹N/N›）──
+
+    @Test
+    fun `版本往返保留内容过程用量与翻页位置`() {
+        val v1 = MsgVersion(
+            content = "第一版回答",
+            trace = steps().take(1),
+            usage = MsgUsage(inputTokens = 100, outputTokens = 20, modelCalls = 1, elapsedMs = 500L),
+            time = "09:30",
+            partial = true,
+        )
+        val src = msg(11, "第二版回答", trace = steps().take(2)).copy(
+            versions = listOf(v1),
+            versionIndex = 1, // 显示主字段本体（最新一版）
+        )
+        val back = ChatHistoryStore.parse(ChatHistoryStore.toLine(src)).single()
+        assertEquals(1, back.versions.size)
+        assertEquals("第一版回答", back.versions[0].content)
+        assertEquals(1, back.versions[0].trace.size)
+        assertEquals("think:0", back.versions[0].trace[0].key)
+        assertEquals(100, back.versions[0].usage?.inputTokens)
+        assertEquals("09:30", back.versions[0].time)
+        assertTrue("半截标记要随版本走", back.versions[0].partial)
+        assertEquals("翻页位置必须往返，否则重启后显示的版本与页码对不上", 1, back.versionIndex)
+    }
+
+    @Test
+    fun `无版本的消息不落版本字段且回放为空`() {
+        val plain = msg(12, "普通回答")
+        val line = ChatHistoryStore.toLine(plain)
+        assertFalse("单版本不该写 vs 字段", line.contains("\"vs\""))
+        assertFalse("单版本不该写 vi 字段", line.contains("\"vi\""))
+        val back = ChatHistoryStore.parse(line).single()
+        assertTrue(back.versions.isEmpty())
+        assertEquals(0, back.versionIndex)
+    }
+
+    @Test
+    fun `归档版本里残留的进行中步骤回放时同样收为终态`() {
+        // 强退打断时归档版本的过程步骤可能还挂着 RUNNING —— 与主字段同一口径结清，
+        // 否则翻回旧版会看到一颗永远转圈的点
+        val v = MsgVersion(content = "旧版", trace = steps().take(1)) // state = RUNNING
+        val src = msg(13, "新版", trace = steps().take(2)).copy(versions = listOf(v))
+        assertEquals(AgentStep.State.RUNNING, src.versions[0].trace[0].state)
+        val back = ChatHistoryStore.parse(ChatHistoryStore.toLine(src)).single()
+        assertTrue(
+            "归档版本不应残留 RUNNING",
+            back.versions[0].trace.none { it.state == AgentStep.State.RUNNING },
+        )
+        assertEquals(AgentStep.State.OK, back.versions[0].trace[0].state)
+        // 主字段的过程照旧结清
+        assertEquals(AgentStep.State.OK, back.trace[0].state)
+    }
+
+    @Test
+    fun `旧历史无版本字段照样能解析（向后兼容）`() {
+        val line = "{\"id\":1,\"isUser\":false,\"content\":\"老消息\",\"time\":\"10:00\",\"isStatus\":false,\"vi\":2}"
+        val back = ChatHistoryStore.parse(line).single()
+        assertTrue("无 vs 数组时版本列表为空", back.versions.isEmpty())
+        assertEquals("vi 孤立存在时不崩，读回原值", 2, back.versionIndex)
     }
 }

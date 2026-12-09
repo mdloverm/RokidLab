@@ -5,7 +5,11 @@ import com.rokidlab.phone.app.LabApplication
 import com.rokidlab.phone.design.*
 import com.rokidlab.phone.design.theme.BrewTheme
 import com.rokidlab.phone.design.theme.BrewThemeManager
+import com.rokidlab.phone.guide.TourKey
 import com.rokidlab.phone.store.*
+import com.svenjacobs.reveal.RevealShape
+import com.svenjacobs.reveal.RevealState
+import com.svenjacobs.reveal.revealable
 import com.rokidlab.phone.util.LocalizationManager
 import com.rokidlab.phone.util.decodeSampledBitmap
 import android.content.Intent
@@ -20,6 +24,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -51,6 +57,9 @@ import java.security.MessageDigest
 internal fun SettingsScreen(
     state: StoreUiState,
     actions: StoreActions,
+    onStartTour: () -> Unit = {},
+    revealState: RevealState,
+    tourKey: TourKey? = null,
 ) {
     val ctx = LocalContext.current
     var showLangDialog by remember { mutableStateOf(false) }
@@ -58,6 +67,15 @@ internal fun SettingsScreen(
     var showSponsorDialog by remember { mutableStateOf(false) }
     var showContributorsDialog by remember { mutableStateOf(false) }
     val currentTheme = BrewThemeManager.currentTheme
+
+    // 教学「赞助支持」步：设置页较长，先把卡片滚到可见再定位高亮
+    val sponsorRequester = remember { BringIntoViewRequester() }
+    LaunchedEffect(tourKey) {
+        if (tourKey == TourKey.SETTINGS_SPONSOR) {
+            kotlinx.coroutines.delay(250)
+            sponsorRequester.bringIntoView()
+        }
+    }
 
     // ── 二级页入口 ──
     var showDeveloperMode by remember { mutableStateOf(false) }
@@ -84,7 +102,7 @@ internal fun SettingsScreen(
 
         SettingsCard(
             title = ctx.getString(R.string.host_app),
-            content = state.selectedHostApp.displayName,
+            content = ctx.getString(state.selectedHostApp.displayNameRes),
             color = BrewCyan,
             onClick = { actions.onGoToGuideStep1() },
         )
@@ -94,20 +112,43 @@ internal fun SettingsScreen(
         val currentLangName = LocalizationManager.AppLocale.entries
             .find { it.code == state.currentLocale }
             ?.let { "${it.displayName}" } ?: ctx.getString(R.string.language_simple_chinese)
-        SettingsCard(
-            title = ctx.getString(R.string.language),
-            content = currentLangName,
-            color = BrewPurple,
-            onClick = { showLangDialog = true },
-        )
+        Box(
+            Modifier.fillMaxWidth().revealable(
+                TourKey.SETTINGS_LANG, revealState,
+                RevealShape.RoundRect(12.dp), PaddingValues(3.dp),
+            ),
+        ) {
+            SettingsCard(
+                title = ctx.getString(R.string.language),
+                content = currentLangName,
+                color = BrewPurple,
+                onClick = { showLangDialog = true },
+            )
+        }
         Spacer(modifier = Modifier.height(12.dp))
 
         // Theme
+        Box(
+            Modifier.fillMaxWidth().revealable(
+                TourKey.SETTINGS_THEME, revealState,
+                RevealShape.RoundRect(12.dp), PaddingValues(3.dp),
+            ),
+        ) {
+            SettingsCard(
+                title = ctx.getString(R.string.theme),
+                content = ctx.getString(currentTheme.displayNameResId),
+                color = BrewAmber,
+                onClick = { showThemeDialog = true },
+            )
+        }
+        Spacer(modifier = Modifier.height(12.dp))
+
+        // 使用教学（真实界面聚光灯引导，可重播）
         SettingsCard(
-            title = ctx.getString(R.string.theme),
-            content = ctx.getString(currentTheme.displayNameResId),
-            color = BrewAmber,
-            onClick = { showThemeDialog = true },
+            title = ctx.getString(R.string.tutorial_settings_entry),
+            content = ctx.getString(R.string.tutorial_settings_desc),
+            color = BrewTeal,
+            onClick = onStartTour,
         )
         Spacer(modifier = Modifier.height(12.dp))
 
@@ -251,12 +292,22 @@ internal fun SettingsScreen(
         Spacer(modifier = Modifier.height(12.dp))
 
         // Sponsor
-        SettingsCard(
-            title = ctx.getString(R.string.sponsor),
-            content = ctx.getString(R.string.sponsor_desc),
-            color = BrewAmber,
-            onClick = { showSponsorDialog = true },
-        )
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .bringIntoViewRequester(sponsorRequester)
+                .revealable(
+                    TourKey.SETTINGS_SPONSOR, revealState,
+                    RevealShape.RoundRect(12.dp), PaddingValues(3.dp),
+                ),
+        ) {
+            SettingsCard(
+                title = ctx.getString(R.string.sponsor),
+                content = ctx.getString(R.string.sponsor_desc),
+                color = BrewAmber,
+                onClick = { showSponsorDialog = true },
+            )
+        }
         Spacer(modifier = Modifier.height(12.dp))
 
         // Contributors

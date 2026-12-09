@@ -1,7 +1,11 @@
 package com.rokidlab.phone.hid
 
 import com.rokidlab.phone.design.*
+import com.rokidlab.phone.guide.TourKey
 import com.rokidlab.phone.R
+import com.svenjacobs.reveal.RevealShape
+import com.svenjacobs.reveal.RevealState
+import com.svenjacobs.reveal.revealable
 import android.Manifest
 import android.bluetooth.BluetoothDevice
 import android.content.Intent
@@ -39,6 +43,7 @@ internal fun BluetoothDevice.safeName(): String? =
 internal fun HidGamepadModule(
     hidManager: BluetoothHidManager,
     modifier: Modifier = Modifier,
+    revealState: RevealState,
 ) {
     val context = LocalContext.current
     var connectionState by remember { mutableIntStateOf(hidManager.connectionState) }
@@ -91,6 +96,7 @@ internal fun HidGamepadModule(
         }
     }
 
+    // 使用教学不自动进入全屏手柄：内部功能由高亮气泡分页介绍
     Column(
         modifier = modifier.fillMaxSize().statusBarsPadding().padding(16.dp),
     ) {
@@ -120,11 +126,12 @@ internal fun HidGamepadModule(
         }
         Spacer(Modifier.height(12.dp))
 
-        // ── 连接状态 ──
+        // ── 连接状态 + 已配对设备（教学「连接」页介绍卡，不圈控件） ──
+        Column(
+            Modifier.fillMaxWidth(),
+        ) {
         DeviceConnectionCard(connectionState, connectedDevice, isConnecting)
         Spacer(Modifier.height(12.dp))
-
-        // ── 已配对设备列表 ──
         Text(context.getString(R.string.paired_devices), color = BrewDim, fontSize = 11.sp, fontWeight = FontWeight.Bold)
         Spacer(Modifier.height(6.dp))
         if (!btPermissionGranted) {
@@ -164,7 +171,7 @@ internal fun HidGamepadModule(
                 }
             }
         }
-
+        }
         Spacer(Modifier.height(16.dp))
 
         // ── 底部进入手柄页面 ──
@@ -172,6 +179,10 @@ internal fun HidGamepadModule(
             Modifier.fillMaxWidth().clip(BrewShapeStandard)
                 .background(if (connectedDevice != null) BrewCoral.copy(alpha = 0.2f) else BrewPanel)
                 .border(1.dp, if (connectedDevice != null) BrewCoral.copy(alpha = 0.3f) else BrewBorder, BrewShapeStandard)
+                .revealable(
+                    TourKey.GAMEPAD_INSIDE, revealState,
+                    RevealShape.RoundRect(12.dp), PaddingValues(3.dp),
+                )
                 .clickable(enabled = connectedDevice != null) {
                     context.startActivity(Intent(context, GamepadActivity::class.java))
                 }.padding(vertical = 14.dp, horizontal = 16.dp),

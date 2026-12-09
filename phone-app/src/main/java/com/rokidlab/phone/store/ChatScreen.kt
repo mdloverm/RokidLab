@@ -135,6 +135,7 @@ import androidx.core.content.ContextCompat
 import com.rokidlab.phone.R
 import com.rokidlab.phone.ai.AgentSessionManager
 import com.rokidlab.phone.ai.AgentStep
+import com.rokidlab.phone.ai.StepRetryRunner
 import com.rokidlab.phone.ai.ContextUsage
 import com.rokidlab.phone.ai.KbDocInfo
 import com.rokidlab.phone.ai.KnowledgeBase
@@ -170,6 +171,10 @@ import com.rokidlab.phone.design.BrewText
 import com.rokidlab.phone.design.BrewTextBright
 import com.rokidlab.phone.design.BrewWarning
 import com.rokidlab.phone.design.theme.BrewThemeManager
+import com.rokidlab.phone.guide.TourKey
+import com.svenjacobs.reveal.RevealShape
+import com.svenjacobs.reveal.RevealState
+import com.svenjacobs.reveal.revealable
 import com.rokidlab.phone.ai.llm.ThinkingPolicy
 import com.rokidlab.phone.glasses.CxrLHiRokidSession
 import com.rokidlab.phone.glasses.CxrLHiRokidSession.Companion.KEY_AI_EFFORT_CEILING
@@ -281,17 +286,27 @@ internal data class ChatMsg(
      */
     val failed: Boolean = false,
     /**
-     * 用户对这条 AI 回复的反馈：1 = 有用，-1 = 没用，null = 未标记。
-     * 本地记录（随消息落盘、随会话保留）。**UI 入口已移除**：纯本地埋点没有消费方，
-     * 点完无反馈感，徒增菜单噪音（见 ChatMessageActionsDialog 内注释）；
-     * 字段与 JSONL fb 持久化保留，待未来有统计/回流需求再接回入口。
-     */
-    val feedback: Int? = null,
-    /**
      * 本条回复是否半截（被中断 / 预算用尽，事件流 `TurnEndReason` 派生）。
      * 气泡内显示轻量「（半截）」标记（P1-8）。旧历史默认 false，无需迁移。
      */
     val partial: Boolean = false,
+    /**
+     * 重新生成的历史版本（P2b，对标 ChatGPT ‹N/N›）：对本条回复点「重新生成」时，
+     * 旧回答**不删除**，先归档进这里，新一版流式写入主字段。空列表 = 单版本（无翻页器）。
+     *
+     * ★ 为什么挂在消息上而不是单独存：翻页要同时换「过程卡 + 正文 + 成本 + 时间」，
+     *   它们本来就都在这条消息上；拆开存必然出现两份数据对不上的漂移。
+     *
+     * ⚠️ 工具轮的回答分家（过程在锚点消息、正文在后面独立气泡）——归档与翻页
+     *   由 [ChatStateHolder.replyCompanionIndex] 把两者拼回一版，见 [MsgVersion]。
+     */
+    val versions: List<MsgVersion> = emptyList(),
+    /**
+     * 当前显示的版本在虚拟序列 [versions] + {主字段} 中的位置：
+     * `== versions.size` 表示主字段本体（最新一版 / 流式中的新一版），`< versions.size`
+     * 表示正在翻看归档中的某一版。落盘恢复后据此还原翻页位置。
+     */
+    val versionIndex: Int = 0,
 )
 
 /**
@@ -313,6 +328,25 @@ internal data class MsgUsage(
     /** 本轮模型调用次数（>1 = 走了工具循环） */
     val modelCalls: Int?,
     val elapsedMs: Long?,
+)
+
+/**
+ * 一版回答的历史快照（P2b 重新生成版本导航）。
+ *
+ * [ChatMsg.versions] 存的是"**非当前显示**"的那些版；当前显示的版本就是消息主字段本体。
+ * 对换式翻页（[ChatStateHolder.switchVersion]）保证 versions ∪ {主字段} 恒等于全部历史版本、
+ * 每版恰好一份 —— 重新生成只追加、永不覆盖。
+ *
+ * ⚠️ 工具轮的回答会**分家**：过程卡在锚点消息、正文流在它后面的独立气泡里。
+ * 归档/翻页时两者必须拼回一版（见 [ChatStateHolder.replyCompanionIndex]），
+ * 否则翻页只换过程卡、正文纹丝不动。
+ */
+internal data class MsgVersion(
+    val content: String,
+    val trace: List<com.rokidlab.phone.ai.AgentStep> = emptyList(),
+    val usage: MsgUsage? = null,
+    val time: String = "",
+    val partial: Boolean = false,
 )
 
 /**
@@ -341,7 +375,7 @@ private data class SlashCommand(
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-internal fun ChatModule(app: LabApplication) {
+internal fun ChatModule(app: LabApplication, revealState: RevealState) {
     val ctx = LocalContext.current
     // 进入聊天页时确保眼镜端 RokidLink 在运行（2026-11-19）：此前只有 Activity onResume
     // 触发一次，应用内从主页切到聊天页不会再尝试拉起——用户反馈"进聊天 link 没自动起来"。
@@ -463,6 +497,8 @@ internal fun ChatModule(app: LabApplication) {
     var settingsOpenProvider by remember { mutableStateOf(false) }
     // 侧栏底部入口直达插件中心（2026-11-24）：进设置弹窗时直落插件中心子页
     var settingsOpenPluginCenter by remember { mutableStateOf(false) }
+
+    // 使用教学不在代码里自动进入二级页面：AI 设置的子页功能由高亮气泡分页介绍
     // 输入栏「发送给大模型」上拉菜单
     var showAttachSheet by remember { mutableStateOf(false) }
     // 待发送附件（选完先挂在这里，等用户写完问题一起发）
@@ -568,6 +604,31 @@ internal fun ChatModule(app: LabApplication) {
     val ambientActive = runCatching { app.cxrL }.getOrNull()?.ambientListen?.uiActive ?: false
     val listState = rememberLazyListState()
     val scope = rememberCoroutineScope()
+
+    // ── C2 失败步骤单步重试（2026-12-08）───────────────────────────────
+    // 正在重试的步骤 key（非空时该行显示"重试中"且按钮禁用，防连点）。
+    var retryingKey by remember { mutableStateOf<String?>(null) }
+    /**
+     * 失败工具行的「重试」回调：读当前会话事件流 → [StepRetryRunner.retry]（审批+执行+回填）。
+     * 结果只写过程卡、不进模型上下文 —— 成功提示里也写明「AI 不会接着往下做」，
+     * 避免用户误以为重试后 AI 会继承这一步继续跑（要接着做走整轮「重新生成」）。
+     */
+    fun retryStep(msgId: Long, step: AgentStep) {
+        if (retryingKey != null) return
+        retryingKey = step.key
+        val records = AgentSessionManager.recordsOf(ctx, ChatStateHolder.currentSessionId)
+        scope.launch {
+            val label = ctx.getString(R.string.chat_step_manual_retry)
+            val outcome = StepRetryRunner.retry(ctx, msgId, step, records, label)
+            retryingKey = null
+            when (outcome) {
+                is StepRetryRunner.Outcome.Ok ->
+                    Toast.makeText(ctx, R.string.chat_step_retry_ok, Toast.LENGTH_SHORT).show()
+                is StepRetryRunner.Outcome.Failed ->
+                    Toast.makeText(ctx, outcome.reason, Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
 
     // 「贴底」目标的**唯一产地**：列表末项（AIUI 演示卡片在场时就是卡片）。
     // ⚠️ 所有贴底滚动（appendMsg / 跟随效应 / 演示卡片出现）必须统一用
@@ -1361,6 +1422,10 @@ internal fun ChatModule(app: LabApplication) {
                 input = ctx.getString(R.string.chat_slash_summary_prompt)
                 return send()
             }
+            ctx.getString(R.string.chat_slash_cmd_plan) -> {
+                input = ctx.getString(R.string.chat_slash_plan_prompt)
+                return send()
+            }
         }
         if (target != null) {
             editingTarget = null
@@ -1379,15 +1444,17 @@ internal fun ChatModule(app: LabApplication) {
     }
 
     /**
-     * 重新生成（检查点回溯，2026-11-22 对标 Codex/DSH 的 rewind）：删掉这条 AI 回复
-     * **及其之后的全部内容**，用它前面的那条用户提问重新问一次。
+     * 重新生成（检查点回溯，2026-11-22 对标 Codex/DSH 的 rewind）：用它前面的那条用户提问
+     * 重新问一次，这条之后的全部内容一并回退。
      *
      * 与旧版的差别：不再限定"最后一条 AI 消息" —— 中间历史的 AI 气泡同样可以回溯。
-     * 语义是"从这一轮起重来"：truncateFrom 会按该轮轮号作废事件流里**这一轮及其后**，
-     * 模型上下文与 UI 保持一致（旧版只删一条、且只对末条开放，正是因为怕中间轮漏切）。
+     * 语义是"从这一轮起重来"：事件流按旧轮号作废，模型上下文与 UI 保持一致。
      *
-     * 同时丢掉会话记忆里的这些轮 —— 否则模型会在上下文里看到自己**上一版答案**，
-     * 结果要么照抄要么刻意绕开，都不是"重新生成"该有的行为。
+     * ★ P2b（2026-12-08）：旧回答**不再删除** —— [ChatStateHolder.beginRegeneration]
+     *   把它归档进这条消息的 [ChatMsg.versions]，新一版流式写回同一条消息，
+     *   气泡下方出现 ‹N/N› 翻页器（对标 ChatGPT）。
+     *   同时丢掉会话记忆里的这些轮 —— 否则模型会在上下文里看到自己**上一版答案**，
+     *   结果要么照抄要么刻意绕开，都不是"重新生成"该有的行为。
      */
     fun regenerate(msg: ChatMsg) {
         // ★ 2026-10-18 复审修：先挡住答题期 —— 否则 deleteMessage 被门禁静默拦下后，
@@ -1402,17 +1469,9 @@ internal fun ChatModule(app: LabApplication) {
         if (idx < 0) return
         val ask = list.take(idx).lastOrNull { it.isUser && !it.isStatus } ?: return
         val turnBefore = AgentSessionManager.currentTurn()
-        // ★ 2026-10-17 二轮审计修：事件流作废**只由 deleteMessage 负责**，这里的
-        //   dropLastTurn() 整个删掉。两个理由：
-        //   ① 已记录轮：deleteMessage 已按被删消息自己的轮号 dropFromTurn(msg.turn)
-        //      （含其后的全部轮）—— 再 dropLastTurn 是对同一轮的重复作废，
-        //      白落一条冗余 VisibilityCut（轨迹噪音）。
-        //   ② 未记录回复（拍照答题等 turn=null）：deleteMessage 对事件流什么都不动
-        //      （本来就没记），而 dropLastTurn 会按"最后一条 AssistantMessage 的轮"
-        //      **误切更早的无关轮** —— 模型凭空忘掉上一段对话。
-        // 2026-11-22 回溯化：deleteMessage → truncateFrom —— 中间历史的 AI 气泡也能
-        //   "从这轮起重来"，它之后的内容一并回退（末条场景两者等价）。
-        ChatStateHolder.truncateFrom(msg.id)
+        // 2026-11-22 回溯化 + P2b 版本化：旧回答归档进原消息（不删），其后内容一并回退；
+        // 新轮号直接写回复用消息 —— 收尾判据按轮号认领它，正文/过程不会另起新气泡脱钩。
+        ChatStateHolder.beginRegeneration(msg.id, turnBefore + 1)
         // 复用原来那条用户消息 ⇒ 把它的轮号改成新的一轮：不然记录图里这一轮的用户消息
         // 永远找不到（它的旧轮号已作废），"编辑/删除"会退化到只给复制。
         ChatStateHolder.setMessageTurn(ask.id, turnBefore + 1)
@@ -1634,6 +1693,7 @@ internal fun ChatModule(app: LabApplication) {
             localOnly = localOnly,
             sessionTitle = currentSessionTitle,
             onOpenSessions = { showSessions = true },
+            revealState = revealState,
         )
 
         // 手机端 AIUI 演示卡片是否在场（`open_aiui_app(target=phone)` 触发的 UI 副作用）。
@@ -2010,11 +2070,6 @@ internal fun ChatModule(app: LabApplication) {
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     items(messages, key = { it.id }) { msg ->
-                        // typing：纯闲聊（无过程步骤）且正文还没开始流式 → 三点打字指示。
-                        // 有过程步骤时不显示 —— TraceBlock 的「正在思考」行已经是更具体的反馈。
-                        val typing = sending && !msg.isUser && !msg.isStatus && msg.runId == null &&
-                            msg.trace.isEmpty() && msg.content.isBlank() &&
-                            msg.id == messages.lastOrNull()?.id
                         BubbleAppear(fresh = msg.id == appearId) {
                             ChatBubble(
                                 msg,
@@ -2047,7 +2102,15 @@ internal fun ChatModule(app: LabApplication) {
                                 } else {
                                     null
                                 },
-                                typing = typing,
+                                // 版本翻页（P2b ‹N/N›）：仅 AI 回复且存在重新生成的历史版本
+                                onSwitchVersion = if (!msg.isUser && msg.versions.isNotEmpty()) {
+                                    { ChatStateHolder.switchVersion(msg.id, it) }
+                                } else {
+                                    null
+                                },
+                                // C2 失败步骤单步重试：只有只读工具的失败行会显示按钮（ChatBubble 内判定）
+                                onRetryStep = { step -> retryStep(msg.id, step) },
+                                retryingKey = retryingKey,
                                 // 第十二批：插件回合尾巴 seat 的挂载判据 ——
                                 // AI 消息 + 该条不是正在流式的那条（= 这一轮已收尾）
                                 isLatestTurn = !msg.isUser && msg.turn != null &&
@@ -2539,6 +2602,9 @@ internal fun ChatModule(app: LabApplication) {
                         showProviderPanel = !showProviderPanel
                         showThinkPanel = false
                     },
+                    modifier = Modifier.revealable(
+                        TourKey.CHAT_PROVIDER, revealState, RevealShape.RoundRect(10.dp), PaddingValues(2.dp),
+                    ),
                 ) {
                     if (providerLogo != 0) {
                         Image(
@@ -2573,6 +2639,9 @@ internal fun ChatModule(app: LabApplication) {
                         showThinkPanel = !showThinkPanel
                         showProviderPanel = false
                     },
+                    modifier = Modifier.revealable(
+                        TourKey.CHAT_THINK, revealState, RevealShape.RoundRect(10.dp), PaddingValues(2.dp),
+                    ),
                 ) {
                     Icon(
                         imageVector = when (thinkMode) {
@@ -2592,6 +2661,9 @@ internal fun ChatModule(app: LabApplication) {
                     accent = BrewChat,
                     description = stringResource(R.string.chat_photo_ask),
                     onClick = { askPhotoAi() },
+                    modifier = Modifier.revealable(
+                        TourKey.CHAT_PHOTO, revealState, RevealShape.RoundRect(10.dp), PaddingValues(2.dp),
+                    ),
                 ) {
                     Icon(
                         imageVector = Icons.Filled.PhotoCamera,
@@ -2606,6 +2678,9 @@ internal fun ChatModule(app: LabApplication) {
                     accent = BrewChat,
                     description = stringResource(R.string.chat_kb),
                     onClick = { showKbDialog = true },
+                    modifier = Modifier.revealable(
+                        TourKey.CHAT_KB, revealState, RevealShape.RoundRect(10.dp), PaddingValues(2.dp),
+                    ),
                 ) {
                     // 书本图标（2026-09-28 用户要求）：与 Agent 过程里「知识库」步骤同款（MenuBook），
                     // 语义直读"读书/文档"，比文件夹更贴知识库
@@ -2626,6 +2701,9 @@ internal fun ChatModule(app: LabApplication) {
                     accent = BrewChat,
                     description = stringResource(R.string.chat_proactive_title),
                     onClick = { showProactivePanel = true },
+                    modifier = Modifier.revealable(
+                        TourKey.CHAT_PROACTIVE, revealState, RevealShape.RoundRect(10.dp), PaddingValues(2.dp),
+                    ),
                 ) {
                     Icon(
                         imageVector = Icons.Filled.Bolt,
@@ -2646,6 +2724,9 @@ internal fun ChatModule(app: LabApplication) {
                     description = stringResource(R.string.chat_attach_title),
                     enabled = !sending && !readingAttach,
                     onClick = { showAttachSheet = true },
+                    modifier = Modifier.revealable(
+                        TourKey.CHAT_ATTACH, revealState, RevealShape.Circle, PaddingValues(2.dp),
+                    ),
                 ) {
                     if (readingAttach) {
                         androidx.compose.material3.CircularProgressIndicator(
@@ -2673,6 +2754,9 @@ internal fun ChatModule(app: LabApplication) {
                 Box(
                     modifier = Modifier
                         .size(38.dp)
+                        .revealable(
+                            TourKey.CHAT_SEND, revealState, RevealShape.Circle, PaddingValues(2.dp),
+                        )
                         .clip(RoundedCornerShape(19.dp))
                         .background(
                             when {
@@ -3328,6 +3412,11 @@ private fun ChatInputField(
                 },
                 SlashCommand(stringResource(R.string.chat_slash_cmd_summary), Icons.Outlined.Summarize) {
                     onInputChange(ctx.getString(R.string.chat_slash_summary_prompt))
+                    onSend()
+                    slashDismissed = false
+                },
+                SlashCommand(stringResource(R.string.chat_slash_cmd_plan), Icons.AutoMirrored.Outlined.MenuBook) {
+                    onInputChange(ctx.getString(R.string.chat_slash_plan_prompt))
                     onSend()
                     slashDismissed = false
                 },

@@ -18,11 +18,13 @@ import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.FormatQuote
 import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.ThumbDown
-import androidx.compose.material.icons.filled.ThumbUp
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -61,24 +63,22 @@ internal fun ChatMessageActionsDialog(
     onCopy: () -> Unit,
     onEdit: () -> Unit,
     onRegenerate: () -> Unit,
-    /**
-     * 反馈标记（P1-8 恢复）：1=有用 -1=没用 null=取消；传 null 回调本身表示不显示入口。
-     *
-     * ★ 2026-11-29 收口：**默认值直连 [ChatStateHolder.setFeedback]**，调用方不必再传 Lambda。
-     *   原因不只是省事 —— `ChatScreenKt.ChatModule` 已顶到 ART 校验器的方法体上限
-     *   （registers=357 / insns=27409，2026-11-21 与 11-29 两次真机 VerifyError），
-     *   而 `actionTarget?.let{}` 是 inline，传进去的 Lambda 会内联进 ChatModule 主方法体。
-     *   收口到这里 = 主方法零净增。
-     */
-    onFeedback: ((Int?) -> Unit)? = { ChatStateHolder.setFeedback(msg.id, it) },
     onDelete: () -> Unit,
     onDismiss: () -> Unit,
 ) {
-    // P1-8：反馈写入后 ChatStateHolder 会用新实例替换同 id 消息，这里取**最新快照**，
-    // 菜单里的选中态高亮才能立刻刷新（用调用方传进来的旧实例会看不到自己的操作）。
-    // ⚠️ 这段必须留在本函数内、不能挪回 ChatModule：那里已顶到 ART 方法体上限，
-    //    多一行就 VerifyError（2026-11-21 / 2026-11-29 两次装机踩过）。
-    val shown = ChatStateHolder.messages.firstOrNull { it.id == msg.id } ?: msg
+    // 删除是**不可恢复**的：先在这里插一层确认（2026-12-08 审计修，文案早已存在却零引用）。
+    // ⚠️ 确认态用**替换窗口**而不是嵌套 Dialog：同一时刻只有一个窗口，避免双层遮罩。
+    var confirming by remember(msg.id) { mutableStateOf(false) }
+    if (confirming) {
+        ConfirmDeleteMessageDialog(
+            onConfirm = {
+                confirming = false
+                onDelete()
+            },
+            onDismiss = { confirming = false },
+        )
+        return
+    }
     Dialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(),
@@ -120,42 +120,11 @@ internal fun ChatMessageActionsDialog(
                     onClick = onRegenerate,
                 )
             }
-            // P1-8 恢复反馈入口。当初移除的理由是"点完无反馈感"——这次解决它：
-            // ① 选中项高亮 + 文案变「已标记…（再点取消）」；② 菜单底部明示"仅本地记录不上传"。
-            // 再点同一项 = 取消（传 null），与 ChatStateHolder.setFeedback 的三态语义一致。
-            if (onFeedback != null && !shown.isUser) {
-                val helpful = shown.feedback == 1
-                val unhelpful = shown.feedback == -1
-                ActionItem(
-                    icon = Icons.Filled.ThumbUp,
-                    label = stringResource(
-                        if (helpful) R.string.chat_msg_feedback_helpful_done
-                        else R.string.chat_msg_feedback_helpful,
-                    ),
-                    highlight = helpful,
-                    onClick = { onFeedback(if (helpful) null else 1) },
-                )
-                ActionItem(
-                    icon = Icons.Filled.ThumbDown,
-                    label = stringResource(
-                        if (unhelpful) R.string.chat_msg_feedback_unhelpful_done
-                        else R.string.chat_msg_feedback_unhelpful,
-                    ),
-                    highlight = unhelpful,
-                    onClick = { onFeedback(if (unhelpful) null else -1) },
-                )
-                Text(
-                    text = stringResource(R.string.chat_msg_feedback_hint),
-                    color = BrewMuted,
-                    fontSize = 11.sp,
-                    modifier = Modifier.padding(start = 46.dp, top = 2.dp, bottom = 4.dp),
-                )
-            }
             ActionItem(
                 icon = Icons.Filled.Delete,
                 label = stringResource(R.string.chat_msg_delete),
                 danger = true,
-                onClick = onDelete,
+                onClick = { confirming = true },
             )
         }
     }

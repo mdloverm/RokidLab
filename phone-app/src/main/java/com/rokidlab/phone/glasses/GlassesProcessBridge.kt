@@ -6,6 +6,7 @@ import com.rokid.cxr.Caps
 import com.rokidlab.phone.R
 import com.rokidlab.phone.ai.AgentStep
 import com.rokidlab.phone.ai.GlassToolConfirmChannel
+import com.rokidlab.phone.ai.StepIconMap
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -103,6 +104,13 @@ object GlassesProcessBridge {
      */
     fun forward(step: AgentStep) {
         if (GlassesHandshake.supports(LinkProtocol.Cap.PROCESS_TIMELINE) != true) return
+        // ★ run_code 程序内的**嵌套调用**不上眼镜（2026-12-08 三层拆分 A 期）：
+        //   手机端把它们按「动作 / 只读摘要 / 失败」分好组再显示，眼镜端没有分组位
+        //   ——它只有一张单槽卡片。逐条转发 = 一轮 30 次调用把卡片刷成跑马灯，
+        //   用户看到的是"过程在乱跳"（手机端 2026-12-08 的同一个抱怨，在眼镜上更严重）。
+        //   ⇒ 眼镜端只保留外层「运行程序」行（手机端隐藏它、眼镜端保留它，是**有意**
+        //   的口径差异：两端信息容量差一个数量级，不该强求一致）。
+        if (AgentStep.runSubParentOf(step.key) != null) return
         // P0 显示调度：确认/选择题占用屏幕时压后普通步骤帧，避免过程卡盖住确认窗口。
         // ⚠️ AWAITING_CONFIRM 必须放行——它就是"请先拍板"的提示帧，用户要靠它判断，
         //    而且它与确认窗口同源同刻，不是"叠加噪声"。
@@ -156,6 +164,10 @@ object GlassesProcessBridge {
             // 步骤类型：眼镜端据此画过程卡片里的类型图标（与手机过程卡片同一套字形）。
             // 传枚举名而非序号 —— 两端各映射字形，枚举增删不会让对端读到错位的类型。
             kind = step.kind.name,
+            // 图标名（v4.10）：手机端选定的 iconId（TOOL 按域细分后 kind 已不够用），
+            // 对应眼镜端 res/drawable/ic_step_<icon>.xml。旧眼镜端忽略尾部字段，
+            // 新眼镜端收到未知 iconId 会按 kind 兜底 —— 双向版本差都有防线。
+            icon = StepIconMap.iconIdOf(step.kind, step.title),
         )
     }
 
@@ -251,7 +263,7 @@ object GlassesProcessBridge {
     private fun flushNow() {
         for (f in collectPending()) {
             Log.i(TAG, "step↓ key=${f.key} state=${f.state} label=${f.label} detail=${f.detail}")
-            send(AiChannel.TOPIC_PROCESS_STEP, AiChannel.encodeProcessStep(f.key, f.label, f.detail, f.state, f.kind))
+            send(AiChannel.TOPIC_PROCESS_STEP, AiChannel.encodeProcessStep(f.key, f.label, f.detail, f.state, f.kind, f.icon))
         }
     }
 

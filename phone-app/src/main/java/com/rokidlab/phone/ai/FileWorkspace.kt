@@ -570,6 +570,45 @@ object FileWorkspace {
     }
 
     // ═══════════════════════════════════════════════════════
+    // ②' 写回时剥离「读回执抬头」（真实事故：写坏 AIUI 页面）
+    // ═══════════════════════════════════════════════════════
+
+    /**
+     * 模型把 [readTextFile] 的**整段返回**（连抬头一起）写回文件时，文件首行会多出：
+     * `「today-news/pages/index/index.ink」完整内容（14081 字符）：`
+     *
+     * 2026-12-07 真机事故：`files/aiui_projects/today-news/pages/index/index.ink` 被
+     * `edit_text_file(mode=overwrite)` 写回后首行就是这行抬头，同时列表容器被改成
+     * `<view class="list">` 里再套 `<scroll-view class="list">`（外层没闭合）⇒ 页面结构坏掉。
+     * 抬头本身在 `.ink` 里就是一行非法文本，眼镜端解析行为不确定，但至少会污染
+     * 「首行必须是 `<script`」这类判断，且模型自己再读一次会形成**抬头套抬头**。
+     *
+     * 为什么在**写入侧**拦，而不是在提示词里叮嘱「别把抬头抄进去」：
+     * 提示词是概率约束，抬头是**可判定的字符串签名**（`^「label」完整内容（N 字符）：$`）。
+     * 放在这里等于让"带着抬头的内容"根本进不了盘（YAGNI 的姿态：不修模型，修入口）。
+     *
+     * 只有抬头里的 label **指向本次要写的文件**（或 `tool_outputs/…`）才剥离 ——
+     * 否则正文自己第一行就长这样（比如在写一份描述这套回执格式的文档）会被误伤。
+     *
+     * @return 清理后的内容 + 是否真的剥掉了抬头
+     */
+    internal fun stripReadReceiptEcho(content: String, fileName: String): Pair<String, Boolean> {
+        if (content.isEmpty()) return content to false
+        val lineEnd = content.indexOf('\n')
+        if (lineEnd <= 0) return content to false
+        val first = content.substring(0, lineEnd).trimEnd('\r')
+        val label = READ_RECEIPT_HEADER.find(first)?.groupValues?.get(1) ?: return content to false
+        val targeted = label.endsWith("/$fileName") || label == fileName || label.startsWith("tool_outputs/")
+        if (!targeted) return content to false
+        return content.substring(lineEnd + 1) to true
+    }
+
+    /** 与 [clipRead] / [readProject] / [readToolOutput] 三处回执模板一一对应 */
+    private val READ_RECEIPT_HEADER = Regex(
+        "^「([^」\\n]{1,240})」(?:完整内容（\\d+ 字符）：|共 \\d+ 字符，已截断为前 \\d+ 字符：)$"
+    )
+
+    // ═══════════════════════════════════════════════════════
     // ③ 搜文件
     // ═══════════════════════════════════════════════════════
 
@@ -637,12 +676,20 @@ object FileWorkspace {
         if (appending && !file.isFile) {
             return "修改失败：要追加的文件不存在。追加只能用于已有文件；新建文件请用「保存代码文件」"
         }
+        // 覆盖写时剥离「读回执抬头」：模型把 read_text_file 的返回连抬头一起写回来是
+        // 高频事故（2026-12-07 写坏 aiui today-news/index.ink）。追加模式不动——
+        // 追加的正文第一行不该是抬头，也不该被悄悄删掉（宁可原样落盘让模型看到）。
+        val (payload, stripped) = if (appending) {
+            content to false
+        } else {
+            stripReadReceiptEcho(content, file.name)
+        }
         // 审计修 2026-10-26：读取原内容前按 file.length() 预检，超限直接拒绝（旧实现整份 readBytes 后才截断）
         if (file.isFile && file.length() > MAX_READ_BYTES) {
             return "修改失败：原文件过大（${file.length()} 字节 > $MAX_READ_BYTES 字节），拒绝读取原内容；请删除后新建，或指向更小的文件"
         }
         val old = if (file.isFile) runCatching { TextEncoding.decode(file.readBytes()) }.getOrDefault("") else ""
-        val merged = if (appending) old + content else content
+        val merged = if (appending) old + content else payload
         if (merged.length > MAX_WRITE_CHARS) {
             return "修改失败：合并后共 ${merged.length} 字符 > $MAX_WRITE_CHARS，请拆小或改用覆盖模式"
         }
@@ -651,7 +698,14 @@ object FileWorkspace {
             val backup = writeTextFileWithBackup(file, merged)
             val act = if (appending) "已追加" else "已覆盖"
             val undo = backup?.let { "\n（已备份原文件为 $it，需要退回可用「恢复文件」工具）" } ?: ""
-            "$act「$projName/${path.trim('/')}」（${old.length} → ${merged.length} 字符）。$undo" +
+            // 剥了就要说出来：否则模型以为自己的抬头也落了盘，下次还会抄
+            val stripNote = if (stripped) {
+                "\n⚠️ 已自动剥离首行的「读回执抬头」（形如「路径」完整内容（N 字符）：）——" +
+                    "那是 read_text_file 的返回格式，不属于文件内容，下次写入请只写正文。"
+            } else {
+                ""
+            }
+            "$act「$projName/${path.trim('/')}」（${old.length} → ${merged.length} 字符）。$undo$stripNote" +
                 "注意：这是项目镜像（App 私有），要同步到手机下载目录请重新「保存代码文件」或安装 AIUI 项目。"
         }.getOrElse { "修改失败：写入出错（${it.message}）" }
     }
@@ -709,6 +763,43 @@ object FileWorkspace {
                 "（恢复前的版本也已备份，可再次恢复回去）"
         }.getOrElse { "恢复失败：读取备份出错（${it.message}）" }
     }
+
+    /**
+     * 恢复对话框用的**备份清单**（2026-12-08 P2a 增强）。
+     *
+     * ## 为什么 UI 不自己翻 `.bak` 文件
+     * 备份的目录约定（同目录隐藏文件 `.名字.时间戳.bak`）、命名解析（[FileBackupNaming]）、
+     * 项目根/路径越界校验（[projectRoot] / [resolveInProject]）都收敛在本 object ——
+     * UI 若自己 listFiles + 正则解析，命名一改就静默漂移（同一条约束不能有两套实现）。
+     * 这里只做**只读查询**，不触碰任何写路径。
+     *
+     * @return 备份条目（时间戳新 → 旧，与 [listBackups] 同序）；project/path 非法、
+     *   项目不存在或没有任何备份时返回空列表（UI 据此显示"没有可用备份"）。
+     */
+    fun listBackupsForRestore(context: Context, project: String, path: String): List<BackupEntry> {
+        val proj = project.trim()
+        if (proj.isBlank() || path.trim().isBlank()) return emptyList()
+        val root = projectRoot(context, proj) ?: return emptyList()
+        val file = resolveInProject(context, root.name, path) ?: return emptyList()
+        if (file.isDirectory) return emptyList()
+        val dir = file.absoluteFile.parentFile ?: return emptyList()
+        return listBackups(dir, file.name).map {
+            BackupEntry(
+                backupName = it.name,
+                // 命名校验（originalNameOf）与时间戳解析是同一套约定，正常不会为 null；
+                // 兜底 0L 只会让这一行显示成 1970（肉眼可辨的异常），不会崩
+                timestampMs = FileBackupNaming.timestampOf(it.name) ?: 0L,
+                sizeBytes = it.length(),
+            )
+        }
+    }
+
+    /** 一份可恢复的备份（[backupName] 裸文件名，原样传回 [restoreFile] 的 backup 参数） */
+    data class BackupEntry(
+        val backupName: String,
+        val timestampMs: Long,
+        val sizeBytes: Long,
+    )
 
     // ═══════════════════════════════════════════════════════
     // ⑤ 删文件

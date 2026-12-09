@@ -47,7 +47,13 @@ object WeatherTools {
         val loc = LocationTools.currentLocation(context)
             ?: return "请提供要查询的城市名称（自动定位不可用，请确认手机已开启定位并授权）"
         Log.i(TAG, "auto-locate for weather: ${loc.latitude},${loc.longitude}")
-        return queryByCoords(loc.latitude, loc.longitude, "当前位置", date)
+        // ★ 结果标签用**真实地名**而不是字面量「当前位置」（2026-12-08 实机事故）：
+        //   模型把「当前位置」理解为"工具没解析出城市、在回显我的输入"，把到手的完整
+        //   天气数据当成废数据，反问用户城市名。逆地理编码出省市区当标签；查不到退化
+        //   为坐标标签 —— 也比字面量强（坐标至少能看出"这是一次真实查询"）。
+        val name = LocationTools.placeName(context, loc.latitude, loc.longitude)
+            ?: String.format(java.util.Locale.US, "位置 %.3f,%.3f", loc.latitude, loc.longitude)
+        return queryByCoords(loc.latitude, loc.longitude, name, date)
     }
 
     private fun queryByCity(c: String, date: String?): String = try {

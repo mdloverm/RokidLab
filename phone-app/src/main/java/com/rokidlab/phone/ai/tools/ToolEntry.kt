@@ -42,7 +42,7 @@ import org.json.JSONObject
  * @param sideEffect     true = 有不可逆副作用（拨号/装机/建日程…），失败**不重试**
  * @param requiresGlasses true = 没有眼镜就做不成，乐奇聊天「本机模式」下整条摘除
  * @param statusText     过程时间线文案（眼镜端显示 + 手机端状态栏共用）
- * @param summarize      副作用工具的眼镜端确认摘要；null = 用兜底文案「执行操作 <name>」
+ * @param summarize      副作用工具的眼镜端确认摘要；null = 兜底只显示工具名 `<name>`（语言无关，对齐大厂确认框）
  * @param presentation   ★ 过程卡展示契约（P1-5）：告知 UI 本工具的参数白名单 / 是否命令卡 /
  *   结果是否批量文本 / 输出副本形态。null = 走 [ToolPresentation.LEGACY_FALLBACKS] 兼容兜底
  *   （新增内容类或命令类工具必须在这里声明，否则正文会漏进过程行或退化成普通工具行）。

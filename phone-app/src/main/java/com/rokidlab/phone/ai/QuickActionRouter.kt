@@ -177,6 +177,27 @@ internal object QuickActionRouter {
     /** 「1小时30分钟」复合时长换算不自含 → 交给模型；直办只收单一时长 */
     private val COMPOUND_DURATION = Regex("^\\d*\\s*(小时|分钟|秒)")
 
+    // ── 额外高频轻动作（业界对标 DSH/Anthropic Tool Search Tool） ──
+
+    /** 停止 TTS/语音播报：设备级硬中断，0 token 秒回 */
+    private val STOP_TTS = Regex(
+        "^(请|帮我)?(别说了|闭嘴|停止说话|停止播报|别读了|不要说了|停下来说话)[吧呀]?[。!！]?$",
+    )
+
+    /** 截图/拍照：单动作参数自含 */
+    private val CAPTURE_SCREEN = Regex(
+        "^(请|帮我)?(截(一下)?屏|截(一下)?图|拍(一下)?照|截屏|拍张照|照一张)[吧呀]?[。!！]?$",
+    )
+
+    /**
+     * 设闹钟：「7点叫我起床」「明天早上8点提醒我」（固定时刻自含）。
+     * ⚠️ 只收**精确时刻 + 叫我**模式；「半小时后提醒」归 TIMER_REMIND（相对时长）。
+     * 复杂句（"帮我设个明天7点的闹钟叫我起床，然后顺便..."）落回完整循环。
+     */
+    private val ALARM_SET = Regex(
+        "^(请|帮我)?(明(天)?|后天|今天|今晚|早上|晚上|上午|下午)?(\\d{1,2})[点:：](\\d{0,2})?.*叫我(.*)$",
+    )
+
     // ── 判定（纯函数，单测锚点） ─────────────────────────────────
 
     /**
@@ -241,6 +262,27 @@ internal object QuickActionRouter {
                 "manage_timer",
                 JSONObject().put("action", "set").put("schedule_type", "countdown")
                     .put("seconds", seconds).put("content", "倒计时"),
+            )
+        }
+
+        // 停止 TTS：设备级硬中断（业界对标 DSH/Anthropic，0 token 秒回）
+        if (STOP_TTS.matches(t)) return Plan("stop_tts", JSONObject())
+
+        // 截图/拍照：单动作参数自含
+        if (CAPTURE_SCREEN.matches(t)) return Plan("capture_screen", JSONObject())
+
+        // 设固定时刻闹钟：精确时刻 + "叫我"模式（TIMER_REMIND 管相对时长，这里互补）
+        ALARM_SET.matchEntire(t)?.let { m ->
+            val hour = m.groupValues[3].toIntOrNull() ?: return@let null
+            val min = m.groupValues[4].toIntOrNull()?.takeIf { it in 0..59 } ?: 0
+            val label = m.groupValues[5].trim().ifEmpty { "闹钟" }
+            if (hour !in 0..23) return@let null
+            return Plan(
+                "set_phone_alarm",
+                JSONObject()
+                    .put("hour", hour)
+                    .put("minute", min)
+                    .put("label", label),
             )
         }
 

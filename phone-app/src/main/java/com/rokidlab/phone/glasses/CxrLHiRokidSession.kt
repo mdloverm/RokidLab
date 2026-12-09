@@ -1355,13 +1355,13 @@ class CxrLHiRokidSession(
     fun requestAuthorization() {
         val targetHostApp = hostApp
         if (!isHostAppInstalled(targetHostApp)) {
-            onStatus(appContext.getString(R.string.install_glasses_host_first, targetHostApp.displayName))
+            onStatus(appContext.getString(R.string.install_glasses_host_first, targetHostApp.displayName(appContext)))
             return
         }
         // 官方接入前置：Rokid AI App 兼容版本（checkRokidAppCompatibility 阈值随 SDK 演进，
         // 代码不写死版本串，以 SDK 返回为准）。版本过低时授权页/建链都会莫名失败，须先拦截提示。
         if (rokidAppStatus(targetHostApp) is RokidAppStatus.VersionTooLow) {
-            onStatus(appContext.getString(R.string.auth_host_version_too_low, targetHostApp.displayName))
+            onStatus(appContext.getString(R.string.auth_host_version_too_low, targetHostApp.displayName(appContext)))
             return
         }
 
@@ -1373,18 +1373,18 @@ class CxrLHiRokidSession(
         val launcher = authLauncher
         if (launcher != null) {
             launcher(launchIntent)
-            onStatus(appContext.getString(R.string.auth_page_opened, targetHostApp.displayName))
+            onStatus(appContext.getString(R.string.auth_page_opened, targetHostApp.displayName(appContext)))
         } else {
             // 兜底：使用已废弃的 startActivityForResult（无现代 Launcher 时）；
             // Activity 已被回收（弱引用失效）时无法跳授权页，仅提示
             val currentActivity = activityRef.get()
             if (currentActivity == null || currentActivity.isDestroyed || currentActivity.isFinishing) {
-                onStatus(appContext.getString(R.string.authorize_in_host, targetHostApp.displayName))
+                onStatus(appContext.getString(R.string.authorize_in_host, targetHostApp.displayName(appContext)))
                 return
             }
             @Suppress("DEPRECATION")
             currentActivity.startActivityForResult(launchIntent, 4027)
-            onStatus(appContext.getString(R.string.auth_page_opened, targetHostApp.displayName))
+            onStatus(appContext.getString(R.string.auth_page_opened, targetHostApp.displayName(appContext)))
         }
     }
 
@@ -1401,7 +1401,7 @@ class CxrLHiRokidSession(
                         .putString(tokenPrefKey(hostApp), result.token)
                         .apply()
                 }
-                onStatus(appContext.getString(R.string.auth_token_obtained, hostApp.displayName))
+                onStatus(appContext.getString(R.string.auth_token_obtained, hostApp.displayName(appContext)))
                 notifyConnectionChanged()
             }
 
@@ -1413,7 +1413,7 @@ class CxrLHiRokidSession(
                         .remove(tokenPrefKey(hostApp))
                         .apply()
                 }
-                onStatus(appContext.getString(R.string.auth_cancelled, hostApp.displayName))
+                onStatus(appContext.getString(R.string.auth_cancelled, hostApp.displayName(appContext)))
                 notifyConnectionChanged()
             }
 
@@ -1425,7 +1425,7 @@ class CxrLHiRokidSession(
                         .remove(tokenPrefKey(hostApp))
                         .apply()
                 }
-                onStatus(appContext.getString(R.string.auth_failed_simple, hostApp.displayName))
+                onStatus(appContext.getString(R.string.auth_failed_simple, hostApp.displayName(appContext)))
                 notifyConnectionChanged()
             }
         }
@@ -2101,16 +2101,16 @@ class CxrLHiRokidSession(
         requestAuthorizationIfMissing: Boolean,
     ): Boolean {
         if (!isHostAppInstalled(targetHostApp)) {
-            onStatus(appContext.getString(R.string.install_host_first, targetHostApp.displayName))
+            onStatus(appContext.getString(R.string.install_host_first, targetHostApp.displayName(appContext)))
             return false
         }
         // 建链兜底：Rokid AI App 版本过低时授权/建链都会失败，提前拦截
         if (rokidAppStatus(targetHostApp) is RokidAppStatus.VersionTooLow) {
-            onStatus(appContext.getString(R.string.auth_host_version_too_low, targetHostApp.displayName))
+            onStatus(appContext.getString(R.string.auth_host_version_too_low, targetHostApp.displayName(appContext)))
             return false
         }
         if (token.isNullOrBlank()) {
-            onStatus(appContext.getString(R.string.authorize_in_host, targetHostApp.displayName))
+            onStatus(appContext.getString(R.string.authorize_in_host, targetHostApp.displayName(appContext)))
             if (requestAuthorizationIfMissing) requestAuthorization()
             return false
         }

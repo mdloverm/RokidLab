@@ -731,28 +731,113 @@ data class AgentStep(
             artifacts = artifacts,
         )
 
+        // ═══════════ run_code 程序内嵌套调用（2026-12-08 过程卡三层拆分 A 期）═══════════
+
+        /**
+         * 内层调用步骤键的前缀，形如 `ptc:<外层 callId>:<内层 callId>`。
+         *
+         * ## 为什么用 key 前缀承载「父子归属」，而不是给 [AgentStep] 加 parentId 字段
+         * 归属关系必须**重启后仍然成立**（旧历史重放时也要能分组）。[key] 是唯一
+         * **已经落盘**的字段（`ChatHistoryStore` 的 `k`），借它表达从属是零迁移；
+         * 而新增 parentId 要同步落盘 / 回读 / 结清 / 事件流四处，且老历史里全是 null ——
+         * 为一条纯展示的从属关系付这个代价不值（D45 的"加字段同步多处"）。
+         */
+        const val RUN_SUB_KEY_PREFIX = "ptc:"
+
+        /** 内层调用的覆盖键；RUNNING→终态靠同键原位覆盖，不新增行。 */
+        fun runSubKey(outerCallId: String, subCallId: String): String =
+            "$RUN_SUB_KEY_PREFIX$outerCallId:$subCallId"
+
+        /**
+         * 从内层步骤的 key 反解外层 callId；不是内层步骤 ⇒ null。
+         *
+         * 只按**第一个** `:` 切分：外层 callId 才是要对齐的那个，切在第一个冒号上
+         * 不会被后续多余冒号带偏。
+         */
+        fun runSubParentOf(key: String): String? {
+            if (!key.startsWith(RUN_SUB_KEY_PREFIX)) return null
+            val rest = key.substring(RUN_SUB_KEY_PREFIX.length)
+            val sep = rest.indexOf(':')
+            if (sep <= 0) return null
+            return rest.substring(0, sep)
+        }
+
+        /**
+         * 构造一条 run_code 程序内**嵌套工具调用**的过程步骤。
+         *
+         * ## 为什么需要它（2026-12-08 真机实测："这个过程看上去乱七八糟"）
+         * PTC 架构下模型只直调 `run_code`，读文件 / 打补丁 / 跑 shell 全在那段 JS 程序里
+         * 嵌套发生。改造前界面只有一条「运行程序 204ms」——**30 次真实调用被压成一个黑盒**，
+         * 且 `run_code` 的参数是 `{code}`，[artifactOf] 推不出任何文件路径，
+         * 产物芯片恒空 ⇒ 连「恢复」入口都无处可挂（用户报"找不到恢复按钮"的真根因）。
+         *
+         * ## 为什么不另写一套字段拼装
+         * 直接复用 [tool]：detail 口径（有产物就只留结果句）、命令卡判定、apply_patch 的
+         * 展示 diff、产物提取**全部同源** —— 内层行与外层直调行长得一样，不会出现
+         * 两套渲染规则各说各话。这里只把 key 换成带父前缀的形态（见 [runSubKey]）。
+         *
+         * @param outerCallId 外层 run_code 的 callId（分组依据）
+         * @param subCallId 桥为本次嵌套调用生成的 id（`sub-N`）
+         * @param artifactBaseDir 与主循环同源的 artifactBaseDir，否则产物路径解析不出来
+         */
+        fun runSub(
+            outerCallId: String,
+            subCallId: String,
+            name: String,
+            state: State,
+            argsRaw: String = "",
+            result: String? = null,
+            durationMs: Long? = null,
+            artifactBaseDir: String? = null,
+            presentation: ToolPresentation? = null,
+        ): AgentStep = tool(
+            callId = subCallId,
+            name = name,
+            state = state,
+            argsRaw = argsRaw,
+            result = result,
+            durationMs = durationMs,
+            artifactBaseDir = artifactBaseDir,
+            presentation = presentation,
+        ).copy(key = runSubKey(outerCallId, subCallId))
+
         /**
          * 构造/更新一条思考步骤。
          *
          * @param round 第几轮工具循环，用作覆盖键（每轮一条）
          * @param detail 已累积的推理文本（思考未开启时为空）。**只作展示预览**：
          *   UI 原样显示在标题下方，不做字数统计、也不据此改文案。
+         *   ⚠️ 预览按 state 分流截断方向（2026-12-08「思考 ticker」，对标 ChatGPT/Claude 的
+         *   流式思考摘要）：**RUNNING 保留尾部** —— 流式推进时用户要看的是"此刻最新一句"，
+         *   头截断会让预览永远停在开头几十个字、后半段推理完全不可见（旧版缺陷）；
+         *   **终态保留头部** —— 收起态的"思考完毕"摘要行还是应该从推理的开头读起
+         *   （全文已另存 [fullText]，点击展开可看全部）。框架代发的短文案
+         *   （"计划未完成，继续执行…"等）不超限，两个方向结果一致，不受影响。
          * @param state RUNNING=正在等待模型；OK=本轮已出结果
          * @param fullText 推理全文（仅 [state] = OK 时由调用方传一次）：UI 点击思考行展开查看。
          *   不落 UI 预览通道，由落盘层按 [MAX_FULL_TEXT_CHARS] 截断。
+         * @param durationMs 本轮"思考"真实耗时（仅终态传，「Thought for Ns」口径：
+         *   从本轮请求发出到收束，含溢出恢复重试的等待 —— 如实，不粉饰）。
+         *   RUNNING/AWAITING_CONFIRM 恒 null（进行中的等待秒数由 UI 侧计时）。
          */
         fun thinking(
             round: Int,
             detail: String = "",
             state: State = State.RUNNING,
             fullText: String = "",
+            durationMs: Long? = null,
         ): AgentStep = AgentStep(
             key = "think:$round",
             kind = Kind.THINKING,
             title = "",
-            detail = compact(detail, MAX_DETAIL_CHARS),
+            detail = if (state == State.RUNNING) {
+                compactTail(detail, MAX_DETAIL_CHARS)
+            } else {
+                compact(detail, MAX_DETAIL_CHARS)
+            },
             state = state,
             fullText = fullText,
+            durationMs = durationMs,
         )
 
         /**
@@ -1016,6 +1101,20 @@ data class AgentStep(
             var end = max
             if (Character.isHighSurrogate(oneLine[end - 1])) end -= 1
             return oneLine.substring(0, end) + "…"
+        }
+
+        /**
+         * **尾部保留**版 [compact]（2026-12-08「思考 ticker」）：
+         * RUNNING 思考预览显示**最新**推理而不是开头 —— 与 [compact] 同一套
+         * 归一化/代理对纪律，只是截断方向反过来：丢头部、留尾部、头补省略号。
+         */
+        private fun compactTail(raw: String, max: Int): String {
+            val oneLine = raw.replace('\n', ' ').replace('\r', ' ').replace(Regex("\\s+"), " ").trim()
+            if (oneLine.length <= max) return oneLine
+            var start = oneLine.length - max
+            // 起点若落在低代理项上，说明它的高代理项被截在了窗口外 —— 再让一步
+            if (Character.isLowSurrogate(oneLine[start])) start += 1
+            return "…" + oneLine.substring(start)
         }
     }
 }

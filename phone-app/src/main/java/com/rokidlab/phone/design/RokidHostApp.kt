@@ -1,5 +1,8 @@
 package com.rokidlab.phone.design
 
+import android.content.Context
+import androidx.annotation.StringRes
+import com.rokidlab.phone.R
 import com.rokidlab.phone.app.*
 import com.rokidlab.phone.adb.*
 import com.rokidlab.phone.design.*
@@ -13,20 +16,17 @@ import com.rokidlab.phone.store.*
 import com.rokidlab.phone.util.*
 enum class RokidHostApp(
     val id: String,
-    val label: String,
-    val displayName: String,
+    @StringRes val displayNameRes: Int,
     val packageName: String,
 ) {
     GLOBAL(
         id = "global",
-        label = "Rokid AI",
-        displayName = "Rokid AI Global",
+        displayNameRes = R.string.host_app_global,
         packageName = "com.rokid.sprite.global.aiapp",
     ),
     CHINA(
         id = "china",
-        label = "Rokid AI CN",
-        displayName = "Rokid AI CN",
+        displayNameRes = R.string.host_app_china,
         packageName = "com.rokid.sprite.aiapp",
     );
 
@@ -38,3 +38,6 @@ enum class RokidHostApp(
         }
     }
 }
+
+/** 主机应用显示名（Rokid AI 国际版 / Rokid AI 中国版） */
+internal fun RokidHostApp.displayName(ctx: Context): String = ctx.getString(displayNameRes)

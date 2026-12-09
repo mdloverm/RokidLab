@@ -53,9 +53,43 @@ internal object ChatHistoryStore {
         if (msg.failed) put("failed", true)
         // 半截标记：只在 true 时落键（老历史无此字段 = 完整回复，P1-8）
         if (msg.partial) put("partial", true)
-        // 用户反馈：1=有用 -1=没用；null 不落键 = 未标记
-        msg.feedback?.let { put("fb", it) }
+        // 重新生成的历史版本（P2b）：空列表不落字段（老历史没有该字段 = 单版本）
+        if (msg.versions.isNotEmpty()) {
+            put("vs", versionsToJson(msg.versions))
+            put("vi", msg.versionIndex)
+        }
     }.toString()
+
+    /**
+     * 重新生成的历史版本 → JSON 数组（P2b）。单字母键，理由同 [traceToJson]；
+     * trace / usage 复用既有序列化器 —— 版本里的过程步骤与主字段的步骤是同一种东西。
+     */
+    private fun versionsToJson(list: List<MsgVersion>): JSONArray = JSONArray().apply {
+        list.forEach { v ->
+            put(JSONObject().apply {
+                put("c", v.content)
+                if (v.trace.isNotEmpty()) put("tr", traceToJson(v.trace))
+                usageToJson(v.usage)?.let { put("u", it) }
+                if (v.time.isNotBlank()) put("tm", v.time)
+                if (v.partial) put("p", true)
+            })
+        }
+    }
+
+    /** JSON 数组 → 历史版本；无法解析的条目丢弃（降级纪律同 [traceFromJson]） */
+    private fun versionsFromJson(arr: JSONArray?): List<MsgVersion> {
+        if (arr == null || arr.length() == 0) return emptyList()
+        return (0 until arr.length()).mapNotNull { i ->
+            val o = runCatching { arr.getJSONObject(i) }.getOrNull() ?: return@mapNotNull null
+            MsgVersion(
+                content = o.optString("c"),
+                trace = traceFromJson(o.optJSONArray("tr")),
+                usage = usageFromJson(o.optJSONObject("u")),
+                time = o.optString("tm"),
+                partial = o.optBoolean("p", false),
+            )
+        }
+    }
 
     /**
      * 本轮成本 → JSON（单字母键，理由同 [traceToJson]）。
@@ -270,11 +304,17 @@ internal object ChatHistoryStore {
         fun isStale(state: AgentStep.State) =
             state == AgentStep.State.RUNNING || state == AgentStep.State.AWAITING_CONFIRM
 
-        if (trace.none { isStale(it.state) }) return this
+        fun List<AgentStep>.settled() =
+            map { if (isStale(it.state)) it.copy(state = AgentStep.State.OK) else it }
+
+        // ★ P2b：重新生成的历史版本里也可能留有 RUNNING（强退打断翻页中的旧版）——
+        //   与主字段同一口径结清，否则翻回旧版会看到一颗永远转圈的点。
+        val traceDirty = trace.any { isStale(it.state) }
+        val versionsDirty = versions.any { v -> v.trace.any { isStale(it.state) } }
+        if (!traceDirty && !versionsDirty) return this
         return copy(
-            trace = trace.map {
-                if (isStale(it.state)) it.copy(state = AgentStep.State.OK) else it
-            },
+            trace = if (traceDirty) trace.settled() else trace,
+            versions = if (versionsDirty) versions.map { v -> v.copy(trace = v.trace.settled()) } else versions,
         )
     }
 
@@ -371,7 +411,9 @@ internal object ChatHistoryStore {
             fileChars = if (o.has("fileChars")) o.optInt("fileChars") else null,
             failed = o.optBoolean("failed", false),
             partial = o.optBoolean("partial", false),
-            feedback = if (o.has("fb")) o.optInt("fb") else null,
+            // 老历史的 fb 键刻意不读（2026-12-08 删除反馈功能）：忽略即可，不影响老记录打开。
+            versions = versionsFromJson(o.optJSONArray("vs")),
+            versionIndex = if (o.has("vi")) o.optInt("vi") else 0,
         )
     }
 }

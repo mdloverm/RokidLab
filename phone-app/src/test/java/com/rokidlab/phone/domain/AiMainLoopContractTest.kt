@@ -109,7 +109,7 @@ class AiMainLoopContractTest {
             .findAll(src.substring(stStart, stEnd))
             .map { it.groupValues[1] }
             .toSet()
-        assertEquals("循环状态字段数漂移", 34, stFields.size)
+        assertEquals("循环状态字段数漂移", 35, stFields.size)
 
         val depStart = src.indexOf("private class AgentLoopDeps(")
         assertTrue("AgentLoopDeps 声明消失", depStart >= 0)
@@ -215,18 +215,24 @@ class AiMainLoopContractTest {
          * `sendCustomCmd` 105→106（原下行 catch 复制成 AI 泳道 + 方法内同款两份，含注释）。
          * 正文逐字审计（2a 820 行、2b 1585 行、2c 418 行 + 8 行共享变量）零差异。
          * 其余 7 个标记保持原值。
+         * 2026-12-07 基线调整：`[NEED_TOOLS]` 54→55（intent route 子集命中不再强制 PTC 的
+         * 修复注释新增一处字面标记，AiConversationService 装配段；纯注释增量，无代码语义变化）。
+         * 2026-12-08 基线调整：`onTrace?.invoke` 39→42（三层过程拆分 A 期：`runPtcProgram` 的
+         * dispatch 闭包新增三次上报 —— 子调用 RUNNING / 异常 FAILED / 终态 OK-or-FAILED，
+         * 让 `run_code` 程序内的嵌套调用逐条进过程时间线。三处都是**新增真实上报**，
+         * 不是搬家也不是注释；配对见 `AgentStep.runSub` 与 `AgentStep.runSubParentOf`）。
          */
         val MARK_COUNTS = mapOf(
-            "[NEED_TOOLS]" to 54,
+            "[NEED_TOOLS]" to 55,
             "isSuperseded" to 41,
-            "onTrace?.invoke" to 38,
+            "onTrace?.invoke" to 42,
             "onResult?.invoke" to 31,
             "agentTurn?.finish" to 8,
             "sendCustomCmd" to 106,
             "visionRejectedRef" to 10,
             "pauseHitRef" to 13,
             "heartbeatStop" to 4,
-            "readOnlyTools" to 62,
+            "readOnlyTools" to 63,
             "runSummaryPhase" to 4,
             "ToolRepetitionTracker" to 7,
         )

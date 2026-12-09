@@ -203,8 +203,13 @@ class AiConversationService(private val session: com.rokidlab.phone.glasses.CxrL
          * 「落盘后运行验证→修一轮」的闭环（见 buildSystemMessage 的 save_code_file 准则），
          * 6 轮根本不够用——模型会在第 7 个文件被掐断进兜底总结，这是「执行逻辑差」的
          * 结构性来源之一。放宽靠分账+续段兜住成本，不靠无限轮。
+         *
+         * 2026-12-06 12→16：Operit 研究 + 真机实测确认——复杂多文件任务（AIUI 彩色跑酷、
+         * dsh 插件安装）常需 5+ 次落盘 + 3+ 次验证修正 + 2+ 次技能加载（每次 load_skill
+         * 后续常伴随 save_code_file），12 轮在"大技能加载 + 多文件 + 验证闭环"叠加时
+         * 还是紧。ComplexityHint.COMPLEX 会再乘 1.5 → 24 轮。
          */
-        const val MAX_ACTION_ROUNDS = 12
+        const val MAX_ACTION_ROUNDS = 16
 
         /**
          * 工具循环的「只读轮」预算：整轮只调用只读工具（查资料）。
@@ -229,26 +234,30 @@ class AiConversationService(private val session: com.rokidlab.phone.glasses.CxrL
          *   COMPLETED（说谎）。2c 起：
          *   - **正常终止全部由分账/计划额度驱动**（复杂度 cap / 计划驱动 cap，见
          *     ComplexityHint），额度随任务形态伸缩；
-         *   - 循环上限 = [loopCeiling] = max(本值, 分账 cap) —— 无计划任务时它就是 22
-         *     防御顶（语义不变）；有计划任务时额度可能放大到 24，上限跟着放大；
+         *   - 循环上限 = [loopCeiling] = max(本值, 分账 cap) —— 无计划任务时它就是本值
+         *     防御顶（语义不变）；有计划任务时额度可能放大到 PLAN_ROUND_CAP=24，
+         *     上限跟着放大到 28 兜底；
          *   - **跑满即异常**：loopRanOut 置位 → WARN 日志 + budgetExhausted=true
          *     （终态 BUDGET_EXHAUSTED 如实可续做，绝不记 COMPLETED）。
+         *
+         * 2026-12-06 22→28：动作轮 12→16 后，COMPLEX 任务复杂度 cap 放大到 24
+         * （16×1.5），计划驱动 cap 封顶 24——28 作为硬顶有裕量且仍能兜住异常。
          */
-        const val MAX_TOTAL_ROUNDS = 22
+        const val MAX_TOTAL_ROUNDS = 28
 
         /**
          * **自动续做**次数上限（分账额度触顶后自动再开一段，无需用户说「继续」）。
          *
-         * 为什么需要：分账额度（动作 6 / 只读 8）触顶 ≠ 任务做完，而总轮次 [MAX_TOTAL_ROUNDS]
+         * 为什么需要：分账额度（动作 12 / 只读 10）触顶 ≠ 任务做完，而总轮次 [MAX_TOTAL_ROUNDS]
          * 通常还有余量 —— 旧实现在触顶处直接跳出工具循环，把剩下的总轮次白扔，然后让模型
          * 在结论里"提示用户说继续"。可用户要的是"你把活干完"，不是"你告诉我该催你一下"。
          *
-         * 为什么只给 2 次（2026-10-01 1→2）：每次续做都是**又一段真实的模型+工具开销**，
-         * 且眼镜端在这期间是静默的（用户只看到"过程"在走）。动作轮放宽到 12 后，单段预算
-         * 覆盖的多文件任务更长，但仍可能带着「验证→修一轮」闭环在第二段收尾；2 次续段
-         * 基本消灭"做一半让用户说继续"。真正无界的长任务仍走 AgentTaskStore 的多轮续做。
+         * 为什么 2→3（2026-12-06）：动作轮放宽到 16 后，单段预算覆盖的多文件任务更长，
+         * 但复杂任务（AIUI 彩色跑酷 + 眼镜部署）实测常需「动作段→只读查错→动作段」
+         * 三段式推进——2 次续段刚好能完成闭环，3 次则给异常留了余地。真正无界的长任务
+         * 仍走 AgentTaskStore 的多轮续做。
          */
-        const val MAX_AUTO_CONTINUES = 2
+        const val MAX_AUTO_CONTINUES = 3
 
         /**
          * 计划驱动续做上限（todo 驱动重入，2026-10-02，补评估 C 档 #7「update_plan 无执行引擎」）。
@@ -1927,9 +1936,67 @@ private fun executeToolInTurn(
         ) { callId, name, argsJson ->
             // 子派发事件·开始（写前纪律：与 appendSideEffectIntent 同理，先落意图再执行）
             ctx.agentTurn?.ptcDispatchStart(tc.id, callId, name, argsJson)
-            val out = executeToolInTurn(
-                com.rokidlab.phone.ai.ToolCallInfo(id = callId, name = name, arguments = argsJson),
-                ctx,
+            // ★ 过程卡上报·开始（2026-12-08 A 期）：程序内每次工具调用都长成一条过程行。
+            //   改造前只有审批链的 AWAITING_CONFIRM 会冒头，其余全被外层「运行程序」一行
+            //   吞掉 —— 事件流里 30 次真实调用，界面上是一个 204ms 的黑盒（用户原话
+            //   "乱七八糟"）。`onTrace` 与本函数上方的重试分支同源（都走 ctx.onTrace），
+            //   不新开通道。
+            val subBaseDir = AiMainLoopPure.artifactBaseDirOf(session.appContext, argsJson)
+            val subPresentation = ToolRegistry.presentationOf(name)
+            ctx.onTrace?.invoke(
+                AgentStep.runSub(
+                    outerCallId = tc.id,
+                    subCallId = callId,
+                    name = name,
+                    state = AgentStep.State.RUNNING,
+                    argsRaw = argsJson,
+                    artifactBaseDir = subBaseDir,
+                    presentation = subPresentation,
+                ),
+            )
+            val subT0 = android.os.SystemClock.elapsedRealtime()
+            val out = try {
+                executeToolInTurn(
+                    com.rokidlab.phone.ai.ToolCallInfo(id = callId, name = name, arguments = argsJson),
+                    ctx,
+                )
+            } catch (e: Throwable) {
+                // 抛出也要落终态：否则过程卡会留一条**永远转圈**的内层行，
+                // 而外层 run_code 的失败信息讲不出"是哪一步炸的"。
+                ctx.onTrace?.invoke(
+                    AgentStep.runSub(
+                        outerCallId = tc.id,
+                        subCallId = callId,
+                        name = name,
+                        state = AgentStep.State.FAILED,
+                        argsRaw = argsJson,
+                        result = e.message ?: "执行失败",
+                        durationMs = android.os.SystemClock.elapsedRealtime() - subT0,
+                        artifactBaseDir = subBaseDir,
+                        presentation = subPresentation,
+                    ),
+                )
+                throw e
+            }
+            val subElapsedMs = android.os.SystemClock.elapsedRealtime() - subT0
+            // 终态上报放在 spill 判定**之前**：用户要看的是工具真正返回了什么，
+            // 而不是事件副本里那条存档引用（spill 只影响事件流副本，guest 拿的是全文）。
+            ctx.onTrace?.invoke(
+                AgentStep.runSub(
+                    outerCallId = tc.id,
+                    subCallId = callId,
+                    name = name,
+                    state = if (AgentStep.isFailureResult(out)) {
+                        AgentStep.State.FAILED
+                    } else {
+                        AgentStep.State.OK
+                    },
+                    argsRaw = argsJson,
+                    result = out,
+                    durationMs = subElapsedMs,
+                    artifactBaseDir = subBaseDir,
+                    presentation = subPresentation,
+                ),
             )
             // spill（仅日志副本）：超限时事件记预览+存档引用，guest 仍拿全文。
             // 刻意不做 skipTruncate 白名单（外层直调豁免 load_skill/read_code_file 是因为
@@ -2886,23 +2953,34 @@ private fun executeToolInTurn(
         if (continuationTurn) {
             Log.i(TAG, "continuation turn: skip menu probe, give full toolset (text=${text.take(20)})")
         }
-        // ★ PTC 模式（阶段四 4b-2，2026-12-01）：装配面收敛为唯一具名工具 run_code。
-        //   - 开关 AiConfigService（ai_ptc_mode，默认关）；无人值守 / 本地轻量不进
-        //     （各自白名单口径优先，PTC 语义叠加只会添乱）；
-        //   - **绑定集 = 本轮装配集合全集**（真实工具 + 伪工具，用户拍板）：模型在
-        //     SDK 声明段看到的 = guest 程序内调得动的，伪工具经 executeToolInTurn
-        //     的伪工具分支到达；
+        // ★ PTC 模式（阶段四 4b-2，2026-12-01；2026-12-06 自动开启策略）：
+        //   - **任务轮自动开启**：非闲聊快路 + 非只读 + 非本地轻量 + 非意图探测 = 自动 PTC
+        //     （每轮省 ~28k schema token，长会话翻倍有效）；
+        //   - 用户显式开关（ai_ptc_mode）可以**强制覆盖**——手动关则所有轮都不进 PTC；
+        //   - 无人值守 / 本地轻量 / 只读轮不进（各自白名单口径优先，PTC 语义叠加只会添乱）；
+        //   - 绑定集 = 本轮装配集合全集（真实工具 + 伪工具）；
         //   - 与意图路由/菜单模式互斥（menuModeActive 追加 !ptcMode）：run_code
         //     没有"点名"概念，探测面反而诱导模型直调清单里的工具（必失败）。
-        val ptcMode = session.aiConfig.isPtcMode() && !localLight && !readOnlyTools
+        val ptcUserOverride = session.aiConfig.isPtcMode()
+        // ⚠️ 2026-12-07 修复：intent route 子集已明确工具面 → 不再 PTC 全量 SDK 声明
+        //（每轮省 ~5k token，且模型看得到精确的少量 schema 更不易幻觉）。
+        // 子集不够用由 [NEED_TOOLS] 升级全量（清空 routedToolNames → 下一轮自动 PTC）。
+        val ptcAutoTaskTurn = !localLight && !readOnlyTools && !fastPathActive && !continuationTurn &&
+            routedToolNames == null &&
+            imageBase64 == null && instruction == null
+        val ptcMode = (ptcUserOverride || ptcAutoTaskTurn) && !localLight && !readOnlyTools
         // PTC 轮的全量 schema（绑定集 + SDK 声明段的数据源；schemaCache 兜住重复取用）。
         // 口径与 buildTools 全量路径逐字一致（AGENT_DOMAINS / phoneOnly / 分组收窄）。
+        // ⚠️ includeManagement=true：第⑤层平台自管理工具只在 PTC SDK 声明段随装配
+        // （guest 程序内可用），普通 schema 面 / 菜单 / expand_domain 恒排除 —— 见
+        // ToolRegistry.MANAGEMENT_ONLY_TOOLS。
         val ptcSchemas: List<JSONObject> = if (ptcMode) {
             ToolRegistry.schemasFor(
                 session.appContext,
                 ToolRegistry.SESSION_AGENT_DOMAINS,
                 excludeGlassesTools = phoneOnly,
                 groupScope = groupToolScope,
+                includeManagement = true,
             )
         } else {
             emptyList()
@@ -3397,6 +3475,8 @@ val execCtx =                 TurnExecContext(
         var budgetExhausted: Boolean,
         var tokenExhausted: Boolean,
         var taskTokenExhausted: Boolean,
+        // ★ P2-B 协同提前熔断标记：一次回答内最多触发一次（自动续做段也不会再触发）
+        var burnedHotStop: Boolean,
         var autoContinues: Int,
         var planContinues: Int,
         var markerUpgrades: Int,
@@ -3482,6 +3562,7 @@ val execCtx =                 TurnExecContext(
         var budgetExhausted = st.budgetExhausted
         var tokenExhausted = st.tokenExhausted
         var taskTokenExhausted = st.taskTokenExhausted
+        var burnedHotStop = st.burnedHotStop
         var autoContinues = st.autoContinues
         var planContinues = st.planContinues
         var markerUpgrades = st.markerUpgrades
@@ -3645,6 +3726,9 @@ val execCtx =                 TurnExecContext(
             // Agent 过程（手机端「过程」时间线）：先发一条「正在思考」。
             // 工具调用轮 content 为空，若不发这条，用户从点发送到最终回复之间只看到空白，
             // 无法判断 Agent 是在思考、在等网络、还是已经卡死（这正是"看不到调用工具"的根因）。
+            // ★ thinkT0（2026-12-08「Thought for Ns」对标 Claude）：终态思考行带真实耗时 ——
+            //   有刻度的数字比任何形容词都建立信任；包含溢出恢复重试的等待，如实不粉饰。
+            val thinkT0 = System.currentTimeMillis()
             onTrace?.invoke(AgentStep.thinking(round))
             // 思考增量（仅开启长思考时有数据）：节流后再推 UI —— 推理可能上万个 delta，
             // 每个都写一次 SnapshotStateList 会让主线程持续重组。
@@ -3804,13 +3888,15 @@ val execCtx =                 TurnExecContext(
             // 只累加调用次数 —— 绝不用字符数编一个 token 数冒充真实值。
             agentTurn?.recordModelCall(turn.usage)
             // 本轮思考收束：有推理内容就把预览落到过程卡片上（同一个 key 覆盖）；
-            // fullText 带推理全文（仅结束态这一次），手机端过程卡片可点击展开
+            // fullText 带推理全文（仅结束态这一次），手机端过程卡片可点击展开。
+            // ★ durationMs（2026-12-08）：终态回填本轮真实耗时，UI 在行右端显示 "Thought for Ns"
             onTrace?.invoke(
                 AgentStep.thinking(
                     round,
                     reasoningBuf.toString(),
                     AgentStep.State.OK,
                     fullText = reasoningBuf.toString(),
+                    durationMs = System.currentTimeMillis() - thinkT0,
                 ),
             )
             truncatedLastRound = turn.finishReason == "length"
@@ -4971,6 +5057,42 @@ val execCtx =                 TurnExecContext(
             }
             // 分账结算：整轮都是只读工具才扣只读额度，否则（含混合轮）按动作轮计费
             if (turn.toolCalls.all { isReadOnlyTool(it.name) }) readOnlyRounds++ else actionRounds++
+            // ★ P2-B 协同提前熔断（2026-12-06）：硬顶之前 token 已证明失控 → 提前收敛。
+            // 触发：① 动作轮还剩 1~2 轮（即将触顶但还没真顶）；② 单轮峰值 token 已达
+            //   perRoundCap（至少有一轮真的烧过）。语义："这个任务是 token 大户，
+            //   硬顶只会让它在最后一轮被掐得更惨 —— 不如现在停，让它给个完整的收尾
+            //   结论"。熔断后和 tokenBudget.shouldStop() 同款不续做语义（只记框架级
+            //   决定的过程卡，不自动追加预算）。
+            if (!burnedHotStop && tokenBudget.perRoundCap > 0) {
+                val remainingAction = actionRoundCap - actionRounds
+                val burnHot = remainingAction in 1..2 &&
+                    tokenBudget.peakRound >= tokenBudget.perRoundCap
+                if (burnHot) {
+                    burnedHotStop = true
+                    Log.w(
+                        TAG,
+                        "coordinated early stop: actionRounds=$actionRounds/$actionRoundCap " +
+                            "(remaining=$remainingAction), peakRound=${tokenBudget.peakRound} " +
+                            ">= perRoundCap=${tokenBudget.perRoundCap}, " +
+                            "summary=${tokenBudget.summary()}",
+                    )
+                    if (!localLight) {
+                        com.rokidlab.phone.ai.AgentTaskStore.markStatus(
+                            session.appContext,
+                            com.rokidlab.phone.ai.AgentTaskStore.STATUS_BUDGET_EXHAUSTED,
+                            "动作轮即将用尽且 token 消耗偏高，提前收尾（可续做）",
+                            userText = text,
+                        )
+                    }
+                    onTrace?.invoke(
+                        AgentStep.framework(
+                            "工具轮次即将用尽且 token 消耗偏高，提前收尾（动作轮 $actionRounds/$actionRoundCap）",
+                            id = "coordinated_early_stop",
+                        ),
+                    )
+                    break
+                }
+            }
             if (tokenBudget.shouldStop(charged)) {
                 // ⚠️ token 触顶**不自动续做**（与轮次触顶相反）：续做意味着再来一轮
                 //   请求，而触发条件本身就是"这一轮已经花了不少"。续做会把超支放大，
@@ -5860,6 +5982,7 @@ val execCtx =                 TurnExecContext(
                 //   4a-1：经本轮渲染面端口转发（UI 泳道写 ChatStateHolder，行为不变）
                 turnSurface.onTokenTotal?.invoke(null)
                 var tokenExhausted = false
+                var burnedHotStop = false
                 // ★ 2d 任务级跨段 token 总闸：单轮总闸（tokenBudget.shouldStop）的生命周期 =
                 //   **一次回答**；用户说「继续」新开实例累计清零 —— "无限继续"等于无限预算。
                 //   本闸的累计跨多次「继续」（基线存任务快照 tokenSpent），触顶不再自动续做、
@@ -5945,6 +6068,7 @@ val execCtx =                 TurnExecContext(
                     budgetExhausted = budgetExhausted,
                     tokenExhausted = tokenExhausted,
                     taskTokenExhausted = taskTokenExhausted,
+                    burnedHotStop = false,
                     autoContinues = autoContinues,
                     planContinues = planContinues,
                     markerUpgrades = markerUpgrades,
@@ -6020,6 +6144,7 @@ val execCtx =                 TurnExecContext(
                 budgetExhausted = loopSt.budgetExhausted
                 tokenExhausted = loopSt.tokenExhausted
                 taskTokenExhausted = loopSt.taskTokenExhausted
+                burnedHotStop = loopSt.burnedHotStop
                 autoContinues = loopSt.autoContinues
                 planContinues = loopSt.planContinues
                 markerUpgrades = loopSt.markerUpgrades

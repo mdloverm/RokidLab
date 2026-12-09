@@ -650,12 +650,35 @@ object WebTools {
         }
         val fileName = segments.last()
         val subDir = segments.dropLast(1)
-        Log.i(TAG, "writeProjectFile: project=$proj file=$rel chars=${content.length}")
+        // 剥离「读回执抬头」（与 edit_text_file 同一道闸）：模型把 read_text_file 的返回
+        // 连抬头一起抄进源码是高频事故（2026-12-07 写坏 aiui today-news/index.ink）。
+        // 放在所有 content 校验/落盘之前，保证校验与产物看到的是同一份正文。
+        val (payload, strippedEcho) = FileWorkspace.stripReadReceiptEcho(content, fileName)
+        Log.i(TAG, "writeProjectFile: project=$proj file=$rel chars=${payload.length}")
+        // ★ AIUI 项目 pages/ 目录硬拦截（2026-12-06 修 5 项目 4 个退化成 HTML 的根因）：
+        //   模型明知 AIUI 要 .ink 格式，但有时会偷懒把页面写成 .html/.vue/.jsx 直接绕过
+        //   下面的 validateInkContent 后缀校验（只对 .ink 触发）。检测逻辑：
+        //   - 项目已存在 app.json → 确定是 AIUI 项目；
+        //   - 写入路径在 pages/ 子目录下 → 确定是 AIUI 页面位置；
+        //   - 文件后缀不是 .ink → 直接拒绝落盘，让模型当场改后缀 + 用 .ink SFC 格式。
+        val isAiuiProject = runCatching {
+            val src = context.getExternalFilesDir(android.os.Environment.DIRECTORY_DOWNLOADS)
+                ?.listFiles()?.firstOrNull { it.isDirectory && it.name == proj }
+            src?.let { java.io.File(it, "app.json").isFile } == true
+        }.getOrDefault(false)
+        val inPagesDir = subDir.isNotEmpty() && subDir.firstOrNull() == "pages"
+        val inkRequiredSuffixes = setOf(".html", ".htm", ".vue", ".jsx", ".tsx")
+        if (isAiuiProject && inPagesDir && fileName.substringAfterLast('.', "").lowercase() in inkRequiredSuffixes) {
+            val hint = AiuiProject.validateInkContent(payload)
+            Log.w(TAG, "writeProjectFile: aiui pages/*.html rejected: $proj/$rel")
+            return "保存失败：AIUI 项目的 pages/ 目录下**禁止写 HTML/Vue 文件**（眼镜引擎解析不了，会黑屏）。请改成 .ink 后缀并用 AIUI SFC 四块结构：<script def> + <script setup> + <page> + <style>" +
+                (hint?.let { "（额外提示：$it）" } ?: "")
+        }
         // AIUI 页面（.ink）强制符合 SFC 规范：渲染引擎只认 <page> 作模板根，
         // 若写成 <template> 的 Vue 风格会被判为不合规直接拒绝落盘，模型收到
         // 错误提示后会在工具循环里按规范重写 → 保证源文件从写入起就合规（防黑屏）。
         if (fileName.endsWith(".ink", ignoreCase = true)) {
-            AiuiProject.validateInkContent(content)?.let { err ->
+            AiuiProject.validateInkContent(payload)?.let { err ->
                 Log.w(TAG, "writeProjectFile: ink rejected: $proj/$rel -> $err")
                 return "保存失败：$proj/$rel 不符合 AIUI 页面规范：$err"
             }
@@ -664,7 +687,7 @@ object WebTools {
         // 官方技能文档可能超前于本端 runtime，落盘前静态扫描直接拒绝 + 给改法，
         // 模型在工具循环里自动重写（详见 AiuiProject.validateHostCapabilities 注释）。
         if (fileName.endsWith(".ink", ignoreCase = true) || fileName.endsWith(".js", ignoreCase = true)) {
-            AiuiProject.validateHostCapabilities(content)?.let { err ->
+            AiuiProject.validateHostCapabilities(payload)?.let { err ->
                 Log.w(TAG, "writeProjectFile: host-api rejected: $proj/$rel")
                 return "保存失败：$proj/$rel $err"
             }
@@ -678,7 +701,7 @@ object WebTools {
         //   让模型告知用户「打包会用不到这个文件」，并建议重试一次。
         val mirrorErr = runCatching {
             val mirror = File(context.filesDir, "aiui_projects/$proj/$rel").apply { parentFile?.mkdirs() }
-            writeTextFileAtomically(mirror, content)
+            writeTextFileAtomically(mirror, payload)
         }.exceptionOrNull()?.message
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val relPath = (listOf(Environment.DIRECTORY_DOWNLOADS, proj) + subDir).joinToString("/")
@@ -697,7 +720,7 @@ object WebTools {
             val uri = context.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
                 ?: return "保存失败：无法在下载目录创建文件"
             context.contentResolver.openOutputStream(uri)?.use { os ->
-                os.write(content.toByteArray(Charsets.UTF_8))
+                os.write(payload.toByteArray(Charsets.UTF_8))
             } ?: return "保存失败：无法写入文件内容"
             context.contentResolver.update(
                 uri,
@@ -710,16 +733,25 @@ object WebTools {
             //   白屏旧版还躺在 Lab/snake-game/，用户点开旧的就是白屏。这里把同名旧副本
             //   扫出来塞进工具结果，让模型在最终回复里如实告知（模型可自行选择清理）。
             val stale = findStaleCopies(context, proj, fileName)
-            return "已生成 $proj/$rel（${content.length} 字符）。项目目录：手机存储/Download/$proj/$stale" +
-                mirrorWarning(mirrorErr)
+            return "已生成 $proj/$rel（${payload.length} 字符）。项目目录：手机存储/Download/$proj/$stale" +
+                mirrorWarning(mirrorErr) + stripEchoWarning(strippedEcho)
         }
         // API < 29：写入应用专属目录兜底（内容完整，路径对用户不可见）
         val base = context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: context.filesDir
         val file = File(base, "$proj/$rel").apply { parentFile?.mkdirs() }
-        writeTextFileAtomically(file, content)
-        return "已生成 $proj/$rel（${content.length} 字符）。项目目录：$file" +
-            mirrorWarning(mirrorErr)
+        writeTextFileAtomically(file, payload)
+        return "已生成 $proj/$rel（${payload.length} 字符）。项目目录：$file" +
+            mirrorWarning(mirrorErr) + stripEchoWarning(strippedEcho)
     }
+
+    /**
+     * 「已剥离读回执抬头」的提示尾串。剥了必须说出来：否则模型以为抬头也落了盘，
+     * 下次还会把 `read_text_file` 的返回整段抄进源码。
+     */
+    private fun stripEchoWarning(stripped: Boolean): String =
+        if (!stripped) "" else
+            "\n⚠️ 已自动剥离首行的「读回执抬头」（形如「路径」完整内容（N 字符）：）——" +
+                "那是 read_text_file 的返回格式，不属于文件内容，下次写入请只写正文。"
 
     /**
      * 镜像写失败的警告尾串（2026-10-17 审计修）：成功文案必须如实告知工程镜像没落上，

@@ -30,7 +30,7 @@ import java.net.URL
 internal object DshPetSkinImporter {
 
     private const val TAG = "DshPetSkinImporter"
-    private const val UA = "RokidLab/6.0 (Android; DshPetSkinImporter)"
+    private const val UA = "RokidLab/6.1 (Android; DshPetSkinImporter)"
 
     // ── 纯逻辑：素材挑选（可单测）──────────────────────────────
 

@@ -127,11 +127,15 @@ class ChatStateHolderTraceTest {
 
         val carriers = messages.filter { it.trace.isNotEmpty() }
         assertEquals("两轮应各有一条过程消息", 2, carriers.size)
-        assertEquals("第一条回复", carriers[0].content)
         assertEquals(1, carriers[0].trace.size)
         assertEquals(AgentStep.State.OK, carriers[0].trace[0].state)
         assertEquals(1, carriers[1].trace.size)
         assertEquals(AgentStep.State.RUNNING, carriers[1].trace[0].state)
+        // 2026-12-08 落点统一：正文另起独立气泡，不再并进过程消息
+        val replies = messages.filter { !it.isUser && !it.isStatus && it.trace.isEmpty() }
+        assertEquals("第一轮正文应独立成条", 1, replies.size)
+        assertEquals("第一条回复", replies[0].content)
+        assertTrue("正文气泡不带过程", replies[0].trace.isEmpty())
     }
 
     /** 打字路径的回复落点：锚点优先，状态气泡插在中间也不能把正文写进别的消息 */
@@ -146,11 +150,14 @@ class ChatStateHolderTraceTest {
 
         val carriers = messages.filter { it.trace.isNotEmpty() }
         assertEquals(1, carriers.size)
-        assertEquals("从前有只猫", carriers[0].content)
-        assertEquals("轮号也要跟着落在同一条上", 7, carriers[0].turn)
         assertEquals(AgentStep.State.OK, carriers[0].trace[0].state)
-        // 用户气泡 + 本条 AI 气泡 + 中间那条状态气泡，不该为回复另起第四条
-        assertEquals(3, messages.size)
+        // 2026-12-08 落点统一：正文另起独立气泡，状态气泡插在中间也不影响落点
+        val replies = messages.filter { !it.isUser && !it.isStatus && it.trace.isEmpty() }
+        assertEquals("正文应独立成条，不进过程卡也不进状态气泡", 1, replies.size)
+        assertEquals("从前有只猫", replies[0].content)
+        assertEquals("轮号跟着正文气泡走", 7, replies[0].turn)
+        // 用户气泡 + 过程消息 + 状态气泡 + 独立正文气泡
+        assertEquals(4, messages.size)
     }
 
     /** 换会话要把锚点作废：否则新会话里同 id 的消息会被误认成本轮的过程消息 */
@@ -275,6 +282,177 @@ class ChatStateHolderTraceTest {
         assertEquals(steps, visibleTraceSteps(steps, showAll = true))
     }
 
+    // ===== 过程卡三层拆分（2026-12-08）：run_code 内层调用 → 渲染行 =====
+
+    /**
+     * 真机症状（用户 2026-12-08："这个过程看上去乱七八糟"）：
+     * 一轮里跑了 30 次工具调用（读文件 / 打补丁 / 跑 shell），全在 `run_code` 的 JS 程序内
+     * 嵌套发生，界面上只有一条「运行程序 204ms」。修复后要求：**写文件各自成行**
+     * （带产物芯片才能挂「恢复」），**连读的只读调用折叠成一行摘要**。
+     */
+    @Test
+    fun `run_code 内层调用按动作拆行 只读折叠成一行`() {
+        val steps = listOf(
+            runCodeStep("call_rc", AgentStep.State.OK, result = "done"),
+            subWrite("call_rc", "s1", "app.json"),
+            subWrite("call_rc", "s2", "AGENTS.md"),
+            subWrite("call_rc", "s3", "pages/index/index.ink"),
+            subRead("call_rc", "s4", "a.kt"),
+            subRead("call_rc", "s5", "b.kt"),
+        )
+
+        val rows = traceRows(steps)
+
+        // 外层「运行程序」不该再出现：它只是承载这些调用的容器，留着就是那个黑盒
+        assertEquals("三个写 + 一个只读摘要行", 4, rows.size)
+        assertEquals(
+            "写文件必须各自成行（顺序即派发顺序）",
+            listOf(
+                AgentStep.runSubKey("call_rc", "s1"),
+                AgentStep.runSubKey("call_rc", "s2"),
+                AgentStep.runSubKey("call_rc", "s3"),
+            ),
+            rows.take(3).map { (it as TraceRow.Single).step.key },
+        )
+        val group = rows[3]
+        assertTrue("只读调用应折叠成摘要行", group is TraceRow.Group)
+        assertEquals(2, (group as TraceRow.Group).items.size)
+    }
+
+    /** 程序**本身**挂了（JS 语法错 / 超时）子行讲不出来 ⇒ 外层行必须保留 */
+    @Test
+    fun `run_code 自身失败时保留外层行`() {
+        val steps = listOf(
+            runCodeStep("call_rc", AgentStep.State.FAILED, result = "工具执行失败：SyntaxError"),
+            subRead("call_rc", "s1", "a.kt"),
+        )
+
+        val rows = traceRows(steps)
+
+        assertEquals(2, rows.size)
+        assertEquals("tool:call_rc", (rows[0] as TraceRow.Single).step.key)
+    }
+
+    /**
+     * 失败的内层调用**不能**被摘要组吞掉 —— 否则用户看不到"是哪一步挂了"，
+     * 也就没有从那一行修复/重试的落点（agentic-ux 对 v0/Factory 的共同批评）。
+     */
+    @Test
+    fun `失败的内层调用不进摘要组`() {
+        val steps = listOf(
+            runCodeStep("call_rc", AgentStep.State.OK, result = "done"),
+            subRead("call_rc", "s1", "a.kt"),
+            AgentStep.runSub(
+                outerCallId = "call_rc",
+                subCallId = "s2",
+                name = "push_app",
+                state = AgentStep.State.FAILED,
+                argsRaw = "{}",
+                result = "工具执行失败：眼镜未连接",
+            ),
+            subRead("call_rc", "s3", "b.kt"),
+        )
+
+        val rows = traceRows(steps)
+
+        assertEquals("摘要组 + 那条失败", 2, rows.size)
+        assertTrue(rows[0] is TraceRow.Group)
+        assertEquals(2, (rows[0] as TraceRow.Group).items.size)
+        assertEquals(AgentStep.State.FAILED, (rows[1] as TraceRow.Single).step.state)
+    }
+
+    /** "看全部"是逃生口：点开后不做组内折叠，逐条显示 */
+    @Test
+    fun `看全部时不折叠只读组`() {
+        val steps = listOf(
+            runCodeStep("call_rc", AgentStep.State.OK, result = "done"),
+            subRead("call_rc", "s1", "a.kt"),
+            subRead("call_rc", "s2", "b.kt"),
+        )
+
+        val rows = traceRows(steps, showAll = true)
+
+        assertEquals(2, rows.size)
+        assertTrue("全部应是独立行", rows.all { it is TraceRow.Single })
+    }
+
+    /**
+     * 程序只派发一两个调用是常见形态（改个名 / 查一次天气）。
+     * 此时**不该**折成「读取 1 个文件」—— 摘要把文件名藏了起来，比那一行本身信息更少。
+     * ⇒ 要折叠的项 ≤1 时逐行显示。
+     */
+    @Test
+    fun `只有一个只读调用时不做摘要`() {
+        val steps = listOf(
+            runCodeStep("call_rc", AgentStep.State.OK, result = "done"),
+            subRead("call_rc", "s1", "a.kt"),
+        )
+
+        val rows = traceRows(steps)
+
+        assertEquals(1, rows.size)
+        val only = rows[0] as TraceRow.Single
+        assertEquals(AgentStep.State.OK, only.step.state)
+        // 只读产物的 detail 恒为空（文件内容点芯片看），文件名由产物承载
+        assertTrue("应保留文件名", only.step.artifacts.any { it.path.contains("a.kt") })
+    }
+
+    /**
+     * 「详情」判据：**已完成**的框架行为是历史（授权留痕 / 重试记录），收进详情；
+     * **进行中**的框架行为是新闻（"正在第 2 次重试"），必须留在主视图 ——
+     * 否则主视图只剩一个转圈点，用户不知道它在等什么。
+     */
+    @Test
+    fun `已完成的框架步骤进详情 进行中的留在主视图`() {
+        val done = AgentStep.framework("已获你确认：run_shell", id = "auth_1", state = AgentStep.State.OK)
+        val running = AgentStep.framework(
+            "run_shell 失败，正在第 2 次重试",
+            id = "retry_1",
+            state = AgentStep.State.RUNNING,
+        )
+
+        assertTrue(traceRows(listOf(done)).single().isDetailOnly())
+        assertFalse(traceRows(listOf(running)).single().isDetailOnly())
+    }
+
+    /**
+     * 内层步骤靠 key 前缀表达父子归属（零落盘迁移）。这里钉住反解：
+     * 只认 `ptc:` 前缀，普通工具键 / 思考键 / 缺冒号的畸形键都不能误判成内层步骤。
+     */
+    @Test
+    fun `内层步骤键能反解父调用且不误伤普通键`() {
+        assertEquals("call_rc", AgentStep.runSubParentOf(AgentStep.runSubKey("call_rc", "sub-1")))
+        assertEquals(null, AgentStep.runSubParentOf("tool:call_1"))
+        assertEquals(null, AgentStep.runSubParentOf("think:0"))
+        assertEquals(null, AgentStep.runSubParentOf("sub:call_1:2:read"))
+        assertEquals(null, AgentStep.runSubParentOf(AgentStep.RUN_SUB_KEY_PREFIX + "nocolon"))
+    }
+
+    /**
+     * 父行与子行之间可能插进框架步骤（授权留痕 / 代码生成进度 / 计划更新）。
+     * 隐藏外层黑盒的判断必须看**全表有没有子行**，不能看"下一条是不是子行" ——
+     * 否则恰恰在这些轮次里黑盒会重新冒出来（最难复现的那类 bug）。
+     */
+    @Test
+    fun `外层与子行之间插入框架步骤时仍隐藏外层`() {
+        val steps = listOf(
+            runCodeStep("call_rc", AgentStep.State.OK, result = "done"),
+            AgentStep.framework("已获你确认：apply_patch", id = "auth_1", state = AgentStep.State.OK),
+            subWrite("call_rc", "s1", "a.kt"),
+            subRead("call_rc", "s2", "b.kt"),
+        )
+
+        val rows = traceRows(steps)
+
+        assertTrue(
+            "外层「运行程序」不该出现",
+            rows.none { it is TraceRow.Single && it.step.key == "tool:call_rc" },
+        )
+        // 框架步骤自身不在主视图（它 isDetailOnly），但仍要在 rows 里留给详情抽屉
+        assertTrue(rows.any { it is TraceRow.Single && it.step.key == "fw:auth_1" })
+        assertTrue(rows.any { it is TraceRow.Single && it.step.artifacts.any { a -> a.path.contains("a.kt") } })
+    }
+
     // ===== 2026-12-01 回归：快路回复不得并进上一轮的正文气泡 =====
 
     /**
@@ -321,6 +499,48 @@ class ChatStateHolderTraceTest {
         assertEquals("流式气泡应被收尾命中，不是新建第二条", 1, replies.size)
         assertEquals("好的，今天晴。", replies[0].content)
         assertEquals(3, replies[0].turn)
+    }
+
+    // ===== 2026-12-08 落点统一 + 长换短修复 =====
+
+    /** 眼镜语音/拍照答题那条路径（无流式、直走 finalizeTraceReply）也必须正文独立成条 */
+    @Test
+    fun `无流式回复也独立成条不再并进过程卡`() {
+        ChatStateHolder.add(isUser = true, content = "眼镜语音提问")
+        ChatStateHolder.upsertTrace(think(0, AgentStep.State.RUNNING))
+
+        ChatStateHolder.finalizeTraceReply("眼镜收到的回复")
+
+        val carrier = messages.first { it.trace.isNotEmpty() }
+        val reply = messages.firstOrNull { !it.isUser && !it.isStatus && it.trace.isEmpty() }
+        assertTrue("过程卡不应再背正文", carrier.content.isEmpty())
+        assertEquals("眼镜语音/拍照答题应与手机打字同形态", "眼镜收到的回复", reply?.content)
+        assertTrue("正文顺序在过程卡之后", messages.indexOf(reply!!) > messages.indexOf(carrier))
+    }
+
+    /** 收尾那条比屏幕已显示的短时，不能把用户正在读的内容砍掉 */
+    @Test
+    fun `收尾内容更短时保留已显示正文不回退`() {
+        ChatStateHolder.add(isUser = true, content = "查天气")
+        ChatStateHolder.appendAiDelta("北京今天晴，25 度，微风。")
+
+        ChatStateHolder.finalizeLastAi("北京今天晴", turn = 9)
+
+        val reply = messages.first { !it.isUser && !it.isStatus }
+        assertEquals("已显示的更长正文必须保留", "北京今天晴，25 度，微风。", reply.content)
+    }
+
+    /** 收尾那条更完整（包含已显示的半截）时用完整版补齐，这是正常流式收尾 */
+    @Test
+    fun `收尾内容更完整时用完整版补齐`() {
+        ChatStateHolder.add(isUser = true, content = "查天气")
+        ChatStateHolder.appendAiDelta("北京今天晴，")
+
+        ChatStateHolder.finalizeLastAi("北京今天晴，25 度。", turn = 10)
+
+        val reply = messages.first { !it.isUser && !it.isStatus }
+        assertEquals("北京今天晴，25 度。", reply.content)
+        assertFalse("不应出现重复拼接", reply.content.contains("\n\n"))
     }
 
     // ===== 构造器 =====
@@ -382,4 +602,61 @@ class ChatStateHolderTraceTest {
         state: AgentStep.State,
         result: String? = null,
     ) = AgentStep.tool(callId = callId, name = name, state = state, argsRaw = "{}", result = result)
+
+    /** 外层 run_code：参数是 `{code}`，**推不出任何产物路径** —— 正是黑盒的成因 */
+    private fun runCodeStep(callId: String, state: AgentStep.State, result: String? = null) =
+        AgentStep.tool(
+            callId = callId,
+            name = "run_code",
+            state = state,
+            argsRaw = "{\"code\":\"await tools.read_code_file({file:'a.kt'})\"}",
+            result = result,
+            durationMs = 204L,
+        )
+
+    /** 内层写文件（apply_patch → 产物 Action.WRITE，UI 据此给「恢复」入口） */
+    private fun subWrite(outer: String, sub: String, path: String) = AgentStep.runSub(
+        outerCallId = outer,
+        subCallId = sub,
+        name = "apply_patch",
+        state = AgentStep.State.OK,
+        argsRaw = "{\"path\":\"$path\",\"patch\":\"@@ -1 +1\\n-a\\n+b\"}",
+        artifactBaseDir = "/base/proj",
+    )
+
+    /** 内层读文件（产物 Action.READ ⇒ 折叠进摘要组，不占行） */
+    private fun subRead(outer: String, sub: String, file: String) = AgentStep.runSub(
+        outerCallId = outer,
+        subCallId = sub,
+        name = "read_code_file",
+        state = AgentStep.State.OK,
+        argsRaw = "{\"file\":\"$file\"}",
+        artifactBaseDir = "/base/proj",
+    )
+
+    // ===== 2026-12-08 一句话口径：过程行默认只显示箭头前的对象句 =====
+
+    @Test
+    fun `过程行默认显示对象句 结果原文收进展开区`() {
+        val detail = "url: https://example.com/a → 页面标题 · 正文前 200 字 · 一堆链接…"
+        assertEquals("url: https://example.com/a", traceHeadline(detail))
+    }
+
+    @Test
+    fun `无箭头的一句话原样返回 不误伤产物行`() {
+        assertEquals("已保存 a.txt（12 行）", traceHeadline("已保存 a.txt（12 行）"))
+        assertEquals("读取 3 个文件", traceHeadline("  读取 3 个文件  "))
+    }
+
+    @Test
+    fun `多箭头只按首个切 结果段整段留给展开`() {
+        val detail = "path: a.txt → 写入 12 行 → 校验通过"
+        assertEquals("path: a.txt", traceHeadline(detail))
+    }
+
+    @Test
+    fun `空 detail 返回空串`() {
+        assertEquals("", traceHeadline(""))
+        assertEquals("", traceHeadline("   "))
+    }
 }

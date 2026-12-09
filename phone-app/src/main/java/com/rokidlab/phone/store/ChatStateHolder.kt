@@ -358,18 +358,19 @@ internal object ChatStateHolder {
             add(false, reply, usage = null, turn = turn, partial = partial)
             return
         }
-        // ③ 无文件：正文并进过程气泡（历史形态不变）
+        // ③ 无文件：正文同样**另起一条独立气泡**（2026-12-08 落点统一）。
+        //   旧形态把正文并进过程消息，于是眼镜语音/拍照答题（无流式、直走 finalizeTraceReply）
+        //   看到的是「正文长在过程卡里」，而手机打字（有流式气泡）看到的是「过程卡 + 独立正文」
+        //   —— 同一个回答两种长相，用户划对话时节奏不一致。现统一为：过程卡只承载步骤与成本，
+        //   正文恒为独立气泡，与入口无关。usage 仍留在过程消息（同分支①②口径，成本行只在一处）。
         if (anchorId != null) {
             val old = messages[anchorAt]
-            val merged = old.copy(
-                content = preserveOnReplace(old.content, reply),
-                usage = usage ?: old.usage,
-                turn = turn ?: old.turn,
-                partial = partial,
-            )
-            messages[anchorAt] = merged
-            persist(merged)
-            touchSession()
+            val costed = old.copy(usage = usage ?: old.usage, turn = turn ?: old.turn)
+            if (costed != old) {
+                messages[anchorAt] = costed
+                persist(costed)
+            }
+            add(false, reply, usage = null, turn = turn, partial = partial)
             return
         }
         add(false, reply, usage = usage, turn = turn, partial = partial)
@@ -1052,6 +1053,140 @@ internal object ChatStateHolder {
     }
 
     /**
+     * 本轮"正文伴侣"：[holderIdx] 之后、仍在**同一轮**范围内的流式正文气泡。
+     *
+     * 工具轮的回答会分家（过程卡在锚点消息、流式正文在其后另起一条，见 [placeReply]），
+     * 版本归档 / 翻页必须把两者当成**一版** —— 否则翻页只换过程卡、正文纹丝不动。
+     *
+     * 扫描在首个用户消息 / 下一条过程卡（带 trace）/ 运行卡 / 失败提示条处停：
+     * 越过它们就进了别的轮次。文件 / 图片 / 状态气泡跳过（可能横在本轮中间）。
+     * 找不到（纯闲聊：正文与过程同体）返回 -1。
+     */
+    private fun replyCompanionIndex(holderIdx: Int): Int {
+        var found = -1
+        for (j in holderIdx + 1 until messages.size) {
+            val m2 = messages[j]
+            if (m2.isUser || m2.trace.isNotEmpty() || m2.runId != null || m2.failed) break
+            if (m2.isStatus) continue
+            if (m2.filePath == null && m2.imageUrl == null && m2.content.isNotBlank()) found = j
+        }
+        return found
+    }
+
+    /**
+     * 重新生成（P2b 版本化回溯）：与 [truncateFrom] 的差别是**保留被重答的那条 AI 消息** ——
+     * 旧回答先归档进它的 [ChatMsg.versions]，主字段清空后作为新一版的落点：
+     * 纯闲聊轮它仍是末尾正文气泡（[appendAiDelta] 往里流），工具轮它会被 [upsertTrace]
+     * 的"空占位复用"分支重新锚定成过程卡 —— 新一版无论形态如何都落在同一条消息上，
+     * 版本归档与翻页不会跟回答分家。
+     *
+     * @param newTurn 新一轮的轮号：直接写进复用消息 —— 收尾判据 [belongsToCurrentTurn]
+     *   要求轮号匹配（或为空），不写的话纯闲聊轮收尾会因旧轮号不匹配另起新消息，
+     *   版本归档与正文就此脱钩（新轮号同时让记录图在本轮生成期间就能对上）。
+     *
+     * 其后全部消息照 [truncateFrom] 语义移除（含事件流按旧轮号作废）。
+     */
+    fun beginRegeneration(id: Long, newTurn: Int) = runOnMain {
+        val idx = messages.indexOfFirst { it.id == id }
+        if (idx < 0) return@runOnMain
+        if (blockedByGenerating()) return@runOnMain
+        val m = messages[idx]
+        // ① 归档被重答的版本。正文可能流在"伴侣"气泡里（工具轮分家），截断之后就没了
+        //    —— 先把过程与正文拼回一版完整回答再入库。
+        val companion = messages.getOrNull(replyCompanionIndex(idx))
+        val dying = MsgVersion(
+            content = companion?.content ?: m.content,
+            trace = m.trace,
+            usage = companion?.usage ?: m.usage,
+            time = companion?.time ?: m.time,
+            partial = (companion?.partial ?: false) || m.partial,
+        )
+        val versions = if (dying.content.isNotBlank() || dying.trace.isNotEmpty()) {
+            // 对换不变式保证主字段的版本不在 versions 里（不会重复归档）；空回答（失败重答）
+            // 不值得占一个版本位
+            m.versions + dying
+        } else {
+            m.versions
+        }
+        // ② 其后全部移除（口径与 truncateFrom 一致：事件流按被截首轮作废）
+        if (traceAnchorId != 0L && messages.drop(idx).any { it.id == traceAnchorId }) {
+            forgetTraceAnchor()
+        }
+        val deadTurn = m.turn
+        while (messages.size > idx + 1) messages.removeAt(messages.size - 1)
+        // ③ 主字段清空：这条消息变成新一版的落点。轮号先记后换（deadTurn 已捕获）
+        messages[idx] = m.copy(
+            versions = versions,
+            versionIndex = versions.size,
+            content = "",
+            trace = emptyList(),
+            usage = null,
+            partial = false,
+            failed = false,
+            turn = newTurn,
+        )
+        if (deadTurn != null && deadTurn > 0) {
+            com.rokidlab.phone.ai.AgentSessionManager.dropFromTurn(deadTurn)
+        }
+        persistAll()
+        touchSession()
+    }
+
+    /**
+     * 版本翻页（P2b ‹N/N›）：把 [ChatMsg.versions] 中第 [index] 个版本换到主字段显示，
+     * 当前主字段的版本换进去存放 —— **对换**保证两边合计恒等于全部历史版本、每版一份，
+     * 重新生成只追加、永不覆盖。
+     *
+     * [index] == versions.size 表示"主字段槽位"（最新一版）：把之前换出去的那版换回来。
+     * 生成期间拒绝切换（在途正文被换进归档会把流式打乱）；纯主线程，落盘整体重写。
+     */
+    fun switchVersion(id: Long, index: Int) = runOnMain {
+        val idx = messages.indexOfFirst { it.id == id }
+        if (idx < 0) return@runOnMain
+        if (blockedByGenerating()) return@runOnMain
+        val m = messages[idx]
+        if (m.versions.isEmpty()) return@runOnMain
+        if (index < 0 || index > m.versions.size || index == m.versionIndex) return@runOnMain
+        // 主字段此刻显示的版本：正文可能在"伴侣"气泡里（工具轮分家），拼回完整一版再对换
+        val companionIdx = replyCompanionIndex(idx)
+        val companion = messages.getOrNull(companionIdx)
+        val snap = MsgVersion(
+            content = companion?.content ?: m.content,
+            trace = m.trace,
+            usage = companion?.usage ?: m.usage,
+            time = companion?.time ?: m.time,
+            partial = (companion?.partial ?: false) || m.partial,
+        )
+        val toMain = if (index == m.versions.size) m.versions[m.versionIndex] else m.versions[index]
+        val putAt = if (index == m.versions.size) m.versionIndex else index
+        // 空版本（失败重答后的空主字段）不值得存档：直接丢弃而不是换进 versions
+        val blankSnap = snap.content.isBlank() && snap.trace.isEmpty()
+        val vers = m.versions.toMutableList()
+        if (blankSnap) vers.removeAt(putAt) else vers[putAt] = snap
+        messages[idx] = m.copy(
+            trace = toMain.trace,
+            // 分家形态（有伴侣）：正文/用量/时间留在伴侣气泡上，这里只换过程与归档账目；
+            // 合体形态（纯闲聊）：全部换到主字段
+            content = if (companion == null) toMain.content else m.content,
+            usage = if (companion == null) toMain.usage else null,
+            time = if (companion == null) toMain.time else m.time,
+            partial = if (companion == null) toMain.partial else m.partial,
+            versions = vers,
+            versionIndex = if (blankSnap) index.coerceAtMost(vers.size) else index,
+        )
+        if (companion != null) {
+            messages[companionIdx] = companion.copy(
+                content = toMain.content,
+                usage = toMain.usage,
+                time = toMain.time,
+                partial = toMain.partial,
+            )
+        }
+        persistAll()
+        touchSession()
+    }
+
+    /**
      * 一个**按会话归组**的落盘历史（供跨会话检索工具使用）。
      *
      * 存在的理由就是 [readPersistedSessions] 的 ★ 注释：扁平列表丢掉的那个字段，
@@ -1137,22 +1272,6 @@ internal object ChatStateHolder {
         persist(msg)
         touchSession()
         return msg
-    }
-
-    /**
-     * 标记/清除用户对一条消息的反馈（1=有用 -1=没用 null=取消）。
-     * 与 [setMessageTurn] 同款更新方式：copy 原消息后按 id 原位替换，persist 追加新行
-     * （JSONL 读取端按 id 去重、后行覆盖前行，见 ChatHistoryStore）。
-     *
-     * **当前无调用方**（2026-10 移除了长按菜单的点赞/点踩入口，理由见
-     * ChatMessageActionsDialog 内注释）；刻意保留，作为重新启用时的现成写入 API。
-     */
-    fun setFeedback(id: Long, value: Int?) = runOnMain {
-        val idx = messages.indexOfFirst { it.id == id }
-        if (idx < 0) return@runOnMain
-        val updated = messages[idx].copy(feedback = value)
-        messages[idx] = updated
-        persist(updated)
     }
 
     /**
@@ -1471,6 +1590,25 @@ internal object ChatStateHolder {
      */
     fun upsertTrace(step: AgentStep) = runOnMain { upsertTraceOnMain(step) }
 
+    /**
+     * 把「手动重试」的结果步骤写回**指定消息**（2026-12-08 C2）。
+     *
+     * ## 为什么不用 [upsertTrace]
+     * 重试发生在整轮结束之后，本轮锚点早已清除；[upsertTrace] 此时会认领末尾那条
+     * 「空的 AI 占位」或**新建一条消息** —— 结果就跑到别的气泡上了。重试必须定点写回
+     * 用户点按钮的那条消息，所以按 [msgId] 定位、`mergeStep` 合并（`retry:` key 同键覆盖，
+     * 重复点同一行不会堆出一串结果）。
+     *
+     * 可在任意线程调用（内部切主线程）。消息已不存在（被删/被裁）时静默丢弃。
+     */
+    fun upsertRetryResult(msgId: Long, step: AgentStep) = runOnMain {
+        val idx = messages.indexOfFirst { it.id == msgId }
+        if (idx < 0) return@runOnMain
+        val merged = mergeStep(messages[idx], step)
+        messages[idx] = merged
+        persist(merged)
+    }
+
     private fun upsertTraceOnMain(step: AgentStep) {
         // ① 锚点优先：本轮的过程只认这一条消息 —— 中途插入的图片 / 状态气泡不再把它劈开
         val at = traceAnchorIndex()
@@ -1718,7 +1856,16 @@ internal object ChatStateHolder {
         // 无正文时仍原样采用它（见上方 `old.isEmpty()` 分支）—— 它是"模型没给结论"时的兜底。
         if (com.rokidlab.phone.ai.isCodeGenStatusLine(newText)) return existing
         // 同一段（正常收尾把已显示的内容又下发一次）⇒ 不重复追加
-        if (newText == old || old.contains(newText)) return incoming
+        if (newText == old) return incoming
+        // ★ 2026-12-08 修「长换短」：屏幕上已显示的正文比收尾那条**更长**时，
+        //   必须保留已显示的。旧写法 `old.contains(newText)` 返回 incoming，等于把用户
+        //   正在读的内容悄悄砍短（与上面"不抹掉用户正在读的字"的意图正相反）。
+        //   典型触发：流式多吐了一段、收尾接口返回的是截断版；或 holdback 扣标记后
+        //   两边口径不一致。已显示内容永远是用户看到的事实，收尾无权回退它。
+        if (old.contains(newText)) return existing
+        // 收尾那条更长且完整包含已显示（流式只吐了一半就收尾）⇒ 用完整版补齐
+        if (newText.contains(old)) return incoming
+        // 两段不同的内容（如半截正文 + 失败兜底提示）⇒ 都留，追加
         return "$existing\n\n$newText"
     }
 

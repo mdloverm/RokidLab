@@ -231,6 +231,18 @@ internal object ToolIntentRouter {
             keywords = setOf("跑完了吗", "还在跑吗", "还在运行吗", "运行状态", "后台任务", "任务输出", "刚才的输出"),
             tools = setOf("list_runs", "read_run_output"),
         ),
+        Rule(
+            "past_chat",
+            // 「我们之前聊过什么」「上次我问你的那个X」⇒ 自身历史检索（2026-12-07 随
+            // 第⑤层平台自管理下沉一起落：search_past_conversations 保留模型面并补路由）。
+            // 关键词全部要求「问/聊/会话/对话」的组合形状；裸「之前/上次」太宽不收
+            // （「之前的文件改一下」是文件任务，会误路由）。
+            keywords = setOf(
+                "我问过", "上次我问", "之前我问", "我们聊过", "聊过什么", "上次聊",
+                "历史会话", "历史对话", "搜会话", "搜对话", "之前的对话", "过去的对话",
+            ),
+            tools = setOf("search_past_conversations"),
+        ),
         // ── 以下三条2026-10-07 按覆盖率探针（ToolRouteCoverageProbe）补 ──
         // 之前这些高频轮次全价背105 个 Schema，原因是压根没规则，不是被误杀。
         Rule(

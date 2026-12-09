@@ -174,6 +174,18 @@ object LocationTools {
         return bestLocation(lm)
     }
 
+    /**
+     * 坐标 → 人话地名（省 市 区 街道），供天气等工具的自动定位兜底**给结果贴真实地名**。
+     *
+     * 为什么要公开这个（2026-12-08 实机事故）：get_weather 自动定位路径原先把结果标签
+     * 硬编码成字面量「当前位置」⇒ 模型把它理解为"工具没解析出城市、在回显我的输入"，
+     * 把到手的完整天气数据当成废数据，反问用户城市名。真实地名（如「浙江省 杭州市 西湖区」）
+     * 让模型一眼看出"这就是用户的位置 + 数据是真实查询结果"。
+     * 查不到返回 null（调用方自行降级，比如用坐标当标签）。
+     */
+    fun placeName(context: Context, lat: Double, lon: Double): String? =
+        reverseGeocode(context, lat, lon)
+
     // ═══════════════════════════ 取坐标 ═══════════════════════════
 
     private fun hasLocationPermission(context: Context): Boolean =

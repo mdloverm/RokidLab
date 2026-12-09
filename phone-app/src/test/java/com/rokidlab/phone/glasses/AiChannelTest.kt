@@ -398,29 +398,42 @@ class AiChannelTest {
         assertNull(AiChannel.decodeChartResend(listOf("wrong", "1", "id")))
     }
 
-    // ── 过程时间线：kind 字段（尾部可选，2026-10-15 新增）──
+    // ── 过程时间线：kind / icon 字段（尾部可选，v4.9 kind / v4.10 icon）──
 
     @Test
-    fun `process_step kind 往返且位置 0-5 未变`() {
-        val encoded = AiChannel.encodeProcessStep("k1", "正在思考", "", "RUNNING", "THINKING")
+    fun `process_step kind+icon 往返且位置 0-5 未变`() {
+        val encoded = AiChannel.encodeProcessStep("k1", "执行工具", "", "RUNNING", "TOOL", "search")
         // 位置 0–5 与旧版逐字一致（尾部追加，不动既有偏移）⇒ 旧眼镜按原偏移解析照常工作
         assertEquals(AiChannel.CMD_PROCESS_STEP, encoded[0])
         assertEquals("1", encoded[1])
         assertEquals("k1", encoded[2])
-        assertEquals("正在思考", encoded[3])
+        assertEquals("执行工具", encoded[3])
         assertEquals("", encoded[4])
         assertEquals("RUNNING", encoded[5])
-        assertEquals("THINKING", encoded[6])
+        assertEquals("TOOL", encoded[6])
+        assertEquals("search", encoded[7])
         val f = AiChannel.decodeProcessStep(encoded)!!
-        assertEquals("THINKING", f.kind)
+        assertEquals("TOOL", f.kind)
+        assertEquals("search", f.icon)
     }
 
     @Test
-    fun `process_step 不传 kind 时编码为尾部空串且解码兜底空串`() {
+    fun `process_step 不传 kind icon 时编码为尾部空串且解码兜底空串`() {
         val f = AiChannel.decodeProcessStep(AiChannel.encodeProcessStep("k1", "执行中", "d", "RUNNING"))!!
         assertEquals("", f.kind)
-        // 旧眼镜（6 字段）送来的帧同样兜底空串：kind 缺失是正常情况，不是协议错误
-        assertEquals("", AiChannel.decodeProcessStep(listOf(AiChannel.CMD_PROCESS_STEP, "1", "k1", "l", "d", "OK"))!!.kind)
+        assertEquals("", f.icon)
+        // 旧眼镜（6 字段）送来的帧同样兜底空串：kind/icon 缺失是正常情况，不是协议错误
+        val legacy = AiChannel.decodeProcessStep(listOf(AiChannel.CMD_PROCESS_STEP, "1", "k1", "l", "d", "OK"))!!
+        assertEquals("", legacy.kind)
+        assertEquals("", legacy.icon)
+        // v4.9 手机端（7 字段，只有 kind）：icon 兜底空串，kind 照常解析
+        val v49 = AiChannel.decodeProcessStep(
+            listOf(AiChannel.CMD_PROCESS_STEP, "1", "k1", "l", "d", "OK", "TOOL"),
+        )!!
+        assertEquals("TOOL", v49.kind)
+        assertEquals("", v49.icon)
+        // 显式空白串同样归为空（不画图标，不猜兜底）
+        assertEquals("", AiChannel.decodeProcessStep(AiChannel.encodeProcessStep("k", "l", "", "OK", "", "  "))!!.icon)
     }
 
     // ── 版本契约总检 ──

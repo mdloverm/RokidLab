@@ -29,7 +29,7 @@ import java.net.URL
 internal object DshWallpaperImporter {
 
     private const val TAG = "DshWallpaperImporter"
-    private const val UA = "RokidLab/6.0 (Android; DshWallpaperImporter)"
+    private const val UA = "RokidLab/6.1 (Android; DshWallpaperImporter)"
 
     // ── 纯逻辑：素材挑选（可单测）──────────────────────────────
 

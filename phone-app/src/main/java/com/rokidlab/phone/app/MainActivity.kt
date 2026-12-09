@@ -399,7 +399,7 @@ class MainActivity : AppCompatActivity() {
         lifecycleScope.launch {
             checkRokidLabUpdate()
         }
-        log(getString(R.string.log_ready_authorize, selectedHostApp.displayName))
+        log(getString(R.string.log_ready_authorize, getString(selectedHostApp.displayNameRes)))
 
         // 说明：手机侧权限（蓝牙/通讯录/电话/日历/定位/通知/悬浮窗）与兼容性设置（电池优化/自启动）
         // 一律不在启动期弹窗 —— 全部收敛到引导流程「第四步：开启全部权限」（逐项自动检测 + 点击拉起，
@@ -689,7 +689,7 @@ class MainActivity : AppCompatActivity() {
         glassesInstallStateSources.clear()
         installCheckTick += 1
         prerequisitesState = prerequisitesState.copy(hostApp = hostApp, authorized = false)
-        log(getString(R.string.log_host_set, hostApp.displayName))
+        log(getString(R.string.log_host_set, getString(hostApp.displayNameRes)))
     }
 
     internal fun goToGuideStep1() {

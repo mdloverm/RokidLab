@@ -84,6 +84,12 @@ class ToolConfirmActivity : AppCompatActivity() {
 
     private var requestId: String = ""
 
+    /** 工具名（二级 Dialog 需要用来写 SessionApprovedToolMemory） */
+    private var toolName: String = ""
+
+    /** 是否允许记忆（canRemember 结果；二级 Dialog 出没判据） */
+    private var canRemember: Boolean = false
+
     /** 是否已经回过执：保证"回执恰好一次"（[onDestroy] 与按钮两条路都可能走到） */
     private var answered = false
 
@@ -109,16 +115,16 @@ class ToolConfirmActivity : AppCompatActivity() {
         active = this
 
         requestId = intent.getStringExtra(EXTRA_REQUEST_ID).orEmpty()
-        val toolName = intent.getStringExtra(EXTRA_TOOL).orEmpty()
+        toolName = intent.getStringExtra(EXTRA_TOOL).orEmpty()
         // 摘要的产地是工具自己的 ToolEntry.summarize（由闸门随 confirm 传入）。
         // 只有它为空时才退到工具名 —— 绝不在这里自己拼参数。
         val detail = intent.getStringExtra(EXTRA_PROMPT)?.takeIf { it.isNotBlank() } ?: toolName
         // 原文块（2026-11-22 审批卡升级）：完整命令等，空白则不出块
         val rawDetail = intent.getStringExtra(EXTRA_RAW_DETAIL).orEmpty()
         // 「总是允许」按钮的出没判据：run_shell 不可记忆（分阶段保护不可买断），不出按钮
-        val allowAlways = com.rokidlab.phone.ai.approval.ApprovedToolMemory.canRemember(toolName)
+        canRemember = com.rokidlab.phone.ai.approval.ApprovedToolMemory.canRemember(toolName)
 
-        showDialog(detail, rawDetail, allowAlways)
+        showDialog(detail, rawDetail, canRemember)
         scheduleExpiry(intent.getLongExtra(EXTRA_TIMEOUT, 0L))
     }
 
@@ -178,16 +184,33 @@ class ToolConfirmActivity : AppCompatActivity() {
             setPadding(pad, pad, pad, pad)
         })
         if (rawDetail.isNotBlank()) {
-            // 等宽原文块：摘要之外的第二个信息层（完整命令）。颜色用系统语义色
-            // （不进设计系统 —— 这是临时透明 Activity 的兜底界面，BrewDialog 是 Compose 侧组件）。
-            content.addView(android.widget.TextView(this).apply {
+            // ★ 2026-12-08 简化：完整命令/参数默认**收起**（用户："确认时的描述非常复杂"）。
+            //   摘要已说清"要做什么"，原文是核对用的第二层，不该一进来就糊一屏 JSON。
+            //   ⚠️ 仍可一键展开、仍可选中复制 —— 决策依据没删，只是默认藏起来。
+            val rawView = android.widget.TextView(this).apply {
                 typeface = android.graphics.Typeface.MONOSPACE
                 textSize = 13f
                 text = rawDetail
                 setTextIsSelectable(true)
                 setPadding(pad, pad, pad, pad)
                 setBackgroundColor(android.graphics.Color.argb(0x14, 0, 0, 0))
-            })
+                visibility = android.view.View.GONE
+            }
+            val toggle = android.widget.TextView(this).apply {
+                text = getString(R.string.tool_confirm_raw_show)
+                textSize = 13f
+                setTextColor(android.graphics.Color.rgb(0x4A, 0x90, 0xD9))
+                setPadding(pad, pad / 2, pad, pad)
+                setOnClickListener {
+                    val showing = rawView.visibility == android.view.View.VISIBLE
+                    rawView.visibility = if (showing) android.view.View.GONE else android.view.View.VISIBLE
+                    text = getString(
+                        if (showing) R.string.tool_confirm_raw_show else R.string.tool_confirm_raw_hide,
+                    )
+                }
+            }
+            content.addView(toggle)
+            content.addView(rawView)
         }
 
         // 高度上限 = 屏幕高度的一半；超出的部分在容器内滚动，绝不挤占按钮区。
@@ -206,18 +229,55 @@ class ToolConfirmActivity : AppCompatActivity() {
             .setTitle(getString(R.string.tool_confirm_title))
             .setView(scroll)   // 不再用 setMessage，摘要与原文都在 scroll 内
             .setCancelable(false)
-            .setPositiveButton(getString(R.string.tool_confirm_allow)) { _, _ ->
+            .setPositiveButton(getString(R.string.tool_confirm_allow_once)) { _, _ ->
                 answer(allowed = true, cancelled = false)
             }
             .setNegativeButton(getString(R.string.tool_confirm_deny)) { _, _ ->
                 answer(allowed = false, cancelled = true)
             }
-        if (allowAlways) {
-            builder.setNeutralButton(getString(R.string.tool_confirm_always_allow)) { _, _ ->
-                answer(allowed = true, cancelled = false, always = true)
+        if (canRemember) {
+            builder.setNeutralButton(getString(R.string.tool_confirm_more)) { _, _ ->
+                showScopeDialog()
             }
         }
         builder.show()
+    }
+
+    /**
+     * 二级 Dialog：选择允许范围。
+     *
+     * 点击「本轮允许」→ 登记进程内 SessionApprovedToolMemory + 本次 allowed=true；
+     * 点击「总是允许」→ 本次 allowed=true + always=true 由 PhoneToolConfirmChannel 写入
+     * ApprovedToolMemory prefs。
+     *
+     * 两者互斥写入：session memory 在 ToolConfirmActivity 直接写；prefs 写回到
+     * PhoneToolConfirmChannel.confirmOutcomeImpl（走 always=true 参数）。
+     */
+    private fun showScopeDialog() {
+        AlertDialog.Builder(this)
+            .setTitle(getString(R.string.tool_confirm_scope_title))
+            .setItems(
+                arrayOf(
+                    getString(R.string.tool_confirm_session_allow) + "\n" + getString(R.string.tool_confirm_session_desc),
+                    getString(R.string.tool_confirm_always_allow) + "\n" + getString(R.string.tool_confirm_always_desc),
+                ),
+            ) { _, which ->
+                when (which) {
+                    0 -> {
+                        com.rokidlab.phone.ai.approval.SessionApprovedToolMemory.add(toolName)
+                        answer(allowed = true, cancelled = false)
+                    }
+                    1 -> {
+                        answer(allowed = true, cancelled = false, always = true)
+                    }
+                }
+            }
+            .setNegativeButton(getString(R.string.tool_confirm_back)) { _, _ ->
+                // 用户在二级 Dialog 选返回 = 回到上一级；什么都不做（不回执、不关窗）。
+                // ⚠️ 不能复用 tool_confirm_deny：那个词现在是「拒绝」，语义是真拒绝工具调用，
+                //    放在这里会让用户以为自己拒绝了，而实际上只是退回上级重新选范围。
+            }
+            .show()
     }
 
     private fun answer(allowed: Boolean, cancelled: Boolean, always: Boolean = false) {

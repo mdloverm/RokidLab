@@ -10,6 +10,7 @@ import com.rokid.cxr.link.callbacks.IGlassAppCbk
 import com.rokid.cxr.link.utils.CxrDefs
 import com.rokidlab.phone.R
 import com.rokidlab.phone.design.RokidHostApp
+import com.rokidlab.phone.design.displayName
 import com.rokidlab.phone.glasses.CxrLHiRokidSession.Companion.AUTH_PACKAGE_EXTRA
 import com.rokidlab.phone.glasses.CxrLHiRokidSession.Companion.AUTH_TOKEN_EXTRA
 import com.rokidlab.phone.glasses.CxrLHiRokidSession.Companion.MEDIA_SERVICE_ACTION
@@ -116,10 +117,10 @@ class ConnectionService(private val session: com.rokidlab.phone.glasses.CxrLHiRo
             //（2026-12-01 真机：首次上传 90s 内无任何进度回调被杀，重试后 17~22s 即返回）。
             // 上传期间 SDK 无进度回调，超时只能干等——放宽到 180s 换取冷启动余量。
             timeoutMillis = 180_000,
-            timeoutMessage = session.appContext.getString(R.string.waiting_install_result, targetHostApp.displayName),
-            bindMessage = session.appContext.getString(R.string.binding_service, targetHostApp.displayName),
+            timeoutMessage = session.appContext.getString(R.string.waiting_install_result, targetHostApp.displayName(session.appContext)),
+            bindMessage = session.appContext.getString(R.string.binding_service, targetHostApp.displayName(session.appContext)),
             configureFailureMessage = session.appContext.getString(R.string.cxrl_config_failed),
-            bindFailureMessage = session.appContext.getString(R.string.service_bind_failed, targetHostApp.displayName, targetHostApp.displayName),
+            bindFailureMessage = session.appContext.getString(R.string.service_bind_failed, targetHostApp.displayName(session.appContext), targetHostApp.displayName(session.appContext)),
             showConnectionStatus = true,
             onReady = { link ->
                 android.util.Log.i("CxrLInstall", "connectAndUpload: onReady! Starting appUploadAndInstall...")
@@ -170,7 +171,7 @@ class ConnectionService(private val session: com.rokidlab.phone.glasses.CxrLHiRo
             timeoutMillis = 30_000,
             timeoutMessage = session.appContext.getString(R.string.query_timeout, packageName),
             configureFailureMessage = session.appContext.getString(R.string.query_config_failed, packageName),
-            bindFailureMessage = session.appContext.getString(R.string.service_bind_failed, targetHostApp.displayName, targetHostApp.displayName),
+            bindFailureMessage = session.appContext.getString(R.string.service_bind_failed, targetHostApp.displayName(session.appContext), targetHostApp.displayName(session.appContext)),
             onReady = { link ->
                 link.appIsInstalled(glassAppCallback(
                     onQuery = { installed ->
@@ -214,9 +215,9 @@ class ConnectionService(private val session: com.rokidlab.phone.glasses.CxrLHiRo
             packageName = packageName,
             timeoutMillis = 60_000,
             timeoutMessage = session.appContext.getString(R.string.uninstall_timeout, packageName),
-            bindMessage = session.appContext.getString(R.string.binding_service, targetHostApp.displayName),
+            bindMessage = session.appContext.getString(R.string.binding_service, targetHostApp.displayName(session.appContext)),
             configureFailureMessage = session.appContext.getString(R.string.uninstall_config_failed, packageName),
-            bindFailureMessage = session.appContext.getString(R.string.service_bind_failed, targetHostApp.displayName, targetHostApp.displayName),
+            bindFailureMessage = session.appContext.getString(R.string.service_bind_failed, targetHostApp.displayName(session.appContext), targetHostApp.displayName(session.appContext)),
             showConnectionStatus = true,
             onReady = { link ->
                 session.onStatus(session.appContext.getString(R.string.cxrl_ready_uninstalling, packageName))
@@ -259,9 +260,9 @@ class ConnectionService(private val session: com.rokidlab.phone.glasses.CxrLHiRo
             packageName = packageName,
             timeoutMillis = 30_000,
             timeoutMessage = session.appContext.getString(R.string.launch_timeout, packageName),
-            bindMessage = session.appContext.getString(R.string.binding_service, targetHostApp.displayName),
+            bindMessage = session.appContext.getString(R.string.binding_service, targetHostApp.displayName(session.appContext)),
             configureFailureMessage = session.appContext.getString(R.string.launch_config_failed, packageName),
-            bindFailureMessage = session.appContext.getString(R.string.service_bind_failed, targetHostApp.displayName, targetHostApp.displayName),
+            bindFailureMessage = session.appContext.getString(R.string.service_bind_failed, targetHostApp.displayName(session.appContext), targetHostApp.displayName(session.appContext)),
             showConnectionStatus = true,
             onReady = { link ->
                 session.onStatus(session.appContext.getString(R.string.cxrl_ready_launching, packageName))
@@ -327,9 +328,9 @@ class ConnectionService(private val session: com.rokidlab.phone.glasses.CxrLHiRo
             packageName = packageName,
             timeoutMillis = 30_000,
             timeoutMessage = session.appContext.getString(R.string.stop_timeout, packageName),
-            bindMessage = session.appContext.getString(R.string.binding_service, targetHostApp.displayName),
+            bindMessage = session.appContext.getString(R.string.binding_service, targetHostApp.displayName(session.appContext)),
             configureFailureMessage = session.appContext.getString(R.string.stop_config_failed, packageName),
-            bindFailureMessage = session.appContext.getString(R.string.service_bind_failed, targetHostApp.displayName, targetHostApp.displayName),
+            bindFailureMessage = session.appContext.getString(R.string.service_bind_failed, targetHostApp.displayName(session.appContext), targetHostApp.displayName(session.appContext)),
             showConnectionStatus = true,
             onReady = { link ->
                 session.onStatus(session.appContext.getString(R.string.cxrl_ready_stopping, packageName))

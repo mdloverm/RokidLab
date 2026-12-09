@@ -210,7 +210,7 @@ private fun SelectHostAppStep(
                 contentAlignment = Alignment.Center,
             ) {
                 Text(
-                    text = hostApp.displayName,
+                    text = ctx.getString(hostApp.displayNameRes),
                     color = if (isSelected) BrewBg else BrewText,
                     fontSize = 16.sp,
                     fontWeight = FontWeight.Bold,
@@ -304,7 +304,7 @@ private fun AuthorizeStep(
                 contentAlignment = Alignment.Center,
             ) {
                 Text(
-                    text = ctx.getString(R.string.host_app_not_installed_warning, selectedHostApp.displayName),
+                    text = ctx.getString(R.string.host_app_not_installed_warning, selectedHostApp.displayName(ctx)),
                     color = BrewWarning,
                     fontSize = 14.sp,
                     fontWeight = FontWeight.Medium,

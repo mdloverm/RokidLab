@@ -5,6 +5,12 @@ import com.rokidlab.phone.adb.*
 import com.rokidlab.phone.app.*
 import com.rokidlab.phone.design.*
 import com.rokidlab.phone.glasses.*
+import com.rokidlab.phone.guide.FeatureTourBubble
+import com.rokidlab.phone.guide.FeatureTourDriver
+import com.rokidlab.phone.guide.TourIntroOverlay
+import com.rokidlab.phone.guide.TourKey
+import com.rokidlab.phone.guide.TourPrefs
+import com.rokidlab.phone.guide.rememberFeatureTourState
 import com.rokidlab.phone.model.*
 import com.rokidlab.phone.network.*
 import androidx.activity.compose.BackHandler
@@ -35,6 +41,13 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.svenjacobs.reveal.Reveal
+import com.svenjacobs.reveal.RevealCanvas
+import com.svenjacobs.reveal.RevealShape
+import com.svenjacobs.reveal.RevealState
+import com.svenjacobs.reveal.rememberRevealCanvasState
+import com.svenjacobs.reveal.rememberRevealState
+import com.svenjacobs.reveal.revealable
 import java.util.Locale
 
 // ===== UI 状态 =====
@@ -207,6 +220,17 @@ internal fun BrewPhoneApp(
     
     val showGuide = !state.prerequisites.canInstallApps
 
+    // 使用教学：首次进入主界面自动播放一次聚光灯引导（设置页可随时重播）
+    val tourState = rememberFeatureTourState()
+    // 首次进入主界面（引导页完成后）自动播放一次功能介绍；已看过则只保留「设置 → 功能介绍」入口
+    LaunchedEffect(showGuide) {
+        if (!showGuide && !TourPrefs.seen(ctx)) tourState.start()
+    }
+    val revealCanvasState = rememberRevealCanvasState()
+
+    // 当前教学步骤：设置页据此把「赞助支持」卡滚动到位
+    val tourKey = tourState.current?.key
+
     // 进入主界面（非引导）时自动刷新商店列表
     val enteredMain = remember { mutableStateOf(false) }
     LaunchedEffect(showGuide) {
@@ -216,7 +240,12 @@ internal fun BrewPhoneApp(
         }
     }
 
-    Box(modifier = Modifier.fillMaxSize().background(BrewBg)) {
+    // RevealCanvas 必须是本窗口内最顶层：遮罩绘制在全部内容之上（Dialog 独立窗口除外）
+    RevealCanvas(
+        revealCanvasState = revealCanvasState,
+        modifier = Modifier.fillMaxSize().background(BrewBg),
+    ) {
+        Box(modifier = Modifier.fillMaxSize()) {
         if (showGuide) {
             GuideScreen(
                 currentStep = state.prerequisites.currentGuideStep,
@@ -233,29 +262,50 @@ internal fun BrewPhoneApp(
                 onSkip = actions.onSkipGuideStep,
             )
         } else {
-            MainInterface(
-                state = state,
-                actions = actions,
-                iconLoader = iconLoader,
-                mediaLoader = mediaLoader,
-                currentPage = currentPage,
-                onPageChange = { currentPage = it },
-                selectedApp = selectedApp,
-                onSelectedAppChange = { selectedApp = it },
-                query = query,
-                onQueryChange = { query = it },
-                categoryFilter = categoryFilter,
-                onCategoryFilterChange = { categoryFilter = it },
-                showingFeaturedList = showingFeaturedList,
-                onShowingFeaturedListChange = { showingFeaturedList = it },
-                appListExpanded = appListExpanded,
-                onAppListExpandedChange = { appListExpanded = it },
-                updateSheetVisible = updateSheetVisible,
-                onUpdateSheetVisibleChange = { updateSheetVisible = it },
-                app = app,
-                linkBannerDismissed = linkBannerDismissed,
-                onLinkBannerDismiss = { linkBannerDismissed = true },
+            val revealState = rememberRevealState()
+            Reveal(
+                revealCanvasState = revealCanvasState,
+                revealState = revealState,
+                modifier = Modifier.fillMaxSize(),
+                onRevealableClick = { tourState.advance() },
+                onOverlayClick = { tourState.advance() },
+                overlayContent = { key -> FeatureTourBubble(key, tourState) },
+            ) {
+                MainInterface(
+                    state = state,
+                    actions = actions,
+                    iconLoader = iconLoader,
+                    mediaLoader = mediaLoader,
+                    currentPage = currentPage,
+                    onPageChange = { currentPage = it },
+                    selectedApp = selectedApp,
+                    onSelectedAppChange = { selectedApp = it },
+                    query = query,
+                    onQueryChange = { query = it },
+                    categoryFilter = categoryFilter,
+                    onCategoryFilterChange = { categoryFilter = it },
+                    showingFeaturedList = showingFeaturedList,
+                    onShowingFeaturedListChange = { showingFeaturedList = it },
+                    appListExpanded = appListExpanded,
+                    onAppListExpandedChange = { appListExpanded = it },
+                    updateSheetVisible = updateSheetVisible,
+                    onUpdateSheetVisibleChange = { updateSheetVisible = it },
+                    app = app,
+                    linkBannerDismissed = linkBannerDismissed,
+                    onLinkBannerDismiss = { linkBannerDismissed = true },
+                    revealState = revealState,
+                    onStartFeatureTour = { tourState.start() },
+                    tourKey = tourKey,
+                )
+            }
+            FeatureTourDriver(
+                state = tourState,
+                revealState = revealState,
+                onNavigate = { currentPage = it },
+                onFinished = { TourPrefs.markSeen(ctx) },
             )
+            // 页面介绍类步骤（noSpotlight）：只弹介绍卡，不圈控件
+            TourIntroOverlay(tourState)
         }
         
     // 「眼镜 WiFi 配置」全屏浮层（2026-10-24 redesign 从引导步抽出）：
@@ -325,8 +375,10 @@ internal fun BrewPhoneApp(
                 onDismiss = actions.onDismissMirrorDialog,
             )
         }
-     }
- }
+
+        }
+    }
+}
 
 // ===== 主界面（含底部导航） =====
 @Composable
@@ -352,6 +404,9 @@ private fun MainInterface(
     app: LabApplication,
     linkBannerDismissed: Boolean = false,
     onLinkBannerDismiss: () -> Unit = {},
+    revealState: RevealState,
+    onStartFeatureTour: () -> Unit,
+    tourKey: TourKey? = null,
 ) {
     val ctx = LocalContext.current
     val lists = remember(state.apps, query, categoryFilter) {
@@ -409,19 +464,25 @@ private fun MainInterface(
                     linkUpdateAvailable = state.linkUpdateAvailable && !linkBannerDismissed,
                     onUpdateRokidLink = { actions.onUpdateRokidLink?.invoke() },
                     onDismissLinkUpdate = onLinkBannerDismiss,
+                    revealState = revealState,
                 )
-                    NavPage.CHAT -> ChatModule(app = app)
+                    NavPage.CHAT -> ChatModule(app = app, revealState = revealState)
                     NavPage.LEQI_TOOLS -> LeqiToolsModule(
                         state = state,
                         actions = actions,
                         app = app,
+                        revealState = revealState,
                     )
                     NavPage.HID_GAMEPAD -> com.rokidlab.phone.hid.HidGamepadModule(
                         hidManager = (app as com.rokidlab.phone.app.LabApplication).hidManager,
+                        revealState = revealState,
                     )
                     NavPage.SETTINGS -> SettingsModule(
                         state = state,
                         actions = actions,
+                        onStartTour = onStartFeatureTour,
+                        revealState = revealState,
+                        tourKey = tourKey,
                     )
                     }
             }
@@ -430,6 +491,7 @@ private fun MainInterface(
         BottomNavigationBar(
             currentPage = currentPage,
             onNavigate = onPageChange,
+            revealState = revealState,
             modifier = Modifier.align(Alignment.BottomCenter),
         )
         
@@ -473,6 +535,7 @@ private fun MainInterface(
 private fun BottomNavigationBar(
     currentPage: NavPage,
     onNavigate: (NavPage) -> Unit,
+    revealState: RevealState,
     modifier: Modifier = Modifier,
 ) {
     Box(
@@ -508,11 +571,31 @@ private fun BottomNavigationBar(
                     NavPage.SETTINGS -> BrewMagenta
                 }
                 
+                val tourKey = when (page) {
+                    NavPage.CHAT -> TourKey.NAV_CHAT
+                    NavPage.STORE -> TourKey.NAV_STORE
+                    NavPage.LEQI_TOOLS -> TourKey.NAV_TOOLS
+                    NavPage.HID_GAMEPAD -> TourKey.NAV_GAMEPAD
+                    NavPage.SETTINGS -> TourKey.NAV_SETTINGS
+                    else -> null
+                }
                 Box(
                     modifier = Modifier
                         .width(80.dp)
                         .height(64.dp)
                         .background(if (isSelected) color else BrewPanel)
+                        .then(
+                            if (tourKey != null) {
+                                Modifier.revealable(
+                                    key = tourKey,
+                                    state = revealState,
+                                    shape = RevealShape.RoundRect(0.dp),
+                                    padding = PaddingValues(2.dp),
+                                )
+                            } else {
+                                Modifier
+                            },
+                        )
                         .clickable { onNavigate(page) },
                     contentAlignment = Alignment.Center,
                 ) {
