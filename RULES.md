@@ -398,10 +398,16 @@ adb/
    Body: {"tag_name":"v{version}","name":"v{version}","body":"更新说明","target_commitish":"master"}
    ```
 
-6. **上传 APK 到 Release**
+6. **上传 APK 到 Release（两个包都要传）**
+   每次发布必须上传**两个** APK —— 手机端 + 眼镜端（2026-12-09 用户拍板，v6.1 起执行）：
    ```bash
-   curl -X POST "https://gitee.com/api/v5/repos/dlover1314/RokidLab/releases/{release_id}/attach_files?access_token={token}" -F "file=@RokidLab-v{version}-release.apk"
+   # 手机端
+   curl -X POST "https://gitee.com/api/v5/repos/dlover1314/RokidLab/releases/{release_id}/attach_files?access_token={token}" -F "file=@phone-app/build/outputs/apk/release/RokidLab-v{version}-release.apk"
+   # 眼镜端（R8 release 包）
+   curl -X POST "https://gitee.com/api/v5/repos/dlover1314/RokidLab/releases/{release_id}/attach_files?access_token={token}" -F "file=@RokidLink/build/outputs/apk/release/RokidLink-release.apk"
    ```
+   眼镜端包上传前必须与 `phone-app/src/main/assets/RokidLink.apk` **逐字节一致**（`Get-FileHash -Algorithm SHA256` 对账），
+   否则 Release 里的眼镜端包与手机端内嵌的不是同一个；Release 说明里要列出两个包的下载直链。
    注意上传后会得到 `browser_download_url`，即 APK 直链。
 
 7. **更新 apps.v1.json 版本信息**
