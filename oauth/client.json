@@ -1,0 +1,10 @@
+{
+  "client_id": "https://dlover1314.gitee.io/RokidLab/oauth/client.json",
+  "client_name": "RokidLab",
+  "client_uri": "https://gitee.com/dlover1314/RokidLab",
+  "redirect_uris": ["rokidlab://mcp/callback"],
+  "grant_types": ["authorization_code", "refresh_token"],
+  "response_types": ["code"],
+  "token_endpoint_auth_method": "none",
+  "application_type": "native"
+}
