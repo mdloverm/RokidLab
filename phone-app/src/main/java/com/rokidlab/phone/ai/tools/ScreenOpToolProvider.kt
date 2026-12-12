@@ -52,6 +52,20 @@ internal object ScreenOpToolProvider : ToolProvider {
     /** 动作做完给模型的一句"下一步" —— 无障碍操作没有返回值可看，只能靠再读一次界面确认 */
     private const val VERIFY_HINT = "接着调用 read_screen 确认界面确实按预期变了。"
 
+    /**
+     * 交互动作成功后、返回给模型前的 UI 稳定等待（2026-12-10 真机事故）。
+     *
+     * 无障碍注入的点击/滑动/输入到界面真正刷新之间有几帧延迟。模型拿到"已点击"回执后
+     * 若立刻 read_screen，往往读到**还没跳转的旧界面**，误判点击失败 → 再点一次 →
+     * tap→read→back 空转耗尽轮次（抖音搜索建议点击后的实测循环）。
+     * 这里在成功路径上等一小段再返回，让紧随其后的 read_screen 读到新界面。
+     * 仅成功时等待；拒绝/需确认/失败的说明文字立即返回，不额外拖慢。
+     */
+    private const val UI_SETTLE_MS = 600L
+
+    /** press_key 里代表「提交输入框」的别名（回车/搜索/发送统一走 ACTION_IME_ENTER） */
+    private val ENTER_ALIASES = setOf("enter", "search", "ime_enter", "回车", "提交", "搜索")
+
     override val toolNames = setOf(TOOL_READ, TOOL_TAP, TOOL_SWIPE, TOOL_KEY, TOOL_TYPE)
 
     override fun tools(): List<ToolEntry> = listOf(
@@ -149,7 +163,8 @@ internal object ScreenOpToolProvider : ToolProvider {
             schema = toolSchema(
                 name = TOOL_KEY,
                 description = "按手机的系统按键：back（返回上一页）、home（回桌面）、recents（最近任务）、" +
-                    "notifications（下拉通知栏）、quick_settings（下拉快捷开关，常用于开关 Wi-Fi/蓝牙）。" +
+                    "notifications（下拉通知栏）、quick_settings（下拉快捷开关，常用于开关 Wi-Fi/蓝牙）、" +
+                    "enter（对当前聚焦的输入框提交/回车，用于搜索、发送消息）。" +
                     "⚠️ 返回上一页请优先用它，而不是去界面上找返回箭头 —— 各 App 的返回位置不统一。" +
                     "⚠️ 不支持锁屏/关机（锁了之后我解不开），用户要锁屏请让他自己按电源键。",
                 parameters = mapOf(
@@ -157,7 +172,7 @@ internal object ScreenOpToolProvider : ToolProvider {
                     "properties" to mapOf(
                         "key" to mapOf(
                             "type" to "string",
-                            "description" to "按键名：back / home / recents / notifications / quick_settings",
+                            "description" to "按键名：back / home / recents / notifications / quick_settings / enter",
                         ),
                     ),
                     "required" to listOf("key"),
@@ -193,13 +208,21 @@ internal object ScreenOpToolProvider : ToolProvider {
         ),
     )
 
-    override fun execute(context: Context, name: String, args: JSONObject): String = when (name) {
-        TOOL_READ -> readScreen(context)
-        TOOL_TAP -> tapScreen(context, args)
-        TOOL_SWIPE -> swipeScreen(context, args)
-        TOOL_KEY -> pressKey(context, args)
-        TOOL_TYPE -> typeText(context, args)
-        else -> throw IllegalArgumentException("未知工具: $name")
+    override fun execute(context: Context, name: String, args: JSONObject): String {
+        val result = when (name) {
+            TOOL_READ -> readScreen(context)
+            TOOL_TAP -> tapScreen(context, args)
+            TOOL_SWIPE -> swipeScreen(context, args)
+            TOOL_KEY -> pressKey(context, args)
+            TOOL_TYPE -> typeText(context, args)
+            else -> throw IllegalArgumentException("未知工具: $name")
+        }
+        // 交互类动作成功后做一次 UI 稳定等待（见 [UI_SETTLE_MS]）：成功回执都以前缀"已"开头，
+        // 拒绝/需确认/失败的说明不等待，避免拖慢或误导。
+        if (name != TOOL_READ && result.startsWith("已")) {
+            runCatching { Thread.sleep(UI_SETTLE_MS) }
+        }
+        return result
     }
 
     // ═══════════════════ 入口闸门 ═══════════════════
@@ -392,8 +415,18 @@ internal object ScreenOpToolProvider : ToolProvider {
     private fun pressKey(context: Context, args: JSONObject): String {
         ensureReady(context)?.let { return it }
         val raw = args.optString("key").trim()
+        // enter/search：提交当前输入框（搜索/发送）。无障碍没有全局 enter 动作，
+        // 只能对聚焦的可编辑节点发 ACTION_IME_ENTER —— 单列一条路径（2026-12-10）。
+        if (raw.lowercase() in ENTER_ALIASES) {
+            return if (LabAccessibility.pressImeEnter()) {
+                "已提交输入（回车）。$VERIFY_HINT"
+            } else {
+                "回车提交失败：当前没有聚焦的输入框，或系统拒绝了这次操作。" +
+                    "请先 tap_screen 点一下输入框再按回车，或直接点击界面上的「搜索/发送」按钮"
+            }
+        }
         val key = LabAccessibility.Key.parse(raw)
-            ?: return "不支持的按键「$raw」（可用：${LabAccessibility.Key.supported}）"
+            ?: return "不支持的按键「$raw」（可用：${LabAccessibility.Key.supported}、enter）"
         return if (LabAccessibility.pressKey(key)) {
             "已执行「${key.label}」。$VERIFY_HINT"
         } else {

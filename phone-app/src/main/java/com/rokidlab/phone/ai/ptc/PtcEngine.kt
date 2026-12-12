@@ -9,6 +9,7 @@ import com.dokar.quickjs.binding.function
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withTimeout
 
 /**
@@ -93,18 +94,39 @@ object PtcEngine {
             // ⚠️ JS console.log 支持多参数（空格拼接语义），必须全部 join；
             // 2026-12-07 真机事故：agent 写 console.log("loc:", loc) → 我们只抓
             // args[0] → 日志只有 "loc:" → 误判 loc 为空。
+            // console.warn/info/debug（2026-12-10）：模型常写 console.warn/info 调试，
+            // QuickJS 的 console 由本层手动定义 —— 只给 log/error 时其余方法会
+            // TypeError: not a function 直接炸掉整段程序。全部映射到 logs 回填。
             quickJs.define("console") {
-                function("log") { args: Array<Any?> ->
+                fun record(level: String, args: Array<Any?>) {
                     val line = args.joinToString(" ") { PtcMarshalling.argToJson(it) }
-                    Log.i(TAG, "guest: $line")
+                    if (level == "warn" || level == "error") Log.w(TAG, "guest $level: $line")
+                    else Log.i(TAG, "guest $level: $line")
                     logs.add(line)
                 }
-                function("error") { args: Array<Any?> ->
-                    val line = args.joinToString(" ") { PtcMarshalling.argToJson(it) }
-                    Log.w(TAG, "guest error: $line")
-                    logs.add(line)
-                }
+                function("log") { args: Array<Any?> -> record("log", args) }
+                function("info") { args: Array<Any?> -> record("info", args) }
+                function("debug") { args: Array<Any?> -> record("debug", args) }
+                function("warn") { args: Array<Any?> -> record("warn", args) }
+                function("error") { args: Array<Any?> -> record("error", args) }
+                function("trace") { args: Array<Any?> -> record("trace", args) }
             }
+
+            // ★ Timer API（2026-12-10）：QuickJS 核心没有 setTimeout，但模型经常用
+            // `await new Promise(r => setTimeout(r, 3000))` 或 `await setTimeout(3000)` 等待。
+            //  - Kotlin 层 setTimeout(ms)：协程 delay 后返回（asyncFunction → Promise）；
+            //  - JS prelude（ENV_POLYFILL_JS）再包一层，兼容 callback 形态，并补齐
+            //    setInterval/clearTimeout/queueMicrotask/performance/btoa/atob 等宿主 API。
+            quickJs.asyncFunction("setTimeout") { args: Array<Any?> ->
+                val ms = (args.getOrNull(0) as? Number)?.toLong()?.coerceAtLeast(0L) ?: 0L
+                delay(ms)
+                ms
+            }
+            // clearTimeout/clearInterval：配对调用的 no-op 兜底（prelude 不再覆盖已有实现）
+            quickJs.function("clearTimeout") { 0 }
+            quickJs.function("clearInterval") { 0 }
+            // 注意：setInterval 不在此注册 —— prelude 会无条件覆盖为「快速失败」版本，
+            // 避免 no-op 轮询静默挂死整段程序。
 
             bindings.forEach { (name, binding) ->
                 quickJs.asyncFunction(name) { args: Array<Any?> ->
@@ -183,17 +205,109 @@ object PtcEngine {
      */
     private fun toolsNamespacePrelude(bindingNames: Set<String>): String =
         if (bindingNames.isEmpty()) {
-            ""
+            ENV_POLYFILL_JS
         } else {
             buildString {
+                append(ENV_POLYFILL_JS)
                 append("globalThis.tools = Object.freeze({")
                 bindingNames.forEachIndexed { i, name ->
                     if (i > 0) append(", ")
-                    // 字符串键总是合法；值通过 globalThis["name"] 取全局绑定
                     append('"').append(name).append('"')
                     append(": globalThis[").append('"').append(name).append('"').append(']')
                 }
                 append("});\n")
             }
         }
+
+    /**
+     * 环境 polyfill JS（2026-12-10）：QuickJS 是纯净的 ES2020 引擎，没有浏览器/Node 的
+     * 宿主 API。模型写 PTC 程序时会无意识使用这些 API，缺失即 `ReferenceError/TypeError`
+     * 让整段程序在 `ptc-guest.js:1` 炸掉（参 2026-12-07 prelude 事故的同类教训）。
+     * 这里补齐一份「模型常用 + 语义安全」的最小集合：
+     *
+     *  - `setTimeout(ms)` / `setTimeout(cb, ms)` —— 基于 Kotlin 协程 delay 的等待（核心诉求）；
+     *  - `setInterval` —— 单轮 evaluate 无事件循环，**快速抛错并给出等价循环写法**，
+     *    避免轮询模式静默挂到整段超时（比 no-op 更可诊断）；
+     *  - `clearTimeout` / `clearInterval` —— no-op（配对调用不炸）；
+     *  - `queueMicrotask` —— Promise 微任务等价；
+     *  - `performance.now()` —— 回落 `Date.now()`；
+     *  - `btoa` / `atob` —— Base64（截图/二进制文本处理常用）。
+     *
+     * 注意：`Promise`/`JSON`/`Math`/`Map`/`Set`/`Date`/`RegExp` 等 ES2020 语言内建
+     * QuickJS 原生具备，无需 polyfill。
+     */
+    private val ENV_POLYFILL_JS: String = """
+        (function() {
+            // ---- setTimeout：支持 callback 与直接等待两种形态 ----
+            var _ktSetTimeout = globalThis.setTimeout;
+            globalThis.setTimeout = function(arg0, arg1) {
+                if (typeof arg0 === 'function') {
+                    var ms = (arg1 || 0);
+                    return _ktSetTimeout(ms).then(function() { arg0(); return 0; });
+                }
+                return _ktSetTimeout(arg0 || 0);
+            };
+
+            // ---- setInterval：单轮执行模型不支持周期定时器，快速失败并给出替代写法 ----
+            globalThis.setInterval = function() {
+                throw new Error(
+                    "setInterval is not supported in this one-shot environment. " +
+                    "Use a bounded loop with await instead, e.g. " +
+                    "`for (var i = 0; i < 10; i++) { var s = await tools.read_screen({}); " +
+                    "if (ok(s)) break; await setTimeout(500); }`."
+                );
+            };
+            if (typeof globalThis.clearTimeout !== 'function') { globalThis.clearTimeout = function() {}; }
+            if (typeof globalThis.clearInterval !== 'function') { globalThis.clearInterval = function() {}; }
+
+            // ---- queueMicrotask ----
+            if (typeof globalThis.queueMicrotask !== 'function') {
+                globalThis.queueMicrotask = function(cb) { Promise.resolve().then(cb); };
+            }
+
+            // ---- performance.now ----
+            if (typeof globalThis.performance === 'undefined') {
+                globalThis.performance = { now: function() { return Date.now(); } };
+            }
+
+            // ---- btoa（字符串 → Base64）----
+            if (typeof globalThis.btoa !== 'function') {
+                globalThis.btoa = function(str) {
+                    var chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=';
+                    var out = '', i = 0;
+                    str = String(str);
+                    while (i < str.length) {
+                        var c1 = str.charCodeAt(i++) & 0xff;
+                        var c2 = str.charCodeAt(i++) & 0xff;
+                        var c3 = str.charCodeAt(i++) & 0xff;
+                        var e1 = c1 >> 2;
+                        var e2 = ((c1 & 3) << 4) | (c2 >> 4);
+                        var e3 = ((c2 & 15) << 2) | (c3 >> 6);
+                        var e4 = c3 & 63;
+                        if (isNaN(c2)) { e3 = 64; e4 = 64; }
+                        else if (isNaN(c3)) { e4 = 64; }
+                        out += chars.charAt(e1) + chars.charAt(e2) + chars.charAt(e3) + chars.charAt(e4);
+                    }
+                    return out;
+                };
+            }
+
+            // ---- atob（Base64 → 字符串）----
+            if (typeof globalThis.atob !== 'function') {
+                globalThis.atob = function(input) {
+                    var chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=';
+                    var str = String(input).replace(/=+$/, '');
+                    var out = '', bc = 0, bs, buffer, idx = 0;
+                    while ((buffer = str.charAt(idx++))) {
+                        buffer = chars.indexOf(buffer);
+                        if (~buffer) {
+                            bs = bc % 4 ? bs * 64 + buffer : buffer;
+                            if (bc++ % 4) out += String.fromCharCode(255 & (bs >> ((-2 * bc) & 6)));
+                        }
+                    }
+                    return out;
+                };
+            }
+        })();
+    """.trimIndent()
 }

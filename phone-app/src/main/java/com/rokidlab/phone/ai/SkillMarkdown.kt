@@ -68,8 +68,11 @@ object SkillMarkdown {
      *   （GlobalHook=确认源、Backspace=双击返回、1.5s 两次 BACK 会退出宿主），
      *   不内联就等于让模型继续照着手机预览的 Enter 写页面。故按原注释的意图扩容，
      *   而不是把结论砍成一句话。
+     * ★ 2026-12-10 提到 24000：系统提示 ⑧⑨ AIUI 硬纪律按 D45 下沉进本文（§1 多页脚手架 /
+     *   §8 交付纪律）后全文约 21.7k 字符——沿本文件既定实践抬预算留余量，
+     *   而不是让下一次"补两行"再擦边一次。
      */
-    const val MAX_RUNTIME_INLINE_CHARS = 22000
+    const val MAX_RUNTIME_INLINE_CHARS = 24000
 
     /**
      * load_skill_section 单章返回上限：个别章节可能异常庞大，超过时截断并提示，

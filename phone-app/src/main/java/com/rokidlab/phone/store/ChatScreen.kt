@@ -1386,6 +1386,13 @@ internal fun ChatModule(app: LabApplication, revealState: RevealState) {
         // 不调 dispatchAi ⇒ 不开轮、不进事件流（用户消息 turn=null，同拍照答题先例）；
         // 程序输出经 InteractiveRunManager → 运行卡片消息实时回显。
         // ⚠️ 故意放在 sending 检查**之前**：AI 正在回复时也可以继续跟程序交互（互不干扰）。
+        // 2026-12-10 修「输入后没反应」：程序被空闲看狗杀掉（等输入 60s 静默即结束）后
+        // programMode 还挂着，用户输入会静默落到普通 AI 发送——观感是"打字给程序没反应"。
+        // 现在显式提示一次并复位，随后消息照常走 AI（用户至少知道发生了什么）。
+        if (programMode && com.rokidlab.phone.platform.InteractiveRunManager.latestActive == null) {
+            programMode = false
+            Toast.makeText(ctx, R.string.chat_program_ended_hint, Toast.LENGTH_LONG).show()
+        }
         val runTarget = if (programMode) com.rokidlab.phone.platform.InteractiveRunManager.latestActive else null
         if (runTarget != null) {
             appendMsg(true, text)
@@ -1959,27 +1966,32 @@ internal fun ChatModule(app: LabApplication, revealState: RevealState) {
                     fontSize = 13.sp,
                     textAlign = TextAlign.Center,
                 )
-                Spacer(Modifier.height(20.dp))
-                suggestions.chunked(2).forEachIndexed { rowIdx, rowItems ->
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        rowItems.forEachIndexed { colIdx, s ->
-                            val index = rowIdx * 2 + colIdx
-                            WelcomeSuggestion(
-                                text = s,
-                                enabled = !sending,
-                                onClick = {
-                                    hapticTick()
-                                    input = s
-                                    send()
-                                },
-                                onLongClick = {
-                                    hapticTick()
-                                    editSuggest = index
-                                },
-                            )
+                // 快捷回复开关（2026-12-09 用户要求，「AI 设置 → 快捷回复」）：
+                // 关掉时连同上方 20dp 间隔一起藏，避免留一段空白。读的是 LabApplication 的
+                // MutableState —— 设置页改完当场生效，不用退出重进。
+                if (app.chatSuggestionsEnabled.value) {
+                    Spacer(Modifier.height(20.dp))
+                    suggestions.chunked(2).forEachIndexed { rowIdx, rowItems ->
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            rowItems.forEachIndexed { colIdx, s ->
+                                val index = rowIdx * 2 + colIdx
+                                WelcomeSuggestion(
+                                    text = s,
+                                    enabled = !sending,
+                                    onClick = {
+                                        hapticTick()
+                                        input = s
+                                        send()
+                                    },
+                                    onLongClick = {
+                                        hapticTick()
+                                        editSuggest = index
+                                    },
+                                )
+                            }
                         }
+                        Spacer(Modifier.height(8.dp))
                     }
-                    Spacer(Modifier.height(8.dp))
                 }
 
                 // 长按自定义建议词：清空并确定 = 恢复默认（见 saveSuggestion）

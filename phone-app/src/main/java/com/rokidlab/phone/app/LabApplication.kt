@@ -48,6 +48,9 @@ class LabApplication : Application() {
 
         /** 乐奇聊天「过程区块默认展开」持久化键（见 [chatExpandTraceEnabled]） */
         private const val PREFS_CHAT_EXPAND_TRACE = "chat_expand_trace"
+
+        /** 乐奇聊天「首屏快捷回复显示」持久化键（见 [chatSuggestionsEnabled]） */
+        private const val PREFS_CHAT_SUGGESTIONS = "chat_suggestions_enabled"
         private const val CHANNEL_KEEP_ALIVE_FGS = "keep_alive_fgs"
     }
     lateinit var cxrL: CxrLHiRokidSession
@@ -224,6 +227,20 @@ class LabApplication : Application() {
     var chatExpandTraceEnabled: Boolean = true
         private set
 
+    /**
+     * 乐奇聊天空对话首屏的 6 个快捷回复词是否显示（默认开）。
+     *
+     * - 开：问候语下方显示 6 个建议词（长按可自定义文案）。
+     * - 关：整块隐藏，只留问候语与图标 —— 给「首屏想干净一点」的用户。
+     *
+     * ⚠️ 用 [MutableState] 而非普通 Boolean（与 [chatExpandTraceEnabled] 的差别）：
+     * 设置页是叠在聊天页上的 sheet，改完不重建 Activity。普通字段不会触发重组，
+     * 用户关掉开关后得退出重进才生效；State 让聊天页当场跟着变。
+     *
+     * 由「乐奇聊天 AI 设置」页切换（图像理解开关的上方）。
+     */
+    val chatSuggestionsEnabled: MutableState<Boolean> = mutableStateOf(true)
+
     override fun onCreate() {
         super.onCreate()
 
@@ -388,6 +405,8 @@ class LabApplication : Application() {
 
         chatExpandTraceEnabled = prefs.getBoolean(PREFS_CHAT_EXPAND_TRACE, true)
 
+        chatSuggestionsEnabled.value = prefs.getBoolean(PREFS_CHAT_SUGGESTIONS, true)
+
         initLabLinkToken()
         
         // 从 SharedPreferences 恢复眼镜 IP（单一数据源 glasses_ip，兼容历史多键与 adb_prefs）
@@ -426,6 +445,10 @@ class LabApplication : Application() {
         // 用户回来能在过程里看到它发生了什么。**不要**用 aborted=true —— 那是"用户叫停"的语义，
         // 会把"人不在"误判成"用户拒绝"，凭空剥夺工具本该有的降级路径。
         AppForegroundTracker.onEnterBackground = {
+            // 2026-12-10 排障日志：这是「任务中途无理由中断」的头号嫌疑路径——
+            // 任务正等工具确认/ask_user 时用户离开 App 超 1.2s，等待被静默收掉。
+            // 复现时抓这条 + AiConversationService 的 "superseded gen=" 即可定位。
+            Log.i(TAG, "onEnterBackground: aborting pending tool-confirm/ask waits (aborted=false)")
             com.rokidlab.phone.ai.PhoneToolConfirmChannel.abortAll(aborted = false)
             com.rokidlab.phone.ai.AskUserChannel.abortAll()
         }
@@ -615,6 +638,17 @@ class LabApplication : Application() {
         chatExpandTraceEnabled = enabled
         prefs.edit().putBoolean(PREFS_CHAT_EXPAND_TRACE, enabled).apply()
         Log.i(TAG, "chat expand trace -> $enabled")
+    }
+
+    /**
+     * 切换乐奇聊天「首屏快捷回复」（见 [chatSuggestionsEnabled]）。
+     *
+     * 只落盘 + 改 State，聊天页订阅该 State 会立刻重组 —— 不需要退出重进。
+     */
+    fun setChatSuggestionsEnabled(enabled: Boolean) {
+        chatSuggestionsEnabled.value = enabled
+        prefs.edit().putBoolean(PREFS_CHAT_SUGGESTIONS, enabled).apply()
+        Log.i(TAG, "chat suggestions -> $enabled")
     }
 
     /** 启动后台保活前台服务（App 打开时调用；保活开启时后台能力常驻） */

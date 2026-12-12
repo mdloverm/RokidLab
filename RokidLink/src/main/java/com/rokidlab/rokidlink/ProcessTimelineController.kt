@@ -340,7 +340,11 @@ internal class ProcessTimelineController(
         return ss
     }
 
-    /** 确认态独立行：完整参数 + 操作提示（与 ToolConfirmController 同一套手势文案）。 */
+    /**
+     * 确认态独立行：完整参数 + 操作提示。提示优先读手机端下发的 [ProcessStepFrame.hint]
+     * （2026-12-11：ask_user 二选一带选项原文「[点头]A [摇头]B」），空串回退工具确认缺省
+     * 「[点头]允许 [摇头]取消」—— 旧手机端不下发第 9 字段，缺省永远可用。
+     */
     private fun confirmText(f: AiChannel.ProcessStepFrame): CharSequence {
         val ss = SpannableStringBuilder()
         if (f.detail.isNotEmpty()) {
@@ -348,7 +352,7 @@ internal class ProcessTimelineController(
             ss.setSpan(ForegroundColorSpan(COLOR_DIM), 0, ss.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
             ss.setSpan(AbsoluteSizeSpan(DETAIL_SP.toInt(), true), 0, ss.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
         }
-        val hint = "\n  [点头]允许  [摇头]取消"
+        val hint = "\n  " + f.hint.ifEmpty { "[点头]允许  [摇头]取消" }
         val start = ss.length
         ss.append(hint)
         ss.setSpan(ForegroundColorSpan(COLOR_DIM), start, ss.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)

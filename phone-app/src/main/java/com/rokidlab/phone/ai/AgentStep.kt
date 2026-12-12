@@ -116,6 +116,30 @@ data class AgentStep(
      * 也才能看出「这轮慢在哪一步」。RUNNING / AWAITING_CONFIRM 时为 null。
      */
     val durationMs: Long? = null,
+    /**
+     * ★ **眼镜端确认卡的操作提示**（2026-12-11，仅 [State.AWAITING_CONFIRM] 有意义）。
+     *
+     * 工具确认缺省提示是「[点头]允许 [摇头]取消」；ask_user 二选一的语义不同
+     * （点头=选 A、摇头=选 B），提示必须带选项原文才可决策 —— 由调用方把
+     * 组好的提示写进本字段，经 process_step 帧（尾部可选第 9 字段，同 [icon]
+     * 的尾部追加模式）下发；空 = 眼镜端回退缺省提示。
+     *
+     * ⚠️ **只给眼镜端消费**，手机 UI 忽略；ChatHistoryStore 按字段名落盘，本字段
+     * 不进其 traceToJson ⇒ 不持久化（历史回放无需还原提示，缺省无害）。
+     */
+    val hint: String = "",
+    /**
+     * ★ **筛选过的工具结果句**（2026-12-11，仅 TOOL 终态 OK/FAILED 填）。
+     *
+     * [detail] 在无产物时是 `参数 → 结果` 混合体，直接给眼镜终态卡会把参数再念一遍；
+     * 本字段只装结果句（与手机端过程卡「参数后面那段」同源同筛选，见 [tool] 工厂），
+     * 眼镜端桥接层（GlassesProcessBridge.detailOf）终态改用它 —— 用户点头确认完
+     * 不必去对话页翻正文，卡片原地就能看到结果。
+     *
+     * ⚠️ 瞬态字段：ChatHistoryStore 按字段名落盘，本字段不进 traceToJson ⇒ 不持久化；
+     * 命令类工具（CallStyle.COMMAND）结果在 [output] 展示副本里，本字段为 null。
+     */
+    val resultLine: String? = null,
 ) {
     /**
      * 一个可点开预览的文件产物。
@@ -356,6 +380,16 @@ data class AgentStep(
                 }
                 else -> ""
             }
+            // ★ 眼镜终态卡的结果句（2026-12-11）：与 [detail] 的结果部分同源同筛选，但**不带参数**——
+            //   眼镜单绿屏一行放不下「参数 → 结果」，且标题已是工具名、参数在确认态看过，
+            //   终态只念结果（用户点头确认完在卡片原地看结果，不必去对话页翻正文）。
+            //   READ 类结果本身就是文件内容、命令类输出在 [output]，都留空。
+            val resultLine = when {
+                isCommand || result == null -> null
+                arts.isNotEmpty() && arts.all { it.action == Action.READ } -> null
+                arts.isNotEmpty() -> compact(result.orEmpty(), MAX_DETAIL_CHARS)
+                else -> compact(resultFor(result, p.resultStyle), MAX_DETAIL_CHARS)
+            }
             return AgentStep(
                 key = "tool:$callId",
                 kind = Kind.TOOL,
@@ -380,6 +414,7 @@ data class AgentStep(
                 },
                 diff = diff,
                 durationMs = durationMs?.takeIf { state == State.OK || state == State.FAILED || state == State.CANCELLED },
+                resultLine = resultLine,
             )
         }
 

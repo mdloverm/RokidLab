@@ -212,6 +212,28 @@ object MotionRuleEngine {
         gestureArmedAfterT = 0L
     }
 
+    /**
+     * 确认/选择题弹出前的 IMU 数据流保活（眼镜通道与手机通道共用）。
+     *
+     * 2026-12-11 根因之一：手机通道（App 前台）确认原本**不做**这一步 —— IMU 流没开，
+     * [tick] 第一行就因缓冲陈旧直接空转 ⇒ 眼镜过程卡明明写着「[点头]允许 [摇头]取消」，
+     * 用户怎么点头都没反应。眼镜通道有 [GlassToolConfirmChannel] 自己的保活，手机通道此前没有。
+     * 幂等：init/start 可重复；只有缓冲陈旧 >15s 才补发 imu_start（眼镜端对重复 start 幂等）。
+     * 无在线眼镜时 [GlassToolConfirmChannel.liveSession] 返回 null，直接空转（本机模式本就没有手势）。
+     */
+    fun ensureGestureAlive() {
+        runCatching {
+            val s = GlassToolConfirmChannel.global.liveSession() ?: return
+            init(s.appContext)
+            start()
+            val staleMs = System.currentTimeMillis() - (MotionBuffer.latest()?.t ?: 0L)
+            if (staleMs > 15_000L) {
+                val r = s.deviceControl.sendImuControl(true)
+                Log.i(TAG, "gesture re-arm: imu stale ${staleMs}ms -> imu_start $r")
+            }
+        }.onFailure { Log.w(TAG, "gesture re-arm failed", it) }
+    }
+
     /** 单条规则在当前采样序列上是否命中（internal 供单测直测判定分发） */
     internal fun evaluate(rule: MotionRule, samples: List<AiChannel.ImuSample>): Boolean =
         when (rule.pattern) {
@@ -237,12 +259,17 @@ object MotionRuleEngine {
 
             // v2c：审批等待期间手势优先接管（点头=确认、摇头=取消），用户规则暂停评估防误触。
             // 2026-12-04：眼镜选择题（ask_user）也复用本接管——点头=选A、摇头=选B。
-            // 优先级：工具确认（副作用放行，安全关键）> 选择题（信息收集）。
+            // 2026-12-11：手机通道（App 前台时闸门首选）的确认也纳入接管 —— 此前只有眼镜通道
+            // 的 pending 被识别，于是「眼镜上显示确认卡 + 手机前台」时点头一律没反应。
+            // 优先级：眼镜工具确认 > 手机工具确认 > 选择题（副作用放行最安全关键）。
+            // 三者互斥（同一时刻 activeChannel 只选一条），写成 if-else 只为将来并发兜底。
             val confirm = GlassToolConfirmChannel.global
+            val phoneConfirm = com.rokidlab.phone.ai.PhoneToolConfirmChannel
             val askUser = com.rokidlab.phone.ai.AskUserChannel
             val pendingConfirm = confirm.approvalPending()
-            val pendingChoice = !pendingConfirm && askUser.glassesChoicePending()
-            if (pendingConfirm || pendingChoice) {
+            val pendingPhoneConfirm = !pendingConfirm && phoneConfirm.approvalPending()
+            val pendingChoice = !pendingConfirm && !pendingPhoneConfirm && askUser.glassesChoicePending()
+            if (pendingConfirm || pendingPhoneConfirm || pendingChoice) {
                 // 只认「触发规则之后」的新手势：触发本规则的那次点头/摇头此刻还可能在
                 // 手势窗口内，不挡掉就等于规则自己把安全确认点了（见 gestureArmedAfterT）
                 val gestureSamples = if (gestureArmedAfterT > 0L) {
@@ -256,16 +283,20 @@ object MotionRuleEngine {
                     gestureSamples, APPROVAL_GESTURE_WINDOW_MS,
                 )
                 val nodScore = score[0]; val shakeScore = score[1]
-                when {
-                    nodScore > shakeScore && nodScore >= APPROVAL_GESTURE_MIN_DPS -> {
-                        Log.i(TAG, "approval gesture: nod (nod=%.0f°/s shake=%.0f°/s) -> yes".format(nodScore, shakeScore))
-                        if (pendingConfirm) confirm.resolveByMotion(true)
-                        else askUser.resolveByMotion(true)
-                    }
-                    shakeScore > nodScore && shakeScore >= APPROVAL_GESTURE_MIN_DPS -> {
-                        Log.i(TAG, "approval gesture: shake (nod=%.0f°/s shake=%.0f°/s) -> no".format(nodScore, shakeScore))
-                        if (pendingConfirm) confirm.resolveByMotion(false)
-                        else askUser.resolveByMotion(false)
+                val allowed = when {
+                    nodScore > shakeScore && nodScore >= APPROVAL_GESTURE_MIN_DPS -> true
+                    shakeScore > nodScore && shakeScore >= APPROVAL_GESTURE_MIN_DPS -> false
+                    else -> null
+                }
+                if (allowed != null) {
+                    Log.i(TAG, "approval gesture: ${if (allowed) "nod" else "shake"} " +
+                        "(nod=%.0f°/s shake=%.0f°/s) -> $allowed".format(nodScore, shakeScore))
+                    // 分派到当前唯一挂起的通道；每条 resolveByMotion 内部都做"先到先得"
+                    // （pending.remove），手机弹窗按钮与眼镜手势谁先到谁生效，不会双应答。
+                    when {
+                        pendingConfirm -> confirm.resolveByMotion(allowed)
+                        pendingPhoneConfirm -> phoneConfirm.resolveByMotion(allowed)
+                        else -> askUser.resolveByMotion(allowed)
                     }
                 }
                 return

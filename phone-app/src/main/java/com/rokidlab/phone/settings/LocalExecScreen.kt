@@ -24,6 +24,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.AccessibilityNew
 import androidx.compose.material.icons.outlined.AccountTree
 import androidx.compose.material.icons.outlined.Bolt
+import androidx.compose.material.icons.outlined.Build
 import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.Coffee
 import androidx.compose.material.icons.outlined.Code
@@ -68,7 +69,7 @@ import java.util.concurrent.atomic.AtomicBoolean
  * 失败原因留在屏幕上（[errorMsg]），不吞掉。
  */
 
-private enum class Task { NONE, INSTALL, PYTHON, NODE, GIT, UV, REMI, FFMPEG, JAVA, SELFTEST, UNINSTALL }
+private enum class Task { NONE, INSTALL, PYTHON, NODE, GIT, UV, REMI, FFMPEG, JAVA, APK_TOOLCHAIN, SELFTEST, UNINSTALL }
 
 /**
  * 一张组件卡在安装中要显示的东西。
@@ -349,6 +350,31 @@ internal fun LocalExecScreen(onBack: () -> Unit) {
         }
     }
 
+    // ── 安装 APK 编译工具链（aapt / zipalign / apksigner / D8 + android.jar）：
+    //    全部走 Ubuntu 源里的标准工具，不再用 mkapk（Termux 专用包，在 proot 里跑不起来）。
+    //    流程内置 dpkg 修复，顺手清掉 mkapk 留下的半装状态。──
+    fun installApkToolchain() {
+        if (task != Task.NONE) return
+        task = Task.APK_TOOLCHAIN
+        scope.launch {
+            errorMsg = null
+            report = null
+            addon = null
+            cancelFlag.set(false)
+            val cap = com.rokidlab.phone.platform.ApkToolchain.install(
+                ctx,
+                onProgress = { s, p -> addon = AddonProgress(p, stageLabel(ctx, s, p)) },
+                onLog = { line -> report = line },
+                isCancelled = { cancelFlag.get() },
+            )
+            if (!cancelFlag.get()) {
+                cap.reasonOrNull?.let { errorMsg = ctx.getString(R.string.local_exec_state_failed, it) }
+            }
+            status = readStatus(ctx)
+            task = Task.NONE
+        }
+    }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -601,6 +627,28 @@ internal fun LocalExecScreen(onBack: () -> Unit) {
                         timeoutSec = 1800L,
                     )
                 },
+            )
+
+            Spacer(Modifier.height(10.dp))
+
+            // ── APK 编译工具链（aapt + javac + D8 + zipalign + apksigner）：
+            //    AI 对话式生成 APK 的核心编译链。不再依赖 mkapk（Termux 专用，
+            //    在 Ubuntu proot 里跑不起来）。安装时会先修复 dpkg 半装状态。──
+            AddonCard(
+                icon = Icons.Outlined.Build,
+                title = ctx.getString(R.string.local_exec_apk_toolchain_name),
+                hint = ctx.getString(
+                    when {
+                        status.apkToolchainReady -> R.string.local_exec_apk_toolchain_ready_hint
+                        !status.javaReady -> R.string.local_exec_apk_toolchain_no_java_hint
+                        else -> R.string.local_exec_apk_toolchain_hint
+                    },
+                ),
+                ready = status.apkToolchainReady,
+                progress = if (task == Task.APK_TOOLCHAIN) addon else null,
+                enabled = task == Task.NONE,
+                onInstall = { installApkToolchain() },
+                onCancel = { cancelFlag.set(true) },
             )
 
             Spacer(Modifier.height(10.dp))
@@ -1048,6 +1096,7 @@ private data class StatusSnapshot(
     val remiReady: Boolean = false,
     val javaReady: Boolean = false,
     val ffmpegReady: Boolean = false,
+    val apkToolchainReady: Boolean = false,
     val sharePublic: Boolean = false,
     val accessOn: Boolean = false,
 ) {
@@ -1070,7 +1119,12 @@ private data class StatusSnapshot(
 private suspend fun readStatus(ctx: Context): StatusSnapshot = withContext(Dispatchers.IO) {
     val installed = ProotInstaller.isInstalled(ctx)
     val share = ProotShell.shareStatus(ctx)
-    val probe = if (installed) ProotShell.probeCommands(ctx, listOf("python3", "node", "git", "uv", "java", "ffmpeg")) else emptyMap()
+    val probe = if (installed) {
+        ProotShell.probeCommands(
+            ctx,
+            listOf("python3", "node", "git", "uv", "java", "ffmpeg", "aapt", "zipalign", "apksigner", "javac"),
+        )
+    } else emptyMap()
     // remi 是 pip 包不是命令，command -v 探测不到 ⇒ python 就绪后单独 import 试一次
     val remiReady = probe["python3"] == true &&
         ProotShell.runCommand(ctx, "python3 -c 'import remi'").ok
@@ -1086,6 +1140,9 @@ private suspend fun readStatus(ctx: Context): StatusSnapshot = withContext(Dispa
         remiReady = remiReady,
         javaReady = probe["java"] == true,
         ffmpegReady = probe["ffmpeg"] == true,
+        apkToolchainReady = probe["aapt"] == true && probe["zipalign"] == true &&
+            probe["apksigner"] == true && probe["javac"] == true &&
+            com.rokidlab.phone.platform.ApkToolchain.hasAssets(ctx),
         sharePublic = share.publicDownload,
         accessOn = LabAccessibility.isEnabled(ctx),
     )

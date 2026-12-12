@@ -168,6 +168,9 @@ object GlassesProcessBridge {
             // 对应眼镜端 res/drawable/ic_step_<icon>.xml。旧眼镜端忽略尾部字段，
             // 新眼镜端收到未知 iconId 会按 kind 兜底 —— 双向版本差都有防线。
             icon = StepIconMap.iconIdOf(step.kind, step.title),
+            // 确认态操作提示（2026-12-11）：ask_user 二选一带「[点头]A [摇头]B」；
+            // 工具确认为空串 → 眼镜端回退缺省「[点头]允许 [摇头]取消」。
+            hint = step.hint,
         )
     }
 
@@ -182,7 +185,10 @@ object GlassesProcessBridge {
      *
      * 眼镜端单绿屏一行 ≈34 列，只放得下「正在操作什么」：
      * - TOOL 仅 RUNNING（= 参数摘要，结果还没产生）与 AWAITING_CONFIRM（= 完整参数，
-     *   点头前必须看见）带 detail；终态打 √ 即可，结果句留给手机端点开看；
+     *   点头前必须看见）带 [AgentStep.detail]；
+     * - 2026-12-11 用户拍板：终态改带 [AgentStep.resultLine]（筛选过的**结果句**，不带参数）——
+     *   旧策略「终态打 √ 即可、结果句留给手机端点开」导致用户点头确认完在眼镜上
+     *   看不到任何结果，只能去对话页翻正文；现在卡片原地显示结果，不新增第三个显示面；
      * - FRAMEWORK 是全表唯一 title 为空的 kind（App 本地流程状态），没 detail 只剩
      *   「系统处理」四个字 ⇒ 保留；
      * - PLAN 的 detail 是 `2/5 · 当前步骤` 进度摘要，短且正是时间线要的 ⇒ 保留；
@@ -192,6 +198,8 @@ object GlassesProcessBridge {
         AgentStep.Kind.TOOL -> when (step.state) {
             AgentStep.State.RUNNING, AgentStep.State.AWAITING_CONFIRM ->
                 step.detail.take(MAX_DETAIL)
+            AgentStep.State.OK, AgentStep.State.FAILED ->
+                step.resultLine.orEmpty().take(MAX_DETAIL)
             else -> ""
         }
         AgentStep.Kind.FRAMEWORK, AgentStep.Kind.PLAN -> step.detail.take(MAX_DETAIL)
@@ -263,7 +271,7 @@ object GlassesProcessBridge {
     private fun flushNow() {
         for (f in collectPending()) {
             Log.i(TAG, "step↓ key=${f.key} state=${f.state} label=${f.label} detail=${f.detail}")
-            send(AiChannel.TOPIC_PROCESS_STEP, AiChannel.encodeProcessStep(f.key, f.label, f.detail, f.state, f.kind, f.icon))
+            send(AiChannel.TOPIC_PROCESS_STEP, AiChannel.encodeProcessStep(f.key, f.label, f.detail, f.state, f.kind, f.icon, f.hint))
         }
     }
 

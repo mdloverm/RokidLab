@@ -66,4 +66,61 @@ class KnowledgeVectorCodecTest {
         val dotSame = a.indices.sumOf { (a[it] * same[it]).toDouble() }
         assertTrue("同向归一化向量点积应接近 1，实际 $dotSame", kotlin.math.abs(dotSame - 1.0) < 1e-4)
     }
+
+    @Test
+    fun `向量状态超限判定边界正确`() {
+        // 恰好等于上限 ⇒ 未超限（扫描护栏用的是 >）；超过一个 ⇒ 超限
+        val atLimit = KbVectorStatus(totalChunks = 6000, embeddedChunks = 6000, model = "m", scanLimit = 6000)
+        val overLimit = KbVectorStatus(totalChunks = 6001, embeddedChunks = 6001, model = "m", scanLimit = 6000)
+        assertTrue("恰好等于上限不应判超限", !atLimit.overScanLimit)
+        assertTrue("超过上限必须判超限（此时语义通道被静默跳过，UI 需提示）", overLimit.overScanLimit)
+    }
+
+    @Test
+    fun `向量状态未建索引时不判超限`() {
+        val s = KbVectorStatus(totalChunks = 0, embeddedChunks = 0, model = "", scanLimit = 6000)
+        assertTrue("未建索引时不应判超限", !s.overScanLimit)
+    }
+
+    // ── BM25 长度归一 + 单字兜底（P1-1 / P1-2）──
+
+    @Test
+    fun `BM25 长度归一在 dl 等于 avgdl 时退化为旧公式`() {
+        // dl=avgdl ⇒ lenNorm=1 ⇒ tf 项 = idf×(1×2.2)/(1+1.2×1) = idf
+        val score = KnowledgeBase.scoreTextHybrid("ab", setOf("ab"), mapOf("ab" to 1), 10, 2.0)
+        val expectedIdf = kotlin.math.ln(1.0 + (10 - 1 + 0.5) / (1 + 0.5))
+        assertTrue("dl=avgdl 应退化为 idf，实际 $score vs $expectedIdf", kotlin.math.abs(score - expectedIdf) < 1e-6)
+    }
+
+    @Test
+    fun `BM25 长块堆词不再压过短块精确命中`() {
+        // 同一个 token、同样出现 1 次：长块因长度归一分母变大，得分必须低于短块
+        val df = mapOf("ab" to 1)
+        val shortScore = KnowledgeBase.scoreTextHybrid("ab", setOf("ab"), df, 10, 10.0)
+        val longScore = KnowledgeBase.scoreTextHybrid("ab" + "x".repeat(200), setOf("ab"), df, 10, 10.0)
+        assertTrue("短块($shortScore)应高于长块($longScore)", shortScore > longScore)
+    }
+
+    @Test
+    fun `BM25 计分大小写不敏感`() {
+        // 与 SQLite LIKE 口径一致：大写查询必须能命中小写文本，否则得分全 0
+        val score = KnowledgeBase.scoreTextHybrid("how to connect", setOf("HOW"), mapOf("HOW" to 1), 10, 14.0)
+        assertTrue("大写查询应命中小写文本，实际 $score", score > 0)
+    }
+
+    @Test
+    fun `BM25 稀有词得分高于常见词`() {
+        val rareScore = KnowledgeBase.scoreTextHybrid("猫", setOf("猫"), mapOf("猫" to 1), 100, 1.0)
+        val commonScore = KnowledgeBase.scoreTextHybrid("猫", setOf("猫"), mapOf("猫" to 90), 100, 1.0)
+        assertTrue("稀有词($rareScore)应明显高于常见词($commonScore)", rareScore > commonScore)
+    }
+
+    @Test
+    fun `单字查询兜底只在二gram切不出时生效`() {
+        assertEquals(setOf("猫"), KnowledgeBase.queryTokens("猫"))         // 单汉字 → 兜底
+        assertEquals(setOf("猫狗"), KnowledgeBase.queryTokens("猫狗"))     // 二gram 正常
+        assertEquals(setOf("A"), KnowledgeBase.queryTokens("A"))        // 单字母兜底
+        assertTrue("纯标点不应产生 token", KnowledgeBase.queryTokens("，").isEmpty())
+        assertTrue("空串不应产生 token", KnowledgeBase.queryTokens("").isEmpty())
+    }
 }

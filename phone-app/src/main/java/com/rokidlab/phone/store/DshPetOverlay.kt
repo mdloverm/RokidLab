@@ -38,6 +38,16 @@ import java.io.File
 
 private const val TAG = "DshPetOverlay"
 
+/** 覆盖层首帧淡入时长（ms）：够短不拖沓，够长遮住一帧抖动。 */
+private const val OVERLAY_REVEAL_FADE_MS = 120L
+
+/**
+ * 覆盖层显示兜底超时（ms）：迟迟收不到 petRect 时强制显示，防「有内容但不上报」时
+ * 桌宠永久不可见。刻意设得较长——宿主端 Node 起来（1~3s）+ 插件拉配置、素材
+ * （实测 3~6s）都要算进去；宁可慢一点也不能把加载画面放出来。
+ */
+private const val OVERLAY_REVEAL_TIMEOUT_MS = 10_000L
+
 /** 本覆盖层在槽位台账（DshSlotLedger）里的表面身份；摘除时按它整面摘除。 */
 internal const val DSH_SURFACE_OVERLAY = "overlay"
 
@@ -224,6 +234,13 @@ private class PetOverlayFrame(context: Context) : ViewGroup(context) {
         settings.allowFileAccessFromFileURLs = false
         settings.allowContentAccess = false
         setBackgroundColor(android.graphics.Color.TRANSPARENT)
+        // 🎬 首帧前不可见（2026-12-09 用户反馈「切到聊天页先闪一个花背景」）：
+        // 全屏 WebView 的渲染进程冷启动 + 首次硬件合成完成前，像素层是空的，会先画出
+        // 一片浅色/杂色（皮肤 idle.png 恰好是 256×256 实心米白，观感更接近"花背景"）。
+        // setBackgroundColor 只管 View 层，挡不住内部渲染进程首帧。
+        // alpha=0 不影响布局与脚本执行（区别于 INVISIBLE/零高——那会导致不测量、脚本不跑），
+        // 只挡最终合成；onPageFinished + client 注入完成后再淡入（见 loadClient）。
+        alpha = 0f
         addJavascriptInterface(PetOverlayBridge(this@PetOverlayFrame), "LabHost")
         if (policy.debuggable) WebView.setWebContentsDebuggingEnabled(true)
         webChromeClient = object : WebChromeClient() {
@@ -236,6 +253,17 @@ private class PetOverlayFrame(context: Context) : ViewGroup(context) {
 
     /** 注入插件 client（宿主页就绪后 evaluateJavascript，与 DshPluginPanel 同款）。 */
     fun loadClient(clientJs: String, proxyPort: Int?) {
+        // 每次（重新）装载都从不可见起步：换肤 / 端口变化会重新 loadUrl，同样有首帧空白
+        webView.alpha = 0f
+        // ⏱ 兜底：迟迟收不到 petRect（插件未上报 / 上报异常）时强制显示，防永远不可见。
+        // 判据**不是** onPageFinished——实测 host ready 时插件还在画"加载中/配置失败"，
+        // 那一刻显示就会闪加载画面（2026-12-09 日志：host ready 后 60ms 就 config fetch 失败）。
+        webView.postDelayed({
+            if (webView.alpha < 1f) {
+                Log.w(TAG, "overlay reveal by timeout (no petRect within ${OVERLAY_REVEAL_TIMEOUT_MS}ms)")
+                webView.alpha = 1f
+            }
+        }, OVERLAY_REVEAL_TIMEOUT_MS)
         webView.webViewClient = object : WebViewClient() {
             override fun onPageFinished(view: WebView, url: String?) {
                 Log.i(TAG, "overlay host ready: $url")
@@ -244,7 +272,7 @@ private class PetOverlayFrame(context: Context) : ViewGroup(context) {
                         clientJs,
                         DshThemeTokens.Default.snapshot(), // 阶段 A：装载前注入当前主题令牌
                     ),
-                    null,
+                    null, // 淡入改由 setPetRect 驱动，见 reveal()
                 )
             }
 
@@ -277,6 +305,20 @@ private class PetOverlayFrame(context: Context) : ViewGroup(context) {
     /** 触摸目标锁定：DOWN 命中矩形即锁定，MOVE/UP 续传，UP/CANCEL 解锁。 */
     private var touchingPet = false
 
+    /**
+     * 覆盖层淡入（2026-12-09）：判据是「插件真的画出了宠物」——即 host.js 上报了非空
+     * 交互矩形（`setPetRect`）。**不能用 onPageFinished**：那一刻宿主端可能还没起、
+     * 插件正在画加载态/配置失败态，提前显示就是用户看到的"闪一个花背景"。
+     * 幂等：重复调用只在 alpha<1 时动画一次。
+     */
+    fun reveal() {
+        webView.post {
+            if (webView.alpha < 1f) {
+                webView.animate().alpha(1f).setDuration(OVERLAY_REVEAL_FADE_MS).start()
+            }
+        }
+    }
+
     override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
         val rect = petRect
         val inRect = rect != null && rect.contains(ev.x.toInt(), ev.y.toInt())
@@ -303,6 +345,8 @@ private class PetOverlayBridge(private val frame: PetOverlayFrame) {
             val y = o.getInt("y")
             frame.petRect = Rect(x, y, x + o.getInt("w"), y + o.getInt("h"))
             DshPetOverlayState.overlayHasContent = true
+            // 宠物真的画出来了 → 此刻才让覆盖层可见（加载态/失败态不会进用户视野）
+            frame.reveal()
         }.onFailure { Log.w(TAG, "setPetRect: ${it.message}") }
     }
 
@@ -495,13 +539,21 @@ internal fun DshPetOverlay(modifier: Modifier = Modifier) {
     // 阶段 B 时序修复（2026-11-25 真机）：clientJs 先就位会触发重组、在端口启动前就
     // loadClient（URL 无 proxyPort）；随后端口就位但 tag 仍等于 clientPath ⇒ 永不重载。
     // 把端口纳入 reloadKey，端口从 null→实值时会再触发一次 loadClient 带上 proxyPort。
+    //
+    // 🚨 2026-12-09 再修：**有皮肤时必须等端口就绪才允许加载**。日志实证——
+    // 端口未就绪就 loadUrl 会让插件 `fetch file:///dsh-pet-7340/config` 直接失败
+    // （URL scheme "file" is not supported → 「配置加载失败」），插件随即画出加载/失败
+    // 画面，3 秒后带端口重载才恢复正常。那 3 秒的加载画面就是用户反馈的"闪一个花背景"。
+    // 等端口再装载：WebView 保持空白 + alpha=0，用户只看到原生 ChatPet 兜底，无闪烁。
+    // 无皮肤（侧栏插件）不需要宿主端，照旧直接加载。
     val reloadKey = overlayReloadKey(clientPath, hostProxyPort)
+    val canLoad = clientJs != null && (skinId == null || hostProxyPort != null)
     AndroidView(
         modifier = modifier,
         factory = { appCtx -> PetOverlayFrame(appCtx) },
         update = { frame ->
             val js = clientJs
-            if (js != null && frame.tag != reloadKey) {
+            if (canLoad && js != null && frame.tag != reloadKey) {
                 frame.tag = reloadKey
                 frame.loadClient(js, hostProxyPort)
             }

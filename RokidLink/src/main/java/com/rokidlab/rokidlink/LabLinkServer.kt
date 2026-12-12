@@ -17,6 +17,7 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
+import org.json.JSONObject
 
 /**
  * LabLink 服务端（眼镜端，docs/lablink-protocol-design.md v3.1）
@@ -79,6 +80,12 @@ class LabLinkServer(
 
     companion object {
         const val DEFAULT_PORT = 7700
+
+        /** 工具调用默认超时：Provider 线程阻塞等待，超时即 RST 释放流 */
+        const val TOOL_CALL_TIMEOUT_MS = 20_000L
+
+        /** 无活动会话时的固定返回（调用方按 "ERROR: " 前缀判定失败） */
+        const val NO_SESSION_ERROR = "ERROR: no active Lab session"
 
         /** AUTH 连续失败拉黑阈值与时长（docs §5：3 次 → 60s） */
         private const val MAX_AUTH_STRIKES = 3
@@ -446,6 +453,85 @@ class LabLinkServer(
             }
         }
         return true
+    }
+
+    // ── 工具调用（同设备 APK → 本端 → 手机 Lab）──
+
+    /**
+     * 调手机端 Lab 的 AI 工具（**阻塞**，供 [LabToolProvider] 的 Provider 线程调用）。
+     *
+     * 为什么由本端开流：本端 role=server，按协议只能开偶数流；手机端（client）收到 SYN
+     * 后在自己的监听里起专用线程执行工具，把结果写回同一条流。复用既有 RFCOMM 链路，
+     * 不新建蓝牙连接、不走 WiFi/HTTP。
+     *
+     * 阻塞语义与超时：读线程是 [MuxStream.read] 的拉模型阻塞读，无法设 socket 超时 ⇒
+     * 整个「写请求 + 读到 EOF」放在独立线程里 join(timeoutMs)；超时即 [MuxStream.reset]
+     * 唤醒它（对端也会收到 RST 释放流），保证不永久占住调用线程。
+     *
+     * @return 工具结果文本；无会话/异常/超时一律返回 "ERROR: ..."（不抛异常）
+     */
+    fun callLabTool(tool: String, argsJson: String, timeoutMs: Long = TOOL_CALL_TIMEOUT_MS): String? {
+        if (!hasActiveSession) return NO_SESSION_ERROR
+        val mux = synchronized(sessionLock) { currentSession }?.endpoint?.session
+            ?: return NO_SESSION_ERROR
+        // args 是**字符串**字段（里面才是 JSON 文本）：用 JSONObject 转义，不手工拼引号
+        val payload = try {
+            JSONObject().put("tool", tool).put("args", argsJson).toString().toByteArray(Charsets.UTF_8)
+        } catch (e: Exception) {
+            return "ERROR: bad request: ${e.message}"
+        }
+        val stream = try {
+            mux.openStream()
+        } catch (e: Exception) {
+            return "ERROR: open stream failed: ${e.message}"
+        }
+        // 结果/错误用单元素数组承载：Kotlin 捕获的可变局部变量无法跨线程原子可见，
+        // 由 join() 的内存屏障保证下面的读取能看到 worker 的写入
+        val result = arrayOfNulls<String>(1)
+        val failure = arrayOfNulls<String>(1)
+        val worker = Thread({
+            try {
+                // ⚠️ 请求**不能**带 fin：MuxSession 收到对端 FIN 后再 close() 会判 isClosed
+                // 并 removeStream，把手机端「已入队但还没发出」的结果帧一起丢掉（结果永远读不到）。
+                // 请求体是一帧写完的 JSON，手机端解析首段即开始执行，不需要 FIN 划边界。
+                stream.write(payload)
+                val buf = ByteArray(8 * 1024)
+                val out = java.io.ByteArrayOutputStream()
+                while (true) {
+                    val n = stream.read(buf)
+                    if (n == -1) break
+                    out.write(buf, 0, n)
+                }
+                result[0] = String(out.toByteArray(), Charsets.UTF_8)
+            } catch (e: Exception) {
+                failure[0] = "${e.javaClass.simpleName}: ${e.message}"
+            }
+        }, "lablink-tool-call").apply { isDaemon = true }
+        worker.start()
+        try {
+            worker.join(timeoutMs)
+        } catch (e: InterruptedException) {
+            Thread.currentThread().interrupt()
+        }
+        if (worker.isAlive) {
+            // 超时：RST 双向终结，把仍阻塞在 read() 的 worker 唤醒后退出
+            try { stream.reset() } catch (_: Exception) {} // catch-ok: 超时收尾，RST 失败由会话关闭兜底
+            try { worker.join(500) } catch (e: InterruptedException) { Thread.currentThread().interrupt() }
+            log("tool call timed out after ${timeoutMs}ms: $tool ${snapshot()}")
+            return "ERROR: timeout after ${timeoutMs}ms"
+        }
+        // 读结束用 RST 释放（而非 close）：两端都已「半关闭」时，close() 入队的 FIN 会被
+        // MuxSession.maybeFree 的 removeStream 连队列一起丢掉，对端流表就永远留着这条流。
+        // RST 走控制优先队列、不会被丢，对端收到后立即释放该流。
+        try { stream.reset() } catch (_: Exception) {} // catch-ok: 收尾释放，失败由会话关闭兜底
+        val err = failure[0]
+        if (err != null) {
+            log("tool call failed: $tool -> $err")
+            return "ERROR: $err"
+        }
+        val out = result[0] ?: return "ERROR: empty response for $tool"
+        log("tool call done: $tool -> ${out.length} chars")
+        return out
     }
 
     /** 会话度量快照（日志/诊断用）。 */

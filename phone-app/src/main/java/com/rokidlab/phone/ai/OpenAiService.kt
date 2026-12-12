@@ -641,9 +641,10 @@ class OpenAiService(
                         "⚠️ 它只在本机操作，不能发短信/装应用等外部副作用（那些你自己调工具并走用户确认）")
                 }
                 if (has("run_shell")) {
-                    append("\n- **改了 Kotlin/Java/Gradle 工程代码后必须真的编译一次才算完成**：run_shell 跑 `./gradlew.bat :phone-app:compileDebugKotlin`（Windows）或 `./gradlew :phone-app:compileDebugKotlin`（Linux/mac），路径按工程实际根目录换。" +
-                        "⚠️ 只有**编译错误输出**才能当失败判据，`BUILD SUCCESSFUL` 之外的输出都要看；容器可能没装 JDK（先 `command -v javac` 探），没装就如实告诉用户「代码已改但无法在此环境验证编译」并给出用户可自行执行的命令，**不要**因为跑不了就宣称编译通过。" +
-                        "写完就说「改好了」而没跑过编译，是本项目最常见的交付事故")
+                    // 2026-12-10 D45 下沉：RokidLab 专属构建命令（gradlew :phone-app:compileDebugKotlin）
+                    // 移出全局提示——它只对这一个项目成立，现由用户写进「下载/RokidLab规则.md」按任务注入；
+                    // 这里保留对所有代码项目通用的编译验证纪律。
+                    append("\n- **改了工程代码后必须真的编译/构建一次才算完成**：跑该项目自己的构建命令（构建命令与模块路径以【项目规则】为准），只认编译错误输出为失败判据，成功之外的输出也要看；容器缺构建环境（先 `command -v javac` 这类探测）时，如实告知「代码已改但无法在此环境验证」并给出用户可自行执行的命令，**不要**因为跑不了就宣称编译通过。写完就说「改好了」而没验证，是最常见的交付事故")
                 }
                 if (has("snapshot_container")) {
                     append("\n- 大改容器环境**之前**（要装一堆包、跑不可控实验脚本），可先用 snapshot_container 拍快照留后路")
@@ -667,9 +668,12 @@ class OpenAiService(
                     append("\n- 用户想把一套流程或说明书「记下来以后照着做」，或给了技能包链接让你装时，用 install_skill；不确定装过什么先用 list_skills 查；用户明确要卸载才用 delete_skill（只是「这次别用」应关开关而不是删）")
                 }
                 if (has("open_aiui_app")) {
-                    append("\n- AIUI 智能体应用（「打开/演示 XXX 智能体」）有**手机上**和**眼镜上**两个展示位置：说「在手机上/手机上看看/先演示一下」→ target=\"phone\"（对话里浮出演示卡片，不用戴眼镜）；说「在眼镜上/推眼镜」→ target=\"glasses\"。**两种说法都没有时先问一句「在手机上看还是眼镜上看」**，不要替他决定")
-                    append("\n- **生成 AIUI 应用**（用户提到 AIUI/智能体应用/眼镜应用/做给眼镜的页面或小游戏）硬纪律：① 先 load_skill(\"aiui-dev\") 学规范，页面必须写 .ink SFC 四块结构（<script def> + <script setup> + <page> + <style>），**禁止用 HTML 冒充 AIUI 应用**（眼镜引擎解析不了 HTML，交出去就是黑屏）；② **眼镜屏是单色绿光波导，物理上没有彩色**——用户要「彩色版」=手机预览专属，必读该技能 lab-runtime.md §2.4（页面写全彩 + open_aiui_app(target=\"phone\", color=true) 两步缺一不可），不要自作主张改成 HTML；③ 单个 .ink 控制在 ~150 行内，游戏/复杂页面把逻辑拆成多文件分多次写；④ **写完必须 open_aiui_app(target=\"phone\") 就地演示自检**，确认页面真的渲染出来了（不是黑屏/空白）再交付，眼镜版要另说「要装到眼镜上吗」；⑤ **任务中途失败/用户叫停时，把已落盘的残缺文件用 delete_file 删干净**（整个项目删法：project 传项目名、path 留空）——不许留只有 app.json 没有页面的半个项目；⑥ **游戏/动画/异步类页面必读 lab-runtime.md §9.0（ink 0.18 真机复测）**：Lab 自托管宿主上 setInterval/setTimeout **确实执行**，回调里的异步 setData 触发重绘 ⇒ 帧循环用 setInterval(tick, 33) + canvas 逐帧重绘（onHide clearInterval），不必只靠 CSS animation；⚠️ 未单独确证 Promise.then / requestAnimationFrame / await 的结算，**异步工具调用仍必须 globalThis.Lab.callTool(名字, 参数, function(结果,错误){…}) 回调式（禁 await/then）**，结果靠页面 onMessage 转发 globalThis.Lab.onHostMessage(e) 同步派发；音频用 Web Audio（AudioContext.start(time) 提前调度）；⑦ **音乐/节奏类页面放真歌，不要用合成音冒充**：调 control_music(action=play, songName=歌名)（音频走手机扬声器，页面拿不到音频流），**播完立刻调一次 get_now_playing** 一次性拿 durationMs、positionMs、逐行歌词 timeMs，之后用本地时钟从 positionMs 推进做节拍/音符判定，**严禁轮询**（AIUI 页面工具调用限 30 次/分钟，轮询很快耗尽额度后全部被拒）；打击音效/倒计时滴答才用 Web Audio 合成。页面拿不到波形与真实 BPM，节拍点只能从歌词时间戳或固定 BPM 推导，判定窗口如实按这个精度设计，不要宣称波形级对齐")
-                    append("\n- **⑨ AIUI 多页面脚手架**：结构固定为 `app.json` + `pages/<页面名>/<页面名>.ink`。app.json 必须有 `pages` 数组列出所有页面路径（如 `\"pages/index/index\"`），第一个是首页；页面跳转用 Lab.callTool('open_aiui_page', { page: 'pages/settings/settings' })（不是 HTML 的 window.location）。生成时先写 app.json 填满 pages 数组，再逐页写 .ink，最后 install_aiui_project 打包；改页面名/增删页面后**必须同步改 pages 数组**，否则眼镜渲染层找不到入口会报错")
+                    // 2026-12-10 D45 下沉：原 ⑧⑨ 两段硬纪律（约 1700 字符）搬进 aiui-dev 技能
+                    // lab-runtime.md（§1 多页脚手架 / §8 交付纪律；彩色/异步/音乐本就在 §2.4/§9.0/§9.3）。
+                    // 这里只留「第一跳」强制条款：先加载技能 + 最高频翻车点；细节随 load_skill 返回。
+                    // ⚠️ lab-runtime.md 是 load_skill 返回的内联必读（MAX_RUNTIME_INLINE_CHARS），下沉不丢触达。
+                    append("\n- 【AIUI 应用】生成/修改 AIUI 智能体应用（用户提到 AIUI/智能体应用/眼镜应用/做给眼镜的页面或小游戏）前，必须先 load_skill(\"aiui-dev\") 并按其 lab-runtime.md 执行——页面四块结构、单色绿光波导配色（彩色版两步缺一不可）、定时器/异步回调禁 await、多页脚手架、交付自检全部在里面。**禁止用 HTML 冒充 AIUI 应用**（眼镜引擎解析不了 HTML，交出去就是黑屏）。展示位置说「在手机上」→ target=\"phone\"、「推眼镜」→ target=\"glasses\"，两种都没说先问一句，不要替他决定")
+                    append("\n- AIUI 项目写完必须 open_aiui_app(target=\"phone\") 就地演示自检，页面真的渲染出来（非黑屏/空白）再交付，眼镜版另说「要装到眼镜上吗」；任务中途失败或用户叫停时，用 delete_file 删掉已落盘的残缺文件（project=项目名、path 留空删整项目），不许留半个项目")
                 }
                 if (has("save_code_file")) {
                     append("\n- 写代码分两种场景，不要混用：① 用户想看/学/要一段代码（「写个快排」「给我一段 Python 示例」）→ 正文用围栏代码块直接输出（手机渲染成可复制、可保存、可运行的卡片），**不要**调 save_code_file；② 用户要生成项目/页面/应用/多个文件或要求保存成文件 → 用 save_code_file 逐个写入「下载/项目名/」（一次一个文件），生成前告知「正在生成 文件名…」，最终只做简短结论（如「已生成 4 个文件，保存在下载目录的 xxx 项目」），**正文里不要再贴源码**。**落盘后必须验证再交付，禁止盲写完就宣称完成**：网页项目（HTML/JS）生成完" +

@@ -168,6 +168,41 @@ class AgentStepTest {
         )
     }
 
+    // ── 眼镜终态卡结果句（resultLine，2026-12-11） ──
+
+    @Test
+    fun `终态结果句只装结果不带参数前缀`() {
+        // detail 是「参数 → 结果」混合体（眼镜一行放不下且参数在确认态已看过）；
+        // resultLine 必须只装结果句，眼镜终态卡靠它原地显示结果
+        val step = AgentStep.tool(
+            "call_1", "adb_shell", AgentStep.State.OK,
+            argsRaw = "{\"command\":\"ls /sdcard\"}",
+            result = "共 3 个文件",
+        )
+        assertTrue("detail 仍应是「参数 → 结果」混合体", step.detail.contains("→"))
+        assertEquals("共 3 个文件", step.resultLine)
+        assertFalse("结果句不得混入参数", step.resultLine!!.contains("ls /sdcard"))
+    }
+
+    @Test
+    fun `运行中与命令类工具不带结果句`() {
+        // RUNNING 时结果还不存在；命令类（run_shell）输出走 output 展示副本，
+        // 眼镜终态念一行命令输出反而噪声 —— 两处都必须是 null
+        val running = AgentStep.tool("call_1", "adb_shell", AgentStep.State.RUNNING, result = null)
+        assertNull(running.resultLine)
+        val command = AgentStep.tool(
+            "call_2", "run_shell", AgentStep.State.OK,
+            argsRaw = "{\"command\":\"echo hi\"}", result = "退出码 0\nhi",
+        )
+        assertNull("命令类工具不带结果句", command.resultLine)
+    }
+
+    @Test
+    fun `失败终态同样带结果句供眼镜显示失败原因`() {
+        val step = AgentStep.tool("call_1", "adb_shell", AgentStep.State.FAILED, result = "设备未连接")
+        assertEquals("设备未连接", step.resultLine)
+    }
+
     // ── 知识库自动检索（不是模型调的工具） ──
 
     @Test

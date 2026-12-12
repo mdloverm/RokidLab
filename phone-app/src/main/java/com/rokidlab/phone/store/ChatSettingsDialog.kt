@@ -472,6 +472,38 @@ internal fun ChatSettingsDialog(
             } // if (!useLocal && customAiMode)：模型供应商入口结束
 
             Spacer(Modifier.height(16.dp))
+            // 首屏快捷回复开关（2026-12-09 用户要求）：放在图像理解上方 —— 都是"聊天页长什么样"
+            // 的呈现开关。默认开；关掉只隐藏空对话首屏那 6 个建议词，不影响已发的对话。
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = stringResource(R.string.chat_settings_suggestions),
+                        color = BrewTextBright,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
+                    Text(
+                        text = stringResource(R.string.chat_settings_suggestions_hint),
+                        color = BrewMuted,
+                        fontSize = 11.sp,
+                    )
+                }
+                Switch(
+                    checked = app.chatSuggestionsEnabled.value,
+                    onCheckedChange = { app.setChatSuggestionsEnabled(it) },
+                    colors = SwitchDefaults.colors(
+                        checkedTrackColor = BrewChat,
+                        uncheckedTrackColor = BrewPanelHi,
+                        checkedThumbColor = BrewBg,
+                        uncheckedThumbColor = BrewMuted,
+                    ),
+                )
+            }
+
+            Spacer(Modifier.height(16.dp))
             // 图像理解开关（多模态）：放在连续对话上方 —— 两者都是"输入怎么进模型"的形态开关。
             // 可用性由**模型能力**决定（见上方 capabilityCfg）：只有"已确认不支持"才置灰，
             // "未知"照旧允许（未知就尝试、失败回退 OCR，与改造前行为一致）。

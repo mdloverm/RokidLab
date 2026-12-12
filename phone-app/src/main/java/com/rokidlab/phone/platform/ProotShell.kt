@@ -505,6 +505,7 @@ object ProotShell {
      */
     private fun baseArgs(ctx: Context, extraBinds: List<String>): List<String> = buildList {
         add("-0")                                  // fake root：apt 必需
+        add("-w"); add("/")                        // guest 内显式 cwd：避免 proot chdir 宿主 cwd（/data/...）在 guest 不存在时报 warning
         add("-r"); add(rootfsDir(ctx).absolutePath)
         add("-b"); add("/dev")
         add("-b"); add("/proc")

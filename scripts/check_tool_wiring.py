@@ -496,5 +496,64 @@ if dynamic:
     print("  ⚠️ 上表**不含**动态 provider 的工具（运行期才存在，数量随连接状态变化）：%s"
           % sorted(dynamic))
 
+# ── 8. README 数字对账（2026-12-11，宣称 vs 实现） ──
+# 背景：README 长期写着「12 家供应商 / 100+ 工具 / 10 个 guard」，而实现早已是
+#       14 / 132 / 12。手写数字必然漂移 —— 这里从**权威源**派生，正则比对 README。
+# ⚠️ 三个数字来自三个不同的源，切勿混用（2026-12-11 初版审计就栽在这里）：
+#   工具数    = len(all_names)                    ← 本脚本 tools() 聚合（=132）
+#   guard 数  = ToolGuards.default() 的 listOf 元素 ← approval/ToolGuards.kt（=12）
+#   供应商数  = ProviderCatalog.PRESETS 的 listOf 元素 ← llm/ProviderCatalog.kt（=14）
+# 工具 provider 数（29）与 ModelPresets 规则数（29）恰好相同，**都不是供应商数**。
+
+def parse_listof_count(path, marker):
+    """数 `marker...listOf(` 括号内顶层逗号分隔的项数（忽略注释与空行）。"""
+    text = strip_comments(read(path))
+    m = re.search(re.escape(marker) + r"[^=]*?=\s*listOf\(", text, re.S)
+    if not m:
+        return None
+    start = m.end() - 1
+    close = balanced(text, start)
+    body = text[start + 1:close]
+    # Guard() / ProviderPreset(...) 每个条目占一行或一段，按顶层 `),` 与 `(),` 计
+    return len(re.findall(r"\b[A-Z][A-Za-z0-9_]*\s*\(", body))
+
+guards_n = parse_listof_count(os.path.join(AI, "approval", "ToolGuards.kt"),
+                              "fun default(): List<ToolGuard>")
+presets_n = parse_listof_count(os.path.join(AI, "llm", "ProviderCatalog.kt"),
+                               "val PRESETS: List<ProviderPreset>")
+
+# 对账规则：(中文 README 正则, 英文 README 正则, 期望数字, 说明)
+# 数字用 [0-9]+ 占位再比对，避免把「100+」的加号写死。
+readme_zh = read(os.path.join(ROOT, "README.md"))
+readme_en = read(os.path.join(ROOT, "README.en.md"))
+checks = [
+    (r"内置\s*([0-9]+)\s*家供应商预设", r"([0-9]+)\s+built-in presets",
+     presets_n, "供应商预设数"),
+    (r"工具系统（([0-9]+)\s*个工具", r"\*\*([0-9]+)\s+tools\s*/\s*[0-9]+\s+domains",
+     len(all_names), "工具数"),
+    (r"([0-9]+)\s*个\s*ToolGuard", r"`ApprovalGate`\s+with\s+([0-9]+)\s+guards",
+     guards_n, "ToolGuard 数"),
+]
+print("\nREADME 数字对账")
+for zh_re, en_re, expected, label in checks:
+    if expected is None:
+        ok = False
+        print("!! %s：无法从权威源派生数字（脚本正则可能失效），本项跳过=闸门失效" % label)
+        continue
+    pairs = [(readme_zh, zh_re, "README.md"), (readme_en, en_re, "README.en.md")]
+    for text, pattern, fname in pairs:
+        m = re.search(pattern, text)
+        if not m:
+            ok = False
+            print("!! %s：%s 找不到对账锚点（%s）—— 文案改了请同步更新本脚本正则" % (label, fname, pattern))
+            continue
+        got = int(m.group(1))
+        if got != expected:
+            ok = False
+            print("!! %s：%s 写的是 %d，权威源是 %d —— 请改成 %d"
+                  % (label, fname, got, expected, expected))
+        else:
+            print("   %-12s %-14s %d ✓" % (label, fname, got))
+
 print("\n结论：" + ("接线完整 ✅" if ok else "存在不一致 ❌（见上）"))
 sys.exit(0 if ok else 1)

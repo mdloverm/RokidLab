@@ -15,9 +15,13 @@ import com.rokidlab.phone.glasses.CxrLHiRokidSession.Companion.AUTH_PACKAGE_EXTR
 import com.rokidlab.phone.glasses.CxrLHiRokidSession.Companion.AUTH_TOKEN_EXTRA
 import com.rokidlab.phone.glasses.CxrLHiRokidSession.Companion.MEDIA_SERVICE_ACTION
 import com.rokidlab.phone.glasses.FullCXRLinkCallback
+import com.rokidlab.phone.glasses.GlassesHandshake
+import com.rokidlab.phone.glasses.LinkVersionGate
 import java.io.File
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * 一次 CUSTOMAPP 会话操作的描述（原 `CxrLHiRokidSession` 私有嵌套类，Phase 3 迁至 domain 顶层）。
@@ -108,7 +112,20 @@ class ConnectionService(private val session: com.rokidlab.phone.glasses.CxrLHiRo
         packageName: String,
         apkFile: File,
         onInstallResult: ((Boolean) -> Unit)?,
+        expectedVersionCode: Long = -1L,
     ) {
+        // ── 「装成功却报失败」误判兜底的复核上下文（2026-12-09）──
+        // verifyStartAt 作 hello 时间窗下界：装 RokidLink 会重启承载 RFCOMM 隧道的服务，
+        // 复核若只用 adbd 会撞进通道重建窗口（15:19:30–59 持续 channel busy）；而眼镜端
+        // 新包会通过 CXR 主链路上报 hello linkVersion（不依赖 adbd）。记录本轮安装起点，
+        // 只认安装开始后刷新的新 hello，避免被旧进程的握手骗过。
+        val verifyStartAt = System.currentTimeMillis()
+        val isLinkPkg = packageName == "com.rokidlab.rokidlink"
+        val localVersionName = runCatching {
+            @Suppress("DEPRECATION")
+            session.appContext.packageManager
+                .getPackageArchiveInfo(apkFile.absolutePath, 0)?.versionName
+        }.getOrNull()
         // 用 lateinit 让 lambda 可以捕获自身构造完成后的引用
         lateinit var myOp: CxrAppOperation
         myOp = CxrAppOperation(
@@ -125,20 +142,93 @@ class ConnectionService(private val session: com.rokidlab.phone.glasses.CxrLHiRo
             onReady = { link ->
                 android.util.Log.i("CxrLInstall", "connectAndUpload: onReady! Starting appUploadAndInstall...")
                 session.onStatus(session.appContext.getString(R.string.cxrl_ready_installing))
+                // 投递最终判定：身份校验 + 状态收尾 + 回执。只调用一次，避免孤儿保护被绕过。
+                fun deliver(success: Boolean) {
+                    // 身份校验收尾：pendingOperation 被后续操作替换时本回调是迟到孤儿，
+                    // 状态绝不能碰（completeActiveOperation(myOp) 返回 false 跳过）；
+                    // 但结果必须透传 onInstallResult——否则调用方（引导页/设置页）永远
+                    // 等不到回执、updateBusy 不复位，界面卡死转圈（2026-12-01 真机）。
+                    val completed = completeActiveOperation(myOp)
+                    if (!completed) {
+                        android.util.Log.w("CxrLInstall", "connectAndUpload: onInstall orphan (pendingOp replaced), deliver result=$success only")
+                    } else {
+                        session.onStatus(if (success) session.appContext.getString(R.string.glasses_install_success) else session.appContext.getString(R.string.glasses_install_failed))
+                        session.onBusyChanged(false)
+                    }
+                    onInstallResult?.invoke(success)
+                }
+
                 link.appUploadAndInstall(apkFile.absolutePath, glassAppCallback(
                     onInstall = { success ->
-                        // 身份校验收尾：pendingOperation 被后续操作替换时本回调是迟到孤儿，
-                        // 状态绝不能碰（completeActiveOperation(myOp) 返回 false 跳过）；
-                        // 但结果必须透传 onInstallResult——否则调用方（引导页/设置页）永远
-                        // 等不到回执、updateBusy 不复位，界面卡死转圈（2026-12-01 真机）。
-                        val completed = completeActiveOperation(myOp)
-                        if (!completed) {
-                            android.util.Log.w("CxrLInstall", "connectAndUpload: onInstall orphan (pendingOp replaced), deliver result=$success only")
+                        // 眼镜 AssistServer 的 SilentInstaller 把状态码 1(STATUS_SUCCESS) 误判为失败、
+                        // 上报 Sys_Apk_Install_Failed → SDK 透传 false，但包其实已落地（2026-12-09
+                        // RokidLink + 眼镜商店 dm40 两次实证）。收到 false 时用系统 adbd 复核眼镜端
+                        // versionCode；确认已装目标版本则纠正为成功。复核是阻塞 IO，切后台线程；
+                        // 完成后回主线程投递，保持原有孤儿保护 / busy / 回执时序不变。
+                        if (!success && (expectedVersionCode > 0 || isLinkPkg)) {
+                            android.util.Log.i("CxrLInstall", "connectAndUpload: SDK reported false, verifying (pkg=$packageName expectedVC=$expectedVersionCode isLink=$isLinkPkg)")
+                            session.appScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                                // 装 RokidLink 重启 RFCOMM 隧道 ⇒ adbd 通道在回调后数秒内可能一直
+                                // channel busy；改为多轮重试，并用「装后新 hello linkVersion」作第二判据
+                                // （走 CXR 主链路，不受 adbd 争抢影响）。任一判据确认即纠正为成功。
+                                var resolved = false
+                                // ── 判据 C（首选，2026-12-09 新增）：SDK appIsInstalled ──
+                                // 走 CXR 主链路 binder，和误报 caps 是同一条通道，不依赖 RokidLink 进程、
+                                // 也不依赖 adbd 隧道。17:41 实测：装后新 RokidLink 没拉起、RFCOMM/adbd 断、
+                                // hello 一个没来——原 A/B 双判据同时失效；唯一活着的就是这条 binder 通道。
+                                // 只问「包在不在」这个客观事实，不看被 SilentInstaller 污染的 success boolean。
+                                val sdkInstalled = queryInstalledBySdk(link, packageName)
+                                android.util.Log.i("CxrLInstall", "connectAndUpload: appIsInstalled=$sdkInstalled (pkg=$packageName)")
+                                if (sdkInstalled == true) {
+                                    resolved = true
+                                } else {
+                                    // ── 判据 C 答 false / 超时都进复核循环（2026-12-12 修正）──
+                                    // 原来 false 被当成「确定失败」直接落盘：但 SilentInstaller 的 false
+                                    // 可能在 PackageManager 提交完成之前就到达（装包已落盘、查询还是旧快照），
+                                    // 且 packageName 若走文件名兜底（getPackageArchiveInfo 返 null），查询必答 false。
+                                    // 两种都是假失败，故 false 也复核，只是轮数少（3 轮≈6s）避免真空转。
+                                    val rounds = if (sdkInstalled == false) 3 else 10
+                                    verifyLoop@ for (attempt in 0 until rounds) {
+                                        if (attempt > 0) {
+                                            delay(2_000L)
+                                            // 判据 C'：重查 SDK，包可能刚提交完成（比 adbd 快且不占通道）
+                                            if (queryInstalledBySdk(link, packageName, 3_000L) == true) {
+                                                resolved = true
+                                                break@verifyLoop
+                                            }
+                                        }
+
+                                        // 判据 B（先查，瞬时无阻塞）：装 RokidLink 后，眼镜新进程经 CXR 主链路
+                                        // 上报的 hello 时间晚于本轮安装起点，且版本不低于本地 APK ⇒ 新包已在运行。
+                                        var helloOk = false
+                                        if (isLinkPkg && !localVersionName.isNullOrBlank()) {
+                                            val helloAt = GlassesHandshake.lastHelloAtMs
+                                            val glassesVer = GlassesHandshake.linkVersion
+                                            helloOk = helloAt > verifyStartAt && glassesVer != null &&
+                                                LinkVersionGate.compare(glassesVer, localVersionName) >= 0
+                                            android.util.Log.i("CxrLInstall", "connectAndUpload: verify attempt=$attempt helloAt=$helloAt (>start=${helloAt > verifyStartAt}) glassesVer=$glassesVer local=$localVersionName → helloOk=$helloOk")
+                                        }
+
+                                        // 判据 A（可能阻塞）：adbd 读眼镜端 versionCode（第三方包主用；RokidLink 通道恢复后也命中）
+                                        var adbOk = false
+                                        if (!helloOk && expectedVersionCode > 0) {
+                                            val verified = session.verifyGlassesApkVersion(packageName, expectedVersionCode)
+                                            adbOk = verified == true
+                                            android.util.Log.i("CxrLInstall", "connectAndUpload: verify attempt=$attempt adbd=$verified")
+                                        }
+
+                                        if (adbOk || helloOk) {
+                                            resolved = true
+                                            break@verifyLoop
+                                        }
+                                    }
+                                }
+                                android.util.Log.i("CxrLInstall", "connectAndUpload: final resolvedSuccess=$resolved (pkg=$packageName)")
+                                session.mainHandler.post { deliver(resolved) }
+                            }
                         } else {
-                            session.onStatus(if (success) session.appContext.getString(R.string.glasses_install_success) else session.appContext.getString(R.string.glasses_install_failed))
-                            session.onBusyChanged(false)
+                            deliver(success)
                         }
-                        onInstallResult?.invoke(success)
                     },
                 ))
             },
@@ -575,6 +665,42 @@ class ConnectionService(private val session: com.rokidlab.phone.glasses.CxrLHiRo
             session.operationStarted = false
             return true
         }
+    }
+
+    /**
+     * 判据 C：经 SDK `appIsInstalled` 查询眼镜端是否真的装了目标包（2026-12-09）。
+     *
+     * 走 CXR 主链路 binder（与 10ms 上报误报 caps 同一条通道），**不依赖 RokidLink 进程、
+     * 也不依赖 adbd 隧道**——刚好补上「装 RokidLink 后新进程未拉起 + adbd 断」这个双判据全失效的场景。
+     * 只问「包在不在」这个客观事实，不看被 SilentInstaller 误判的 success boolean。
+     *
+     * @return true=已安装 / false=未安装 / null=超时或异常（结果未知，调用方退回 A/B 兜底）
+     */
+    private suspend fun queryInstalledBySdk(link: CXRLink, packageName: String, timeoutMs: Long = 5_000L): Boolean? {
+        val deferred = CompletableDeferred<Boolean>()
+        val called = runCatching {
+            link.appIsInstalled(glassAppCallback(
+                onQuery = { installed ->
+                    android.util.Log.i("CxrLInstall", "queryInstalledBySdk: onQueryAppResult(installed=$installed) pkg=$packageName")
+                    if (deferred.isActive) deferred.complete(installed)
+                }
+            ))
+        }
+        if (called.isFailure) {
+            android.util.Log.w("CxrLInstall", "queryInstalledBySdk: appIsInstalled threw: ${called.exceptionOrNull()?.message}")
+            // SDK 调用抛异常前可能已覆盖全局 cbk，稳妥起见恢复一次
+            session.mainHandler.post { session.registerKeyQuizResumeListener(link) }
+            return null
+        }
+        val result = withTimeoutOrNull(timeoutMs) { deferred.await() }
+        if (result == null) {
+            android.util.Log.w("CxrLInstall", "queryInstalledBySdk: timeout after ${timeoutMs}ms pkg=$packageName")
+        }
+        // ⚠️ SDK 的 appIsInstalled 会用传入 cbk 覆盖全局 setCXRGlassAppCbk，
+        // 必须恢复 onGlassAppResume 监听，否则按键答题 / ASR 打断信号丢失。
+        // 放到主线程：与 registerKeyQuizResumeListener 历史上的调用线程一致。
+        session.mainHandler.post { session.registerKeyQuizResumeListener(link) }
+        return result
     }
 
     internal fun glassAppCallback(

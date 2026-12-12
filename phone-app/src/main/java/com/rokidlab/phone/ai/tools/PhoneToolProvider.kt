@@ -706,6 +706,18 @@ internal object PhoneToolProvider : ToolProvider {
                         if (!got || !launched) {
                             return "眼镜端投屏接收页拉起失败（眼镜未连接或未就绪），请检查连接后重试"
                         }
+                        // ★ 授权等待提示（2026-12-10）：系统授权框弹出后，工具线程会静默等待最长 35 秒。
+                        // 用户可能在后台场景（如操作抖音触发投屏），看不到 Lab 界面，必须主动提示：
+                        //   1. 眼镜端 TTS 播报 —— 视觉中心在眼镜时能听到
+                        //   2. 手机端 Toast —— 视觉中心在手机上时能看到
+                        val promptText = context.getString(R.string.screen_mirror_select_entire_screen)
+                        runCatching { app.cxrL?.sendTtsToGlass(promptText) }
+                        // Toast 必须在 UI 线程显示（工具执行线程无 Looper），runCatching 兜底 Activity 已销毁
+                        runCatching {
+                            (context as? android.app.Activity)?.runOnUiThread {
+                                android.widget.Toast.makeText(context, promptText, android.widget.Toast.LENGTH_LONG).show()
+                            }
+                        }
                         val consent = ScreenCaptureBroker.requestMirrorConsent(35_000L)
                             ?: return "没有完成录屏授权（用户取消或超时），投屏未开始"
                         if (consent.first != Activity.RESULT_OK) {

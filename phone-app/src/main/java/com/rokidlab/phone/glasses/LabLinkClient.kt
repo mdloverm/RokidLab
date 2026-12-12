@@ -1,10 +1,13 @@
 package com.rokidlab.phone.glasses
 
+import android.content.Context
+import com.rokidlab.phone.ai.ToolRegistry
 import com.rokidlab.protocol.Channels
 import com.rokidlab.protocol.LinkEndpoint
 import com.rokidlab.protocol.LinkTiming
 import com.rokidlab.protocol.MuxStream
 import com.rokidlab.protocol.StreamFramer
+import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.net.InetSocketAddress
 import java.net.Socket
@@ -14,6 +17,8 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.random.Random
+import org.json.JSONArray
+import org.json.JSONObject
 
 /**
  * LabLink 客户端（手机端，docs/lablink-protocol-design.md v3.1）
@@ -27,6 +32,8 @@ import kotlin.random.Random
  *   每轮建连前先调 [provisionSession] 确认令牌已引导 —— 未引导就连 = 白吃 AUTH 失败拉黑。
  * - 五条静态流（ctl/asr/confirm/media/bulk）开流后逐流挂读循环，消息经
  *   [StreamFramer] 分帧重组后回调 [onMessage]（流上消息边界；载荷沿用旧 4B 长度头语义）。
+ * - 服务端（眼镜端）开的偶数动态流 = 眼镜 APK 的工具调用请求：每条流一个专用线程，
+ *   读一条 `{"tool","args"}` JSON，执行 [ToolRegistry] 后把结果写回同一条流并半关闭。
  * - keepalive/判死内嵌于 [LinkEndpoint]（10s PING / 30s 无帧判死，双端对称）。
  * - 退避重连：建连后断开 1s 快速重连；一直建不起来指数退避到 30s 封顶（±20% 抖动）。
  *
@@ -76,10 +83,23 @@ class LabLinkClient(
      * sendCustomCmd 被拒」。默认 null = 旧实现，日志打 [DiscoverReasons.UNKNOWN]。
      */
     private val provisionFailureReason: () -> String? = { null },
+    /**
+     * 工具执行所需的 Context（工具调用流用；null = 该能力关闭，收到请求只回 "ERROR: ..."）。
+     * 默认 null 让 JVM 单测不必构造 Android Context。
+     */
+    private val context: Context? = null,
 ) {
     companion object {
         /** 眼镜端 LabLinkServer 监听端口（与其 LabLinkServer.DEFAULT_PORT 一致） */
         const val GLASSES_PORT = 7700
+
+        /** 五条静态流（本端开的奇数 id）：服务端发来的入站流不可能是这些 id */
+        private val STATIC_STREAM_IDS = setOf(
+            Channels.CTL, Channels.ASR, Channels.CONFIRM, Channels.MEDIA, Channels.BULK,
+        )
+
+        /** 眼镜端约定的「列出全部工具」伪工具名（RokidLink LabToolProvider 同值） */
+        private const val TOOL_LIST = "__list__"
 
         /** WiFi 建链超时（LinkTiming.WIFI_CONNECT_MS 同值；独立常量便于按端调参） */
         private const val WIFI_CONNECT_TIMEOUT_MS = 2_000
@@ -371,6 +391,16 @@ class LabLinkClient(
     }
 
     private val endpointListener = object : LinkEndpoint.Listener {
+        /**
+         * 入站流只可能来自眼镜端（服务端开偶数流）：那是「眼镜 APK → 眼镜 RokidLink →
+         * 本端」的工具调用请求。**不能**交给 attach 的分帧读循环（它会按消息帧重组、
+         * 永远等不到业务边界），必须起专用线程按「一条请求 = 一次 JSON」处理并回写结果。
+         */
+        override fun onStreamOpened(stream: MuxStream) {
+            if (stream.id in STATIC_STREAM_IDS) return
+            serveToolCall(stream)
+        }
+
         override fun onGoAway(code: Long) {
             closeSession("go-away($code)")
         }
@@ -402,6 +432,81 @@ class LabLinkClient(
             hasActiveSession = false
             logFn("session down ($reason) $snap")
             runCatching { onSessionDown?.invoke(reason) }
+        }
+    }
+
+    // ── 工具调用流（眼镜 APK → 眼镜 RokidLink → 本端）──
+
+    /**
+     * 处理服务端开的一条动态流：读一条 `{"tool":...,"args":"..."}` 请求，执行后把结果写回。
+     *
+     * 每条流一个专用线程：工具执行可能耗时数秒（网络 / ADB），绝不能占住 MuxSession 的读线程。
+     * 会话关闭时 MuxSession 会 RST 全部流（read 抛 IOException），本线程随之退出，不泄漏。
+     */
+    private fun serveToolCall(stream: MuxStream) {
+        val t = Thread({
+            var result = "ERROR: malformed tool request"
+            try {
+                val buf = ByteArray(8 * 1024)
+                val acc = ByteArrayOutputStream()
+                var request: JSONObject? = null
+                while (request == null) {
+                    val n = stream.read(buf)
+                    if (n == -1) break
+                    acc.write(buf, 0, n)
+                    // 首段就尝试解析：正常请求一帧写完，不必等 EOF 才开始执行
+                    request = parseToolRequest(acc.toByteArray())
+                }
+                if (request != null) {
+                    val tool = request.optString("tool").trim()
+                    val args = request.optString("args").ifBlank { "{}" }
+                    result = if (tool.isEmpty()) "ERROR: missing 'tool' field" else runLabTool(tool, args)
+                }
+                // fin=true：EOF 随数据帧一起到，对端据此判定结果读完（不依赖额外的 FIN 帧）。
+                // 对端发请求时刻意不带 FIN，所以这里紧接 close() 也不会触发 maybeFree 的
+                // removeStream —— 已入队的结果帧保证能发出去。
+                stream.write(result.toByteArray(Charsets.UTF_8), fin = true)
+            } catch (e: IOException) {
+                logFn("tool stream ${stream.id} io error: ${e.message}")
+            } catch (e: Exception) {
+                logFn("tool stream ${stream.id} failed: ${e.message}")
+                runCatching {
+                    stream.write("ERROR: ${e.message}".toByteArray(Charsets.UTF_8), fin = true)
+                }
+            } finally {
+                try { stream.close() } catch (_: Exception) {} // catch-ok: 半关闭收尾，失败由会话关闭兜底
+            }
+        }, "lablink-tool-${stream.id}").apply { isDaemon = true }
+        t.start()
+    }
+
+    /** 解析一条完整请求；不足一个 JSON 对象（分帧未齐）时返回 null，继续等下一段 */
+    private fun parseToolRequest(bytes: ByteArray): JSONObject? {
+        if (bytes.isEmpty()) return null
+        return try {
+            JSONObject(String(bytes, Charsets.UTF_8))
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    /** 同步执行工具（已在本流专用线程上）。任何失败都转成 "ERROR: ..." 回给眼镜端。 */
+    private fun runLabTool(tool: String, argsJson: String): String {
+        if (tool == TOOL_LIST) {
+            val names = ToolRegistry.allProviders
+                .flatMap { provider -> provider.tools().map { it.name } }
+                .distinct()
+                .sorted()
+            return JSONArray(names).toString()
+        }
+        val ctx = context ?: return "ERROR: tool bridge unavailable (no context)"
+        return try {
+            ToolRegistry.execute(ctx, tool, argsJson)
+        } catch (e: IllegalArgumentException) {
+            "ERROR: unknown tool '$tool'"
+        } catch (e: Exception) {
+            logFn("tool '$tool' failed: ${e.message}")
+            "ERROR: ${e.javaClass.simpleName}: ${e.message}"
         }
     }
 

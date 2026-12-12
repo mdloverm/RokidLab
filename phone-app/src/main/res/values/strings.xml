@@ -370,7 +370,7 @@
     <string name="chat_sessions_rename_title">重命名对话</string>
     <string name="chat_sessions_rename_hint">对话名称</string>
     <string name="chat_sessions_delete_title">删除这个对话？</string>
-    <string name="chat_sessions_delete_message">「%1$s」的全部消息将被删除，无法恢复。</string>
+    <string name="chat_sessions_delete_message">删除「%1$s」后无法恢复：消息、AI 记忆、草稿，以及该对话的全部设置（附加提示词、分组归属）将一并删除。</string>
     <string name="chat_sessions_records">对话记录图</string>
     <string name="chat_sessions_prompt">本会话提示词</string>
 
@@ -775,6 +775,7 @@
     <string name="chat_slash_cmd_summary">总结当前对话</string>
     <string name="chat_slash_cmd_plan">生成执行计划</string>
     <string name="chat_slash_clear_empty">当前没有可清空的消息</string>
+    <string name="chat_program_ended_hint">运行中的程序已结束（可能因空闲超时），这条消息将发给 AI</string>
     <string name="chat_slash_summary_prompt">请总结一下我们当前的对话要点</string>
     <string name="chat_slash_plan_prompt">请先帮我列出这个任务要做的步骤计划，使用 update_plan 工具输出 2~6 条带状态的步骤。暂时**不要执行任何工具**——计划出来后我确认了再执行。如果之前的对话里我已经说过要做什么，就基于那个内容来规划。</string>
     <string name="chat_slash_skill_insert">请使用技能「%1$s」：</string>
@@ -917,6 +918,8 @@
     <string name="chat_settings_model">模型名</string>
     <string name="chat_settings_image_input">图像理解</string>
     <string name="chat_settings_image_input_hint">拍照直接发给模型；不支持图像时自动转文字</string>
+    <string name="chat_settings_suggestions">快捷回复</string>
+    <string name="chat_settings_suggestions_hint">空对话首屏的 6 个建议词；关掉只留问候</string>
     <string name="chat_settings_expand_trace">展开过程</string>
     <string name="chat_settings_expand_trace_hint">显示思考、工具调用与 token；关掉只留标题</string>
     <!-- 模型能力（llm 接缝）：图像开关的可用性由能力结论决定，不再让用户自己猜 -->
@@ -1288,6 +1291,7 @@
     <string name="chat_kb_semantic_index_now">立即索引</string>
     <string name="chat_kb_semantic_indexing">正在索引 %1$d/%2$d 块…</string>
     <string name="chat_kb_semantic_status_ready">已索引 %1$d/%2$d 块 · %3$s</string>
+    <string name="chat_kb_semantic_status_over_limit">已索引 %1$d 块，超过单次扫描上限 %2$d 块：语义检索已暂停，当前仅关键词检索生效。请精简知识库后重建索引</string>
     <string name="chat_kb_semantic_status_pending">%1$d/%2$d 块已索引，点「重建索引」补齐</string>
     <string name="chat_kb_semantic_status_off">未开启（当前为纯关键词检索）</string>
     <string name="chat_kb_semantic_detect_failed">未检测到可用的嵌入模型：当前服务商可能不支持 embeddings，可手动填写模型名后再试</string>
@@ -1299,7 +1303,7 @@
     <string name="chat_clear">清空对话</string>
     <string name="chat_ambient_listen">持续听周围</string>
     <string name="chat_subtitle_ambient">聆听模式 · 眼镜播报</string>
-    <string name="chat_clear_confirm">清空当前对话的聊天记录？清空后不可恢复，同时会清空该对话的 AI 上下文记忆。</string>
+    <string name="chat_clear_confirm">清空当前对话的聊天记录与 AI 上下文记忆？清空后不可恢复。对话本身会保留在列表里，附加提示词等设置不变。</string>
     <!-- 审计修 2026-10-26：清空被生成门禁拦下时的可见提示 -->
     <string name="chat_clear_blocked_generating">AI 正在生成回复，暂时无法清空对话</string>
 
@@ -1635,6 +1639,10 @@
     <string name="ai_tool_run_shell_desc">在手机的 Linux 环境执行命令，需先安装执行环境</string>
     <string name="ai_tool_install_packages_name">安装软件包</string>
     <string name="ai_tool_install_packages_desc">在本机 Linux 环境里装软件（联网下载，先经你确认）</string>
+    <string name="ai_tool_build_apk_name">编译 APK</string>
+    <string name="ai_tool_build_apk_desc">用本机 APK 编译工具链编译 Android 应用；可自动推送到眼镜安装</string>
+    <string name="ai_tool_create_glasses_project_name">创建眼镜项目</string>
+    <string name="ai_tool_create_glasses_project_desc">在 /mnt/lab/ 下一键生成 Rokid 眼镜端 Android 项目骨架（Java 源码），可立即编译推眼镜</string>
     <string name="ai_tool_start_web_preview_name">启动网页预览</string>
     <string name="ai_tool_start_web_preview_desc">在本机 Linux 环境启动持续运行的网页服务，聊天里可实时预览页面效果</string>
     <string name="ai_tool_stop_web_preview_name">停止网页预览</string>
@@ -1762,6 +1770,7 @@
     <string name="ai_tool_screen_mirror_desc">把手机屏幕实时投到眼镜上或停止投屏</string>
     <string name="ai_tool_screen_mirror_glasses_name">眼镜投屏</string>
     <string name="ai_tool_screen_mirror_glasses_desc">把眼镜屏幕实时投到手机上，或停止、查看眼镜投屏状态</string>
+    <string name="screen_mirror_select_entire_screen">请在手机上选择「共享整个屏幕」</string>
     <string name="ai_tool_search_past_conversations_name">检索历史对话</string>
     <string name="ai_tool_search_past_conversations_desc">在历史聊天记录里检索</string>
     <string name="ai_tool_expand_domain_name">展开工具域</string>
@@ -2531,6 +2540,10 @@
     <string name="local_exec_ffmpeg_name">FFmpeg</string>
     <string name="local_exec_ffmpeg_hint">音视频转码/压缩/剪辑/抽音频 · 下载约 51 MB、装后约 102 MB</string>
     <string name="local_exec_ffmpeg_ready_hint">已就绪：聊天里可直接让 AI 处理音视频</string>
+    <string name="local_exec_apk_toolchain_name">APK 编译工具链</string>
+    <string name="local_exec_apk_toolchain_hint">aapt + javac + D8 + apksigner · 依赖 Java · 下载约 100 MB，需数分钟</string>
+    <string name="local_exec_apk_toolchain_ready_hint">已就绪：聊天里可让 AI 生成 APK 并推送到眼镜</string>
+    <string name="local_exec_apk_toolchain_no_java_hint">请先安装 Java (OpenJDK 21)</string>
     <string name="local_exec_addon_install">安装</string>
     <string name="local_exec_enable">开通</string>
     <string name="local_exec_apt_update">更新软件源</string>

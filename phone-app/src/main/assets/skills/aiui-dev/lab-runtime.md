@@ -18,6 +18,7 @@
    - **手机上先看不用装**：刚写完的项目直接 open_aiui_app(target=phone, appName=项目名) 就会就地打包并浮出演示卡片 —— 改一版看一眼只要几秒，确认满意了再 install_aiui_project 送到眼镜。
    - install_aiui_project 只负责打包推送到眼镜（只推不自动开）。
 3. **改已有项目**先 read_code_file 读回真源码（只传 project 返回清单，带 file 读全文），只改受影响处后同名覆盖写回再重装。禁止凭印象整页重编。
+4. **多页面项目**：结构固定 `app.json` + `pages/<页面名>/<页面名>.ink`；app.json 的 `pages` 数组列全页面路径、第一个是首页，**增删页面/改页面名后必须同步 pages 数组**（否则眼镜渲染层找不到入口报错）。页面跳转用 `Lab.callTool('open_aiui_page', { page: 'pages/settings/settings' })`（**不是** window.location）。生成顺序：先写 app.json 填满 pages，再逐页写 .ink，最后 install_aiui_project 打包。
 
 ### 单次输出硬上限（★大文件出错根因）
 
@@ -177,6 +178,9 @@ page { width: 450px; height: 360px; background-color: #000000FF; overflow: hidde
 
 ## 8. 交付纪律
 
+- **禁止用 HTML 冒充 AIUI 应用**：眼镜引擎解析不了 HTML，交出去就是黑屏——页面必须写 .ink SFC 四块结构（`<script def>` + `<script setup>` + `<page>` + `<style>`，硬性规范见 §6）。
+- **写完必须 open_aiui_app(target="phone") 就地演示自检**：页面真的渲染出来（非黑屏/空白/JS 报错）才算交付，眼镜版另说「要装到眼镜上吗」。单 `.ink` 建议 ≤150 行，游戏/复杂页面把逻辑拆成多文件分多次写（§1 单次输出硬上限）；音频提前调度用 `AudioContext.start(time)`，打击音效/倒计时滴答才用 Web Audio 合成。
+- **任务中途失败/用户叫停时删残缺**：用 delete_file 删掉已落盘的残缺文件（整个项目：project 传项目名、path 留空），不许留只有 app.json 没有页面的半个项目。
 - 只通过 save_code_file 落盘；回复 ≤ 3 句、纯文本、无代码围栏、无源码转述。
 - 用户只说「做个支持手柄的 XX」时直接套官方模板/设计规范产出，不必再询问。
 - 彩色项目交付自检（官方 checklist 不含此项，随同步会丢，故钉在本文）：**每页 CSS 已按 §2.4 全彩 token 重写** + open_aiui_app(target=phone,color=true) 两步都做了才算完成；对旧绿色项目做彩色版必须逐页重写配色，**只补 color=true 不算合格**。

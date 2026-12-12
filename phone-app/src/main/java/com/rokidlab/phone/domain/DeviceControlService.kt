@@ -182,7 +182,14 @@ class DeviceControlService(private val session: com.rokidlab.phone.glasses.CxrLH
             android.util.Log.i("CxrLInstall", "installApk: 无在建会话（cxrLink=null，多为 query 结束时的 cleanup），跳过恢复等待，直接新建会话安装")
         }
         val targetHostApp = session.hostApp
-        android.util.Log.i("CxrLInstall", "installApk: session.hostApp=$targetHostApp, packageName=$packageName, apkFile=$apkFile")
+        // 读本地 APK 的 versionCode，供 SDK 误报 false 时用 adbd 复核眼镜端是否真装上新版本
+        // （2026-12-09 SilentInstaller statusCode=1 误判 bug；读不到时传 -1 关闭复核，保持原判定）
+        val expectedVersionCode = runCatching {
+            @Suppress("DEPRECATION")
+            session.appContext.packageManager
+                .getPackageArchiveInfo(apkFile.absolutePath, 0)?.longVersionCode ?: -1L
+        }.getOrDefault(-1L)
+        android.util.Log.i("CxrLInstall", "installApk: session.hostApp=$targetHostApp, packageName=$packageName, apkFile=$apkFile, expectedVersionCode=$expectedVersionCode")
         if (!session.hasGlassesOperationPrerequisites(targetHostApp, requestAuthorizationIfMissing = true)) {
             android.util.Log.w("CxrLInstall", "installApk: prerequisites check FAILED (wifi=${session.isWifiEnabled()}, tokenBlank=${session.token.isNullOrBlank()})")
             onInstallResult?.invoke(false)
@@ -194,7 +201,7 @@ class DeviceControlService(private val session: com.rokidlab.phone.glasses.CxrLH
         session.onBusyChanged(true)
         runCatching {
             session.onStatus(session.appContext.getString(R.string.detected_package, packageName))
-            session.connection.connectAndUpload(authToken, targetHostApp, packageName, apkFile, onInstallResult)
+            session.connection.connectAndUpload(authToken, targetHostApp, packageName, apkFile, onInstallResult, expectedVersionCode)
         }.onFailure { error ->
             android.util.Log.e("CxrLInstall", "installApk: exception: ${error.javaClass.simpleName}: ${error.message}")
             session.onStatus(session.appContext.getString(R.string.cxrl_failed_msg, error.message ?: error.javaClass.simpleName))

@@ -47,12 +47,18 @@ data class KbHit(
 /**
  * 向量索引状态（给管理界面展示「已索引 a / 共 b 块」用）。
  * [model] 为空表示当前没有任何块建立过向量索引。
+ * [scanLimit] 是语义通道的暴力扫描块上限（由 [vectorStatus] 从检索护栏同源填入）：
+ * 已索引块数超过它时检索会静默退化为纯 BM25，UI 必须据此显式提示，不能用「已就绪」掩盖降级。
  */
 data class KbVectorStatus(
     val totalChunks: Int,
     val embeddedChunks: Int,
     val model: String,
-)
+    val scanLimit: Int,
+) {
+    /** 已索引块数超过扫描上限 ⇒ 语义通道实际被跳过，只有关键词检索生效 */
+    val overScanLimit: Boolean get() = embeddedChunks > scanLimit
+}
 
 /**
  * 一份文档的完整正文。
@@ -107,6 +113,9 @@ object KnowledgeBase {
 
     /** BM25 tf 饱和系数（k1） */
     private const val BM25_K1 = 1.2
+
+    /** BM25 块长归一系数（b）：0 关闭长度惩罚，1 完全按块长归一；0.75 是标准经验值 */
+    private const val BM25_B = 0.75
 
     // ── 混合检索（v3：词法 BM25 + 语义向量，RRF 融合）──
     /** RRF（Reciprocal Rank Fusion）常数：越大两路排名差异越平缓，60 是论文经验值 */
@@ -528,8 +537,8 @@ object KnowledgeBase {
                 emptyList()
             }
 
-        // 截断到 MAX_QUERY_TOKENS（见该常量注释）；tokenize 返回 Set，截完仍需是 Set
-        val tokens = tokenize(query).take(MAX_QUERY_TOKENS).toSet()
+        // 截断到 MAX_QUERY_TOKENS（见该常量注释）；queryTokens 含单字兜底，返回 Set
+        val tokens = queryTokens(query).take(MAX_QUERY_TOKENS).toSet()
         if (tokens.isEmpty()) {
             // 纯标点/无词法 token：词法通道无信号，语义可用则直接用语义排序
             if (vecRanked.isEmpty()) return emptyList()
@@ -560,13 +569,22 @@ object KnowledgeBase {
             }
         }
 
-        // 3) IDF 混合评分（N = 全库块数，与旧口径一致）
-        val total = database.rawQuery("SELECT COUNT(*) FROM chunks", null).use { c ->
-            if (c.moveToFirst()) c.getInt(0) else rows.size
+        // 3) IDF 混合评分（N = 全库块数；avgdl = 全库平均块长，供 BM25 长度归一）
+        //    COUNT 与 AVG(LENGTH) 合并为同一条查询，零额外往返；中文/ASCII 下 SQLite LENGTH 与
+        //    Kotlin String.length 口径一致（均为每个汉字/ASCII 记 1），仅有 emoji 等增补平面字符例外。
+        var total = rows.size
+        var avgdl = 1.0
+        database.rawQuery(
+            "SELECT COUNT(*), COALESCE(AVG(LENGTH(text)), 0) FROM chunks", null,
+        ).use { c ->
+            if (c.moveToFirst()) {
+                total = c.getInt(0)
+                avgdl = c.getDouble(1).coerceAtLeast(1.0) // 空库/空文本兜底，避免除零
+            }
         }
         data class Bm(val id: Long, val hit: KbHit)
         val bmRanked = rows.mapNotNull { row ->
-            val score = scoreTextHybrid(row.text, tokens, df, total)
+            val score = scoreTextHybrid(row.text, tokens, df, total, avgdl)
             if (score > 0) Bm(row.id, KbHit(row.text, row.docName, row.chunkIdx, score)) else null
         }.sortedByDescending { it.hit.score }
 
@@ -829,7 +847,11 @@ object KnowledgeBase {
     // 语义向量索引（v3）
     // ═══════════════════════════════════════════════════
 
-    /** 向量索引状态：总块数 / 已嵌入块数 / 当前索引所用模型 */
+    /**
+     * 向量索引状态：总块数 / 已嵌入块数 / 当前索引所用模型 / 扫描上限。
+     * [KbVectorStatus.overScanLimit] 为 true 时，检索侧会静默跳过语义通道（见
+     * [vectorCandidates] 的扫描护栏），UI 据此把「已就绪」改写为明确的降级提示。
+     */
     fun vectorStatus(context: Context): KbVectorStatus {
         val database = db(context)
         var total = 0
@@ -843,7 +865,7 @@ object KnowledgeBase {
         val model = database.rawQuery(
             "SELECT embedding_model FROM chunks WHERE embedding IS NOT NULL LIMIT 1", null,
         ).use { c -> if (c.moveToFirst()) c.getString(0) ?: "" else "" }
-        return KbVectorStatus(total, embedded, model)
+        return KbVectorStatus(total, embedded, model, VECTOR_SCAN_MAX_CHUNKS)
     }
 
     /** 清空全部向量（关闭语义检索 / 换模型重建前调用）。正文块一行不动。 */
@@ -957,6 +979,27 @@ object KnowledgeBase {
     // 内部工具
     // ═══════════════════════════════════════════════════
 
+    /**
+     * 查询 token 化：仅[查询侧]在 2-gram 切不出任何 token 时降级为单字 token。
+     *
+     * [tokenize] 对中文固定 2-gram，单汉字查询（如"猫"）会切出空集 ⇒ 词法通道整条缺席、
+     * 明明库里有"猫"却 0 命中。这里兜底：query 去掉标点后若只剩 1 个汉字或 1 个字母/数字，
+     * 就把该单字符作为 token（LIKE '%猫%' + BM25 单字计数都可正常工作）。
+     *
+     * ⚠️ 只用于 searchHits 的查询 token；[tooSimilar] 的文档分词仍走 [tokenize]，
+     *    否则共享任一单字都会被判重复，去重会失效。
+     */
+    internal fun queryTokens(query: String): Set<String> {
+        val regular = tokenize(query)
+        if (regular.isNotEmpty()) return regular
+        val trimmed = query.trim()
+        if (trimmed.length == 1) {
+            val ch = trimmed[0]
+            if (ch.isChineseChar() || ch.isLetterOrDigit()) return setOf(trimmed)
+        }
+        return emptySet()
+    }
+
     /** 关键词提取：中文 2-gram + 英文/数字整词，过滤标点 */
     private fun tokenize(text: String): Set<String> {
         val tokens = mutableSetOf<String>()
@@ -1007,17 +1050,25 @@ object KnowledgeBase {
     }
 
     /**
-     * BM25 式混合评分：Σ idf(t) × tf·(k1+1)/(tf+k1)。
-     * idf = ln(1 + (N-df+0.5)/(df+0.5))，稀有词（df 小）得分高、常见词得分低；
-     * tf 项 k1 饱和（k1=1.2），重复出现增益递减，防止单块堆词刷分。
+     * BM25 式混合评分：Σ idf(t) × tf·(k1+1) / (tf + k1·(1−b+b·dl/avgdl))。
+     * - idf = ln(1 + (N−df+0.5)/(df+0.5))，稀有词（df 小）得分高、常见词得分低；
+     * - tf 经 k1 饱和（k1=1.2），重复出现增益递减，防止单块堆词刷分；
+     * - 长度归一 (1−b+b·dl/avgdl)（b=0.75）：dl=avgdl 时因子=1、退化为旧口径；
+     *   长块 dl 大 ⇒ 分母变大 ⇒ 得分降低，短块精确命中不再被长块堆词压过。
+     *
+     * 可见性 internal 仅为纯 JVM 单测锁定公式口径（idf/长度归一/大小写），不参与外部 API。
      */
-    private fun scoreTextHybrid(text: String, tokens: Set<String>, df: Map<String, Int>, totalDocs: Int): Double {
+    internal fun scoreTextHybrid(
+        text: String, tokens: Set<String>, df: Map<String, Int>, totalDocs: Int, avgdl: Double,
+    ): Double {
         var score = 0.0
         // ⚠️ 计数必须**大小写不敏感**：df 与候选块都来自 SQLite 的 LIKE（对 ASCII 不区分大小写），
         //    若这里用区分大小写的 indexOf，英文查询就会出现"候选块查得到、得分却全是 0"
         //    ⇒ 最终 0 命中，用户看到的是"文档里明明写着却说没有"（如查 "HOW TO CONNECT"、
         //    文档里是 "How to connect"）。两段评分口径必须一致。
         val lower = text.lowercase()
+        val dl = text.length.toDouble().coerceAtLeast(1.0)
+        val lenNorm = 1.0 - BM25_B + BM25_B * dl / avgdl.coerceAtLeast(1.0)
         for (token in tokens) {
             val dfv = df[token] ?: continue
             if (dfv <= 0) continue
@@ -1030,7 +1081,7 @@ object KnowledgeBase {
                 tf++
                 idx = lower.indexOf(t, idx + t.length)
             }
-            if (tf > 0) score += idf * (tf * (BM25_K1 + 1)) / (tf + BM25_K1)
+            if (tf > 0) score += idf * (tf * (BM25_K1 + 1)) / (tf + BM25_K1 * lenNorm)
         }
         return score
     }

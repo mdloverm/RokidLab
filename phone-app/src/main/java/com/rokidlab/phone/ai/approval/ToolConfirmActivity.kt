@@ -57,6 +57,37 @@ class ToolConfirmActivity : AppCompatActivity() {
         @Volatile
         private var active: ToolConfirmActivity? = null
 
+        /**
+         * 眼镜手势应答了手机通道确认后，从外部关闭本页（2026-12-11）。
+         *
+         * 手势的回执已由 [PhoneToolConfirmChannel.resolveByMotion] 走 onUserAnswer 写定，
+         * 这里**只做 UI 收尾**：置 [answered] 防止 [onDestroy] 再以"没问到"重复回执覆盖结果。
+         * 用实例 handler post 到主线程（手势在 motion-rule-exec worker 线程触发）。
+         * id 不匹配时不动作 —— 迟到的外部关闭不能误伤后来新弹的确认页。
+         */
+        fun dismissOnExternalAnswer(requestId: String) {
+            active?.let { page ->
+                page.handler.post {
+                    if (active === page && page.requestId == requestId) {
+                        page.answered = true
+                        page.finish()
+                    }
+                }
+            }
+        }
+
+        /** 用户叫停/代际抢占时同步关闭当前确认页（[PhoneToolConfirmChannel.abortAll] 调用）。 */
+        fun dismissAllOnExternalAbort() {
+            active?.let { page ->
+                page.handler.post {
+                    if (active === page) {
+                        page.answered = true
+                        page.finish()
+                    }
+                }
+            }
+        }
+
         /** 构造拉起本页的 Intent（[PhoneToolConfirmChannel] 是唯一调用方，保证入参格式唯一） */
         fun createIntent(
             context: Context,

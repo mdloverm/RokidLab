@@ -11,7 +11,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.DeleteSweep
+import androidx.compose.material.icons.filled.ClearAll
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Hearing
 import androidx.compose.material.icons.filled.PhoneAndroid
@@ -185,8 +185,10 @@ internal fun ChatHeader(
                 .size(ICON_BUTTON_SIZE)
                 .revealable(TourKey.CHAT_CLEAR, revealState, RevealShape.Circle, PaddingValues(2.dp)),
         ) {
+            // 清空对话（2026-12-10 用户反馈：此前用 DeleteSweep 垃圾桶造型 + 红色，
+            // 观感是"删除对话"——实际语义是清空消息、对话本身保留。换 ClearAll 去"删除"化。）
             Icon(
-                imageVector = Icons.Filled.DeleteSweep,
+                imageVector = Icons.Filled.ClearAll,
                 contentDescription = stringResource(R.string.chat_clear),
                 tint = BrewCoral,
                 modifier = Modifier.size(ICON_SIZE),

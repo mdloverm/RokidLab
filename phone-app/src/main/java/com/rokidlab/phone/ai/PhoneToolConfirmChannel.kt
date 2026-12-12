@@ -71,6 +71,8 @@ internal object PhoneToolConfirmChannel : ApprovalGate.ConfirmResolver {
      * 导致"用户已取消"被读成"没问到" ⇒ 副作用按 PROCEED 静默放行。
      */
     private class Waiter {
+        /** 挂起时刻：并发多个确认时 [resolveByMotion] 按它取最早的一个应答 */
+        val createdAt = System.currentTimeMillis()
         val latch = CountDownLatch(1)
         @Volatile var allowed = false
 
@@ -106,6 +108,32 @@ internal object PhoneToolConfirmChannel : ApprovalGate.ConfirmResolver {
     override fun isAvailable(): Boolean {
         val ctx = appContext ?: return false
         return PermissionBridge.canLaunchUi(ctx)
+    }
+
+    /**
+     * 是否有等待中的**手机端**确认 —— 眼镜手势引擎（[MotionRuleEngine]）据此把点头/摇头
+     * 接管到本通道。与 [GlassToolConfirmChannel.approvalPending] 同语义，只是通道不同。
+     */
+    fun approvalPending(): Boolean = pending.isNotEmpty()
+
+    /**
+     * 眼镜手势应答手机端确认（2026-12-11）：App 前台时闸门选手机通道，眼镜上只有过程卡
+     * 没有文字条；此前手势只看眼镜通道 pending，于是用户在眼镜上点头/摇头全无反应。
+     *
+     * 走与手机按钮**完全相同**的认领路径 [onUserAnswer]（内部 `pending.remove` = 先到先得），
+     * 因此"眼镜点头"与"手机点允许/取消"并发时只有先到的一次生效，不会双回执、不会副作用执行两次。
+     *
+     * @return true = 认领成功（有等待者且已回执）；false = 已超时/已被其它路径应答
+     */
+    fun resolveByMotion(allowed: Boolean): Boolean {
+        val earliest = pending.entries.minByOrNull { it.value.createdAt }?.key ?: return false
+        val claimed = onUserAnswer(earliest, allowed = allowed, cancelled = !allowed)
+        if (claimed) {
+            Log.i(TAG, "phone confirm resolved by glasses motion (id=$earliest allowed=$allowed)")
+            // 眼镜点头已经批了，手机上那个透明确认页还挂着就是残留 —— 同步关掉它。
+            ToolConfirmActivity.dismissOnExternalAnswer(earliest)
+        }
+        return claimed
     }
 
     /**
@@ -159,6 +187,10 @@ internal object PhoneToolConfirmChannel : ApprovalGate.ConfirmResolver {
     ): ApprovalGate.ConfirmOutcome {
         val ctx = appContext ?: return ApprovalGate.ConfirmOutcome.NOT_ANSWERED
         if (!isAvailable()) return ApprovalGate.ConfirmOutcome.NOT_ANSWERED
+        // 2026-12-11：手机通道确认也要戴眼镜点头应答 ⇒ 发确认前必须保活 IMU 数据流+规则引擎，
+        // 否则眼镜过程卡写着「点头允许/摇头取消」而手势引擎因流陈旧空转，点头全无反应。
+        // 无在线眼镜时内部自行空转，本机模式零影响。
+        com.rokidlab.phone.glasses.MotionRuleEngine.ensureGestureAlive()
         val id = "pc-${System.currentTimeMillis()}-${seq.incrementAndGet()}"
         val waiter = Waiter()
         pending[id] = waiter
@@ -199,6 +231,10 @@ internal object PhoneToolConfirmChannel : ApprovalGate.ConfirmResolver {
             ApprovalGate.ConfirmOutcome.NOT_ANSWERED
         } finally {
             pending.remove(id)
+            // 与眼镜通道 confirmOutcome 的 finally 对齐：审批结算（应答/超时/叫停/中断）
+            // 即作废 armed 戳，否则残留旧戳会按"早于它的时间戳"过滤掉此后所有新手势，
+            // 表现为"叫停一次之后眼镜点头永久失效"。
+            com.rokidlab.phone.glasses.MotionRuleEngine.clearGestureArming()
         }
     }
 
@@ -245,6 +281,13 @@ internal object PhoneToolConfirmChannel : ApprovalGate.ConfirmResolver {
             it.latch.countDown()
         }
         pending.clear()
-        if (n > 0) Log.w(TAG, "aborted $n pending phone confirmations (aborted=$aborted)")
+        if (n > 0) {
+            // 2026-12-11 审计补：与眼镜通道 abortAll 对齐 —— 叫停/抢占后手机确认页不能
+            // 靠 40s 超时兜底才消失（用户已经叫停，却还看到一个能点允许的死弹窗），
+            // 立即关掉当前页；同步清 armed 戳，否则残留旧戳会滤掉此后所有新手势。
+            ToolConfirmActivity.dismissAllOnExternalAbort()
+            com.rokidlab.phone.glasses.MotionRuleEngine.clearGestureArming()
+            Log.w(TAG, "aborted $n pending phone confirmations (aborted=$aborted)")
+        }
     }
 }

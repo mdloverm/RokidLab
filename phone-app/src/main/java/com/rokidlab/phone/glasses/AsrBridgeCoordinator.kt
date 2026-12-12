@@ -542,6 +542,8 @@ internal class AsrBridgeCoordinator(
             },
             logFn = { Log.i(TAG, it) },
             provisionFailureReason = { lastDiscoverFailure },
+            // 眼镜端 APK 经眼镜 RokidLink 的 LabToolProvider 发来的工具调用流由本客户端执行
+            context = appContext,
         )
         labLinkClient = newClient
         LabDownlinkRouter.bind(newClient)

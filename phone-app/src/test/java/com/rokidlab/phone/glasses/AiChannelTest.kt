@@ -436,6 +436,34 @@ class AiChannelTest {
         assertEquals("", AiChannel.decodeProcessStep(AiChannel.encodeProcessStep("k", "l", "", "OK", "", "  "))!!.icon)
     }
 
+    @Test
+    fun `process_step 携带 hint 尾部可选字段往返且旧帧兜底空串`() {
+        // 2026-12-11：ask_user 二选一的确认卡提示带选项原文（第 9 字段，尾部可选，
+        // 与 kind/icon 同一套追加模式 —— 不升 SCHEMA_VERSION，旧端按原偏移解析照常工作）
+        val encoded = AiChannel.encodeProcessStep(
+            "ask_1", "请你拍板", "问题", "AWAITING_CONFIRM", "TOOL", "", "[点头]采纳  [摇头]重写",
+        )
+        // 位置 0–7 与 v4.10 逐字一致（尾部追加，不动既有偏移）
+        assertEquals(AiChannel.CMD_PROCESS_STEP, encoded[0])
+        assertEquals("1", encoded[1])
+        assertEquals("ask_1", encoded[2])
+        assertEquals("请你拍板", encoded[3])
+        assertEquals("问题", encoded[4])
+        assertEquals("AWAITING_CONFIRM", encoded[5])
+        assertEquals("TOOL", encoded[6])
+        assertEquals("", encoded[7])
+        assertEquals("[点头]采纳  [摇头]重写", encoded[8])
+        val f = AiChannel.decodeProcessStep(encoded)!!
+        assertEquals("[点头]采纳  [摇头]重写", f.hint)
+        // 旧手机端（8 字段，只有 icon）：hint 兜底空串 → 眼镜端回退缺省提示
+        val legacy = AiChannel.decodeProcessStep(
+            listOf(AiChannel.CMD_PROCESS_STEP, "1", "k1", "l", "d", "AWAITING_CONFIRM", "TOOL", "search"),
+        )!!
+        assertEquals("", legacy.hint)
+        // 显式空白串同样归为空（回退缺省提示，不把空白上屏）
+        assertEquals("", AiChannel.decodeProcessStep(AiChannel.encodeProcessStep("k", "l", "", "OK", "TOOL", "", "  "))!!.hint)
+    }
+
     // ── 版本契约总检 ──
 
     @Test

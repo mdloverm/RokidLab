@@ -371,7 +371,7 @@
     <string name="chat_sessions_rename_title">Rename chat</string>
     <string name="chat_sessions_rename_hint">Chat name</string>
     <string name="chat_sessions_delete_title">Delete this chat?</string>
-    <string name="chat_sessions_delete_message">All messages in \"%1$s\" will be deleted permanently.</string>
+    <string name="chat_sessions_delete_message">Deleting \"%1$s\" cannot be undone: its messages, AI memory, drafts and all settings (extra prompt, group) are removed together.</string>
     <string name="chat_sessions_records">Conversation graph</string>
     <string name="chat_sessions_prompt">Session prompt</string>
 
@@ -773,6 +773,7 @@
     <string name="chat_slash_cmd_summary">Summarize conversation</string>
     <string name="chat_slash_cmd_plan">Plan the task</string>
     <string name="chat_slash_clear_empty">No messages to clear</string>
+    <string name="chat_program_ended_hint">The running program has ended (possibly idle timeout); this message goes to the AI</string>
     <string name="chat_slash_summary_prompt">Please summarize our conversation so far</string>
     <string name="chat_slash_plan_prompt">Please first create a step-by-step plan for this task using the update_plan tool with 2 to 6 steps. Do NOT execute any tools yet - I will confirm the plan before you start. If I already described what to do earlier in this chat, build the plan from that context.</string>
     <string name="chat_slash_skill_insert">Use the %1$s skill: </string>
@@ -898,6 +899,8 @@
     <string name="chat_settings_model">Model</string>
     <string name="chat_settings_image_input">Image understanding</string>
     <string name="chat_settings_image_input_hint">Send photos to the model; OCR fallback if unsupported</string>
+    <string name="chat_settings_suggestions">Quick replies</string>
+    <string name="chat_settings_suggestions_hint">The 6 suggestions on the empty chat screen; off leaves only the greeting</string>
     <string name="chat_settings_expand_trace">Expand process</string>
     <string name="chat_settings_expand_trace_hint">Show thinking, tool calls and tokens; off = title only</string>
     <!-- Model capability (llm seam): the image switch is gated by a capability verdict, not by guesswork -->
@@ -1268,6 +1271,7 @@
     <string name="chat_kb_semantic_index_now">Index Now</string>
     <string name="chat_kb_semantic_indexing">Indexing %1$d/%2$d chunks…</string>
     <string name="chat_kb_semantic_status_ready">%1$d/%2$d chunks indexed · %3$s</string>
+    <string name="chat_kb_semantic_status_over_limit">%1$d chunks indexed, above the %2$d-chunk scan limit: semantic search is paused and only keyword search is active. Trim the knowledge base and rebuild the index</string>
     <string name="chat_kb_semantic_status_pending">%1$d/%2$d chunks indexed. Tap \"Rebuild Index\" to complete.</string>
     <string name="chat_kb_semantic_status_off">Off (keyword-only search)</string>
     <string name="chat_kb_semantic_detect_failed">No embedding model detected: the current provider may not support embeddings. You can enter a model name manually.</string>
@@ -1279,7 +1283,7 @@
     <string name="chat_clear">Clear Chat</string>
     <string name="chat_ambient_listen">Listen nearby</string>
     <string name="chat_subtitle_ambient">Listening · Glass Playback</string>
-    <string name="chat_clear_confirm">Clear messages of this conversation? This cannot be undone. The AI context memory of this conversation is cleared too.</string>
+    <string name="chat_clear_confirm">Clear the messages and AI context memory of this conversation? This cannot be undone. The conversation itself stays in the list; its settings (extra prompt etc.) are kept.</string>
     <!-- Audit fix 2026-10-26: visible hint when clear is blocked by generating gate -->
     <string name="chat_clear_blocked_generating">AI is generating a reply, cannot clear the chat now</string>
 
@@ -1614,6 +1618,10 @@
     <string name="ai_tool_run_shell_desc">Run commands in the Linux environment on the phone; install it first</string>
     <string name="ai_tool_install_packages_name">Install Packages</string>
     <string name="ai_tool_install_packages_desc">Install software in the on-device Linux environment (downloads; asks you first)</string>
+    <string name="ai_tool_build_apk_name">Build APK</string>
+    <string name="ai_tool_build_apk_desc">Build Android apps with the on-device APK toolchain; can auto-push to glasses</string>
+    <string name="ai_tool_create_glasses_project_name">Create Glasses Project</string>
+    <string name="ai_tool_create_glasses_project_desc">Scaffold a Rokid glasses Android project (Java) under /mnt/lab/, ready to build &amp; push</string>
     <string name="ai_tool_start_web_preview_name">Start Web Preview</string>
     <string name="ai_tool_start_web_preview_desc">Start a persistent web service in the on-device Linux environment for live preview in chat</string>
     <string name="ai_tool_stop_web_preview_name">Stop Web Preview</string>
@@ -1739,6 +1747,7 @@
     <string name="ai_tool_screen_mirror_desc">Mirror the phone screen to the glasses, or stop mirroring</string>
     <string name="ai_tool_screen_mirror_glasses_name">Glasses Mirror</string>
     <string name="ai_tool_screen_mirror_glasses_desc">Mirror the glasses screen to the phone, stop it, or check its status</string>
+    <string name="screen_mirror_select_entire_screen">Please select "Share entire screen" on your phone</string>
     <string name="ai_tool_search_past_conversations_name">Search Past Chats</string>
     <string name="ai_tool_search_past_conversations_desc">Search past chat history</string>
     <string name="ai_tool_expand_domain_name">Expand tool domain</string>
@@ -2508,6 +2517,10 @@
     <string name="local_exec_ffmpeg_name">FFmpeg</string>
     <string name="local_exec_ffmpeg_hint">Transcode, compress, trim or extract audio from media · ~51 MB download, ~102 MB installed</string>
     <string name="local_exec_ffmpeg_ready_hint">Ready: ask the AI to process audio/video right in chat</string>
+    <string name="local_exec_apk_toolchain_name">APK Toolchain</string>
+    <string name="local_exec_apk_toolchain_hint">aapt + javac + D8 + apksigner · requires Java · ~100 MB download, takes minutes</string>
+    <string name="local_exec_apk_toolchain_ready_hint">Ready: ask the AI to generate APKs and push to glasses</string>
+    <string name="local_exec_apk_toolchain_no_java_hint">Please install Java (OpenJDK 21) first</string>
     <string name="local_exec_addon_install">Install</string>
     <string name="local_exec_enable">Enable</string>
     <string name="local_exec_apt_update">Updating package index</string>

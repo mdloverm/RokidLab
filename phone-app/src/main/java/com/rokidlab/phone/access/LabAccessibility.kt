@@ -335,6 +335,28 @@ internal object LabAccessibility {
             .getOrDefault(false)
     }
 
+    /**
+     * 对**当前聚焦的输入框**发送「回车/搜索/发送」（2026-12-10）。
+     *
+     * 无障碍没有全局的 enter 动作（[Key] 里都是 AOSP `GLOBAL_ACTION_*`），要提交搜索/发送，
+     * 只能对聚焦的可编辑节点 `performAction(ACTION_IME_ENTER)`（API 30+ 才有，本项目 minSdk 已满足）。
+     * 找不到聚焦输入框或节点不可编辑时返回 false，由调用方给出「先点一下输入框」的引导。
+     */
+    fun pressImeEnter(): Boolean {
+        val service = LabAccessibilityService.instance ?: return false
+        val root = service.rootInActiveWindow ?: return false
+        val focused = runCatching { root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) }.getOrNull()
+            ?: return false
+        if (!focused.isEditable) return false
+        // ACTION_IME_ENTER 是 AccessibilityAction 对象（API 30），用 performAction(AccessibilityAction) 重载；
+        // 本函数只在 ensureReady()（要求 API ≥ 30）通过后被调用，不会在 API 29 上触达该字段。
+        return runCatching {
+            focused.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
+        }
+            .onFailure { Log.w(TAG, "ACTION_IME_ENTER failed: ${it.message}") }
+            .getOrDefault(false)
+    }
+
     // ═══════════════════ 文本输入 ═══════════════════
 
     /** 输入文本的结果（密码框拒绝是**能力边界**，不是失败，所以单列一档） */

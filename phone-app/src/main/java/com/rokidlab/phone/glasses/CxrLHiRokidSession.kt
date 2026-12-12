@@ -1007,6 +1007,36 @@ class CxrLHiRokidSession(
     }
 
     /**
+     * 复核眼镜端 APK 是否真的装上了目标版本（2026-12-09「装成功却报失败」误判兜底）。
+     *
+     * 背景：眼镜 AssistServer 的 `SilentInstaller` 把 `PackageInstaller.STATUS_SUCCESS(=1)`
+     * 误判为失败、上报 `Sys_Apk_Install_Failed`，CXR SDK 忠实透传 `onInstallAppResult(false)`
+     * —— 手机侧只有 SDK 回调一个判据，于是「包已落地、界面却提示失败」。RokidLink 与
+     * 眼镜商店装的第三方包（dm40）均复现，属眼镜系统通用 bug，SDK/文档均无解。
+     *
+     * 本方法走**系统 adbd**（WiFi 直连 :5555 或蓝牙 RFCOMM→BtTunnelServer→adbd:5555），
+     * 与 RokidLink 是否安装/授权无关（授权命令本身即经 adbd 下发，见 2026-12-09 日志实证），
+     * 故包刚落地即可权威复核。读 `dumpsys package` 的 versionCode 与本地 APK 比对：
+     * 眼镜端版本 >= 期望版本即认为新包装成（覆盖安装场景旧包也在，只查存在性不够）。
+     *
+     * @return true=确认装上目标版本；false=包在但版本偏旧/读不到；null=ADB 不可用（不表态，
+     *   调用方应保持 SDK 原始判定，不得据此强行判失败）
+     */
+    fun verifyGlassesApkVersion(packageName: String, expectedVersionCode: Long): Boolean? {
+        val client = getAdbShellClient() ?: return null
+        return runCatching {
+            val dumpsys = client.executeShellCommand(
+                "dumpsys package $packageName 2>/dev/null | grep -m1 versionCode", 10_000,
+            ).orEmpty()
+            // 形如 "    versionCode=36 minSdk=28" / "    versionCode=36"
+            val vc = Regex("""versionCode\s*=\s*(\d+)""").find(dumpsys)
+                ?.groupValues?.get(1)?.toLongOrNull() ?: return@runCatching null
+            Log.i(TAG, "verifyGlassesApkVersion: $packageName onGlasses=$vc expected=$expectedVersionCode")
+            vc >= expectedVersionCode
+        }.getOrNull()
+    }
+
+    /**
      * 经共享 ADB 会话从眼镜端 `dumpsys wifi` 抓当前真实 SSID（2026-11-17 WiFi 卡「网络名不可见」兜底）。
      *
      * 根因：眼镜端 RokidLink 无定位权限 ⇒ WifiManager.connectionInfo.ssid 恒 `<unknown ssid>`

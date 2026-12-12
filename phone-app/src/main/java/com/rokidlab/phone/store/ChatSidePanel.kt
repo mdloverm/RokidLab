@@ -2490,18 +2490,54 @@ private fun WebmPetView(skin: PetSkin, phase: String, scale: Float) {
         factory = { ctx ->
             android.webkit.WebView(ctx).apply {
                 setBackgroundColor(android.graphics.Color.TRANSPARENT)
+                // 首帧前不可见（与覆盖层同因，见 DshPetOverlay.buildWebView 的长注释）：
+                // video WebView 冷启动同样会先画出浅色/杂色底。只在首次装载时置 0，
+                // 后续 phase 换片（idle→busy）保持可见，否则每次动作都闪一下。
+                alpha = 0f
                 settings.allowFileAccess = true
-                settings.javaScriptEnabled = false
+                // 🎬 需要 JS 才能问 video 的就绪状态（HTML 是本类自己拼的、素材是本地
+                // webm，无外部输入，开启安全）。onPageFinished 只代表 HTML 解析完，
+                // 视频此时往往还没解码出首帧——按它淡入仍会看到白块。
+                settings.javaScriptEnabled = true
                 settings.mediaPlaybackRequiresUserGesture = false
                 // 触摸穿透：点击/拖拽归外层宠物容器，WebView 只当显示器
                 isEnabled = false
                 isClickable = false
                 isFocusable = false
+                webViewClient = object : android.webkit.WebViewClient() {
+                    override fun onPageFinished(view: android.webkit.WebView, url: String?) {
+                        super.onPageFinished(view, url)
+                        // 等 video.readyState >= HAVE_FUTURE_DATA(3) 再淡入；最多轮询 30 次
+                        // （约 1.5s）后兜底显示——宁可显示一个空透明块，也不能让宠物消失。
+                        var tries = 0
+                        fun poll() {
+                            if (view.alpha >= 1f) return
+                            view.evaluateJavascript(
+                                "(function(){var v=document.querySelector('video');return v?v.readyState:-1})()",
+                            ) { raw ->
+                                val st = raw?.trim()?.toIntOrNull() ?: -1
+                                if (st >= 3) {
+                                    view.animate().alpha(1f).setDuration(120L).start()
+                                } else if (tries++ < 30) {
+                                    view.postDelayed({ poll() }, 50L)
+                                } else {
+                                    view.alpha = 1f
+                                }
+                            }
+                        }
+                        view.postDelayed({ poll() }, 50L)
+                    }
+                }
             }
         },
         update = { wv ->
             if (wv.tag != html) {
+                val firstLoad = wv.tag == null
                 wv.tag = html
+                if (firstLoad) {
+                    // 只在首次装载置 0；显示由 onPageFinished 的 readyState 轮询驱动（自带兜底）
+                    wv.alpha = 0f
+                }
                 val dir = File(path).parent ?: "/"
                 wv.loadDataWithBaseURL("file://$dir/", html, "text/html", "utf-8", null)
             }

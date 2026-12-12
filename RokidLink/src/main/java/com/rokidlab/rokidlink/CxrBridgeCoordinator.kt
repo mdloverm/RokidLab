@@ -164,6 +164,15 @@ internal class CxrBridgeCoordinator(
     private var lastSelfHealMs = 0L
 
     /**
+     * 上一轮观测时手机是否在场（2026-12-10 修「手机强退→眼镜过程卡卡死」）：
+     * 手机进程被强杀时 CXR `onDisconnected` 不总触发（路由 stale），过程卡/确认面板
+     * 会永远挂在眼镜上。onDisconnected 之外唯一的清理时机是 [checkDownlinkHealth] 的
+     * no-client 分支 —— 用本标志只在「在场→离场」**跳变**时清一次，避免每 60s 空转清理。
+     */
+    @Volatile
+    private var lastWatchHadClient = false
+
+    /**
      * 下行订阅统一包装（任务 #4）：把同一个 [CXRServiceBridge.MsgCallback] 对象
      * 同时登记到 [LabDownlinkDispatcher]，让 LabLink 入站消息可以**原样复用**回调。
      *
@@ -185,6 +194,7 @@ internal class CxrBridgeCoordinator(
                     // 手机回到场：即时恢复内容型负载（IMU/HUD/watcher），不必等 60s 轮询；
                     // 完整的「Lab 是否真活着」仍由 checkDownlinkHealth 用 hasClient 复核。
                     ScreenStateHub.dispatchPhonePresence(true)
+                    lastWatchHadClient = true
                     // 常驻观测幂等兜底：init() 已无条件武装，正常路径此处直接 return；
                     // 仅防「断线重连先于 reconnect 任务的 init() 完成回调」的极窄窗口
                     armDownlinkWatch()
@@ -760,6 +770,21 @@ internal class CxrBridgeCoordinator(
         // 手机不在场（本地没有客户端连着）：不动手自愈，否则手机关机/在远处时会反复自杀重启；
         // 但要让内容型负载降频省电（2026-11-26：Lab 划掉后 IMU/HUD/watcher 空转）。
         if (!AsrPushServer.hasClient) {
+            // 🔴 2026-12-10 修「手机强退→眼镜过程卡卡死」：手机进程被强杀时
+            // CXR onDisconnected 不总触发（路由 stale），本分支是唯一能感知
+            // 「手机真的走了」的地方。只在在场→离场**跳变**时清一次手机驱动的
+            // overlay（过程卡/确认面板/图片层/图表查看器）——它们只由手机下行驱动，
+            // 手机没了就再也不会有 process_done/close 指令来收它们。
+            if (lastWatchHadClient) {
+                core.mainHandler.post {
+                    runCatching { processTimeline.release() }
+                    runCatching { toolConfirm.clear() }
+                    runCatching { overlays.release() }
+                    runCatching { chartViewer.release() }
+                    Log.i(TAG, "downlink watch: phone went away — phone-driven overlays released")
+                }
+            }
+            lastWatchHadClient = false
             downlinkBaseMs = now
             ScreenStateHub.dispatchPhonePresence(false)
             Log.i(TAG, "downlink watch: no client (phone away), content paused; " +
@@ -768,6 +793,7 @@ internal class CxrBridgeCoordinator(
         }
         // 手机在场：即时恢复内容型负载（onConnected 可能没覆盖到 LabLink-only 会话）。
         ScreenStateHub.dispatchPhonePresence(true)
+        lastWatchHadClient = true
         if (silentMs < DOWNLINK_SILENT_LIMIT_MS) {
             Log.d(TAG, "downlink watch: healthy, last downlink ${silentMs / 1000}s ago")
             return

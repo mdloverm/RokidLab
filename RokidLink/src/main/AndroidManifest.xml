@@ -211,6 +211,17 @@
             </intent-filter>
         </receiver>
 
+        <!-- Lab 工具 Provider：眼镜上第三方 APK 经 ContentResolver 调手机 Lab 的 AI 工具，
+             内部走既有 LabLink 复用流（LabLinkServer.callLabTool），不新建蓝牙连接。
+             ⚠️ 有意**不**加 android:permission：调用方是用户自己 side-load 的 APK，
+             自定义权限只会让「AI 生成的 APK 模板」被迫声明权限而更容易整条链失败；
+             危险操作的二次确认在手机端 ToolRegistry 内，本 Provider 只做转发。
+             与 app 同进程（LabLinkServer.active 是进程内单例，跨进程看不到）。 -->
+        <provider
+            android:name=".LabToolProvider"
+            android:authorities="com.rokidlab.rokidlink.tool"
+            android:exported="true" />
+
     </application>
 
 </manifest>

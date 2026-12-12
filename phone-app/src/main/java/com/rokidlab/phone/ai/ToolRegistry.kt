@@ -300,6 +300,8 @@ object ToolRegistry {
         com.rokidlab.phone.ai.tools.WebToolProvider,
         com.rokidlab.phone.ai.tools.FilesToolProvider,
         com.rokidlab.phone.ai.tools.ShellToolProvider,
+        com.rokidlab.phone.ai.tools.BuildApkToolProvider,
+        com.rokidlab.phone.ai.tools.CreateGlassesProjectToolProvider,
         com.rokidlab.phone.ai.tools.RunToolProvider,
         com.rokidlab.phone.ai.tools.WebPreviewToolProvider,
         com.rokidlab.phone.ai.tools.ScriptToolProvider,
@@ -328,7 +330,7 @@ object ToolRegistry {
     private var dynamicProviders: List<com.rokidlab.phone.ai.tools.ToolProvider> = emptyList()
 
     /** 静态 + 动态 provider 的全集（**唯一的工具来源**） */
-    private val allProviders: List<com.rokidlab.phone.ai.tools.ToolProvider>
+    internal val allProviders: List<com.rokidlab.phone.ai.tools.ToolProvider>
         get() = providers + dynamicProviders
 
     /**

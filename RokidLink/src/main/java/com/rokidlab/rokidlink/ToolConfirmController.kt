@@ -56,17 +56,17 @@ internal class ToolConfirmController(
             core.mainHandler.post {
                 clear()
                 pendingToolConfirmId = id
+                // 2026-12-11：二值确认与选择题都不再压 lyric 文字条 —— 过程时间线已有
+                // AWAITING_CONFIRM 确认卡（暗绿底 + 完整参数 + 操作提示行）；选择题的
+                // 提示行带选项原文（手机端经 process_step 尾部可选 hint 字段下发）。
+                // 两条同时显示会让用户以为是两个独立确认（实测反馈"显示两个"）。
+                // 这里只保留 TTS 语音提示与按键/手势应答窗口本身。
                 if (isChoice && optA.isNotBlank() && optB.isNotBlank()) {
-                    // 选择题：TTS 念"A 或 B"，点头=A、摇头=B（手机侧按 id 前缀分流作答）
-                    overlays.showLyricOverlay("$summary\n[点头] $optA    [摇头] $optB")
                     runCatching {
                         TtsPlaybackHelper.play(service, "$summary？点头$optA，摇头$optB")
                     }
-                } else {
-                    overlays.showLyricOverlay("⚠ $summary\n[点头]允许  [摇头]取消")
-                    if (summary.isNotBlank()) {
-                        runCatching { TtsPlaybackHelper.play(service, "是否$summary？点头允许，摇头取消") }
-                    }
+                } else if (summary.isNotBlank()) {
+                    runCatching { TtsPlaybackHelper.play(service, "是否$summary？点头允许，摇头取消") }
                 }
                 toolConfirmTimeoutRunnable = Runnable {
                     Log.i(TAG, "tool confirm timeout (id=$id) -> deny")

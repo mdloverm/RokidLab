@@ -97,6 +97,18 @@ class PhoneToolConfirmChannelTest {
         assertFalse("abortAll 不该把通道变成「可用」", PhoneToolConfirmChannel.isAvailable())
     }
 
+    // ── 眼镜手势应答手机通道（2026-12-11）──
+
+    @Test
+    fun `无手机确认挂起时 眼镜手势应答返回false不误触发`() {
+        // 安全边界：平时（没有确认窗口）用户的点头/摇头绝不能被当成"批准了某个副作用"。
+        // 单测环境从未 confirm()（无 Context），pending 恒空 ⇒ 手势必须被判为"无效果"。
+        PhoneToolConfirmChannel.abortAll()
+        assertFalse("无挂起确认时 approvalPending 必须为 false", PhoneToolConfirmChannel.approvalPending())
+        assertFalse("无挂起确认时点头不得认领", PhoneToolConfirmChannel.resolveByMotion(true))
+        assertFalse("无挂起确认时摇头不得认领", PhoneToolConfirmChannel.resolveByMotion(false))
+    }
+
     // ── P1 ask_user 眼镜作答（2026-12-04）──
 
     @Test

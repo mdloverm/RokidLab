@@ -95,7 +95,11 @@ object InteractiveRunManager {
      *
      * - [idleTimeoutSec]：空闲看狗（静默多久自动收尾）。传 `0L` = 不看狗 ——
      *   **仅供后台长任务**（`run_shell` 的 background 参数）：编译/爬虫这类
-     *   长时间无输出的活不能按 60s 空闲误杀；回收靠调用方显式 stop。
+     *   长时间无输出的活不能按空闲误杀；回收靠调用方显式 stop。
+     *   ⚠️ 默认 60→300（2026-12-10 修「输入后没反应」）：**程序等用户输入期间
+     *   既无输出也无输入**（writeStdin 只在真的写入时刷狗），60s 静默看狗会把
+     *   正在等人打字的程序杀掉——用户随后输入就石沉大海。交互跑的程序有运行卡
+     *   常驻显示 + stop 按钮可显式回收，放宽到 300s 让"等输入"的窗口够用。
      * - [onFinished]：结束（自然退出 / 空闲超时 / stop）回调一次 —— **无论返回值是否为 null
      *   都会调**（null = 根本没起来，onFinished 收到带原因的 [ExecResult]）。
      *   第二参 [Run] 是刚结束的实例（含最终 [Run.output]，调用方此刻把它定格进消息流）；
@@ -106,7 +110,7 @@ object InteractiveRunManager {
         ctx: Context,
         script: String,
         label: String,
-        idleTimeoutSec: Long = 60L,
+        idleTimeoutSec: Long = 300L,
         onFinished: (ExecResult, Run?) -> Unit,
     ): Run? {
         val ref = AtomicReference<Run?>(null)

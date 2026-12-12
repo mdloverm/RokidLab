@@ -207,6 +207,11 @@ internal class StoreInstallStateHolder(private val activity: MainActivity) {
                             activity.runOnUiThread {
                                 Toast.makeText(activity, activity.getString(R.string.cannot_launch_glasses, app.name), Toast.LENGTH_SHORT).show()
                             }
+                            // 启动失败的头号嫌疑是「本地缓存说已装、眼镜端其实已被外部卸载」
+                            //（眼镜商店/adb 卸载不会通知手机）。事件驱动修正：只对这个包发一次
+                            // 单包实查（CXR 主链路毫秒级），确认未装即翻正状态；查询失败时
+                            // queryInstalledApps 内部保持原判，不会误标。零轮询、零常驻成本。
+                            refreshGlassesInstallStates(listOf(app))
                         }
                     }
                 }

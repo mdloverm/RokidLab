@@ -55,6 +55,9 @@ object PtcRunCode {
                     "批量/组合/循环调用多个工具的场景（比逐个直调工具更快更省）。" +
                     "程序的 console 输出会作为本工具的结果回给你；return 的值只在程序内有效、不会回给你" +
                     "——想给模型的结论必须 console.log 出来。" +
+                    "运行环境：可用 setTimeout（如 `await setTimeout(3000)` 等待 3 秒、" +
+                    "或 `await new Promise(r=>setTimeout(r,3000))`）、console.log/info/warn/error、JSON、" +
+                    "Promise/async-await、btoa/atob；不支持 setInterval（需轮询请用 for/while 循环 + await setTimeout）。" +
                     "必填参数：code（程序体）、description（一句话用途）；可选 timeoutMs（程序整体墙钟超时毫秒数）。",
             )
             put("parameters", JSONObject().apply {

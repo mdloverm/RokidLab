@@ -1157,6 +1157,9 @@ class AiConversationService(private val session: com.rokidlab.phone.glasses.CxrL
                 skipTtsAudioFinished = true,
                 showAsrResult = fromAmbient,
                 localTakeover = !fromAmbient,
+                // ★ 会话提示词（2026-12-10 漏传修）：眼镜语音入口与手机打字是同一个会话，
+                // 用户为该会话设置的附加规则（如"霸王龙是乐奇员工"）必须生效，不能只在打字时有效。
+                sessionPrompt = com.rokidlab.phone.store.ChatStateHolder.currentSessionPrompt(),
             )
         } catch (e: Exception) {
             Log.e(TAG, "handleGlassesAiAsrText error", e)
@@ -1826,16 +1829,27 @@ private fun executeToolInTurn(
                     com.rokidlab.phone.ai.AgentPlan.TOOL_NAME ->
                         com.rokidlab.phone.ai.AgentPlan.execute(tc.arguments)
                     // ask_user（决策点伪工具）：阻塞等用户点选（最长 120s，并行泳道专属线程），
-                    // 作答原文回填。过程行不走通用工具行（"执行 ask_user"是黑话）：
-                    // 在分支内发「等待用户选择：<问题>」→ 终态「用户已…」两条框架步骤（同 key 覆盖）。
+                    // 作答原文回填。2026-12-11 起过程行改为 TOOL 形态并接入确认卡状态机：
+                    // 等待步上报 AWAITING_CONFIRM（眼镜端渲染成暗绿确认卡，替代旧 lyric 文字条）；
+                    // 恰好 2 个选项时 hint 带选项原文（点头=A/摇头=B），否则不进确认态
+                    // —— >2 项/自由输入眼镜无法作答，显示"点头允许"是误导。终态同 key 覆盖回 OK。
                     com.rokidlab.phone.ai.AskUser.TOOL_NAME -> {
                         val q = com.rokidlab.phone.ai.AskUser.parse(tc.arguments)
                         if (q != null) {
+                            val choice = q.options.size == 2
+                            val hint = if (choice) {
+                                // 卡片确认行没有 maxWidth（主行才有），提示过长会把面板顶出屏；
+                                // 选项原文各截 6 字保辨识度，全文走 TTS 念读
+                                "[点头]${q.options[0].label.trim().take(6)}  [摇头]${q.options[1].label.trim().take(6)}"
+                            } else ""
                             ctx.onTrace?.invoke(
-                                AgentStep.framework(
-                                    "等待用户选择：${q.text}",
-                                    id = "ask_${tc.id}",
-                                    state = AgentStep.State.RUNNING,
+                                AgentStep(
+                                    key = "ask_${tc.id}",
+                                    kind = AgentStep.Kind.TOOL,
+                                    title = com.rokidlab.phone.ai.AskUser.TOOL_NAME,
+                                    detail = q.text.take(AgentStep.MAX_DETAIL_CHARS),
+                                    state = if (choice) AgentStep.State.AWAITING_CONFIRM else AgentStep.State.RUNNING,
+                                    hint = hint,
                                 ),
                             )
                         }
@@ -1843,13 +1857,15 @@ private fun executeToolInTurn(
                             session.appContext, tc.arguments,
                         )
                         ctx.onTrace?.invoke(
-                            AgentStep.framework(
-                                when {
+                            AgentStep(
+                                key = "ask_${tc.id}",
+                                kind = AgentStep.Kind.TOOL,
+                                title = com.rokidlab.phone.ai.AskUser.TOOL_NAME,
+                                detail = when {
                                     note.startsWith("用户的选择") || note.startsWith("用户的回答") -> note
                                     note == com.rokidlab.phone.ai.AskUser.DECLINED_NOTE -> "用户跳过了这个问题"
                                     else -> "没有等到用户回应（超时或界面拉不起来）"
                                 },
-                                id = "ask_${tc.id}",
                                 state = AgentStep.State.OK,
                             ),
                         )
@@ -2292,6 +2308,18 @@ private fun executeToolInTurn(
                     "contentLen=${finalTurn?.content?.length ?: 0} finish=${finalTurn?.finishReason ?: "none"}",
             )
             if (finalTurn == null || finalTurn.toolCalls.isEmpty()) break
+            // ★ 收尾轮开场白播报（同主循环口径）：模型在总结阶段的工具轮也可能同时返回
+            // 一段开场白（如"好的让我把这些文件一起落盘"），执行工具前先播报。
+            val summaryOpener = finalTurn.content?.trim()?.takeIf { it.isNotBlank() && it.length <= 200 }
+            if (summaryOpener != null) {
+                runCatching { session.sendTtsToGlass(summaryOpener) }
+                runCatching {
+                    val act = session.appContext as? android.app.Activity
+                    act?.runOnUiThread {
+                        android.widget.Toast.makeText(session.appContext, summaryOpener, android.widget.Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }
             // 回填 assistant tool_calls 消息（协议要求原样携带）
             val assistantMsg = JSONObject()
             assistantMsg.put("role", "assistant")
@@ -2570,9 +2598,15 @@ private fun executeToolInTurn(
         var readonlyRoundCap = com.rokidlab.phone.ai.llm.ComplexityHint.readonlyRoundCap(
             MAX_READONLY_ROUNDS, complexity, initialPlanSteps,
         )
-        // ★ 2c：MAX_TOTAL_ROUNDS 降级为**异常检测器** —— 正常终止由分账/计划额度驱动，
-        //   循环上限只取两者的 max 防失控；无计划时它就是原来的 22 防御顶（语义不变）。
-        val loopCeiling = maxOf(MAX_TOTAL_ROUNDS, actionRoundCap, readonlyRoundCap)
+        // ★ 2c：MAX_TOTAL_ROUNDS 降级为**异常检测器** —— 正常终止由分账/计划额度驱动。
+        // ⚠️ 2026-12-10 修复「预算推导异常」误杀：自动续做会重置分账额度，但旧实现把
+        //   loopCeiling 冻结成首段的 max(MAX_TOTAL_ROUNDS, 首段cap)，于是出现「分账还有余额、
+        //   硬顶却先到」→ loopRanOut 误报「推导异常」，把还差几步才做完的长任务提前收尾
+        //   （真机事故：round27 明明 action=12/16 只剩 4 个动作未用，却被判预算耗尽）。
+        //   治本：硬顶按「初始段 + 全部自动续做段」的最大可能轮次反推，恒 ≥ 一切可达预算，
+        //   因此它只可能在计数器失灵时触发，绝不会因任务正常偏长而误杀。MAX_AUTO_CONTINUES 仍是真正闸门。
+        val perSegmentMax = maxOf(MAX_ACTION_ROUNDS, MAX_READONLY_ROUNDS)
+        val loopCeiling = maxOf(MAX_TOTAL_ROUNDS, (MAX_AUTO_CONTINUES + 1) * perSegmentMax + 1)
         Log.i(
             TAG,
             "complexity hint = $complexity (len=${text.length}, planSteps=$initialPlanSteps, " +
@@ -4269,6 +4303,21 @@ val execCtx =                 TurnExecContext(
             emptyRounds = 0
             forceToolChoice = false
             turnUsedTools = true
+            // ★ 工具轮开场白播报（2026-12-10）：模型在 tool_calls 轮可能同时返回一段文本
+            // （如"好的马上来！"作为开场白），但 OpenAI 协议要求 content=null，Lab 直接丢了。
+            // 这里在执行工具前先播报出去，不打断工具链、零侵入现有行为。
+            // 阈值：200 字以上大概率是模型把正文和工具混了，保守不报。
+            val opener = turn.content?.trim()?.takeIf { it.isNotBlank() && it.length <= 200 }
+            if (opener != null) {
+                runCatching { session.sendTtsToGlass(opener) }
+                // Toast 必须在 UI 线程显示（agent 循环在 Dispatchers.Default）
+                runCatching {
+                    val act = session.appContext as? android.app.Activity
+                    act?.runOnUiThread {
+                        android.widget.Toast.makeText(session.appContext, opener, android.widget.Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }
             // 回填 assistant 消息（OpenAI 协议要求原样带上 tool_calls）
             val assistantMsg = JSONObject()
             assistantMsg.put("role", "assistant")
@@ -5524,12 +5573,21 @@ val execCtx =                 TurnExecContext(
             return
         }
 
+        // ★ 重绑（2026-12-10）：生成期间 session.cxrLink 可能被重建（投屏/主页重建等），
+        // 旧 link 引用可能已失效。下行优先用「当前有效链路」；旧链路仍有效（未被替换）则保持不动。
+        var outLink: CXRLink? = link
+        val currentLink = session.cxrLink
+        if (link != null && currentLink != null && currentLink !== link && session.cxrlReady) {
+            Log.i(TAG, "sendAiTextViaLink: re-bind downlink to rebuilt session.cxrLink")
+            outLink = currentLink
+        }
+
         // ===== 步骤4: 发送 TTS_Result（AI 回复）到眼镜 =====
         try {
             // 本机模式：回复已在上方经 onReply 交给聊天窗口，这里没有眼镜可下发。
             // 必须显式补上「收尾」（busy 复位 + onResult 成功）：否则调用方会一直停在 busy，
             // 表现为发送按钮转圈不停/后续消息被当成并发而拒绝。
-            if (link == null) {
+            if (outLink == null) {
                 Log.i(TAG, "local-only: skip TTS_Result/tts_play downlink, reply delivered to chat only")
                 // 云萌音色：本机模式没有眼镜链路，语音在手机端播（上面已备好）
                 val localPcm = cloudPcm
@@ -5550,7 +5608,7 @@ val execCtx =                 TurnExecContext(
             //   用户侧表现是"手机上有答案、眼镜一直思考中没下文"，必须说清楚原因
             //   （链路已死，发"已转本机"帧到眼镜是不可能的；能做的最小闭环是把原因讲给用户）。
             if (!abortAiSendIfLinkInvalid(
-                    link, onResult,
+                    outLink!!, onResult,
                     linkLostNote = "眼镜连接已断开：回复已生成，只在手机上显示，眼镜不会播报这条",
                 )
             ) return
@@ -5563,7 +5621,7 @@ val execCtx =                 TurnExecContext(
                     val skipFinishCaps = Caps()
                     skipFinishCaps.write("TTS_AudioFinished")
                     skipFinishCaps.write("true")
-                    link.sendCustomCmd(LinkProtocol.CXR_CHANNEL_AI, skipFinishCaps)
+                    outLink!!.sendCustomCmd(LinkProtocol.CXR_CHANNEL_AI, skipFinishCaps)
                     Log.i(TAG, "TTS_AudioFinished sent (skip cleanup)")
                 } catch (e: Exception) {
                     Log.w(TAG, "skip cleanup TTS_AudioFinished failed: ${e.message}")
@@ -5615,7 +5673,7 @@ val execCtx =                 TurnExecContext(
             ttsCaps.write("TTS_Result")
             ttsCaps.write(glassDisplay)
             ttsCaps.write(LinkProtocol.AI_REPLY_MARK)
-            val ttsResult = link.sendCustomCmd(LinkProtocol.CXR_CHANNEL_AI, ttsCaps)
+            val ttsResult = outLink!!.sendCustomCmd(LinkProtocol.CXR_CHANNEL_AI, ttsCaps)
             Log.i(TAG, "sendCustomCmd(Ai, TTS_Result, \"${reply.take(40)}...\") -> $ttsResult")
 
             // 与 tts_play 之间加 300ms 间隔，降低链路抖动时两条指令一起丢失的概率
@@ -5627,10 +5685,10 @@ val execCtx =                 TurnExecContext(
             // 默认音色：眼镜端离线 TTS（tts_play）原链路。RokidLink 收到 tts_play 后
             // 调用系统 TtsService 本地合成并播放语音
             fun sendTtsPlay(): Int? {
-                if (!abortAiSendIfLinkInvalid(link, onResult)) return -99
+                if (!abortAiSendIfLinkInvalid(outLink!!, onResult)) return -99
                 val ttsPlayCaps = Caps()
                 AiChannel.encodeTtsPlay(glassSpoken).forEach { ttsPlayCaps.write(it) }
-                val r = link.sendCustomCmd(AiChannel.TOPIC_TTS_PLAY, ttsPlayCaps)
+                val r = outLink!!.sendCustomCmd(AiChannel.TOPIC_TTS_PLAY, ttsPlayCaps)
                 // 口型数据面：眼镜端离线 TTS 手机无 PCM → 文本伪包络（音节节奏鼓包）。
                 // 时长为估算值，实际播完由包络自终止兕底；云萌链路不进这里（ VoiceBroadcast 钩子管）。
                 if (r == 0 && glassSpoken.isNotBlank()) {
@@ -5692,7 +5750,7 @@ val execCtx =                 TurnExecContext(
                 val finishCaps = Caps()
                 finishCaps.write("TTS_AudioFinished")
                 finishCaps.write("true")
-                link.sendCustomCmd(LinkProtocol.CXR_CHANNEL_AI, finishCaps)
+                outLink!!.sendCustomCmd(LinkProtocol.CXR_CHANNEL_AI, finishCaps)
                 Log.i(TAG, "TTS_AudioFinished sent")
             } else {
                 Log.i(TAG, "skipTtsAudioFinished=true: TTS_AudioFinished not sent (keep Lab reply visible)")
@@ -5842,14 +5900,16 @@ val execCtx =                 TurnExecContext(
         // ===== 步骤3 提前并行：后台线程调用 AI 获取回复（与下行显示并行，省 1.5~2s）=====
         // 支持工具调用（function calling）：AI 可自主决定调用本地能力（如知识库检索），
         // 执行结果回填后再生成最终回复；最终回复照常走下方 TTS 链路到眼镜显示并语音播报。
-        // 生成期间「应放弃」判定：两条独立失效来源 ——
+        // 生成期间「应放弃」判定：
         //   1) 代际被更新请求抢占（用户再次说话/发消息）；
-        //   2) 本条请求绑定的 link 被替换/断开（会话重建，例如安装/启动等非 AI 操作触发的重连，
-        //      这类重建不会 bump 代际，只能靠 link 身份兜底，否则生成线程会带着已失效的链路空跑）。
-        // ⚠️ 本机模式（link == null）必须排除第 2 条：此时 session.cxrLink 是 null 或**别人的**链路，
-        //    若仍比对身份，会立刻把自己判成「已被替换」而中断（用户侧表现为本机模式发消息没回复）。
+        //   2) 链路**彻底消失**（session.cxrLink == null，眼镜真的断了）—— 继续空跑没有意义。
+        // ⚠️ 不再用「link 对象身份」判定（2026-12-10 真机事故）：投屏会把 MainActivity 拉回前台并
+        //    重建会话，session.cxrLink 被换成新实例，身份比对会把「健康的重建」误判成「被替换/断开」，
+        //    于是投屏刚成功、后续步骤还没做就整轮 abort（日志：gen==latest 却 superseded）。
+        //    链路被重建但可用时应继续；下行发送处会重绑到当前有效链路（见「步骤4」前的 outLink）。
+        // ⚠️ 本机模式（link == null）第 2 条自然不成立。
         val isSuperseded: () -> Boolean = {
-            generation != aiGenSeq || (link != null && session.cxrLink !== link)
+            generation != aiGenSeq || (link != null && session.cxrLink == null)
         }
 
         // 本地轻量会话标志（catch 分支也要用，故提到 try 外；try 内算出后回填）
@@ -6529,6 +6589,15 @@ val execCtx =                 TurnExecContext(
             Log.i(TAG, "abortCurrentAi: bumped aiGenSeq -> $seq, gen=${job.first} job cancelled")
         } else {
             Log.i(TAG, "abortCurrentAi: bumped aiGenSeq -> $seq (no in-flight generation)")
+        }
+        // ★ 2026-12-10 修「停止不了」：OkHttp 的 socket 读不响应线程中断——生成卡在
+        //   无数据的网络读上时，上面的 cancel 要等满 readTimeout（最长 120s）才实际退出。
+        //   主动 cancel 在途 POST 类请求（LLM 聊天/SSE、MCP Streamable HTTP、token 端点，
+        //   见 HttpClient.cancelInFlightPosts），execute()/readLine() 当场抛 IOException，
+        //   生成立即退出。GET/下载不登记，商店图标这类无关下载不受影响。
+        val cancelledCalls = com.rokidlab.phone.util.HttpClient.cancelInFlightPosts()
+        if (cancelledCalls > 0) {
+            Log.i(TAG, "abortCurrentAi: cancelled $cancelledCalls in-flight POST call(s)")
         }
         // ★ 2026-10-13 审计修（M3+H1）：用户叫停时，屏幕上**等待中的**确认框/选项卡必须一起撤掉，
         //   否则留下一个点什么都没用的死弹窗（改造前 abortAll 只在内存压力与眼镜 cleanup 被调，

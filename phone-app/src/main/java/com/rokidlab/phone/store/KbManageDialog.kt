@@ -680,6 +680,12 @@ private fun SemanticIndexSection(onDocsChanged: () -> Unit) {
                 Spacer(Modifier.height(6.dp))
                 val statusText = progressText ?: when {
                     status.totalChunks == 0 -> ctx.getString(R.string.chat_kb_empty)
+                    // 已索引块超过扫描上限：语义通道实际被跳过，必须显式告知，不能显示「已就绪」
+                    status.overScanLimit ->
+                        ctx.getString(
+                            R.string.chat_kb_semantic_status_over_limit,
+                            status.embeddedChunks, status.scanLimit,
+                        )
                     status.embeddedChunks == 0 ->
                         ctx.getString(R.string.chat_kb_semantic_status_pending, 0, status.totalChunks)
                     status.embeddedChunks < status.totalChunks ->

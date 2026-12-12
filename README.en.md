@@ -8,12 +8,12 @@ RokidLab is a companion **Android app for Rokid AR glasses**. At its core is **L
 
 Leqi works as an agent — understanding intent, planning steps, calling tools, and speaking results through the glasses.
 
-- **Multi-provider chat** — OpenAI-compatible protocol; 12 built-in presets (DeepSeek, Kimi, Qwen, GLM, Volcengine, SiliconFlow, OpenAI, Anthropic, Gemini, xAI, OpenRouter, custom) + local Ollama
-- **Memory** — multi-turn session memory with rolling summarization; long-term memory (SQLite, mem0-style scoring, hybrid lexical+vector retrieval)
-- **Knowledge base RAG** — import txt docs, BM25 + vector dual recall, cited answers
-- **Photo Q&A** — glasses capture → on-device OCR (PP-OCRv4, fully offline) → RAG → AI voice answer
-- **100+ tools / 18 domains** — glasses control, timers, phone capabilities (calls, calendar, alarms), shell execution (proot Ubuntu), screen operations (accessibility), web search, weather, music, MCP, subagents
-- **Safety gates** — 3-tier risk classification, `ApprovalGate` with 10 guards, dual confirm channels (glasses/phone), head-gesture approval
+- **Multi-provider chat** — OpenAI-compatible protocol; 14 built-in presets (DeepSeek, Kimi, Qwen, GLM, Volcengine, SiliconFlow, OpenAI, Anthropic, Gemini, xAI, OpenRouter, WorkBuddy, Trae, custom) + local Ollama
+- **Memory** — multi-turn session memory with rolling summarization; long-term memory (SQLite, value-scoring eviction, hybrid lexical+vector retrieval)
+- **Knowledge base RAG** — import txt docs, BM25 lexical recall + optional vector recall (enable with an embedding model in settings), cited answers
+- **Photo Q&A** — glasses capture → on-device OCR (PP-OCRv4, first run downloads ~15MB model, then offline) → RAG → AI voice answer
+- **134 tools / 18 domains** — glasses control, timers, phone capabilities (calls, calendar, alarms), shell execution (proot Ubuntu), screen operations (accessibility), web search, weather, music, MCP, subagents
+- **Safety gates** — 3-tier risk classification, `ApprovalGate` with 12 guards, dual confirm channels (glasses/phone), head-gesture approval
 - **Proactive companion** — 5 scenarios, 7 proactive capabilities, adaptive frequency based on response rate
 - **AIUI agent generation** — say "make a pomodoro timer" → AI generates a complete glasses app (.aix), no code needed; built-in skill docs ensure compliant output; read-before-edit for precise modifications; Lab tool bridge lets pages call phone tools
 

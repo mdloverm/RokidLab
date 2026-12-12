@@ -776,6 +776,10 @@ object AiChannel {
      * 对应眼镜端 `res/drawable/ic_step_<icon>.xml`）。v4.9 只传 kind 时图标由 kind 决定；
      * v4.10 TOOL 按工具域细分后一个 kind 对应多个图标，kind 已不够用 ⇒ **图标选择权收归
      * 手机端**，眼镜端只认 icon 名渲染。空串 = 旧手机端 → 眼镜端按 kind 兜底。
+     *
+     * [hint] = 确认态操作提示（2026-12-11 尾部可选新增，仅 state=AWAITING_CONFIRM 有意义）：
+     * 工具确认用缺省「[点头]允许 [摇头]取消」；ask_user 二选一必须带选项原文
+     * （[AgentStep.hint]），空串 = 旧手机端/非选择题 → 眼镜端回退缺省提示。
      */
     data class ProcessStepFrame(
         val key: String,
@@ -784,15 +788,16 @@ object AiChannel {
         val state: String,
         val kind: String = "",
         val icon: String = "",
+        val hint: String = "",
     )
 
     /**
-     * 编码 process_step：[cmd, version, key, label, detail, state, kind?, icon?]
+     * 编码 process_step：[cmd, version, key, label, detail, state, kind?, icon?, hint?]
      *
-     * ⚠️ [kind] / [icon] 是**尾部可选字段**，故意不升 SCHEMA_VERSION：
-     *  - 位置 0–5 完全不变 ⇒ 已装的旧手机端/旧眼镜按原偏移解析照常工作（只是没图标），
+     * ⚠️ [kind] / [icon] / [hint] 是**尾部可选字段**，故意不升 SCHEMA_VERSION：
+     *  - 位置 0–5 完全不变 ⇒ 已装的旧手机端/旧眼镜按原偏移解析照常工作（只是没图标/提示），
      *    而升版会让旧端对**所有** cmd（含 ai_config）返回 null 丢弃 —— 爆炸半径远大于收益；
-     *  - 反向兼容：旧手机端下发 6/7 字段帧时 [kind]/[icon] 为 null → 兜底空串。
+     *  - 反向兼容：旧手机端下发 6/7/8 字段帧时尾部字段为 null → 兜底空串。
      * 未来若要改位置 0–5 内的字段，才必须 +1。
      */
     fun encodeProcessStep(
@@ -802,8 +807,9 @@ object AiChannel {
         state: String,
         kind: String = "",
         icon: String = "",
+        hint: String = "",
     ): List<String> =
-        listOf(CMD_PROCESS_STEP, SCHEMA_VERSION.toString(), key, label, detail, state, kind, icon)
+        listOf(CMD_PROCESS_STEP, SCHEMA_VERSION.toString(), key, label, detail, state, kind, icon, hint)
 
     /**
      * 解析 process_step 载荷。
@@ -820,6 +826,7 @@ object AiChannel {
             state = fields[5]?.takeIf { it.isNotBlank() } ?: "RUNNING",
             kind = fields.getOrNull(6)?.takeIf { it.isNotBlank() } ?: "",
             icon = fields.getOrNull(7)?.takeIf { it.isNotBlank() } ?: "",
+            hint = fields.getOrNull(8)?.takeIf { it.isNotBlank() } ?: "",
         )
     }
 

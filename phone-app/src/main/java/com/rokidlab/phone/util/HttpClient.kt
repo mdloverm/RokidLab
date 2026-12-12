@@ -95,6 +95,40 @@ object HttpClient {
             .readTimeout(readTimeout.toLong(), TimeUnit.MILLISECONDS)
             .build()
 
+    // ── 在途 POST 注册表（2026-12-10 修「停止不了」）──
+    //
+    // 为什么要有：用户点「停止」= cancel 生成协程 → 线程中断，但 **OkHttp 的 socket
+    // 读不响应线程中断** —— 生成卡在无数据的网络读上时要等满 readTimeout（最长 120s）
+    // 才退出，用户视角就是「停止按了没反应」。主动 cancel 在途 Call 让 execute()/readLine()
+    // 当场抛 IOException，生成立即退出。
+    //
+    // 只登记 POST 类请求（LLM 聊天/SSE、MCP Streamable HTTP、token 端点）：
+    // 它们全是 AI 主链路，用户叫停时都该断；GET/下载（图标/图片/文档）不登记，
+    // 避免停止对话误杀商店图标这类无关下载。
+
+    private val inFlightPosts: MutableSet<okhttp3.Call> =
+        java.util.Collections.newSetFromMap(java.util.concurrent.ConcurrentHashMap())
+
+    /** 登记并执行（POST 专用）：执行结束后自动移出注册表 */
+    private fun executeTracked(call: okhttp3.Call): okhttp3.Response {
+        inFlightPosts.add(call)
+        try {
+            return call.execute()
+        } finally {
+            inFlightPosts.remove(call)
+        }
+    }
+
+    /**
+     * 取消全部进行中的 POST 类请求。用户主动叫停（`abortCurrentAi`）时调用。
+     * @return 取消的请求数（0 = 没有在途 POST，正常）
+     */
+    fun cancelInFlightPosts(): Int {
+        val snapshot = inFlightPosts.toList()
+        snapshot.forEach { runCatching { it.cancel() } }
+        return snapshot.size
+    }
+
     private fun buildRequest(
         url: String,
         method: String,
@@ -158,7 +192,7 @@ object HttpClient {
         headers: Map<String, String> = emptyMap(),
     ): String {
         val request = buildRequest(url, "POST", headers, body)
-        clientFor(connectTimeout, readTimeout).newCall(request).execute().use { response ->
+        executeTracked(clientFor(connectTimeout, readTimeout).newCall(request)).use { response ->
             val body = response.body ?: throw java.io.IOException("empty response body: $url")
             val text = body.string()
             if (response.code !in 200..299) {
@@ -192,7 +226,7 @@ object HttpClient {
         headers: Map<String, String> = emptyMap(),
     ): HttpRawResult {
         val request = buildRequest(url, "POST", headers, body)
-        clientFor(connectTimeout, readTimeout).newCall(request).execute().use { response ->
+        executeTracked(clientFor(connectTimeout, readTimeout).newCall(request)).use { response ->
             val text = response.body?.string().orEmpty()
             return HttpRawResult(response.code, text, response.headers.toHeaderMap())
         }
@@ -226,7 +260,7 @@ object HttpClient {
             }.build())
             .post(builder.build())
             .build()
-        clientFor(connectTimeout, readTimeout).newCall(request).execute().use { response ->
+        executeTracked(clientFor(connectTimeout, readTimeout).newCall(request)).use { response ->
             val text = response.body?.string().orEmpty()
             return HttpRawResult(response.code, text, response.headers.toHeaderMap())
         }
@@ -253,7 +287,7 @@ object HttpClient {
         onLine: (String) -> Boolean,
     ) {
         val request = buildRequest(url, "POST", headers, body)
-        clientFor(connectTimeout, readTimeout).newCall(request).execute().use { response ->
+        executeTracked(clientFor(connectTimeout, readTimeout).newCall(request)).use { response ->
             val stream = response.body?.byteStream()
                 ?: throw java.io.IOException("HTTP ${response.code}: ${response.message}")
             if (response.code !in 200..299) {
@@ -298,7 +332,7 @@ object HttpClient {
         onLine: (String) -> Boolean,
     ): HttpStreamResult {
         val request = buildRequest(url, "POST", headers, body)
-        clientFor(connectTimeout, readTimeout).newCall(request).execute().use { response ->
+        executeTracked(clientFor(connectTimeout, readTimeout).newCall(request)).use { response ->
             val result = HttpStreamResult(response.code, response.headers.toHeaderMap())
             val stream = response.body?.byteStream()
                 ?: throw java.io.IOException("HTTP ${response.code}: ${response.message}")

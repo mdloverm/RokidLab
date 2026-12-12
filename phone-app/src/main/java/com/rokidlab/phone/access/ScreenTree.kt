@@ -195,11 +195,7 @@ internal object ScreenTree {
                     "界面已经变了：编号 $ref（「${record.label}」）在当前界面上找不到了。" +
                         "请重新 read_screen 再决定点哪里，**不要**凭记忆点。",
                 )
-            return if (LabAccessibility.clickNode(node)) {
-                Click.Ok("控件点击「${record.label}」")
-            } else {
-                Click.Fail("「${record.label}」这个控件没接受点击（可能被遮挡或已禁用）")
-            }
+            return clickNodePreferTouch(node, record.label)
         }
         // 纯图标控件没有文案可比对：只能按记录到的中心坐标点，并如实说明这次是坐标点击
         if (record.width <= 0 || record.height <= 0) {
@@ -219,10 +215,29 @@ internal object ScreenTree {
         val root = rootNode() ?: return Click.Fail(NO_SERVICE)
         val node = findNode(root) { labelMatches(it, query, exact) }
             ?: return Click.Fail("当前界面上找不到「$query」。请先 read_screen 看看到底有哪些可点的东西。")
+        return clickNodePreferTouch(node, query)
+    }
+
+    /**
+     * 优先用**真实触摸注入**点节点中心，而不是 a11y 的 `ACTION_CLICK`（2026-12-10 真机实测）。
+     *
+     * 抖音等自绘列表对 `performAction(ACTION_CLICK)` 返回 true 却**不触发跳转**，
+     * 只有坐标触摸事件（本函数取节点 bounds 中心）才真正生效（日志中「控件点击」无效、
+     * 「坐标点击 (600,367)」才跳转即为实证）。因此这里：
+     *   - 节点对用户可见时 → 中心坐标注入触摸；
+     *   - 不可见 / 坐标触摸被系统拒 → 回退 `ACTION_CLICK` 兜底。
+     */
+    private fun clickNodePreferTouch(node: AccessibilityNodeInfo, label: String): Click {
+        val bounds = Rect().also { node.getBoundsInScreen(it) }
+        if (node.isVisibleToUser && !bounds.isEmpty) {
+            if (LabAccessibility.tap(bounds.centerX(), bounds.centerY())) {
+                return Click.Ok("坐标点击「$label」")
+            }
+        }
         return if (LabAccessibility.clickNode(node)) {
-            Click.Ok("控件点击「$query」")
+            Click.Ok("控件点击「$label」")
         } else {
-            Click.Fail("「$query」这个控件没接受点击（可能被遮挡或已禁用）")
+            Click.Fail("「$label」这个控件没接受点击（可能被遮挡或已禁用）")
         }
     }
 
