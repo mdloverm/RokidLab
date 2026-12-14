@@ -1,20 +1,20 @@
 {
     "schemaVersion":  1,
-    "generatedAt":  "2026-12-09T00:00:00.000Z",
-    "brewVersion":  "6.1",
-    "brewVersionCode":  47,
+    "generatedAt":  "2026-12-14T00:00:00.000Z",
+    "brewVersion":  "6.2",
+    "brewVersionCode":  48,
     "brewIconUrl":  "",
-    "brewApkUrl":  "https://gitee.com/dlover1314/RokidLab/releases/download/v6.1/RokidLab-v6.1-release.apk",
-    "brewReleaseUrl":  "https://gitee.com/dlover1314/RokidLab/releases/tag/v6.1",
-    "brewNotes":  "失败步骤单步重试 + 本轮授权档 + 新手功能导览 + 内嵌眼镜端 6.1",
+    "brewApkUrl":  "https://gitee.com/dlover1314/RokidLab/releases/download/v6.2/RokidLab-v6.2-release.apk",
+    "brewReleaseUrl":  "https://gitee.com/dlover1314/RokidLab/releases/tag/v6.2",
+    "brewNotes":  "多角色派活 + 主循环门面拆解 + 结构化失败原因 + 内嵌眼镜端 6.2",
     "brewChanges":  [
-                        "失败步骤单步重试：只读工具失败可在过程卡手动重放，结果独立成行、不进模型上下文",
-                        "工具授权补「本轮允许」中间档：同进程内不再反复弹窗，重启即失效",
-                        "动作后效果核验增强：EffectVerifier 扩展校验维度，核验失败如实交回模型不自动重试",
-                        "步骤图标由字体改为矢量资源；聊天消息删除加二次确认，避免误删",
-                        "首次使用功能导览：分章节自动播放 + 控件圈选 + 手势提示",
-                        "问题反馈直推 Gitee Issue；打开应用快路改结构性白名单，复合指令不再被整句吞掉",
-                        "内嵌眼镜端更新为 6.1（需重装眼镜端生效）"
+                        "多角色派活：分组挂专属模型（选择式，密钥走 KeyStore 不落盘）+ 人设即可派活，新增 dispatch_role_task / dispatch_write_role_task 两个独立工具",
+                        "派活收窄以目标角色分组为准，不继承发起会话；角色只换模型 / 人设 / 收窄，不放宽工具 / 轮数 / 副作用安全档",
+                        "工具失败原因结构化（10 类机读错误码），文案不变、向后兼容，过程面板与重试链路按原因分流",
+                        "投影容错：ProjectionRegistry 逐 key 隔离失败并接日志采集，单个投影异常不再拖垮整轮",
+                        "主循环门面拆解：轮首装配 / 主循环 / 眼镜下行段 / 配置解析物理拆出（逐字保真，行为零变更）",
+                        "DSH 导入错误码 DshImportErrors，替换 UI 侧按英文片段猜语义；新增应用级触感反馈并放行 WebView navigator.vibrate",
+                        "内嵌眼镜端更新为 6.2（需重装眼镜端生效）"
                     ],
     "apps":  [
                  {
