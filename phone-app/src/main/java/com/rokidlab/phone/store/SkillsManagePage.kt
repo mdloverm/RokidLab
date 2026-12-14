@@ -1,6 +1,8 @@
 package com.rokidlab.phone.store
 
 import android.widget.Toast
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Bolt
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
@@ -300,7 +302,7 @@ internal fun SkillsManagePage(
         BrewDialog(
             onDismiss = { deleteTarget = null },
             title = stringResource(R.string.skills_delete_confirm_title),
-            icon = "⚡",
+            iconVector = Icons.Filled.Bolt,
             color = BrewRed,
         ) {
             BrewDialogContent {

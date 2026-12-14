@@ -1,5 +1,50 @@
 # 更新日志
 
+> 版本历史以 git tag 为准（v5.4 → v5.9 → v6.0 → v6.1 → v6.2，中间无 v5.5~v5.8）。
+> 每个版本段末行记录手机端 / 眼镜端的 versionName 与 versionCode。
+
+## v6.2
+
+- **多角色派活**：分组可挂选择式专属模型（providerId + modelName，密钥走 AndroidKeyStore 不落盘）+ 人设 ⇒ 可派活「角色」；新增 `dispatch_role_task`（只读调研）/ `dispatch_write_role_task`（本机写）两个独立工具，复用子代理管道但按副作用档隔离（写版串行泳道、失败不重试）
+- **派活收窄语义**：以目标角色分组的收窄为准，不继承发起会话；角色只换模型 / 人设 / 收窄，不放宽工具 / 轮数 / 副作用安全档
+- **outcome 评测基线**（P0）：`deliverables/evals/` + `phone-app/src/test/.../ai/eval/`（16 条真机用例 / 10 条结构护栏）；仅测试源集与文档，不进 APK
+- **工具失败可机读**：`ToolGateway.CallResult` 增加结构化失败原因（10 类），文案不变、向后兼容，过程面板与重试链路按原因分流
+- **投影容错**：`ProjectionRegistry` 逐 key 隔离失败并接日志采集，单个投影异常不再拖垮整轮
+- **主循环门面拆解**：`AiConversationService` 的轮首装配 / 主循环 / 眼镜下行段 / 配置解析物理拆出为独立文件（逐字保真，行为零变更），主文件只做编排
+- **DSH 导入错误码**：新增 `DshImportErrors` 机读错误码，替换 UI 侧按英文片段猜语义（跨 MCP / 技能 / 侧栏误命中）
+- **触感反馈**：新增应用级轻触反馈 `LabHaptics`（按钮 / 发送 / 宠物点击）并放行 WebView 插件 `navigator.vibrate`
+- 手机端 6.2（versionCode 48）/ 眼镜端 RokidLink 6.2（versionCode 37）
+
+## v6.1
+
+- **失败步骤单步重试**：主循环对失败的工具步骤支持单步重放，不必整轮重来
+- **本轮授权档**：授权范围收敛到当前轮，跨轮不继承
+- **首次功能导览**：新用户首次进入的功能引导
+- **步骤图标资源化**：过程面板步骤图标改为资源化
+- **HUD v4 / ask_user 眼镜通道 / 打断链路**：HUD 渲染升级、ask_user 走眼镜通道、打断链路修复
+- **反馈与快路**：问题反馈统一推 Gitee Issue；打开应用改结构性白名单（复合指令不再被整句吞）
+- **构建**：debug 与 release 同证书签名，免卸载双向覆盖升级
+- 手机端 6.1（versionCode 47）/ 眼镜端 RokidLink 6.1（versionCode 36）
+
+## v6.0
+
+- **PTC 执行引擎**：4b-1 quickjs-kt + `PtcEngine` 封装 → 4b-2 `run_code` 唯一具名工具绑定桥 → 4b-3 DSH 语义对齐（子派发事件 / spill / 限流 / discardCompletion）
+- **会话事件流**：4c-1 Web/CLI 只读查看器（localhost + token）→ 4c-2 SSE 实时跟随 → 4c-3 远程驱动 `POST /run`（PC 指挥手机 AI 执行）
+- **Agent 阶段一**：`TurnEndReason` 五类终态分类落事件流（任务打断可解释）、repeat-tool-reminder 软纠偏（3/5/8 阈值）、sticky max-tokens + 中断补合成 tool result
+- **预算与上下文**：思考三档语义 + effort 天花板、complexityHint 同源、计划驱动预算（每步骤 3 轮）、token 任务级跨段总闸、消耗可见化；并行工具有界滚动池（model-order 有序提交）、轮内压缩预检 + 工具输出落盘存档、子代理摘要隔离
+- **无头入口**：`HeadlessAgentRunner` 通用无头入口，`TimerScheduler` 改薄包装
+- **链路**：LabLink 令牌持久化引导 + 折叠态直连 AUTH + WEAR 折叠/展开上报
+- 手机端 6.0（versionCode 46）/ 眼镜端 RokidLink 6.0（versionCode 35）
+
+## v5.9
+
+- **主题体系**：多皮肤拆分导入、主题图标通道、动态背景层、开机动画复刻 DSH cinema 剧本（确认门 + HUD + 程序化音效）；配色通道把主题/皮肤 CSS 变量提取为 Lab 全局配色
+- **桌宠（dsh-pet）**：T1 包内 JS/JSON base64 资产提取 → T2 `client.js` 皮肤落盘 + 覆盖层 WebView 真实运行 → T3 动态通道（音效/动图/帧序列）→ T4 webm 透明视频通道
+- **插件中心**：商店化重设计、分类 chips / 详情页 / top-rank 精选 / 已装状态 / 信任徽章；git 下载 jsdelivr 兜底 + SVG 背景支持，救活 58% git 源主题包
+- **双端 IMU 与 Trae/WorkBuddy 接入**：DSH 宿主能力扩展
+- **修复**：开机点击闪退（触发块抽出 ChatModule）、MCP 分类插件名空白兜底、主题解析器桥接 JS 对象风格 token
+- 手机端 5.9（versionCode 45）/ 眼镜端 RokidLink 5.9（versionCode 34）
+
 ## v5.4
 
 - **WiFi 明文合规中继**：眼镜 WiFi 配置链路的明文传输改为合规中继方案

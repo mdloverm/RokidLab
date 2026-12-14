@@ -13,10 +13,12 @@ import org.json.JSONObject
 /**
  * SubagentToolProvider —— 子代理委派域（方案 §4.3.2，2026-10-02 扩为读写两型）。
  *
- * 两个工具：
+ * 三个工具：
  *  - [ReadOnlySubagent.TOOL_NAME]：把「查资料并给结论」的多轮调研派给独立子助手（只读）；
  *  - [WriteSubagent.TOOL_NAME]：把「动手做一件本机的事」的多轮执行派给独立子助手
- *    （只读+本机副作用，外部副作用工具在装配层就不可见，见 WriteSubagent 类注释）。
+ *    （只读+本机副作用，外部副作用工具在装配层就不可见，见 WriteSubagent 类注释）；
+ *  - [RoleDispatch.TOOL_NAME]：把调研任务**按角色**派给用户配置的分组（多角色一期，
+ *    2026-12-12）—— 角色的人设与专属模型生效，执行仍走只读子代理同一套管道。
  *
  * 主循环只收结论/结果，把轮次预算留给主线任务。
  *
@@ -25,7 +27,12 @@ import org.json.JSONObject
  */
 internal object SubagentToolProvider : ToolProvider {
 
-    override val toolNames = setOf(ReadOnlySubagent.TOOL_NAME, WriteSubagent.TOOL_NAME)
+    override val toolNames = setOf(
+        ReadOnlySubagent.TOOL_NAME,
+        WriteSubagent.TOOL_NAME,
+        RoleDispatch.TOOL_NAME,
+        RoleDispatch.WRITE_TOOL_NAME,
+    )
 
     override fun tools(): List<ToolEntry> = listOf(
         ToolEntry(
@@ -61,6 +68,94 @@ internal object SubagentToolProvider : ToolProvider {
                         ),
                     ),
                     "required" to listOf("question"),
+                ),
+            ),
+        ),
+        ToolEntry(
+            name = RoleDispatch.TOOL_NAME,
+            group = ToolRegistry.DOMAIN_RESEARCH,
+            displayNameRes = R.string.ai_tool_dispatch_role_task_name,
+            descriptionRes = R.string.ai_tool_dispatch_role_task_desc,
+            risk = ToolRisk.READ_ONLY,
+            sideEffect = false,
+            // 角色的结论整理自网页/知识库等外部内容，与 research_subtask 同按不可信数据隔离
+            contentTrust = ToolContentTrust.UNTRUSTED_EXTERNAL,
+            statusText = "正在派任务给角色…",
+            schema = toolSchema(
+                name = RoleDispatch.TOOL_NAME,
+                description = "把一个调研任务**派给用户配置的角色**去做：角色是用户给分组配置的" +
+                    "「独立专家」（各有自己的人设，部分还有专属模型），它以只读子助手身份" +
+                    "多轮查资料，把带来源的结论交回来。" +
+                    "**该用**：任务明确属于某个角色的专业领域（如「让『财经分析』看看这份材料」）。" +
+                    "**别用**：没有匹配角色时（派单失败会列出全部可用角色，照名单重试即可）；" +
+                    "需要改状态的任务（角色只有只读能力）。" +
+                    "role 填角色名；question 写全——角色看不到你和用户的对话。",
+                parameters = mapOf(
+                    "type" to "object",
+                    "properties" to mapOf(
+                        "role" to mapOf(
+                            "type" to "string",
+                            "description" to "角色名（= 配置了人设或专属模型的分组名）。不确定有哪些角色时可以先随便派一次，失败信息会列出完整名单",
+                        ),
+                        "question" to mapOf(
+                            "type" to "string",
+                            "description" to "要这个角色查什么、得出什么结论。写具体：它看不到你和用户的对话，只能看到这一段",
+                        ),
+                        "rounds" to mapOf(
+                            "type" to "integer",
+                            "description" to "最多让它查几轮，默认 4，最多 6",
+                            "minimum" to 1,
+                            "maximum" to 6,
+                        ),
+                    ),
+                    "required" to listOf("role", "question"),
+                ),
+            ),
+        ),
+        ToolEntry(
+            name = RoleDispatch.WRITE_TOOL_NAME,
+            group = ToolRegistry.DOMAIN_RESEARCH,
+            displayNameRes = R.string.ai_tool_dispatch_write_role_name,
+            descriptionRes = R.string.ai_tool_dispatch_write_role_desc,
+            // 角色写派活能执行本机副作用工具（写文件/设定时器等），风险档与 execute_subtask 同级；
+            // 外部副作用工具在 WriteSubagent 装配层已摘除、执行层双保险再拒
+            risk = ToolRisk.LOCAL_SIDE_EFFECT,
+            // ⚠️ 与 execute_subtask 同判据：本工具把整个多步写任务派出去（含设定时器这类
+            // 累积性动作），重放会产生用户可见的重复。必须 sideEffect=true ⇒ 串行泳道 +
+            // maxAttempts=1（见 RoleDispatch.WRITE_TOOL_NAME 文档）。
+            sideEffect = true,
+            contentTrust = ToolContentTrust.UNTRUSTED_EXTERNAL,
+            statusText = "正在派写任务给角色…",
+            schema = toolSchema(
+                name = RoleDispatch.WRITE_TOOL_NAME,
+                description = "把一件**要动手做的本机任务**派给用户配置的角色去做：角色是用户给分组配置的" +
+                    "「独立专家」（各有人设，部分还有专属模型），它以本机执行子助手身份" +
+                    "多轮调用写文件/设定时器等工具把事做完，再把交代交回来。" +
+                    "**该用**：任务明确属于某个角色的专业领域且需要动手做（如「让『生活助理』帮我设三个提醒」" +
+                    "「让『资料员』把这几篇文章存成文件」）。" +
+                    "**别用**：改状态之外的事（查资料用 dispatch_role_task，或你自己做）；" +
+                    "拨号/发短信/执行 shell/模拟点击屏幕（角色子助手没有这些能力）；" +
+                    "没有匹配角色时（派单失败会列出全部可用角色，照名单重试即可）。" +
+                    "role 填角色名；task 写全——角色看不到你和用户的对话。",
+                parameters = mapOf(
+                    "type" to "object",
+                    "properties" to mapOf(
+                        "role" to mapOf(
+                            "type" to "string",
+                            "description" to "角色名（= 配置了人设或专属模型的分组名）。不确定有哪些角色时可以先随便派一次，失败信息会列出完整名单",
+                        ),
+                        "task" to mapOf(
+                            "type" to "string",
+                            "description" to "要这个角色完成什么、做到什么程度算完成。写具体：它看不到你和用户的对话，只能看到这一段",
+                        ),
+                        "rounds" to mapOf(
+                            "type" to "integer",
+                            "description" to "最多让它做几轮，默认 6，最多 8",
+                            "minimum" to 1,
+                            "maximum" to 8,
+                        ),
+                    ),
+                    "required" to listOf("role", "task"),
                 ),
             ),
         ),
@@ -132,6 +227,18 @@ internal object SubagentToolProvider : ToolProvider {
                 args.optInt("rounds", 0),
                 ReadOnlySubagent.takeSubStepSink(),
             )
+
+        RoleDispatch.TOOL_NAME ->
+            // 角色派活（多角色一期）：解析角色（人设/专属模型/收窄范围）后复用只读子代理。
+            // sink 与 research_subtask 同款——主循环在 runTool 前写入，这里取走传进 run。
+            // 用户原话（pendingUserText）同样适用：主循环对两个工具都会写，run 内部取走即清。
+            RoleDispatch.execute(context, args, ReadOnlySubagent.takeSubStepSink())
+
+        RoleDispatch.WRITE_TOOL_NAME ->
+            // 角色写派活（多角色二期）：解析同一套角色三件套后走 WriteSubagent。
+            // sink 与 execute_subtask 同款（5 参数带 argsJson，供主循环算产物芯片），
+            // 由主循环在 runTool 前写入，这里取走传进 run 内部取走即清。
+            RoleDispatch.executeWrite(context, args, WriteSubagent.takeSubStepSink())
 
         WriteSubagent.TOOL_NAME ->
             // ★ 内层进度上报（2026-10-12）：与只读子代理同款——write 型子代理内层

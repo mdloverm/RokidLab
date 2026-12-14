@@ -231,32 +231,261 @@ private fun assetResponse(ctx: Context, rel: String): WebResourceResponse? {
     }
 }
 
-/** 主题目录响应（cinema.js / voice.js / unit.json / fonts 下的 woff2），白名单 + 主题 id 校验。 */
-private fun themeResponse(themesRoot: File, rel: String): WebResourceResponse? {
+/** 主题目录响应（cinema.js / voice.js / unit.json / fonts 下的 woff2；splash 模式放开整套开屏资产）。 */
+private fun themeResponse(themesRoot: File, rel: String, allowSplash: Boolean = false): WebResourceResponse? {
     val segs = rel.split('/')
-    if (segs.size !in 2..3) return null
+    if (segs.size < 2) return null
     val themeId = segs.first()
     if (!themeId.matches(Regex("[A-Za-z0-9._-]{1,64}")) || themeId.contains("..")) return null
+    if (segs.any { it == ".." || it.isEmpty() }) return null
     val sub = segs.drop(1).joinToString("/")
-    val allowed = sub == "cinema.js" || sub == "voice.js" || sub == "unit.json" ||
-        (segs.size == 3 && segs[1] == "fonts" && segs[2].matches(Regex("[\\w.-]+\\.woff2?")))
+    val allowed = if (allowSplash) {
+        val ext = sub.substringAfterLast('.', "").lowercase(Locale.ROOT)
+        sub.isNotBlank() && ext in SPLASH_ALLOWED_EXTS
+    } else {
+        sub == "cinema.js" || sub == "voice.js" || sub == "unit.json" ||
+            (segs.size == 3 && segs[1] == "fonts" && segs[2].matches(Regex("[\\w.-]+\\.woff2?")))
+    }
     if (!allowed) return null
-    val f = File(themesRoot, "$themeId/$sub")
-    if (!f.isFile) return null
-    val mime = when {
-        sub.endsWith(".js") -> "text/javascript"
-        sub.endsWith(".json") -> "application/json"
-        sub.endsWith(".woff2") -> "font/woff2"
-        sub.endsWith(".woff") -> "font/woff"
+    val dir = File(themesRoot, themeId)
+    val f = File(dir, sub)
+    val dirPath = dir.canonicalPath + File.separator
+    if (!f.isFile || !f.canonicalPath.startsWith(dirPath)) return null
+    return serveThemeFile(f)
+}
+
+/** 开屏资产允许的扩展名（splash 模式下主题目录整棵树都可读，但限定类型） */
+private val SPLASH_ALLOWED_EXTS = setOf(
+    "html", "css", "js", "json", "png", "jpg", "jpeg", "webp", "svg", "gif",
+    "woff2", "woff", "ttf", "mp3", "m4a", "ogg", "wav",
+)
+
+private fun serveThemeFile(f: File): WebResourceResponse? {
+    val mime = when (f.extension.lowercase(Locale.ROOT)) {
+        "html" -> "text/html"
+        "css" -> "text/css"
+        "js" -> "text/javascript"
+        "json" -> "application/json"
+        "png" -> "image/png"
+        "jpg", "jpeg" -> "image/jpeg"
+        "webp" -> "image/webp"
+        "svg" -> "image/svg+xml"
+        "gif" -> "image/gif"
+        "woff2" -> "font/woff2"
+        "woff" -> "font/woff"
+        "ttf" -> "font/ttf"
+        "mp3" -> "audio/mpeg"
+        "m4a" -> "audio/mp4"
+        "ogg" -> "audio/ogg"
+        "wav" -> "audio/wav"
         else -> "application/octet-stream"
     }
-    val enc = if (mime.endsWith("javascript") || mime.endsWith("json")) "utf-8" else null
+    val enc = if (mime.startsWith("text/") || mime == "application/json" || mime == "image/svg+xml") "utf-8" else null
     return try {
         WebResourceResponse(mime, enc, 200, "OK", emptyMap(), f.inputStream())
     } catch (t: Throwable) {
-        Log.w(TAG, "theme asset miss: $themeId/$sub ${t.message}")
+        Log.w(TAG, "theme asset miss: ${f.name} ${t.message}")
         null
     }
+}
+
+// ── HTML/CSS 开屏通道（2026-12-13，Endfield 等主题）────────────────────────
+
+/** 开屏自动结束时长：Endfield CSS 时间线 2.78s + 0.7s 退场，留余量 */
+private const val SPLASH_DURATION_MS = 3_600L
+/** 硬超时兜底：WebView 卡死也不把用户困在开屏页 */
+private const val SPLASH_HARD_TIMEOUT_MS = 12_000L
+
+/**
+ * HTML/CSS 开屏宿主：把主题自带的 splash.html 片段 + splash.css 内联进壳页，
+ * 以 `theme/<id>/splash/` 为 base URL 加载，图片/字体/音频由 shouldInterceptRequest
+ * 从主题目录读出。dsh 桌面端是把这段 HTML 直接注入首帧，观感一致。
+ * 纯 CSS 动画，无 JS 依赖；主题附带的开屏音效（*boot*.mp3 等）自动播放。
+ */
+@Composable
+internal fun DshHtmlSplashBootHost(profile: ThemeProfile, onDone: () -> Unit) {
+    val ctx = LocalContext.current
+    var webView by remember { mutableStateOf<WebView?>(null) }
+    val themesRoot = remember { File(ctx.filesDir, "dsh_themes") }
+    androidx.activity.compose.BackHandler(enabled = true) { onDone() }
+    LaunchedEffect(Unit) {
+        delay(SPLASH_HARD_TIMEOUT_MS)
+        onDone()
+    }
+    Dialog(
+        onDismissRequest = onDone,
+        properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false),
+    ) {
+        val dialogWindow = (LocalView.current.parent as? DialogWindowProvider)?.window
+        LaunchedEffect(dialogWindow) {
+            dialogWindow?.setLayout(
+                WindowManager.LayoutParams.MATCH_PARENT,
+                WindowManager.LayoutParams.MATCH_PARENT,
+            )
+        }
+        Box(Modifier.fillMaxSize()) {
+            AndroidView(
+                modifier = Modifier.fillMaxSize(),
+                factory = { appCtx ->
+                    createSplashWebView(appCtx, profile, themesRoot, onDone = onDone).also { webView = it }
+                },
+            )
+        }
+        DisposableEffect(Unit) {
+            onDispose {
+                webView?.stopLoading()
+                webView?.destroy()
+                webView = null
+            }
+        }
+    }
+}
+
+@SuppressLint("SetJavaScriptEnabled")
+private fun createSplashWebView(
+    ctx: Context,
+    profile: ThemeProfile,
+    themesRoot: File,
+    onDone: () -> Unit,
+): WebView {
+    val web = WebView(ctx)
+    val htmlFile = profile.splashPath?.let { File(it) }
+    val splashRoot = htmlFile?.parentFile
+    val fragment = htmlFile?.takeIf { it.isFile }?.let { runCatching { it.readText() }.getOrNull() }
+    if (splashRoot == null || fragment.isNullOrBlank()) {
+        Log.w(TAG, "splash html missing: ${profile.splashPath}")
+        web.postDelayed({ onDone() }, 300L)
+        return web
+    }
+    val index = buildSplashIndex(splashRoot)
+    val css = readSplashCss(splashRoot)
+    val audioRel = pickSplashAudio(splashRoot, index)
+    val wrapper = buildString {
+        append("<!doctype html><html><head><meta charset=\"utf-8\">")
+        append("<meta name=\"viewport\" content=\"width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no\">")
+        append("<style>html,body{margin:0;padding:0;height:100%;background:#050606;overflow:hidden}</style>")
+        css?.let { append("<style>").append(it).append("</style>") }
+        append("</head><body>")
+        append(fragment)
+        audioRel?.let { append("<audio autoplay preload=\"auto\" src=\"").append(it).append("\"></audio>") }
+        // 主题的进度数字（.ef-splash__pct 等）平时由 theme.js 驱动；这里给个通用补数
+        append("<script>(function(){var d=").append(SPLASH_DURATION_MS).append(";var t0=Date.now();")
+        append("function tick(){var p=Math.min(1,(Date.now()-t0)/d);")
+        append("var els=document.querySelectorAll('[class*=pct],[class*=percent],[class*=progress]');")
+        append("for(var i=0;i<els.length;i++){var e=els[i];")
+        append("if(e.children.length===0&&/%/.test(e.textContent||''))e.textContent=Math.round(p*100)+'%';}")
+        append("if(p<1)requestAnimationFrame(tick);}requestAnimationFrame(tick);})();</script>")
+        append("</body></html>")
+    }
+    with(web) {
+        settings.javaScriptEnabled = true
+        settings.mediaPlaybackRequiresUserGesture = false
+        settings.domStorageEnabled = false
+        settings.allowFileAccess = false
+        settings.allowContentAccess = false
+        settings.cacheMode = android.webkit.WebSettings.LOAD_NO_CACHE
+        setBackgroundColor(android.graphics.Color.BLACK)
+        // 点一下跳过（开屏无交互需求；滑动/点击不阻塞自动结束）
+        setOnTouchListener { v, e ->
+            if (e.action == android.view.MotionEvent.ACTION_UP) {
+                v.performClick()
+                onDone()
+            }
+            false
+        }
+        webViewClient = object : WebViewClient() {
+            override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
+                val url = request.url
+                if (url.host != BOOT_DOMAIN) return null
+                val path = url.path.orEmpty()
+                val resp = if (path.startsWith("/theme/")) {
+                    themeResponse(themesRoot, path.removePrefix("/theme/"), allowSplash = true)
+                } else {
+                    // 主题 CSS/HTML 里常写死绝对路径（如 /dsh-endfield/assets/x.webp），
+                    // 按文件名在开屏资产索引里兜底命中。
+                    val name = path.substringAfterLast('/').lowercase(Locale.ROOT)
+                    index[name]?.let { serveThemeFile(it) }
+                }
+                Log.d(TAG, "splash intercept: $path → ${if (resp != null) "200" else "MISS"}")
+                return resp
+            }
+
+            override fun onReceivedError(view: WebView, request: WebResourceRequest, error: android.webkit.WebResourceError) {
+                Log.w(TAG, "splash onReceivedError: ${request.url} ${error.errorCode}")
+            }
+
+            override fun onRenderProcessGone(view: WebView, detail: android.webkit.RenderProcessGoneDetail): Boolean {
+                Log.w(TAG, "splash render gone")
+                onDone()
+                return true
+            }
+
+            override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean =
+                request.url.host != BOOT_DOMAIN
+        }
+        loadDataWithBaseURL(
+            "https://$BOOT_DOMAIN/theme/${profile.id}/splash/",
+            wrapper,
+            "text/html",
+            "utf-8",
+            null,
+        )
+    }
+    web.postDelayed({ onDone() }, SPLASH_DURATION_MS)
+    return web
+}
+
+/** 开屏目录索引：basename（小写）→ 文件，供绝对路径请求兜底命中 */
+private fun buildSplashIndex(root: File): Map<String, File> {
+    val out = HashMap<String, File>()
+    var count = 0
+    fun walk(dir: File, depth: Int) {
+        if (depth > 4 || count >= 300) return
+        dir.listFiles()?.forEach { f ->
+            if (count >= 300) return@forEach
+            if (f.isDirectory) {
+                walk(f, depth + 1)
+            } else {
+                val ext = f.extension.lowercase(Locale.ROOT)
+                if (ext in SPLASH_ALLOWED_EXTS) {
+                    out.putIfAbsent(f.name.lowercase(Locale.ROOT), f)
+                    count++
+                }
+            }
+        }
+    }
+    walk(root, 0)
+    return out
+}
+
+/** 开屏样式：优先 splash/boot/startup/opening 命名的 CSS，避免把 UI 主题样式带进来 */
+private fun readSplashCss(root: File): String? {
+    val files = root.listFiles()?.filter { it.isFile && it.extension.equals("css", true) }.orEmpty()
+    val picked = files.filter {
+        val n = it.name.lowercase(Locale.ROOT)
+        n.contains("splash") || n.contains("boot") || n.contains("startup") || n.contains("opening")
+    }.ifEmpty { files.filter { it.name.equals("splash.css", true) } }
+    if (picked.isEmpty()) return null
+    var total = 0
+    return buildString {
+        picked.take(6).forEach { f ->
+            if (f.length() > 1_048_576L || total > 1_576_576) return@forEach
+            val txt = runCatching { f.readText() }.getOrNull() ?: return@forEach
+            total += txt.length
+            append(txt).append('\n')
+        }
+    }.ifBlank { null }
+}
+
+/** 开屏音效：优先 *boot* / *splash* / *start* 命名的音频，返回相对 splash 目录的路径 */
+private fun pickSplashAudio(root: File, index: Map<String, File>): String? {
+    val audio = index.values.filter { it.extension.lowercase(Locale.ROOT) in setOf("mp3", "m4a", "ogg", "wav") }
+    if (audio.isEmpty()) return null
+    val preferred = audio.firstOrNull {
+        val n = it.name.lowercase(Locale.ROOT)
+        n.contains("boot") || n.contains("splash") || n.contains("start") || n.contains("opening")
+    } ?: audio.first()
+    return runCatching { preferred.relativeTo(root).path.replace('\\', '/') }.getOrNull()
 }
 
 /**

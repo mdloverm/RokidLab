@@ -2,6 +2,8 @@ package com.rokidlab.phone.store
 
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.width
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.RestartAlt
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
@@ -25,7 +27,9 @@ internal fun ConfirmClearChatDialog(
     BrewDialog(
         onDismiss = onDismiss,
         title = stringResource(R.string.chat_clear),
-        icon = "🗑",
+        // 与顶栏清空按钮统一为 RestartAlt（2026-12-12）；此前是 emoji 🗑 垃圾桶，
+        // 与顶栏的矢量图标不是同一个，视觉上对不上。
+        iconVector = Icons.Filled.RestartAlt,
         color = BrewRed,
     ) {
         BrewDialogContent {

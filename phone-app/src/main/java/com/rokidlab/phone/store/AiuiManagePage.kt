@@ -1,6 +1,8 @@
 package com.rokidlab.phone.store
 
 import android.widget.Toast
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Delete
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
@@ -261,7 +263,7 @@ internal fun AiuiManagePage(
         BrewDialog(
             onDismiss = { pendingDelete = null },
             title = stringResource(R.string.aiui_delete_confirm_title),
-            icon = "🗑",
+            iconVector = Icons.Filled.Delete,
             color = BrewRed,
         ) {
             BrewDialogContent {

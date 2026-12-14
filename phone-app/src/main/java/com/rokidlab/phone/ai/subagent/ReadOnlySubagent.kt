@@ -172,6 +172,24 @@ internal object ReadOnlySubagent {
         subStepSink.get().also { subStepSink.remove() }
 
     /**
+     * 角色派单（多角色一期，2026-12-12）：把「以某个分组角色的人设与模型执行」打包成一个
+     * 不可变值传进来。为什么是包装对象而不是三个可空参数：角色派单的**三件事必须同进同退** ——
+     *
+     *  - [cfg] = null：角色没配专属模型，跟随全局（不是"没指定"）；
+     *  - [persona] = null：角色没有人设，用调研默认身份（不是"没指定"）；
+     *  - [scope] = null：角色没配工具收窄，**不叠加**发起会话分组的收窄
+     *    （三个可空参数表达不了"显式空"与"未指定"的区别，会把发起会话的收窄
+     *     错误地套到目标角色头上）。
+     *
+     * 与研究型派单（role=null）共用同一套循环/预算/审批链，只有这三个入参不同。
+     */
+    data class RoleAssignment(
+        val cfg: com.rokidlab.phone.domain.AiConfig?,
+        val persona: String?,
+        val scope: com.rokidlab.phone.ai.GroupToolScope?,
+    )
+
+    /**
      * 跑一个只读调研子任务。
      *
      * @param rounds 最多几轮工具调用（≤0 用默认值，上限 [MAX_ROUNDS_CAP]）
@@ -184,6 +202,7 @@ internal object ReadOnlySubagent {
      *   回调参数是 `(roundIndex, toolName, state, result?)`；主循环据此推成
      *   `AgentStep`（key 用 `sub:` 前缀，避免与主循环的 `tool:<id>` 撞）。
      *   为 null（调用方不关心）时行为与改造前完全一致。
+     * @param role 角色派单（[RoleDispatch] 入口传入）；null = 普通调研派单（行为与多角色前逐字一致）
      * @return 给主 Agent 的结论文本（**永远返回可读文本，不抛异常** ——
      *   它是工具回填，抛出去会让主循环把整轮判失败）
      */
@@ -192,6 +211,7 @@ internal object ReadOnlySubagent {
         question: String,
         rounds: Int,
         onSubStep: ((Int, String, String, String?) -> Unit)? = null,
+        role: RoleAssignment? = null,
     ): String {
         val q = question.trim()
         if (q.isEmpty()) return "子任务没说要查什么（question 不能为空）。请写清要回答的问题。"
@@ -206,7 +226,7 @@ internal object ReadOnlySubagent {
             try {
                 val maxRounds = (if (rounds > 0) rounds else MAX_ROUNDS_DEFAULT)
                     .coerceIn(1, MAX_ROUNDS_CAP)
-                runInner(context, q, maxRounds, background, sink)
+                runInner(context, q, maxRounds, background, sink, role)
             } catch (e: Exception) {
                 Log.w(TAG, "subtask failed: ${e.message}", e)
                 "子任务执行失败（${e.message}）。可以换个更具体的问法重试，或者你自己用现有工具直接查。"
@@ -245,10 +265,20 @@ internal object ReadOnlySubagent {
         maxRounds: Int,
         background: String?,
         onSubStep: ((Int, String, String, String?) -> Unit)? = null,
+        role: RoleAssignment? = null,
     ): String {
         val app = context.applicationContext as? LabApplication
-        val cfg = if (app?.hasCxrL() == true) app.cxrL.getAiConfig() else null
+        // 模型解析：角色派单优先用角色专属模型（多角色一期），否则跟随全局 —— 与多角色前逐字一致
+        val cfg = role?.cfg
+            ?: (if (app?.hasCxrL() == true) app.cxrL.getAiConfig() else null)
             ?: return "读不到当前的模型配置，没法起子任务。请让用户检查「乐奇聊天 → AI 设置」里的模型配置。"
+
+        // 角色专属模型的凭证保鲜：轮首只刷主对话那份 cfg；分组模型若也是 OAuth
+        // provider（WorkBuddy/Trae），这里补一次（未过期零开销，见 LlmRegistry 文档）。
+        // 普通派单不刷：主对话轮首已刷过同一份 cfg，重复调用只是浪费。
+        if (role?.cfg != null) {
+            LlmRegistry.refreshChatCredential(context, cfg)
+        }
 
         // 本地小模型不装配工具（与主会话 SESSION_LOCAL_DOMAINS 的取舍一致）；
         // 给子代理一套只读 Schema 只会让它更不可靠
@@ -256,15 +286,20 @@ internal object ReadOnlySubagent {
             return "当前用的是本地模型（轻量模式，不接工具），没法起子任务查资料。请用户切到在线模型，或者他自己直接问、我直接答。"
         }
 
-        val localOnly = app.chatLocalOnlyEnabled
+        // 角色派单可能带自己的 cfg（此时 app 为 null 也走得通）——k2 的"elvis-return
+        // 反推 app 非空"数据流推断在这里断了，显式按 null = 未开本机模式处理
+        val localOnly = app?.chatLocalOnlyEnabled == true
         val service = LlmRegistry.newService(cfg, LlmRegistry.Profile.SUBAGENT)
         // 只读工具 + 摘掉自己（深度恒为 1）；分组收窄（二期）与主循环同源叠加
         // ★ 4a-2：优先取主循环写入的**本轮上下文** scope（headless 轮不读全局单例
         // 的「当前 UI 会话」分组）；槽位为空回退全局单例（UI 泳道行为不变）。
+        // ★ 角色派单（多角色一期）：scope 显式来自目标角色（null = 该角色没配收窄，
+        // **不**回退发起会话的分组收窄 —— 见 [RoleAssignment.scope] 的文档）。
         val tools = ToolRegistry.schemasReadOnly(
             context,
             excludeGlassesTools = localOnly,
-            groupScope = takePendingGroupScope()
+            groupScope = role?.scope
+                ?: takePendingGroupScope()
                 ?: com.rokidlab.phone.store.ChatStateHolder.currentGroupToolScope(),
         )
             .filterNot { functionNameOf(it) == TOOL_NAME }
@@ -272,7 +307,7 @@ internal object ReadOnlySubagent {
         val messages = JSONArray().apply {
             put(JSONObject().apply {
                 put("role", "system")
-                put("content", systemPrompt(maxRounds))
+                put("content", systemPrompt(maxRounds, role?.persona))
             })
             put(JSONObject().apply {
                 put("role", "user")
@@ -389,8 +424,24 @@ internal object ReadOnlySubagent {
         return checkpoint.message
     }
 
-    private fun systemPrompt(maxRounds: Int): String = buildString {
-        append("你是乐奇派出的**只读调研子助手**。主助手把一个具体问题交给你，你负责查资料并给出结论。")
+    /**
+     * 调研系统提示词。[persona] 非空时（角色派单，多角色一期）把用户配置的角色人设
+     * 放在最前——身份与口吻以人设为准，硬约束与输出要求原样保留（它们是**任务机制**，
+     * 不属于身份：只读边界、轮数预算、来源格式任何角色都不能豁免）。
+     *
+     * 人设是**用户自己写的分组配置**（模型没有任何写分组的工具），不是外部内容，
+     * 不做 untrusted 包裹；但它只该影响"怎么答"，不该放宽"能做什么"——
+     * 硬约束段落恒在其后，就是这个意图的结构化表达。
+     */
+    private fun systemPrompt(maxRounds: Int, persona: String?): String = buildString {
+        if (persona.isNullOrBlank()) {
+            append("你是乐奇派出的**只读调研子助手**。主助手把一个具体问题交给你，你负责查资料并给出结论。")
+        } else {
+            append("你是用户配置的**专家角色**，本次被主助手以「只读调研子助手」的身份派单查资料并给出结论。")
+            append("\n\n【角色人设】——身份、口吻与专业视角以下面这段为准：\n")
+            append(persona.trim())
+            append("\n\n以下派单规则适用于任何角色。")
+        }
         append("\n\n【硬约束】")
         append("\n- 你只有**只读**工具（联网搜索/读网页/查知识库/查历史会话/查设备状态）。")
         append("你**不能**改任何状态：不能拨号、装机、改设置、写文件。也不要尝试。")

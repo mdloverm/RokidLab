@@ -7,6 +7,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
 
 /**
  * 2026-11-22 dsh 对齐三件套的纯逻辑测试：桌宠姿态状态机 / 历史轮次抽取 / 定时任务描述。
@@ -208,5 +209,30 @@ class ChatSidePanelDshParityTest {
         assertEquals("history", SidePanelTabs.snap("tasks", visible)) // 任务清除后选中失效 → 吸附
         assertEquals(null, SidePanelTabs.snap("tasks", emptyList()))
         assertEquals("history", SidePanelTabs.snap(null, visible))
+    }
+
+    // ── seat 侧栏回落取数：覆盖层修复不得再把 seat 打死 ─────────
+
+    @Test
+    fun `seat 回落读 sidePanelClientPath 而不是覆盖层专用 clientPath`() {
+        val src = File(findSourceSet(), "java/com/rokidlab/phone/store/DshSeatHost.kt").readText(Charsets.UTF_8)
+        val start = src.indexOf("private fun activeClientPath")
+        assertTrue("找不到 activeClientPath", start >= 0)
+        val end = src.indexOf("\n    }", start)
+        assertTrue("找不到 activeClientPath 函数体结束", end > start)
+        val body = src.substring(start, end)
+        assertTrue("seat 必须回落 sidePanelClientPath，实际=$body", body.contains("sidePanelClientPath"))
+        assertFalse("覆盖层专用 clientPath 已固定 null，不得再作 seat 回落源", body.contains("DshPetOverlayState.clientPath"))
+    }
+
+    private fun findSourceSet(): File {
+        val anchor = "java/com/rokidlab/phone/store/ChatGroupStore.kt"
+        var dir: File? = File(System.getProperty("user.dir") ?: ".")
+        while (dir != null) {
+            if (File(dir, anchor).isFile) return dir
+            if (File(dir, "phone-app/src/main/$anchor").isFile) return File(dir, "phone-app/src/main")
+            dir = dir.parentFile
+        }
+        error("cannot locate $anchor from ${System.getProperty("user.dir") ?: "."}")
     }
 }

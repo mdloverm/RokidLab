@@ -100,6 +100,15 @@ internal fun ChatSettingsDialog(
     // 在线槽位配置（自定义服务字段）：与本地模型开关相互独立，回填时读在线槽位
     val onlineCfg = session?.getOnlineAiConfig()
     val initialCfg = session?.getAiConfig()
+    // 当前会话所属分组是否**自带模型**（自带 ⇒ 分组压全局，本页修改对当前会话不生效）
+    val groupModelOwner = remember {
+        val gid = ChatStateHolder.currentGroupId()
+        if (gid.isBlank()) {
+            null
+        } else {
+            ChatStateHolder.groups.firstOrNull { it.id == gid }?.takeIf { it.hasModelOverride() }
+        }
+    }
     var baseUrl by remember { mutableStateOf(onlineCfg?.baseUrl.orEmpty()) }
     var apiKey by remember { mutableStateOf(onlineCfg?.apiKey.orEmpty()) }
     var model by remember { mutableStateOf(onlineCfg?.model.orEmpty()) }
@@ -376,6 +385,18 @@ internal fun ChatSettingsDialog(
                 }
             }
             Spacer(Modifier.height(12.dp))
+
+            // 分组自带模型时的真相说明：本页改的是**全局槽位**，对当前分组会话不生效。
+            // 不写这句话的代价是用户以为"改了没生效"（2026-12-13 用户实测 bug 的另一半：
+            // 分组模型只接进角色派活，主对话读全局；修复后变成"分组压全局"，那本页就更需要说明）。
+            if (groupModelOwner != null) {
+                Text(
+                    text = stringResource(R.string.chat_settings_group_model_hint, groupModelOwner.name),
+                    color = BrewChat,
+                    fontSize = 11.sp,
+                )
+                Spacer(Modifier.height(10.dp))
+            }
 
             // 各来源的说明面板
             when {

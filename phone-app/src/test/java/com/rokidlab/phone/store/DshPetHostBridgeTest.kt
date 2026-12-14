@@ -1,5 +1,7 @@
 package com.rokidlab.phone.store
 
+import com.rokidlab.phone.ai.LocalOllamaManager
+import com.rokidlab.phone.domain.AiConfigResolver
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -92,5 +94,34 @@ class DshPetHostBridgeTest {
         val long = "字".repeat(300)
         val out = DshPetHostBridge.cleanPetReply(long)
         assertTrue(out != null && out.length <= 160 && out.endsWith("…"))
+    }
+
+    /**
+     * 「对话可用」不等于「余额可查」（2026-12-13 修复的核心口径）。
+     *
+     * 事故原型：旧实现 `onlineConfig` 见到 `useLocal=true` 就整体返回 null，
+     * 理由是"本地档小窗口、没有余额端点"——**那个理由只对余额成立**，却被用到了对话上，
+     * 于是开 Ollama 的用户问桌宠一句话，得到的是"没配在线模型"，被引去填一个不需要的 key。
+     *
+     * 判据拆成两条后必须互不牵连：
+     *  - 本地端点：**能聊天**（不需要 key），不能查余额；
+     *  - 在线端点 + 有 key：两者都能；
+     *  - 在线端点 + 无 key：两者都不能（拿空 key 硬发只会 401）。
+     */
+    @Test
+    fun `local model is chat-capable but has no balance`() {
+        // 本地档：apiKey 恒空，仍算可聊
+        assertTrue(AiConfigResolver.isChatUsable("http://127.0.0.1:11434/v1", ""))
+        assertTrue(AiConfigResolver.isChatUsable(LocalOllamaManager.CHAT_BASE, ""))
+        assertTrue(AiConfigResolver.isChatUsable("http://localhost:11434/v1", ""))
+    }
+
+    @Test
+    fun `online model needs api key to be chat-capable`() {
+        assertTrue(AiConfigResolver.isChatUsable("https://api.deepseek.com", "sk-xxx"))
+        // 只有端点没 key：不可用（否则必然 401，再把"密钥无效"当结论暴露给用户）
+        assertFalse(AiConfigResolver.isChatUsable("https://api.deepseek.com", ""))
+        assertFalse(AiConfigResolver.isChatUsable("https://api.deepseek.com", "   "))
+        assertFalse(AiConfigResolver.isChatUsable("https://my-gateway.example.com/v1", ""))
     }
 }

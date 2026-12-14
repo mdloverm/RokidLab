@@ -5,6 +5,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
 
 /**
  * 插件中心纯逻辑单测（2026-11-22）：信任徽章推导 / 已装状态匹配 / SemVer 比较 /
@@ -351,5 +352,32 @@ class DshPluginCenterSupportTest {
         val d = DshPluginCenterSupport.runtimeDiagnostics(surfaces, emptyList(), emptyList())
         assertEquals(1, d.surfaceCount)
         assertTrue("未收编的官方槽不产生 seat 占位", d.occupiedSeats.isEmpty())
+    }
+
+    @Test
+    fun `安装入口必须过版本兼容闸门而非只在详情页展示`() {
+        val root = findSourceSet()
+        val src = File(root, "java/com/rokidlab/phone/store/PluginCenterPage.kt").readText(Charsets.UTF_8)
+        val start = src.indexOf("fun requestInstall(")
+        assertTrue("找不到 requestInstall 闸门", start >= 0)
+        val end = src.indexOf("\n    }", start)
+        assertTrue("找不到 requestInstall 函数体结束", end > start)
+        val helper = src.substring(start, end)
+        assertTrue("闸门必须消费 compatInfo", helper.contains("DshPluginCenterSupport.compatInfo(plugin)"))
+        assertTrue("闸门内部才允许 confirm = plugin to route", helper.contains("confirm = plugin to route"))
+        val outside = src.removeRange(start, end)
+        assertFalse("闸门之外不得直接 confirm= 旁路", outside.contains("confirm = plugin to route"))
+        assertTrue("三个 onInstall 必须共用 requestInstall", src.contains("requestInstall(plugin, route)"))
+    }
+
+    private fun findSourceSet(): File {
+        val anchor = "java/com/rokidlab/phone/store/PluginCenterPage.kt"
+        var dir: File? = File(System.getProperty("user.dir") ?: ".")
+        while (dir != null) {
+            if (File(dir, anchor).isFile) return dir
+            if (File(dir, "phone-app/src/main/$anchor").isFile) return File(dir, "phone-app/src/main")
+            dir = dir.parentFile
+        }
+        error("cannot locate $anchor from ${System.getProperty("user.dir") ?: "."}")
     }
 }

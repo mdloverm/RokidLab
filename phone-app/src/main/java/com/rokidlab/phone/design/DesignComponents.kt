@@ -1,8 +1,14 @@
 package com.rokidlab.phone.design
 
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -10,6 +16,7 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.OutlinedTextField
@@ -20,6 +27,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -29,6 +37,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.rokidlab.phone.R
 import androidx.compose.ui.platform.LocalContext
+import com.rokidlab.phone.platform.LabHaptics
 
 // ═══════════════════════════════════════════════════
 // 标准按钮系统 — 统一交互反馈
@@ -188,7 +197,8 @@ internal fun BrewIconButton(
  * 标准对话框容器 — 统一所有弹窗的 RokidLink 卡片外观
  *
  * @param title 可选标题
- * @param icon 可选标题图标（emoji 或符号）
+ * @param icon 可选标题图标（emoji 或符号）；与 iconVector 二选一，iconVector 优先
+ * @param iconVector 可选标题矢量图标（Material Icons）；与 icon 二选一，本项优先
  * @param subtitle 可选副标题
  * @param color 卡片主题色（决定标题条背景和边框颜色）
  */
@@ -198,6 +208,7 @@ internal fun BrewDialog(
     modifier: Modifier = Modifier,
     title: String? = null,
     icon: String? = null,
+    iconVector: ImageVector? = null,
     subtitle: String? = null,
     color: Color = BrewInfo,
     properties: androidx.compose.ui.window.DialogProperties = androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth = true),
@@ -223,7 +234,14 @@ internal fun BrewDialog(
                             .padding(horizontal = 16.dp, vertical = 12.dp),
                     ) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            if (icon != null) {
+                            if (iconVector != null) {
+                                Icon(
+                                    imageVector = iconVector,
+                                    contentDescription = null,
+                                    tint = Color.White.copy(alpha = 0.85f),
+                                    modifier = Modifier.size(20.dp).padding(end = 8.dp),
+                                )
+                            } else if (icon != null) {
                                 Text(
                                     text = icon,
                                     color = Color.White.copy(alpha = 0.85f),
@@ -317,13 +335,17 @@ internal fun BrewDialogButton(
         animationSpec = spring(dampingRatio = Spring.DampingRatioMediumBouncy),
         label = "dlgBtnScale",
     )
+    val hapticCtx = LocalContext.current
     Box(
         modifier = modifier
             .graphicsLayer { scaleX = scale; scaleY = scale }
             .clip(BrewShapeMedium)
             .background(if (isPressed) color.copy(alpha = 0.12f) else Color.Transparent)
             .border(1.dp, color.copy(alpha = if (isPressed) 1f else 0.5f), BrewShapeMedium)
-            .clickable(enabled = enabled, onClick = onClick)
+            .clickable(enabled = enabled) {
+                LabHaptics.tap(hapticCtx)
+                onClick()
+            }
             .padding(horizontal = 16.dp, vertical = 8.dp),
         contentAlignment = Alignment.Center,
     ) {
@@ -600,4 +622,57 @@ fun BrutalTextField(
         ),
         shape = BrewShapeSmall,
     )
+}
+
+// ── 骨架屏（2026-12-14）：列表首载占位，替代「标题栏下大片空白」──────────────
+// 动画语言沿用 §五「安装中脉冲」：alpha 呼吸 800ms，不引第三方 shimmer 库。
+
+/** 单条骨架线：固定 BrewPanel 底 + BrewBorder 色 alpha 呼吸脉冲。
+ *  [fixedWidth] 给定则画定宽块（图标位），否则按 [widthFraction] 占满行宽比例。 */
+@Composable
+internal fun BrewSkeletonLine(
+    modifier: Modifier = Modifier,
+    widthFraction: Float = 1f,
+    height: Dp = 12.dp,
+    fixedWidth: Dp? = null,
+) {
+    val pulse by rememberInfiniteTransition(label = "skeleton").animateFloat(
+        initialValue = 0.35f,
+        targetValue = 0.9f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 800, easing = LinearEasing),
+            repeatMode = RepeatMode.Reverse,
+        ),
+        label = "skeleton-alpha",
+    )
+    val sizeModifier = if (fixedWidth != null) {
+        Modifier.width(fixedWidth).height(height)
+    } else {
+        Modifier.fillMaxWidth(widthFraction).height(height)
+    }
+    Box(
+        modifier = modifier
+            .then(sizeModifier)
+            .clip(BrewShapeMedium)
+            .background(BrewPanel)
+            .border(1.dp, BrewBorder.copy(alpha = pulse), BrewShapeMedium),
+    )
+}
+
+/** 卡片式骨架块：图标方 + 两行文字（对应 AppListItem / 插件卡片的形状语言）。 */
+@Composable
+internal fun BrewSkeletonCard(modifier: Modifier = Modifier) {
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        BrewSkeletonLine(height = 44.dp, fixedWidth = 44.dp)
+        Spacer(Modifier.width(12.dp))
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            BrewSkeletonLine(widthFraction = 0.6f, height = 13.dp)
+            BrewSkeletonLine(widthFraction = 0.4f, height = 11.dp)
+        }
+    }
 }

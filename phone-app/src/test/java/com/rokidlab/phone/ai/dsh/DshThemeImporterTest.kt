@@ -99,7 +99,10 @@ class DshThemeImporterTest {
             ("<svg xmlns=\"http://www.w3.org/2000/svg\"/>" + "<!-- pad -->").repeat(200).toByteArray(),
         )
         val pngChar = entry("package/assets/char.png", size = 100 * 1024)
-        assertTrue(DshWallpaperImporter.pickWallpapers(listOf(svgWall)).map { it.path }.contains(svgWall.path))
+        assertTrue(
+            DshWallpaperImporter.pickWallpapers(listOf(svgWall), { DshWallpaperImporter.svgViewBoxBounds(it) })
+                .map { it.path }.contains(svgWall.path),
+        )
         assertEquals(pngChar.path, DshThemeImporter.pickPetIllustration(listOf(pngChar, svgWall))?.path)
         assertNull(DshThemeImporter.pickPetIllustration(listOf(svgWall)))
     }
@@ -107,7 +110,7 @@ class DshThemeImporterTest {
     @Test
     fun `主题包整体编排：配套壁纸只取首张（一整套语义）`() {
         val walls = (0 until 8).map { entry("package/assets/%02d-narrow.webp".format(it), size = 1024 * 1024) }
-        assertEquals(1, DshWallpaperImporter.pickWallpapers(walls).take(1).size)
+        assertEquals(1, DshWallpaperImporter.pickWallpapers(walls) { null }.take(1).size)
     }
 
     @Test

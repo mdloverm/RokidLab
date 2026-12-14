@@ -6,6 +6,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
 
 /**
  * MCP tarball 一键装的纯逻辑回归钉（2026-11-22）：
@@ -104,5 +105,47 @@ class McpTarballInstallerTest {
     fun `id 只随包名稳定`() {
         assertEquals(McpTarballInstaller.serverId("some-mcp"), McpTarballInstaller.serverId("some-mcp"))
         assertTrue(McpTarballInstaller.serverId("some-mcp").startsWith("mcp-dsh-"))
+    }
+
+    // ── swapDirectories：重装失败不得让旧包消失 ───────────────
+
+    @Test
+    fun `换入成功后旧目录被替换且 backup 不残留`() {
+        val root = File(System.getProperty("java.io.tmpdir"), "mcp-swap-ok-${System.nanoTime()}")
+        root.mkdirs()
+        try {
+            val target = File(root, "installed").apply { mkdirs() }
+            File(target, "old.txt").writeText("old")
+            val stage = File(root, "stage").apply { mkdirs() }
+            File(stage, "new.txt").writeText("new")
+            val backup = File(root, "backup")
+
+            assertTrue(McpTarballInstaller.swapDirectories(stage, target, backup))
+            assertTrue(File(target, "new.txt").isFile)
+            assertFalse(File(target, "old.txt").exists())
+            assertFalse(stage.exists())
+            assertFalse(backup.exists())
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `换入失败时保留 staging 不破坏目标目录`() {
+        val root = File(System.getProperty("java.io.tmpdir"), "mcp-swap-fail-${System.nanoTime()}")
+        root.mkdirs()
+        try {
+            val stage = File(root, "stage").apply { mkdirs() }
+            File(stage, "new.txt").writeText("new")
+            // 目标父目录不存在 ⇒ rename 必失败，且旧目标（此处为缺失）不能被凭空造出来
+            val target = File(root, "missing-parent/installed")
+            val backup = File(root, "backup")
+
+            assertFalse(McpTarballInstaller.swapDirectories(stage, target, backup))
+            assertTrue(stage.isDirectory)
+            assertFalse(target.exists())
+        } finally {
+            root.deleteRecursively()
+        }
     }
 }

@@ -276,7 +276,7 @@ internal fun KbManageDialog(
         BrewDialog(
             onDismiss = { pendingDelete = null },
             title = stringResource(R.string.chat_kb_delete_title),
-            icon = "🗑",
+            iconVector = Icons.Filled.Delete,
             color = BrewRed,
         ) {
             BrewDialogContent {

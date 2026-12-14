@@ -17,8 +17,8 @@ import org.junit.Test
  *
  * 所以现在的判据是「**桥通没通**」：
  * - `BRIDGED` = Lab 有真实承载 + 有现成通路，接线即可用（`bridge` 必须写真实承载方）；
- * - `DENIED` = **刻意不给**（安全边界选择），不是能力缺失；
- * - 唯一真正的 DENIED 是 `credentials:read`。
+ * - `DENIED` = **刻意不给**（安全边界选择），不是能力缺失；未收录能力 fail-closed 落此档；
+ * - `credentials:read` 2026-12-14 起以实现为准判 **WIRED**（仅当前 provider + ref 白名单）。
  */
 class DshCapabilitiesTest {
 
@@ -51,10 +51,13 @@ class DshCapabilitiesTest {
     }
 
     @Test
-    fun `only credentials read is deliberately denied`() {
-        // 唯一真正的 DENIED：API key 交出去 = 交出全部凭据。这是安全边界选择，不是能力缺失。
-        assertEquals(DshCapabilities.Grant.DENIED, DshCapabilities.verdict("credentials:read").grant)
-        // 其余都至少有一个真实承载 —— 一个都不能是 DENIED
+    fun `credentials read is wired with a narrowed bridge`() {
+        // 2026-12-14 口径修正：以实现为准（DshCtxServiceBridge.resolveCredentialJson）。
+        // 边界写进 bridge：仅当前 provider + ref 白名单，其余 ref → undefined。
+        val v = DshCapabilities.verdict("credentials:read")
+        assertEquals(DshCapabilities.Grant.WIRED, v.grant)
+        assertTrue("必须写明收窄边界", v.bridge!!.contains("仅当前 provider"))
+        // 其余官方能力一个都不能是 DENIED（未收录能力才 fail-closed 落 DENIED）
         listOf("fs:read", "fs:write", "subprocess", "sessions:read", "sessions:write",
             "system-prompt:write", "global-hook", "mcp-server", "tools:register", "network:egress",
         ).forEach { name ->
@@ -69,7 +72,7 @@ class DshCapabilitiesTest {
     fun `wired capabilities name a real carrier`() {
         // WIRED = 桥已接好、插件的 ctx.tools.call() 现在就能调通。
         // 前提是承载方写得清 —— 空着就等于又回到"说不清能不能用"的老问题。
-        listOf("fs:read", "fs:write", "subprocess", "sessions:read", "mcp-server").forEach { name ->
+        listOf("fs:read", "fs:write", "subprocess", "sessions:read", "mcp-server", "credentials:read").forEach { name ->
             val v = DshCapabilities.verdict(name)
             assertEquals("$name 应为 WIRED", DshCapabilities.Grant.WIRED, v.grant)
             assertTrue("$name 必须写明真实承载方", !v.bridge.isNullOrBlank())
@@ -159,8 +162,8 @@ class DshCapabilitiesTest {
         assertFalse(runnable.incompatible)
         assertEquals("三条都是 WIRED，不是待接线", 0, runnable.readyToBridge)
 
-        // 真正不可用的组合：只有被刻意拒绝 + 未收录
-        val blocked = DshCapabilities.summarize(listOf("credentials:read", "made:up"))
+        // 真正不可用的组合：只有未收录能力（fail-closed = DENIED）
+        val blocked = DshCapabilities.summarize(listOf("made:up"))
         assertFalse("一条都用不上", blocked.hasUsable)
         assertTrue(blocked.incompatible)
 

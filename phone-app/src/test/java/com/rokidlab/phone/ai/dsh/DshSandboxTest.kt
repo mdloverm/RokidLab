@@ -57,14 +57,27 @@ class DshSandboxTest {
         assertTrue(DshSandbox.policyFor(listOf("fs:write"), true).fileAccess)
     }
 
-    // ── overlayPolicy ───────────────────────────────────────
+    // ── overlayPolicy（2026-12-14 分代收口）──────────────────
 
     @Test
-    fun `overlay keeps the documented egress exemption but not debug`() {
-        val p = DshSandbox.overlayPolicy(debuggable = false)
-        assertTrue("桌宠取数通道靠出站，用户已豁免（已知不对称，见 KDoc）", p.networkEgress)
+    fun `overlay with no declared caps keeps the legacy egress exemption`() {
+        // 分代过渡窗：历史皮肤 meta 无 capabilities → 保底放开（收口会集体断网）
+        val p = DshSandbox.overlayPolicy(emptyList(), debuggable = false)
+        assertTrue("空声明 = 历史皮肤，保底放开", p.networkEgress)
         assertFalse("正式包不开调试", p.debuggable)
         assertTrue(p.fileAccess)
+    }
+
+    @Test
+    fun `overlay with declared caps follows the declaration`() {
+        // 新皮肤有声明 → 与面板同档：声明了才开出站
+        assertTrue(
+            DshSandbox.overlayPolicy(listOf("network:egress"), debuggable = false).networkEgress,
+        )
+        assertFalse(
+            "声明里没有 network:egress 就不再豁免出站",
+            DshSandbox.overlayPolicy(listOf("fs:read"), debuggable = false).networkEgress,
+        )
     }
 
     // ── seatPolicy ──────────────────────────────────────────

@@ -33,7 +33,9 @@ class ToolGatewayLogicTest {
     @Test
     fun `空工具名被拒绝且文案逐字一致`() {
         val r = ToolGateway.precheckToolCall("", "{}", knownTools = known, toolDomain = domainOf)
-        assertEquals(ToolGateway.Precheck.Reject("empty tool name"), r)
+        assertEquals(
+            ToolGateway.Precheck.Reject("empty tool name", ToolGateway.ToolFailureReason.EMPTY_NAME), r,
+        )
     }
 
     @Test
@@ -42,7 +44,10 @@ class ToolGatewayLogicTest {
             "open_aiui_app", "{}", knownTools = known, toolDomain = domainOf,
         )
         assertEquals(
-            ToolGateway.Precheck.Reject("tool 'open_aiui_app' is not allowed in AIUI pages"),
+            ToolGateway.Precheck.Reject(
+                "tool 'open_aiui_app' is not allowed in AIUI pages",
+                ToolGateway.ToolFailureReason.NOT_ALLOWED,
+            ),
             r,
         )
     }
@@ -52,7 +57,12 @@ class ToolGatewayLogicTest {
         val r = ToolGateway.precheckToolCall(
             "no_such_tool", "{}", knownTools = known, toolDomain = domainOf,
         )
-        assertEquals(ToolGateway.Precheck.Reject("unknown tool: no_such_tool"), r)
+        assertEquals(
+            ToolGateway.Precheck.Reject(
+                "unknown tool: no_such_tool", ToolGateway.ToolFailureReason.UNKNOWN_TOOL,
+            ),
+            r,
+        )
     }
 
     @Test
@@ -65,6 +75,7 @@ class ToolGatewayLogicTest {
         assertEquals(
             ToolGateway.Precheck.Reject(
                 "domain '${ToolRegistry.DOMAIN_WEB}' of tool 'get_weather' is not allowed in AIUI pages",
+                ToolGateway.ToolFailureReason.NOT_ALLOWED,
             ),
             r,
         )
@@ -78,7 +89,12 @@ class ToolGatewayLogicTest {
             knownTools = setOf("control_music"),
             toolDomain = { null },
         )
-        assertEquals(ToolGateway.Precheck.Reject("unknown tool: control_music"), r)
+        assertEquals(
+            ToolGateway.Precheck.Reject(
+                "unknown tool: control_music", ToolGateway.ToolFailureReason.UNKNOWN_TOOL,
+            ),
+            r,
+        )
     }
 
     // ── precheckToolCall：参数归一化 ──
@@ -120,7 +136,10 @@ class ToolGatewayLogicTest {
     fun `真实注册表下 open_aiui_app 仍被拒绝（防自指递归回归）`() {
         val r = ToolGateway.precheckToolCall("open_aiui_app", "{}")
         assertEquals(
-            ToolGateway.Precheck.Reject("tool 'open_aiui_app' is not allowed in AIUI pages"),
+            ToolGateway.Precheck.Reject(
+                "tool 'open_aiui_app' is not allowed in AIUI pages",
+                ToolGateway.ToolFailureReason.NOT_ALLOWED,
+            ),
             r,
         )
     }
@@ -134,7 +153,9 @@ class ToolGatewayLogicTest {
     @Test
     fun `真实注册表下未知工具仍被拒绝`() {
         assertEquals(
-            ToolGateway.Precheck.Reject("unknown tool: definitely_not_a_tool"),
+            ToolGateway.Precheck.Reject(
+                "unknown tool: definitely_not_a_tool", ToolGateway.ToolFailureReason.UNKNOWN_TOOL,
+            ),
             ToolGateway.precheckToolCall("definitely_not_a_tool", "{}"),
         )
     }
@@ -147,7 +168,9 @@ class ToolGatewayLogicTest {
         // 此前网关默认 knownTools 取全量 toolList，页面「清单里看不见却调得动」。
         // 修复后默认口径 = PageScope.pageVisibleTools()，与审批链 PageScopeGuard 逐字同源。
         assertEquals(
-            ToolGateway.Precheck.Reject("unknown tool: get_agent_status"),
+            ToolGateway.Precheck.Reject(
+                "unknown tool: get_agent_status", ToolGateway.ToolFailureReason.UNKNOWN_TOOL,
+            ),
             ToolGateway.precheckToolCall("get_agent_status", "{}"),
         )
     }
@@ -213,5 +236,50 @@ class ToolGatewayLogicTest {
         val s = "x".repeat(40_500)
         val out = ToolGateway.truncateResult("control_music", s)
         assertEquals("x".repeat(8000) + MARK, out)
+    }
+
+    // ── 机读 reason（2026-12-12，P0-1）────────────────────────
+
+    @Test
+    fun `CallResult 成功时 reason 不写进 JSON`() {
+        val json = ToolGateway.CallResult(true, "x", result = "ok").toJson()
+        assertEquals(false, json.has("reason"))
+    }
+
+    @Test
+    fun `CallResult 失败时 reason 写成枚举名且 error 文案保留`() {
+        val r = ToolGateway.CallResult(false, "x", error = "tool 'x' timed out", reason = ToolGateway.ToolFailureReason.TIMEOUT)
+        val json = r.toJson()
+        assertEquals("TIMEOUT", json.getString("reason"))
+        assertEquals("tool 'x' timed out", json.getString("error"))
+    }
+
+    @Test
+    fun `空工具名映射 EMPTY_NAME 而非默认 UNKNOWN_TOOL`() {
+        val r = ToolGateway.precheckToolCall("", "{}", knownTools = known, toolDomain = domainOf)
+        assertTrue(r is ToolGateway.Precheck.Reject)
+        assertEquals(ToolGateway.ToolFailureReason.EMPTY_NAME, (r as ToolGateway.Precheck.Reject).reason)
+    }
+
+    @Test
+    fun `黑名单与未知工具与域拒绝分别映射不同 reason`() {
+        val denied = ToolGateway.precheckToolCall("no_such_tool", "{}", knownTools = known, toolDomain = domainOf)
+        assertTrue(denied is ToolGateway.Precheck.Reject)
+        assertEquals(ToolGateway.ToolFailureReason.UNKNOWN_TOOL, (denied as ToolGateway.Precheck.Reject).reason)
+
+        val blacklisted = ToolGateway.precheckToolCall("open_aiui_app", "{}", knownTools = known, toolDomain = domainOf)
+        assertEquals(ToolGateway.ToolFailureReason.NOT_ALLOWED, (blacklisted as ToolGateway.Precheck.Reject).reason)
+
+        val wrongDomain = ToolGateway.precheckToolCall(
+            "get_weather", "{}", allowedDomains = setOf(ToolRegistry.DOMAIN_MEDIA),
+            knownTools = known, toolDomain = domainOf,
+        )
+        assertEquals(ToolGateway.ToolFailureReason.NOT_ALLOWED, (wrongDomain as ToolGateway.Precheck.Reject).reason)
+    }
+
+    @Test
+    fun `非法参数映射 INVALID_ARGUMENTS`() {
+        val r = ToolGateway.precheckToolCall("control_music", "{bad", knownTools = known, toolDomain = domainOf)
+        assertEquals(ToolGateway.ToolFailureReason.INVALID_ARGUMENTS, (r as ToolGateway.Precheck.Reject).reason)
     }
 }

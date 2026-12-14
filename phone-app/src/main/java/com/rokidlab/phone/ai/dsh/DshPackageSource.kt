@@ -46,6 +46,21 @@ internal object DshPackageSource {
     const val NPM_MIRROR = "https://registry.npmmirror.com"
     const val NPM_OFFICIAL = "https://registry.npmjs.org"
 
+    /**
+     * P2-D：packument 里的 `dist.tarball` 来自远端 JSON，不能无条件信任——
+     * 一个被篡改/被污染的 registry 可以把它指到内网地址（SSRF）。
+     * 只允许 https + 已知 registry 域 + 当前声明源自身，且不接受 userinfo/非标端口。
+     */
+    private val TARBALL_HOSTS = setOf("registry.npmjs.org", "registry.npmmirror.com")
+
+    internal fun isAllowedTarballUrl(url: String, registryHost: String): Boolean = runCatching {
+        val u = java.net.URL(url)
+        u.protocol.equals("https", ignoreCase = true) &&
+            u.userInfo == null &&
+            (u.port == -1 || u.port == 443) &&
+            (u.host.lowercase() in TARBALL_HOSTS || u.host.equals(registryHost, ignoreCase = true))
+    }.getOrDefault(false)
+
     /** 字节 cap：packument 1MB / tar 解压后 96MB（T4 放宽 48→96MB：官方 dsh-pet 106 个
      *  webm 解压后 ~67MB，48MB 会拒；实测 190MB 的 Live2D 巨包仍拒） */
     const val MAX_PACKUMENT_BYTES = 1 * 1024 * 1024
@@ -189,7 +204,12 @@ internal object DshPackageSource {
                     TargetKind.JSDELIVR -> fetchViaJsdelivr(target, openStream, keep, onEvent)
                     TargetKind.NPM -> {
                         val bytes = readCapped(openStream(target.url), MAX_PACKUMENT_BYTES)
-                        val tarball = JSONObject(String(bytes, Charsets.UTF_8)).getJSONObject("dist").getString("tarball")
+                        val tarball = runCatching {
+                            JSONObject(String(bytes, Charsets.UTF_8)).getJSONObject("dist").getString("tarball")
+                        }.getOrElse { throw IOException("bad dist.tarball: ${it.message}") }
+                        if (!isAllowedTarballUrl(tarball, host)) {
+                            throw IOException("disallowed tarball URL: $tarball")
+                        }
                         val tarHost = java.net.URL(tarball).host
                         onEvent?.invoke(DshDownloadEvent(tarHost, DshDownloadPhase.TRYING))
                         readTarCapped(openStream(tarball), keep, NPM_TARBALL_BUDGET_MS) {

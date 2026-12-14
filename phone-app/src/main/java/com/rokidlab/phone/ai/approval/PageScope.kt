@@ -57,11 +57,12 @@ internal object PageScope {
      * 这里的界线是「**不让页面做批量枚举与导出**」，不是"页面不能碰任何历史"。
      *
      * **成本类**：`research_subtask`（只读子代理）与 `execute_subtask`（write 型子代理，
-     * 2026-10-02）。两者都会在页面的一次 `callTool` 里**再发起若干次模型调用**，而页面侧
+     * 2026-10-02），以及角色派活两型 `dispatch_role_task` / `dispatch_write_role_task`
+     * （多角色一/二期）。它们都会在页面的一次 `callTool` 里**再发起若干次模型调用**，而页面侧
      * 既看不到过程、也无法中途取消（页面桥是 fire-and-forget + onMessage，没有取消通道）。
-     * `execute_subtask` 更进一步还能**写本机状态**（写文件/设定时器）—— 看不见的循环
-     * 不该替用户改状态。页面想"查资料"，直接调 `search_web` / `fetch_webpage` 就够了 ——
-     * 那些是单次调用。
+     * `execute_subtask` 与 `dispatch_write_role_task` 更进一步还能**写本机状态**（写文件/
+     * 设定时器）—— 看不见的循环不该替用户改状态。页面想"查资料"，直接调
+     * `search_web` / `fetch_webpage` 就够了 —— 那些是单次调用。
      *
      * 注意：安全边界由 `ToolGateway.isEnabled` 总开关负责，这里不做逐工具安全判断。
      * ⚠️ 这条纪律意味着**不能**因为"某个工具很危险"就往本表里加名字 ——
@@ -76,6 +77,8 @@ internal object PageScope {
         "session_trace",
         "research_subtask",
         "execute_subtask",
+        "dispatch_role_task",
+        "dispatch_write_role_task",
     )
 
     /**

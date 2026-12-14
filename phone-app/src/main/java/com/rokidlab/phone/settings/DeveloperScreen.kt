@@ -25,6 +25,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import com.rokidlab.phone.platform.LabHaptics
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -1267,6 +1268,7 @@ internal fun BrutalButton(label: String, color: Color, enabled: Boolean = true, 
         label = "btn-press",
     )
     val dimAlpha = if (enabled) 1f else 0.45f
+    val hapticCtx = LocalContext.current
     Box(
         modifier = Modifier
             .fillMaxWidth()
@@ -1275,7 +1277,10 @@ internal fun BrutalButton(label: String, color: Color, enabled: Boolean = true, 
             .clip(RoundedCornerShape(12.dp))
             .background(color.copy(alpha = if (isPressed) 0.20f else if (enabled) 0.12f else 0.05f))
             .border(width = 1.dp, color = color.copy(alpha = if (enabled) 0.5f else 0.15f), shape = RoundedCornerShape(12.dp))
-            .clickable(interactionSource = interactionSource, indication = null, enabled = enabled, onClick = onClick),
+            .clickable(interactionSource = interactionSource, indication = null, enabled = enabled) {
+                LabHaptics.tap(hapticCtx)
+                onClick()
+            },
         contentAlignment = Alignment.Center,
     ) {
         Text(

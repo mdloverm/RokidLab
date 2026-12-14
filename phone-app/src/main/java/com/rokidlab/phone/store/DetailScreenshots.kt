@@ -12,12 +12,15 @@ import com.rokidlab.phone.settings.*
 import com.rokidlab.phone.store.*
 import com.rokidlab.phone.util.*
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.Crossfade
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.Image
+import androidx.compose.ui.res.stringResource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -79,15 +82,21 @@ internal fun DetailScreenshotStrip(
                         .clickable { onScreenshotClick(index) },
                     contentAlignment = Alignment.Center,
                 ) {
-                    if (screenshot != null) {
-                        Image(
-                            painter = screenshot,
-                            contentDescription = "${app.name} screenshot ${index + 1}",
-                            contentScale = ContentScale.Crop,
-                            modifier = Modifier.fillMaxSize(),
-                        )
-                    } else {
-                        Text(ctx.getString(R.string.loading), color = BrewMuted, fontSize = 12.sp)
+                    Crossfade(
+                        targetState = screenshot,
+                        animationSpec = tween(durationMillis = 220),
+                        label = "screenshot-thumb-fade",
+                    ) { p ->
+                        if (p != null) {
+                            Image(
+                                painter = p,
+                                contentDescription = "${app.name} screenshot ${index + 1}",
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier.fillMaxSize(),
+                            )
+                        } else {
+                            Text(ctx.getString(R.string.loading), color = BrewMuted, fontSize = 12.sp)
+                        }
                     }
                 }
             }
@@ -129,15 +138,21 @@ internal fun ScreenshotViewerDialog(
                         .padding(horizontal = 14.dp, vertical = 44.dp),
                     contentAlignment = Alignment.Center,
                 ) {
-                    if (painter != null) {
-                        Image(
-                            painter = painter,
-                            contentDescription = "${app.name} screenshot ${page + 1}",
-                            contentScale = ContentScale.Fit,
-                            modifier = Modifier.fillMaxSize(),
-                        )
-                    } else {
-                        Text(ctx.getString(R.string.loading_preview), color = BrewTextBright, fontSize = 14.sp)
+                    Crossfade(
+                        targetState = painter,
+                        animationSpec = tween(durationMillis = 220),
+                        label = "screenshot-viewer-fade",
+                    ) { p ->
+                        if (p != null) {
+                            Image(
+                                painter = p,
+                                contentDescription = "${app.name} screenshot ${page + 1}",
+                                contentScale = ContentScale.Fit,
+                                modifier = Modifier.fillMaxSize(),
+                            )
+                        } else {
+                            Text(ctx.getString(R.string.loading_preview), color = BrewTextBright, fontSize = 14.sp)
+                        }
                     }
                 }
             }
@@ -157,7 +172,7 @@ internal fun ScreenshotViewerDialog(
             )
             Icon(
                 Icons.AutoMirrored.Outlined.ArrowBack,
-                null,
+                stringResource(R.string.a11y_back),
                 tint = BrewTextBright,
                 modifier = Modifier
                     .align(Alignment.TopStart)

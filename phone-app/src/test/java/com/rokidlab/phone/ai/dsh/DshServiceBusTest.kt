@@ -22,6 +22,8 @@ class DshServiceBusTest {
     fun setUp() {
         DshServiceBus.clearAllForTest()
         DshCommandLedger.clearAllForTest()
+        DshSlotLedger.clearSurface("panel")
+        DshSlotLedger.clearSurface("overlay")
         PluginServiceRegistry.clearAllForTest()
     }
 
@@ -164,5 +166,27 @@ class DshServiceBusTest {
         )!!)
         assertTrue(rejected.isEmpty())
         assertEquals("new", DshCommandLedger.list().single().label)
+    }
+
+    @Test
+    fun `surface release clears slots services and commands together`() {
+        DshSlotLedger.applyReport(
+            "panel",
+            DshSlotLedger.parseReport("""{"pluginId":"eva","slots":["conversation.input.dock"]}""")!!,
+        )
+        DshServiceBus.applyReport("panel", DshServiceBus.parseReport(report("eva", listOf("s1"), emptyList(), emptyList()))!!)
+        DshCommandLedger.applyReport(
+            "panel",
+            DshCommandLedger.parseReport("""{"pluginId":"eva","commands":[{"name":"cmd1","label":"C1"}]}""")!!,
+        )
+        assertTrue(DshSlotLedger.snapshot().containsKey("panel"))
+        assertTrue(DshServiceBus.unifiedSnapshot().any { it.name == "s1" })
+        assertTrue(DshCommandLedger.list().isNotEmpty())
+
+        DshSurfaceLifecycle.clear("panel")
+
+        assertFalse(DshSlotLedger.snapshot().containsKey("panel"))
+        assertFalse(DshServiceBus.unifiedSnapshot().any { it.name == "s1" })
+        assertTrue(DshCommandLedger.list().isEmpty())
     }
 }

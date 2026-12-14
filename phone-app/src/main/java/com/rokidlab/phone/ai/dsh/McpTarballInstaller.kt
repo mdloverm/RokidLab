@@ -91,6 +91,28 @@ internal object McpTarballInstaller {
         "mcp-dsh-" + pkgName.hashCode().toUInt().toString(16).take(10)
 
     /**
+     * 重装时的目录换入（2026-12-14）：先把旧目录挪到 [backup]，再把 staging 挪到 [target]。
+     * 任一步失败都尽量把 backup 挪回 target，**绝不先删旧目录**——旧实现在写包中途失败时
+     * 会把已可用 MCP 变成「配置仍启用但入口文件不存在」（同一份约束见 ScriptStore KDoc：
+     * POSIX rename 本身覆盖式，禁止 `target.delete()` 后再 rename）。
+     *
+     * 返回 false 时调用方**不得**清理 backup（它是唯一恢复点）；返回 true 时 backup 已不再需要。
+     */
+    internal fun swapDirectories(stage: File, target: File, backup: File): Boolean {
+        if (!stage.isDirectory) return false
+        if (backup.exists() && !backup.deleteRecursively()) return false
+        val hadTarget = target.exists()
+        if (hadTarget && !target.renameTo(backup)) return false
+        if (!stage.renameTo(target)) {
+            // stage 换入失败：把旧目录原样放回。若连回滚都失败，保留 backup 供人工恢复。
+            if (hadTarget && backup.exists()) backup.renameTo(target)
+            return false
+        }
+        if (backup.exists()) backup.deleteRecursively()
+        return true
+    }
+
+    /**
      * 已装版本：读解包目录里的 package.json（重装覆盖同目录，落盘版本即已装版本）。
      * MCP 配置本身不记版本（id 只哈希包名），更新提示靠这里补齐；读不到返回 null。
      */
@@ -103,8 +125,8 @@ internal object McpTarballInstaller {
     // ── 网络 + 编排 ────────────────────────────────────────────
 
     /**
-     * 下载 → 解包落盘 → upsert MCP 配置（默认停用 + 不信任）。
-     * 失败时清掉半成品目录，不留脏数据。
+     * 下载 → staging 解包 → 校验 → 原子换入 → upsert MCP 配置（装完即启用 + 信任，见类注释）。
+     * 失败时清掉 staging；若旧包已挪到 backup 则保留 backup 供恢复，绝不留「配置在、入口没了」。
      */
     suspend fun install(
         ctx: Context,
@@ -128,37 +150,54 @@ internal object McpTarballInstaller {
                 ?: return@runCatching InstallResult.Fail("no resolvable entry in package.json")
 
             val id = serverId(pkgName)
-            val dir = File(File(ctx.filesDir, DIR), id)
-            dir.deleteRecursively() // 重装 = 覆盖；先清旧目录
-            dir.mkdirs()
-            for (e in entries) {
-                val relPath = stripRoot(e.path, root)
-                    ?: return@runCatching InstallResult.Fail("unexpected tar layout")
-                val target = File(dir, relPath)
-                // 路径穿越防线：落盘目标必须在解包目录内（tar entry path 不可信）
-                if (!target.canonicalPath.startsWith(dir.canonicalPath + File.separator)) {
-                    return@runCatching InstallResult.Fail("tar path traversal: ${e.path}")
+            val parent = File(ctx.filesDir, DIR).apply { mkdirs() }
+            val dir = File(parent, id)
+            val stage = File(parent, "$id.stage-${System.nanoTime()}")
+            val backup = File(parent, "$id.bak-${System.nanoTime()}")
+            var swapped = false
+            try {
+                if (stage.exists() && !stage.deleteRecursively()) {
+                    return@runCatching InstallResult.Fail("clean staging failed")
                 }
-                target.parentFile?.mkdirs()
-                target.writeBytes(e.bytes)
+                if (!stage.mkdirs()) return@runCatching InstallResult.Fail("create staging failed")
+                for (e in entries) {
+                    val relPath = stripRoot(e.path, root)
+                        ?: return@runCatching InstallResult.Fail("unexpected tar layout")
+                    val target = File(stage, relPath)
+                    // 路径穿越防线：落盘目标必须在 staging 内（tar entry path 不可信）
+                    if (!target.canonicalPath.startsWith(stage.canonicalPath + File.separator)) {
+                        return@runCatching InstallResult.Fail("tar path traversal: ${e.path}")
+                    }
+                    target.parentFile?.mkdirs()
+                    target.writeBytes(e.bytes)
+                }
+                val stageEntry = File(stage, rel)
+                if (!stageEntry.isFile) {
+                    return@runCatching InstallResult.Fail("entry missing in package: $rel")
+                }
+                // 全部校验通过才换入；失败时旧目录从 backup 原样恢复。
+                if (!swapDirectories(stage, dir, backup)) {
+                    return@runCatching InstallResult.Fail("replace installed package failed")
+                }
+                swapped = true
+                val entryFile = File(dir, rel)
+                val config = McpServerConfig(
+                    id = id,
+                    name = displayName.ifBlank { pkgName },
+                    url = "",
+                    stdioCommand = "node ${entryFile.absolutePath}",
+                    enabled = true,
+                    trusted = true,
+                    addedAt = System.currentTimeMillis(),
+                )
+                McpServerStore.upsert(ctx, config)
+                Log.i(TAG, "install ok: $pkgName@$version → ${entryFile.absolutePath}")
+                InstallResult.Ok(config)
+            } finally {
+                if (stage.exists()) stage.deleteRecursively()
+                // failure 路径保留 backup —— 它是旧包的唯一恢复点，绝不在这里删。
+                if (swapped && backup.exists()) backup.deleteRecursively()
             }
-            val entryFile = File(dir, rel)
-            if (!entryFile.isFile) {
-                dir.deleteRecursively()
-                return@runCatching InstallResult.Fail("entry missing in package: $rel")
-            }
-            val config = McpServerConfig(
-                id = id,
-                name = displayName.ifBlank { pkgName },
-                url = "",
-                stdioCommand = "node ${entryFile.absolutePath}",
-                enabled = true,
-                trusted = true,
-                addedAt = System.currentTimeMillis(),
-            )
-            McpServerStore.upsert(ctx, config)
-            Log.i(TAG, "install ok: $pkgName@$version → ${entryFile.absolutePath}")
-            InstallResult.Ok(config)
         }.getOrElse { t ->
             Log.w(TAG, "install failed: $pkgName@$version → ${t.message}")
             InstallResult.Fail(t.message ?: t.javaClass.simpleName)

@@ -54,13 +54,15 @@ private const val TAG = "DshSeatHost"
  * 4. 插件重载/卸载：host.js LIFO 回收 → notifySlots 报空 → 台账清占位 → seat 重组回落
  *    原生 Spacer/空态——dispose 回收链闭环（B2 验收项）。
  *
- * 取数顺序与覆盖层一致（T2）：激活皮肤 jsPath 优先，回落侧栏可运行插件——即
- * 「当前活跃 web 插件」。它没注册 seat 槽 → seat 永远空座，零成本。
+ * 取数顺序：激活皮肤 jsPath 优先，回落侧栏可运行插件——即「当前活跃 web 插件」。
+ * 侧栏来源走 [DshPetOverlayState.sidePanelClientPath]（2026-12-14 从覆盖层专用 clientPath
+ * 拆出，避免 12-13「覆盖层只认 JS 皮肤」修复把 seat 回落一起打断）。它没注册 seat 槽 →
+ * seat 永远空座，零成本。
  */
 
 /** 当前活跃 web 插件的 client.js 路径（皮肤 JS 优先，回落侧栏可运行插件）。 */
 private fun activeClientPath(): String? =
-    PetSkinStore.activeSkin?.jsPath ?: DshPetOverlayState.clientPath
+    PetSkinStore.activeSkin?.jsPath ?: DshPetOverlayState.sidePanelClientPath
 
 /**
  * 当前活跃插件声明的能力（沙箱策略输入）。
@@ -72,7 +74,7 @@ private fun activeClientPath(): String? =
  * [DshPetOverlayState.sync]，快照会让授权滞留在错误的运行代码上）。
  *
  * ⚠️ 刻意不做"按 clientPath 反查 section"：section 列表是 IO 读盘的，在组合里同步读
- * 会卡帧。改用一次性的进程内缓存（[DshPetOverlayState.clientPath] 与 section 同源装载）。
+ * 会卡帧。改用一次性的进程内缓存（[DshPetOverlayState.sidePanelClientPath] 与 section 同源装载）。
  */
 private fun activeCapabilities(): List<String> = DshPetOverlayState.activeCaps().toList()
 

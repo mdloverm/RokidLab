@@ -12,7 +12,8 @@ import java.io.InputStream
  * 覆盖到这三类就够了：
  * - typeflag `'0'` / `'\0'`：普通文件（唯一的产出）
  * - typeflag `'L'`：GNU longname（超长路径，下一条 entry 的 data 就是真路径）
- * - 其余（目录 `'5'`、pax `'x'/'g'`、链接等）：跳过 data，不产出
+ * - typeflag `'x'`：pax per-entry 扩展头，识别其中的 `path=` 作为下一条长路径（P2-D）
+ * - 其余（目录 `'5'`、全局 pax `'g'`、链接等）：跳过 data，不产出
  *
  * 🚨 安全边界：这是**素材提取器**——产出的字节只会喂给 [android.graphics.BitmapFactory]
  * 做解码校验（LabSlots.decodeCheck），不执行、不落盘到 filesDir 之外的任何位置、
@@ -58,7 +59,9 @@ internal object TarReader {
                 'L'.code.toByte() -> {
                     pendingName = readString(data, 0, data.size)
                 }
-                // 目录/链接/pax 等一律跳过；pax 的 path 扩展不支持（npm 包路径短，用不到）
+                // P2-D：per-entry pax 的 path= 扩展也纳入长路径；全局 pax('g') 不覆盖单条。
+                'x'.code.toByte() -> pendingName = paxPath(data) ?: pendingName
+                // 目录/链接/全局 pax 等一律跳过
             }
         }
         return out
@@ -106,6 +109,16 @@ internal object TarReader {
                     if (size > 0) fillFully(input, data, 0)
                     pendingName = readString(data, 0, data.size)
                 }
+                'x'.code.toByte() -> {
+                    // pax 扩展头通常几百字节；异常大直接丢弃，不为了解析路径吃内存。
+                    if (size in 1..1024 * 1024) {
+                        val data = ByteArray(size.toInt())
+                        fillFully(input, data, 0)
+                        pendingName = paxPath(data) ?: pendingName
+                    } else {
+                        drain(input, size, skipBuf)
+                    }
+                }
                 else -> drain(input, size, skipBuf)
             }
             if (pad > 0) drain(input, pad.toLong(), skipBuf)
@@ -123,6 +136,16 @@ internal object TarReader {
             left -= got
         }
     }
+
+    /**
+     * pax per-entry 扩展头里的 `path=`（长路径）。格式是 `<len> path=<value>\n`，
+     * 一行一个扩展；只取 path，其余（size/mtime/uid 等）不认——避免把元数据当路径。
+     */
+    internal fun paxPath(data: ByteArray): String? =
+        Regex("""(?m)^\d+\s+path=([^\n\r]+)""")
+            .find(String(data, Charsets.UTF_8))
+            ?.groupValues?.get(1)
+            ?.trimEnd()
 
     /** 读满 buf 的 [off..end)；提前 EOF = 流被截断，直接抛（区别于主循环开头的干净 EOF）。 */
     private fun fillFully(input: InputStream, buf: ByteArray, off: Int) {

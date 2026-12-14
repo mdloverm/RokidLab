@@ -587,10 +587,58 @@ internal object DshPetSkinImporter {
         }
         stub("@electron/get", "export function downloadArtifact() { throw new Error('lab-stub: desktop electron unavailable'); }")
         stub("@electron-internal/extract-zip", "export default function extract() { throw new Error('lab-stub: desktop electron unavailable'); }")
+        // 私有副本（2026-12-13，用户反馈「动态桌宠以前可以、现在不显示」的根治）：
+        // 宿主端写在**公共 Download** 里（ProotShell.shareStatus 的 hostPath），
+        // 用户清理下载目录 / 迁移存储就整个消失；而唯一写入点只有导入流程 ⇒
+        // 删了之后永不重建，再叠上 12-09 的 canLoad 门禁（有皮肤必须端口就绪）
+        // 就变成"静默死亡"：桌宠永久回落原生，没有任何提示。
+        // 私有目录（filesDir，清理器与用户都不会碰）留一份不含 webm 的小副本，
+        // 由 DshPetHostRuntime 在缺失时补回。webm 不缓存：几十 MB，缺了只影响
+        // pet_action 动画，不影响宠物本体（本体走 pic/thumb 路由）。
+        cacheHostFiles(ctx, skinId, root)
         true
     }.getOrElse { t ->
         Log.w(TAG, "installHostFiles failed: $skinId → ${t.message}")
         false
+    }
+
+    /**
+     * 卸载桌宠造型的闭环清理（2026-12-14）：皮肤目录 + 宿主 Node 进程 + 共享盘宿主端 +
+     * 私有留底副本，四者同生同灭。此前只删皮肤目录 ⇒ 不在聊天页卸载时 Node 成孤儿、
+     * 磁盘泄漏，重新导入同 id 还会复用旧宿主端文件。
+     */
+    fun uninstall(ctx: Context, skinId: String): Boolean = runCatching {
+        DshPetHostRuntime.stop(ctx, skinId)
+        val shared = File(ProotShell.shareStatus(ctx).hostPath, "dsh-host/$skinId")
+        val cache = File(File(ctx.filesDir, DshPetHostRuntime.CACHE_DIR), skinId)
+        for (dir in listOf(shared, cache)) {
+            if (dir.exists() && !dir.deleteRecursively()) {
+                Log.w(TAG, "uninstall: 清理失败 $dir")
+            }
+        }
+        PetSkinStore.remove(ctx, skinId)
+        true
+    }.getOrElse { t ->
+        Log.w(TAG, "uninstall failed: $skinId → ${t.message}")
+        false
+    }
+
+    /** 把宿主端小文件（三件套 + Electron stub，不含 assets/webm）复制到私有目录留底。 */
+    private fun cacheHostFiles(ctx: Context, skinId: String, root: File) {
+        runCatching {
+            val cache = File(File(ctx.filesDir, DshPetHostRuntime.CACHE_DIR), skinId)
+            cache.deleteRecursively()
+            var n = 0
+            root.walkTopDown().filter { it.isFile }.forEach { f ->
+                val rel = f.relativeTo(root).invariantSeparatorsPath
+                if (rel.startsWith("assets/webm/")) return@forEach
+                val t = File(cache, rel)
+                t.parentFile?.mkdirs()
+                f.copyTo(t, overwrite = true)
+                n++
+            }
+            Log.i(TAG, "宿主端私有副本已留底：$skinId（$n 个文件，可自愈共享盘被清理）")
+        }.onFailure { Log.w(TAG, "cacheHostFiles failed: $skinId → ${it.message}") }
     }
 
     // ── 网络 + 编排 ────────────────────────────────────────────

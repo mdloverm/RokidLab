@@ -171,12 +171,17 @@ internal object WriteSubagent {
      * @param onSubStep 内层每次工具调用的进度回调 `(round, toolName, stateName, argsJson, result?)`；
      *   为 null 时取 [takeSubStepSink]（主循环经 ThreadLocal 写入的槽），两者都空则不上报
      *   （行为与改造前一致）。
+     * @param role 角色写派单（多角色二期，[com.rokidlab.phone.ai.tools.RoleDispatch] 入口传入）；
+     *   null = 普通 write 派单（行为与多角色前逐字一致）。三件套语义与
+     *   [ReadOnlySubagent.RoleAssignment] 同款：cfg/persona/scope 均为"显式可空"，
+     *   role 非 null 时 scope 不回退发起会话的分组收窄（见 [ReadOnlySubagent.RoleAssignment]）。
      */
     fun run(
         context: Context,
         task: String,
         rounds: Int,
         onSubStep: ((Int, String, String, String, String?) -> Unit)? = null,
+        role: ReadOnlySubagent.RoleAssignment? = null,
     ): String {
         val q = task.trim()
         if (q.isEmpty()) return "子任务没说要做什么（task 不能为空）。请写清要完成的事。"
@@ -190,7 +195,7 @@ internal object WriteSubagent {
             try {
                 val maxRounds = (if (rounds > 0) rounds else MAX_ROUNDS_DEFAULT)
                     .coerceIn(1, MAX_ROUNDS_CAP)
-                runInner(context, q, maxRounds, sink)
+                runInner(context, q, maxRounds, sink, role)
             } catch (e: Exception) {
                 Log.w(TAG, "subtask failed: ${e.message}", e)
                 "子任务执行失败（${e.message}）。可以换个更具体的任务重试，或者你自己用现有工具直接做。"
@@ -203,28 +208,37 @@ internal object WriteSubagent {
         task: String,
         maxRounds: Int,
         onSubStep: ((Int, String, String, String, String?) -> Unit)? = null,
+        role: ReadOnlySubagent.RoleAssignment? = null,
     ): String {
         val app = context.applicationContext as? LabApplication
-        val cfg = if (app?.hasCxrL() == true) app.cxrL.getAiConfig() else null
+        // 模型解析：角色派单优先用角色专属模型（多角色二期），否则跟随全局 —— 与只读派单同构
+        val cfg = role?.cfg
+            ?: (if (app?.hasCxrL() == true) app.cxrL.getAiConfig() else null)
             ?: return "读不到当前的模型配置，没法起子任务。请让用户检查「乐奇聊天 → AI 设置」里的模型配置。"
+
+        // 角色专属模型若是 OAuth provider（WorkBuddy/Trae），补一次凭证保鲜（未过期零开销）
+        if (role?.cfg != null) {
+            LlmRegistry.refreshChatCredential(context, cfg)
+        }
 
         // 本地小模型不装配工具（与主会话的取舍一致：小模型背不动 Schema、调用不可靠）
         if (LlmRegistry.isLocalBase(cfg.baseUrl)) {
             return "当前用的是本地模型（轻量模式，不接工具），没法起子任务。请用户切到在线模型。"
         }
 
-        val localOnly = app.chatLocalOnlyEnabled
+        // 角色派单可能带自己的 cfg（此时 app 为 null 也走得通）——k2 的"elvis-return
+        // 反推 app 非空"推断在这里断了，显式按 null = 未开本机模式处理（与只读派单同款）
+        val localOnly = app?.chatLocalOnlyEnabled == true
         val service = LlmRegistry.newService(cfg, LlmRegistry.Profile.SUBAGENT)
         val allowed = allowedToolNames()
-        // 分组收窄（二期）：子代理在主循环的轮内被派生，天然继承本轮的分组 ——
-        // 分组排掉的工具，子代理同样不该拿到（装配侧与主循环同源）。
-        // ★ 4a-2：优先取主循环写入的**本轮上下文** scope（headless 轮不读全局单例
-        // 的「当前 UI 会话」分组）；槽位为空回退全局单例（UI 泳道行为不变）。
+        // 分组收窄：role 非 null 时取目标角色分组的 scope（null = 显式空，不回退发起会话），
+        // 否则沿用本轮上下文 scope → 全局单例（与只读派单 / 多角色前的 write 派单逐字一致）。
         val tools = ToolRegistry.schemasFor(
             context,
             ToolRegistry.DOMAIN_ALL,
             excludeGlassesTools = localOnly,
-            groupScope = takePendingGroupScope()
+            groupScope = role?.scope
+                ?: takePendingGroupScope()
                 ?: com.rokidlab.phone.store.ChatStateHolder.currentGroupToolScope(),
         ).filter { functionNameOf(it) in allowed }
         if (tools.isEmpty()) {
@@ -234,7 +248,7 @@ internal object WriteSubagent {
         val messages = JSONArray().apply {
             put(JSONObject().apply {
                 put("role", "system")
-                put("content", systemPrompt(maxRounds))
+                put("content", systemPrompt(maxRounds, role?.persona))
             })
             put(JSONObject().apply {
                 put("role", "user")
@@ -350,8 +364,23 @@ internal object WriteSubagent {
         return checkpoint.message
     }
 
-    private fun systemPrompt(maxRounds: Int): String = buildString {
-        append("你是乐奇派出的**本机执行子助手**。主助手把一件具体的事交给你，你负责用工具把它做完。")
+    /**
+     * 本机执行系统提示词。[persona] 非空时（角色写派单，多角色二期）把用户配置的角色人设
+     * 放在最前——身份与口吻以人设为准，硬约束与输出要求原样保留（它们是任务机制，
+     * 不属于身份：本机工具边界、轮数预算、Ask fail-closed 任何角色都不能豁免）。
+     *
+     * 人设是用户自己的分组配置（模型没有写分组的工具），不做 untrusted 包裹；但它只该
+     * 影响"怎么做/什么口吻"，不该放宽"能做什么"——硬约束恒在其后即此意。
+     */
+    private fun systemPrompt(maxRounds: Int, persona: String?): String = buildString {
+        if (persona.isNullOrBlank()) {
+            append("你是乐奇派出的**本机执行子助手**。主助手把一件具体的事交给你，你负责用工具把它做完。")
+        } else {
+            append("你是用户配置的**专家角色**，本次被主助手以「本机执行子助手」的身份派单做事。")
+            append("\n\n【角色人设】——身份、口吻与专业视角以下面这段为准：\n")
+            append(persona.trim())
+            append("\n\n以下派单规则适用于任何角色。")
+        }
         append("\n\n【硬约束】")
         append("\n- 你只有**只读与本机副作用**工具：可以写文件、设定时器、查资料、改本机可撤销状态。")
         append("你**不能**拨号、发短信、执行 shell 命令、模拟点击屏幕 —— 这些工具不在这台设备上对你开放，也不要尝试。")

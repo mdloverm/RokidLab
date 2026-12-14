@@ -45,9 +45,13 @@ import org.json.JSONObject
  * - [Grant.GATED] —— 有通道但必须过判定链，且**当前未接线**；
  * - [Grant.DENIED] —— Lab **刻意不给**（安全边界选择，不是能力缺失）。
  *
- * 🚨 唯一真正的 DENIED 是 `credentials:read`：API key 在 SharedPreferences，
- * 把它交给第三方 JS 等于交出全部凭据。这是**设计选择**，且配合 `network:egress`
- * 后已足够（插件要联网可以自己带自己的 token）。
+ * ## 2026-12-14 拍板：`credentials:read` 以实现为准（口径修正）
+ *
+ * 旧结论（已废）：「credentials:read 是唯一 DENIED」。但 `DshCtxServiceBridge` 的
+ * `ctx.credentials.resolve()` 早在 2026-11-25 就按用户拍板接成了真实现（回当前 provider
+ * 的 key），能力表却仍写 DENIED——文档与实现打架，插件作者按哪边写都会被骗。
+ * 现以实现为准：**WIRED**，真实边界写在 [TABLE] 的 bridge 字段（仅当前 provider +
+ * ref 白名单；本地模型档恒 undefined）。API key 仍不写日志、不落盘、不进台账。
  */
 object DshCapabilities {
 
@@ -188,14 +192,16 @@ object DshCapabilities {
             bridge = "PromptGuardrails.PROJECT_RULES_FILE（唯一产地）",
         ),
 
-        // ── 刻意不给（安全边界选择） ─────────────────────────
-        // API key 在 SharedPreferences：交给第三方 JS = 交出全部凭据。
-        // 配合 network:egress 后已足够 —— 插件要连自己的后端，带自己的 token。
+        // ── 按实现接线（2026-12-14 口径修正，见类 KDoc）────────────
+        // ctx.credentials.resolve 的真实实现：只解析「当前 provider 的 key 引用」，
+        // ref 白名单 <PROVIDER>_API_KEY / LLM_API_KEY / API_KEY，其余返回 undefined；
+        // 本地模型档（无 key）恒 undefined。key 不写日志、不落盘、不进台账。
         Verdict(
             capability = "credentials:read",
-            grant = Grant.DENIED,
+            grant = Grant.WIRED,
             gate = null,
-            bridge = null,
+            bridge = "DshCtxServiceBridge.resolveCredentialJson" +
+                "（仅当前 provider + ref 白名单；其余 ref → undefined）",
         ),
     ).associateBy { it.capability }
 

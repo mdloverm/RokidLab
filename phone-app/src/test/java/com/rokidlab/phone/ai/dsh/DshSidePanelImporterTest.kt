@@ -142,6 +142,20 @@ class DshSidePanelImporterTest {
     }
 
     @Test
+    fun `多 client_js 时槽位声明与落盘来源同源`() {
+        val entries = listOf(
+            entry("package/package.json", """{"name":"demo","version":"1.0.0"}"""),
+            entry("package/client.js", "// top level client without sidebar slot"),
+            entry("package/lib/client.js", realClientJs),
+        )
+        val r = DshSidePanelImporter.extract(entries, "fallback")
+        assertTrue(r is DshSidePanelImporter.ExtractResult.Ok)
+        val e = (r as DshSidePanelImporter.ExtractResult.Ok).extract
+        assertEquals("package/lib/client.js", e.slotClientPath)
+        assertTrue("槽位必须来自实际落盘那份 client", e.slots.contains("sidebar.right.pane.tab"))
+    }
+
+    @Test
     fun `client_js 无插槽指纹时硬拒绝（不降级成随便装个说明卡）`() {
         val entries = listOf(
             entry("package/package.json", realPkgJson),

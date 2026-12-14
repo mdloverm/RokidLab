@@ -4,13 +4,7 @@ import android.content.Context
 import android.util.Log
 import com.rokidlab.phone.ai.llm.LlmRegistry
 import com.rokidlab.phone.ai.llm.ProviderCatalog
-import com.rokidlab.phone.domain.AiConfig
-import com.rokidlab.phone.glasses.CxrLHiRokidSession.Companion.AI_PREFS
-import com.rokidlab.phone.glasses.CxrLHiRokidSession.Companion.KEY_AI_API_KEY
-import com.rokidlab.phone.glasses.CxrLHiRokidSession.Companion.KEY_AI_BASE_URL
-import com.rokidlab.phone.glasses.CxrLHiRokidSession.Companion.KEY_AI_MODEL
-import com.rokidlab.phone.glasses.CxrLHiRokidSession.Companion.KEY_AI_USE_LOCAL
-import com.rokidlab.phone.util.SecretStore
+import com.rokidlab.phone.domain.AiConfigResolver
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.concurrent.CountDownLatch
@@ -66,7 +60,18 @@ internal object DshPetHostBridge {
      * money 形态要求 `total` 是 **string**、`currency` 只有 "USD" 才显示 $、其余 ¥。
      */
     fun queryBalanceJson(ctx: Context): String = callBlocking {
-        val cfg = onlineConfig(ctx)
+        // 本地模型档：没有余额这个概念（Ollama 也没有余额端点）。
+        // ★ 2026-12-13 修复：旧实现把本地档也归进"online model not configured"，
+        //   于是开了 Ollama 的用户被告知"没配在线模型"，被引去填一个他根本不需要的 key。
+        //   余额确实查不到，但原因不同 —— 报清楚原因，别让用户修错地方。
+        //   判据基于**与对话同源**的有效配置（分组也可能把模型换成本地档）。
+        if (com.rokidlab.phone.ai.llm.LlmRegistry.isLocalBase(
+                AiConfigResolver.effectiveForCurrentSession(ctx).baseUrl,
+            )
+        ) {
+            return@callBlocking failBalance("unsupported", "local model has no balance endpoint")
+        }
+        val cfg = balanceConfig(ctx)
             ?: return@callBlocking failBalance("credential-missing", "online model not configured")
         if (ProviderCatalog.matchBaseUrl(cfg.baseUrl)?.supportsBalance != true) {
             return@callBlocking failBalance("unsupported", "provider has no balance endpoint")
@@ -108,8 +113,11 @@ internal object DshPetHostBridge {
         }
         val whisper = req.optBoolean("whisper", false)
         val userText = req.optString("text", "").trim()
-        val cfg = onlineConfig(ctx)
-            ?: return@callBlocking failChat("config-error", "online model not configured")
+        val cfg = chatConfig(ctx)
+            ?: return@callBlocking failChat(
+                "config-error",
+                "no usable chat model: set an API key in AI settings, or enable a local model",
+            )
         val messages = buildPetMessages(whisper, userText)
         // 统一入口：凭证保鲜 + CHAT 档超时 + 2 次尝试（所有宠物皮肤共用）。
         val turn = LlmRegistry.petChat(ctx, cfg, messages)
@@ -145,16 +153,41 @@ internal object DshPetHostBridge {
         return out ?: """{"ok":false,"reason":"generate-error","message":"empty response"}"""
     }
 
-    /** 与主对话同源的在线配置（prefs 单一数据源）；本地模型档返回 null。 */
-    internal fun onlineConfig(ctx: Context): AiConfig? {
-        val prefs = ctx.applicationContext.getSharedPreferences(AI_PREFS, 0)
-        if (prefs.getBoolean(KEY_AI_USE_LOCAL, false)) return null
-        val cfg = AiConfig(
-            baseUrl = prefs.getString(KEY_AI_BASE_URL, "").orEmpty().ifBlank { "https://api.deepseek.com" },
-            apiKey = SecretStore.get(prefs, KEY_AI_API_KEY).orEmpty(),
-            model = prefs.getString(KEY_AI_MODEL, "").orEmpty().ifBlank { "deepseek-chat" },
-        )
-        return if (cfg.apiKey.isBlank()) null else cfg
+    /**
+     * **对话/碎碎念**用配置：与主对话完全同源（分组专属模型 ?: 全局），允许本地 Ollama 档。
+     *
+     * ★ 2026-12-13 两处修复：
+     * ① **跟随分组**：旧实现（`onlineConfig`）只读全局槽位。用户在「写作」分组换成智谱、
+     *    回到桌面点桌宠，它还在用 DeepSeek —— 观感就是"设置没生效"。桌宠虽是全局悬浮窗、
+     *    没有自己的会话，但它**替谁说话**在用户心智里就是"我正在用的那个模型"（即
+     *    `currentSessionId` 指向的会话所属分组）。故改走
+     *    [AiConfigResolver.effectiveForCurrentSession]，与主循环 `getEffectiveChatAiConfig`
+     *    是同一个实现，不可能再分裂。
+     * ② **允许本地档**：旧实现见 `useLocal=true` 直接返回 null，理由是"小窗口、没有余额
+     *    端点，收益盖不住开销"——**那只对余额成立**。碎碎念/一句话回复恰恰最适合本地
+     *    小模型（短、无工具、无长文），却被整段拒绝并报"没配在线模型"，把用户引去填
+     *    一个他根本不需要的 key。
+     *
+     * 判定只关心"这份配置能不能发请求"：本地端点不需要 key，在线端点必须有 key。
+     */
+    fun chatConfig(ctx: Context): com.rokidlab.phone.domain.AiConfig? {
+        val cfg = AiConfigResolver.effectiveForCurrentSession(ctx)
+        return cfg.takeIf { AiConfigResolver.isChatUsable(it.baseUrl, it.apiKey) }
+    }
+
+    /**
+     * **余额查询**用配置：与 [chatConfig] 同源（同样跟随分组），但只接受**在线**端点。
+     *
+     * 为什么要跟分组：余额属于"这个账户还剩多少钱"。分组用智谱、这里却显示 DeepSeek 的
+     * 余额，是一条**错误的事实**（比不显示更糟）。分组把模型换到另一家时，余额必须跟着换。
+     *
+     * 与 [chatConfig] 仍分两个函数，因为可用条件本来就不同：本地端点能聊天但没有余额。
+     * 把它们合成一个，就会出现旧版那种"本地档整段不可用"的过度拒绝。
+     */
+    fun balanceConfig(ctx: Context): com.rokidlab.phone.domain.AiConfig? {
+        val cfg = AiConfigResolver.effectiveForCurrentSession(ctx)
+        if (com.rokidlab.phone.ai.llm.LlmRegistry.isLocalBase(cfg.baseUrl)) return null
+        return cfg.takeIf { it.apiKey.isNotBlank() }
     }
 
     // ── 纯函数（抽出来单测）──────────────────────────────────

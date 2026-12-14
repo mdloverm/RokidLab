@@ -60,20 +60,27 @@ object DshSandbox {
     )
 
     /**
-     * 宠物覆盖层的策略：覆盖层跑的是**桌宠插件**，它的取数通道（Petdex / 皮肤素材）
-     * 一直是靠出站实现的，且用户已明确豁免。这里不做能力判定——但**调试仍只 Debug 开**。
+     * 宠物覆盖层的策略（2026-12-14 分代收口，用户拍板）：
+     * - **空声明**（历史已导入皮肤，meta 里没有 capabilities 字段）→ 保底放开出站：
+     *   这些皮肤没有声明可依，直接收口会集体断网；过渡窗内维持既有豁免；
+     * - **有声明**（新导入皮肤，`DshPetSkinImporter` 已抄进 meta）→ 按声明走 [policyFor]：
+     *   声明 `network:egress` 才开出站，未声明 fail-closed——工具桥早已同源收口，
+     *   本批补齐的是 `file://` 出站面这最后一处不对称。
      *
-     * ⚠️ 如实说明（第十五批 2026-11-25 更新）：皮肤 JS 的 `dsh.capabilities` 现在**可得**
-     * （DshPetSkinImporter 抄进 PetSkin.meta），覆盖层的**工具桥**已按能力授权
-     * （DshPetOverlayState.activeCaps）。但**网络出站豁免保持不变**：历史已导入的皮肤
-     * meta 里没有声明（空表），收口出站会让它们集体断网——这是行为变更，属产品决定，
-     * 不在本批做。即：工具面已按能力收口，`file://` 出站面仍是已知不对称。
+     * [capabilities] 必须与覆盖层实际运行的 client 严格同源（调用方传
+     * `DshPetOverlayState.activeCaps()`：皮肤 JS 分支读皮肤 meta，侧栏分支读 section）。
+     * 调试仍只 Debug 开。
+     *
+     * ⚠️ 这是 WebView 创建期开关（见类 KDoc）：策略快照取创建时刻的声明，
+     * 换肤即重建 WebView 的路径才会重新判档。
      */
-    fun overlayPolicy(debuggable: Boolean): Policy = Policy(
-        networkEgress = true,
-        debuggable = debuggable,
-        fileAccess = true,
-    )
+    fun overlayPolicy(capabilities: List<String>, debuggable: Boolean): Policy =
+        if (capabilities.isEmpty()) {
+            // 分代过渡窗：历史皮肤无声明 → 保底放开（与旧恒开行为一致）
+            Policy(networkEgress = true, debuggable = debuggable, fileAccess = true)
+        } else {
+            policyFor(capabilities, debuggable)
+        }
 
     /**
      * seat 表面策略：seat 挂的是"已经跑起来的同一个插件"，能力应与它一致。

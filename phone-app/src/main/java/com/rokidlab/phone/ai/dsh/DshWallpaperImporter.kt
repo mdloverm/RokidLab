@@ -66,13 +66,57 @@ internal object DshWallpaperImporter {
     }
 
     /**
+     * 图片的真实像素尺寸（挑图分级用）。位图经 `inJustDecodeBounds` 只读边界不解码；
+     * SVG 读根元素 viewBox。null = 解不出（损坏数据 / SVG 无 viewBox）。
+     */
+    data class ImageBounds(val width: Int, val height: Int) {
+        /** 竖版（高≥宽）：手机聊天背景的首选形状——横版在 Crop 裁切下两侧全丢。 */
+        val isPortrait: Boolean get() = height >= width
+    }
+
+    /** 从 SVG 头部解析 viewBox（纯 JVM；viewBox 在根元素属性上，前 2KB 足够）。 */
+    internal fun svgViewBoxBounds(bytes: ByteArray): ImageBounds? {
+        val head = String(bytes, 0, minOf(bytes.size, 2048), Charsets.UTF_8)
+        val m = VIEWBOX_RE.find(head) ?: return null
+        val n = m.groupValues[1].trim().split(Regex("[\\s,]+")).mapNotNull { it.toFloatOrNull() }
+        if (n.size < 4) return null
+        if (n[2] <= 0f || n[3] <= 0f) return null
+        return ImageBounds(n[2].toInt(), n[3].toInt())
+    }
+
+    private val VIEWBOX_RE = Regex("""viewBox\s*=\s*["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+
+    /** 生产解码器：位图走 BitmapFactory 边界读，SVG 走 viewBox（解码失败/异常 → null）。 */
+    fun decodeBounds(bytes: ByteArray): ImageBounds? = runCatching {
+        if (WallpaperStore.isSvg(bytes)) {
+            return@runCatching svgViewBoxBounds(bytes)
+        }
+        val opts = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+        if (opts.outWidth > 0 && opts.outHeight > 0) ImageBounds(opts.outWidth, opts.outHeight) else null
+    }.getOrNull()
+
+    /** 形状分档序：竖版(0) < 未知(1) < 横版(2)——未知可能是没解出尺寸的竖图，排在横版前。 */
+    private fun shapeRank(e: TarReader.Entry, boundsOf: (ByteArray) -> ImageBounds?): Int =
+        when (val b = boundsOf(e.bytes)) {
+            null -> 1
+            else -> if (b.isPortrait) 0 else 2
+        }
+
+    /**
      * 从 tar 条目里挑出壁纸候选。确定性规则（同输入同输出，可单测）：
      * 1. 候选 = 图片扩展名 + 大小在 [MIN_IMAGE_BYTES]..[WallpaperStore.MAX_IMAGE_BYTES]
      *    + 不在排除目录 + 路径段不以 . 开头 + 无 node_modules；
      * 2. 优先 `-narrow`（手机竖版）→ 其次 `full-`/`background*`/`current*`/`-portrait`
-     *    → 兜底最大单图；每档确定性按路径排序、capped [MAX_PER_IMPORT]。
+     *    → 兜底：形状最优（竖版 > 未知 > 横版）中最大单图；
+     * 3. 每档内按「形状分档 → 路径」确定性排序、capped [MAX_PER_IMPORT]；
+     * 4. 形状来自 [boundsOf]（真实宽高），文件名特征仍是第一优先——命名明确的横版
+     *    （如 `full-` 全景图）保留原有语义，只在同档内被竖版排前。
      */
-    fun pickWallpapers(entries: List<TarReader.Entry>): List<TarReader.Entry> {
+    fun pickWallpapers(
+        entries: List<TarReader.Entry>,
+        boundsOf: (ByteArray) -> ImageBounds?,
+    ): List<TarReader.Entry> {
         val candidates = entries.filter { e ->
             val lower = e.path.lowercase()
             val base = lower.substringAfterLast('/')
@@ -89,15 +133,21 @@ internal object DshWallpaperImporter {
         }
         if (candidates.isEmpty()) return emptyList()
         fun base(e: TarReader.Entry) = e.path.substringAfterLast('/').lowercase()
-        val narrow = candidates.filter { base(it).contains("-narrow") }.sortedBy { it.path }
-        if (narrow.isNotEmpty()) return narrow.take(MAX_PER_IMPORT)
+        fun byShapeThenPath(group: List<TarReader.Entry>) =
+            group.sortedWith(compareBy({ shapeRank(it, boundsOf) }, { it.path }))
+        val narrow = candidates.filter { base(it).contains("-narrow") }
+        if (narrow.isNotEmpty()) return byShapeThenPath(narrow).take(MAX_PER_IMPORT)
         val portrait = candidates.filter {
             val b = base(it)
             b.contains("full-") || b.startsWith("background") || b.startsWith("current") ||
                 b.contains("-portrait")
-        }.sortedBy { it.path }
-        if (portrait.isNotEmpty()) return portrait.take(MAX_PER_IMPORT)
-        return listOf(candidates.maxBy { it.bytes.size })
+        }
+        if (portrait.isNotEmpty()) return byShapeThenPath(portrait).take(MAX_PER_IMPORT)
+        // 兜底：形状最优优先，同形状取字节最大（大图信息量大）；仍只有一张
+        val best = candidates.minWith(
+            compareBy({ shapeRank(it, boundsOf) }, { -it.bytes.size }, { it.path }),
+        )
+        return listOf(best)
     }
 
     // ── 网络 + 编排 ────────────────────────────────────────────
@@ -118,7 +168,7 @@ internal object DshWallpaperImporter {
         Log.i(TAG, "import start: $pkgName@$version source=$source")
         runCatching {
             val entries = DshPackageSource.fetchEntries(pkgName, version, source, ::stream, ::isImageEntry, onEvent)
-            val picks = pickWallpapers(entries)
+            val picks = pickWallpapers(entries, ::decodeBounds)
             if (picks.isEmpty()) return@runCatching WallpaperImportResult.Fail("no usable wallpaper image")
             val sourceTag = "$pkgName@$version"
             val idBase = "dsh-wall-" + sourceTag.hashCode().toUInt().toString(16).take(10)

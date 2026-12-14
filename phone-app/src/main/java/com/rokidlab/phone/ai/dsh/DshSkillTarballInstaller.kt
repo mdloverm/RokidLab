@@ -41,7 +41,13 @@ internal object DshSkillTarballInstaller {
     private const val MAX_ENTRY_BYTES = 320L * 1024
 
     sealed class InstallResult {
-        data class Ok(val skillName: String, val message: String) : InstallResult()
+        /** [installedCount]/[failedCount]：一个 tar 里可能有多套 SKILL.md，如实汇报而非只报首个。 */
+        data class Ok(
+            val skillName: String,
+            val message: String,
+            val installedCount: Int = 1,
+            val failedCount: Int = 0,
+        ) : InstallResult()
         data class Fail(val reason: String) : InstallResult()
     }
 
@@ -129,10 +135,13 @@ internal object DshSkillTarballInstaller {
                 is PackResult.Fail -> return@runCatching InstallResult.Fail(pack.reason)
                 is PackResult.Ok -> {
                     val results = SkillRegistry.installFromZip(ctx, pack.zipBytes)
-                    val ok = results.firstOrNull { it.success }
-                    if (ok != null) {
-                        Log.i(TAG, "install ok: $pkgName@$version → ${ok.skillName} (${results.size} roots)")
-                        InstallResult.Ok(ok.skillName!!, ok.message)
+                    val oks = results.filter { it.success }
+                    if (oks.isNotEmpty()) {
+                        // P2-F：多技能包只报首个成功会掩盖「装了 1 套、失败 2 套」——
+                        // 用户以为什么都装好了，实际技能数量对不上。
+                        val failed = results.size - oks.size
+                        Log.i(TAG, "install ok: $pkgName@$version → ${oks.first().skillName} (${oks.size}/${results.size} roots)")
+                        InstallResult.Ok(oks.first().skillName!!, oks.first().message, oks.size, failed)
                     } else {
                         InstallResult.Fail(results.firstOrNull()?.message ?: "no installable skill")
                     }

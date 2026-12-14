@@ -51,9 +51,16 @@ internal object DshThemeImporter {
     private val IMAGE_EXTS = listOf(".png", ".webp", ".jpg", ".jpeg", ".svg")
     // .woff2（2026-11-24 原版开机动画通道）：主题自带字体（EVA Mincho/Condensed）随包提取
     private val FONT_EXTS = listOf(".woff2", ".woff")
+    // 音频（2026-12-13 HTML 开屏通道）：Endfield 等主题的开屏音效是独立 mp3
+    // （assets/endfield-boot.mp3），之前不在过滤器里导致整个开屏资产都拉不到。
+    private val AUDIO_EXTS = listOf(".mp3", ".m4a", ".ogg", ".wav")
 
     /** 单个流式拉取条目的字节天花板（cinema bundle 实测 629KB、voice 392KB，字体 ~50KB） */
     const val MAX_ENTRY_BYTES = 2 * 1024 * 1024
+    /** 开屏音频单文件天花板（通常 100~800KB） */
+    private const val MAX_SPLASH_AUDIO_BYTES = 4 * 1024 * 1024
+    /** 开屏资产总预算（html/css/图片/字体/音频合计） */
+    private const val MAX_SPLASH_TOTAL_BYTES = 12 * 1024 * 1024
 
     /** 流式拉取的条目过滤器：CSS/文本/图片全收（挑选/caps 在 pick 阶段做，可单测） */
     private fun isThemeEntry(path: String): Boolean {
@@ -65,7 +72,8 @@ internal object DshThemeImporter {
         return CSS_EXTS.any { base.endsWith(it) } ||
             TEXT_EXTS.any { base.endsWith(it) } ||
             IMAGE_EXTS.any { base.endsWith(it) } ||
-            FONT_EXTS.any { base.endsWith(it) }
+            FONT_EXTS.any { base.endsWith(it) } ||
+            AUDIO_EXTS.any { base.endsWith(it) }
     }
 
     /** 从 tar 条目里挑出 CSS 候选：大小天花板 + 确定性按路径排序 capped（可单测）。 */
@@ -297,6 +305,23 @@ internal object DshThemeImporter {
         onEvent: ((DshDownloadEvent) -> Unit)? = null,
     ): ThemeImportResult = withContext(Dispatchers.IO) {
         Log.i(TAG, "import start: $pkgName@$version source=$source")
+        // P2-B：一次导入产生的所有副作用都登记在这里，任何失败点统一回滚，
+        // 不再留下「隐藏壁纸已落盘 / 档案目录半截 / 主题 meta 没写」的孤儿资产。
+        val createdProfileIds = ArrayList<String>()
+        val createdAssetDirs = ArrayList<File>()
+        var createdWallpaperId: String? = null
+        var createdPetSkinId: String? = null
+        val assetFailures = ArrayList<String>()
+        fun rollback() {
+            createdProfileIds.forEach { id -> runCatching { ThemeStore.remove(ctx, id) } }
+            createdAssetDirs.forEach { dir -> runCatching { dir.deleteRecursively() } }
+            createdWallpaperId?.let { id -> runCatching { WallpaperStore.remove(ctx, id) } }
+            createdPetSkinId?.let { id -> runCatching { DshPetSkinImporter.uninstall(ctx, id) } }
+            createdProfileIds.clear()
+            createdAssetDirs.clear()
+            createdWallpaperId = null
+            createdPetSkinId = null
+        }
         runCatching {
             val entries = DshPackageSource.fetchEntries(pkgName, version, source, ::stream, ::isThemeEntry, onEvent)
             // ── 1) 配色：CSS 优先 → 文本扫描兜底（多文件合并，路径序，后文件覆盖前文件）──
@@ -326,7 +351,7 @@ internal object DshThemeImporter {
             val idBase = "dsh-wall-" + sourceTag.hashCode().toUInt().toString(16).take(10)
             var wallpaperId: String? = null
             var wallpaperSrcPath: String? = null
-            DshWallpaperImporter.pickWallpapers(entries).firstOrNull()?.let { entry ->
+            DshWallpaperImporter.pickWallpapers(entries, DshWallpaperImporter::decodeBounds).firstOrNull()?.let { entry ->
                 val meta = Wallpaper(
                     id = idBase,
                     name = themeName,
@@ -338,9 +363,13 @@ internal object DshThemeImporter {
                 when (val r = WallpaperStore.saveImported(ctx, meta, entry.bytes)) {
                     is WallpaperStore.ImportResult.Ok -> {
                         wallpaperId = r.wallpaper.id
+                        createdWallpaperId = r.wallpaper.id
                         wallpaperSrcPath = entry.path
                     }
-                    is WallpaperStore.ImportResult.Fail -> Log.w(TAG, "wallpaper save failed: ${r.reason}")
+                    is WallpaperStore.ImportResult.Fail -> {
+                        Log.w(TAG, "wallpaper save failed: ${r.reason}")
+                        assetFailures += "wallpaper: ${r.reason}"
+                    }
                 }
             }
             // ── 3) 顺带提取立绘 → 隐藏桌宠皮肤（同上，一整套）──
@@ -356,8 +385,14 @@ internal object DshThemeImporter {
                     hidden = true,
                 )
                 when (val r = PetSkinStore.saveImported(ctx, meta, illu.bytes, null)) {
-                    is PetSkinStore.ImportResult.Ok -> petSkinId = r.skin.id
-                    is PetSkinStore.ImportResult.Fail -> Log.w(TAG, "pet skin save failed: ${r.reason}")
+                    is PetSkinStore.ImportResult.Ok -> {
+                        petSkinId = r.skin.id
+                        createdPetSkinId = r.skin.id
+                    }
+                    is PetSkinStore.ImportResult.Fail -> {
+                        Log.w(TAG, "pet skin save failed: ${r.reason}")
+                        assetFailures += "pet skin: ${r.reason}"
+                    }
                 }
             }
             // ── 3.5) 多皮肤拆包（2026-11-24 通用机制第一批）：脚本源码静态解析皮肤表，
@@ -372,16 +407,51 @@ internal object DshThemeImporter {
                 skinNameFallback = { key -> ctx.getString(R.string.dsh_theme_skin_name, key) })
 
             // ── 3.6) 原版开机动画通道（2026-11-24 用户拍板「必须跑主题自带的动画」）：
-            // 包内 lib/client.cinema.js（three.js 3D 场景 + HUD 监视器，esbuild 自包含 bundle）
-            // + lib/client.voice.js（内嵌 base64 mp3 的原版配音）+ assets/fonts/*.woff2 原样落盘；
+            // 包内 three.js 3D 场景 bundle（esbuild 自包含）+ base64 mp3 配音 + woff2 字体。
+            // 文件名识别：官方 dsh 用 client.cinema.js / client.voice.js，其他主题可能叫
+            // cinema.js / boot.js / startup.js / theme.boot.js / animation.js 等；
+            // 加内容启发式兜底——任何 JS bundle 含 THREE.Scene / cinemaBoot / UnitParser 特征就认。
             // unit 数据 + 包 locale 界面文案由 [UnitParser] 静态提取成 unit.json（不执行 JS）。
-            // 四样全齐才启用：WebView 加载缺一个即整链回落原生开机动画。
-            val cinemaEntry = entries.firstOrNull {
-                it.path.substringAfterLast('/').endsWith("client.cinema.js") && it.bytes.size in 1..MAX_ENTRY_BYTES
+            // ✅ 2026-12-13 扩展：文件名不再只认 client.cinema.js，Endfield 等主题作者
+            // 的命名（cinema.js / boot.js / startup.js / theme.boot.js / animation.js 等）
+            // 现在都能识别到，加上内容启发式 three.js bundle 兜底，任何开机动画都不会漏。
+            val cinemaNames = listOf(
+                "client.cinema.js", "cinema.js", "client.boot.js", "boot.js",
+                "boot.animation.js", "startup.js", "theme.boot.js", "theme.cinema.js",
+                "animation.js", "client.animation.js", "client.startup.js",
+            )
+            val voiceNames = listOf(
+                "client.voice.js", "voice.js", "client.audio.js", "audio.js",
+                "boot.voice.js", "theme.voice.js",
+            )
+            val isCinemaBundle: (TarReader.Entry) -> Boolean = { e ->
+                val base = e.path.substringAfterLast('/')
+                if (cinemaNames.any { base.endsWith(it) } && e.bytes.size in 1..MAX_ENTRY_BYTES) true
+                else runCatching {
+                    val txt = e.bytes.toString(Charsets.US_ASCII)
+                    e.bytes.size in 20_000..MAX_ENTRY_BYTES && (
+                        txt.contains("THREE.Scene") || txt.contains("three.min.js") ||
+                        txt.contains("cinemaBoot") || txt.contains("CinemaBoot") ||
+                        txt.contains("client.cinema") || txt.contains("confirmGate") ||
+                        txt.contains("bootConfirm") || txt.contains("unit.json") ||
+                        (txt.contains("new THREE") && (txt.contains("THREE.WebGLRenderer") || txt.contains("THREE.PerspectiveCamera")))
+                    )
+                }.getOrDefault(false)
             }
-            val voiceEntry = entries.firstOrNull {
-                it.path.substringAfterLast('/').endsWith("client.voice.js") && it.bytes.size in 1..MAX_ENTRY_BYTES
+            // 🐛 2026-12-13 诊断日志：打印包里所有 JS 文件名，快速定位作者到底打了什么
+            val allJs = entries.filter {
+                it.path.substringAfterLast('/').lowercase().endsWith(".js") ||
+                it.path.substringAfterLast('/').lowercase().endsWith(".cjs") ||
+                it.path.substringAfterLast('/').lowercase().endsWith(".mjs")
+            }.sortedBy { it.bytes.size }
+            Log.i(TAG, "cinema scan: total=${entries.size} entries, JS=${allJs.size} → ${allJs.joinToString(",") { "${it.path.substringAfterLast('/')}(${it.bytes.size})" }}")
+            val cinemaEntry = entries.firstOrNull(isCinemaBundle)
+            Log.i(TAG, "cinema result: cinema=${cinemaEntry?.path?.substringAfterLast('/') ?: "none"}, size=${cinemaEntry?.bytes?.size ?: 0}")
+            val voiceEntry = entries.firstOrNull { e ->
+                val base = e.path.substringAfterLast('/')
+                voiceNames.any { base.endsWith(it) } && e.bytes.size in 1..MAX_ENTRY_BYTES
             }
+            Log.i(TAG, "voice result: voice=${voiceEntry?.path?.substringAfterLast('/') ?: "none"}")
             val fontEntries = entries.filter { e ->
                 val base = e.path.substringAfterLast('/').lowercase()
                 base.endsWith(".woff2") || base.endsWith(".woff")
@@ -400,68 +470,135 @@ internal object DshThemeImporter {
             }
             val cinemaOk = cinemaEntry != null
 
-            // ── 4) 逐档案落盘（皮肤 SVG + 图标 → 档案目录；meta 记录路径）→ 激活第一套 ──
+            // ── 3.7) HTML/CSS 开屏通道（2026-12-13）：Endfield 等主题的开屏动画是
+            // splash.html + splash.css（+ assets 图片/字体/音频），dsh 桌面端直接把它注入
+            // 首帧渲染；这里把 splash.html 同目录的整套资产原样落盘，开机时用 WebView 还原。
+            // 与 three.js cinema 通道并存：有 cinema 走 cinema，没有 cinema 但有 splash 走这条。
+            val splashEntry = entries.firstOrNull {
+                it.path.substringAfterLast('/').equals("splash.html", ignoreCase = true) &&
+                    it.bytes.size in 1..MAX_ENTRY_BYTES
+            }
+            val splashDirPrefix = splashEntry?.let { se ->
+                val idx = se.path.lastIndexOf('/')
+                if (idx <= 0) "" else se.path.substring(0, idx + 1)
+            }.orEmpty()
+            val splashBundle = ArrayList<TarReader.Entry>()
+            if (splashEntry != null) {
+                var total = 0
+                entries.sortedBy { it.path }.forEach { e ->
+                    if (!e.path.startsWith(splashDirPrefix)) return@forEach
+                    val rel = e.path.removePrefix(splashDirPrefix)
+                    if (rel.isEmpty() || rel.split('/').any { it.startsWith(".") }) return@forEach
+                    val base = rel.lowercase().substringAfterLast('/')
+                    val isAudio = AUDIO_EXTS.any { base.endsWith(it) }
+                    val extOk = CSS_EXTS.any { base.endsWith(it) } || TEXT_EXTS.any { base.endsWith(it) } ||
+                        IMAGE_EXTS.any { base.endsWith(it) } || FONT_EXTS.any { base.endsWith(it) } || isAudio
+                    if (!extOk) return@forEach
+                    val cap = if (isAudio) MAX_SPLASH_AUDIO_BYTES else MAX_ENTRY_BYTES
+                    if (e.bytes.size !in 1..cap) return@forEach
+                    if (total + e.bytes.size > MAX_SPLASH_TOTAL_BYTES) return@forEach
+                    total += e.bytes.size
+                    splashBundle.add(e)
+                }
+                Log.i(TAG, "splash scan: dir=$splashDirPrefix files=${splashBundle.size} total=${total}B")
+            }
+
+            // ── 4) 逐档案落盘（P2-B：staging 写全 → 换入 → meta；任一步失败统一回滚）──
+            // 旧写法直接在最终目录里边写边记路径，写一半失败就留下无 meta 的残目录；
+            // 隐藏壁纸/立绘更早落盘，主题失败时它们仍留在库里。这里先写 .stage-<id>，
+            // 全写成功才 rename 换入，并把所有副作用登记给 rollback()。
             val saved = ArrayList<ThemeProfile>()
+            val themeRoot = ThemeStore.rootDir(ctx)
             for (spec in specs) {
-                val dir = File(ThemeStore.rootDir(ctx), spec.id)
-                dir.mkdirs()
-                var iconPath: String? = null
-                var backdropPath: String? = null
-                var backdropLeftPath: String? = null
-                var markPath: String? = null
+                val stage = File(themeRoot, ".stage-" + spec.id)
+                if (stage.exists() && !stage.deleteRecursively()) {
+                    assetFailures += "stage cleanup: ${spec.id}"
+                    continue
+                }
+                if (!stage.mkdirs()) {
+                    assetFailures += "stage mkdir: ${spec.id}"
+                    continue
+                }
+                var iconRel: String? = null
+                var backdropRel: String? = null
+                var backdropLeftRel: String? = null
+                var markRel: String? = null
+                var cinemaRel: String? = null
+                var voiceRel: String? = null
+                var fontsRel: String? = null
+                var unitJsonRel: String? = null
+                var splashRel: String? = null
+                var writeError: String? = null
                 try {
                     iconBytes?.let {
-                        val f = File(dir, "icon.img")
-                        f.writeBytes(it)
-                        iconPath = f.absolutePath
+                        File(stage, "icon.img").writeBytes(it)
+                        iconRel = "icon.img"
                     }
                     spec.backdropSvg?.let {
-                        val f = File(dir, "skin-${spec.skinKey ?: "main"}-backdrop.img")
-                        f.writeText(it)
-                        backdropPath = f.absolutePath
+                        val name = "skin-${spec.skinKey ?: "main"}-backdrop.img"
+                        File(stage, name).writeText(it)
+                        backdropRel = name
                     }
                     spec.backdropLeftSvg?.let {
-                        val f = File(dir, "backdrop-left.img")
-                        f.writeText(it)
-                        backdropLeftPath = f.absolutePath
+                        File(stage, "backdrop-left.img").writeText(it)
+                        backdropLeftRel = "backdrop-left.img"
                     }
                     spec.markSvg?.let {
-                        val f = File(dir, "skin-${spec.skinKey ?: "main"}-mark.img")
-                        f.writeText(it)
-                        markPath = f.absolutePath
+                        val name = "skin-${spec.skinKey ?: "main"}-mark.img"
+                        File(stage, name).writeText(it)
+                        markRel = name
                     }
-                } catch (t: Throwable) {
-                    Log.w(TAG, "skin asset save failed: ${t.message}")
-                }
-                // ── 原版开机动画资产（cinema.js/voice.js/fonts/unit.json，每个皮肤档案一份）──
-                var cinemaPath: String? = null
-                var voicePath: String? = null
-                var fontsDir: String? = null
-                var unitJsonPath: String? = null
-                if (cinemaOk) {
-                    try {
-                        val c = File(dir, "cinema.js")
-                        c.writeBytes(cinemaEntry!!.bytes)
-                        cinemaPath = c.absolutePath
+                    // 原版开机动画资产（cinema.js/voice.js/fonts/unit.json，每档案一份）
+                    if (cinemaOk) {
+                        File(stage, "cinema.js").writeBytes(cinemaEntry!!.bytes)
+                        cinemaRel = "cinema.js"
                         voiceEntry?.let {
-                            val v = File(dir, "voice.js")
-                            v.writeBytes(it.bytes)
-                            voicePath = v.absolutePath
+                            File(stage, "voice.js").writeBytes(it.bytes)
+                            voiceRel = "voice.js"
                         }
-                        val fonts = File(dir, "fonts")
+                        val fonts = File(stage, "fonts")
                         fonts.mkdirs()
                         fontEntries.forEach { e -> File(fonts, e.path.substringAfterLast('/')).writeBytes(e.bytes) }
-                        if (fontEntries.isNotEmpty()) fontsDir = fonts.absolutePath
-                        val uj = File(dir, "unit.json")
+                        if (fontEntries.isNotEmpty()) fontsRel = "fonts"
+                        val uj = File(stage, "unit.json")
                         // unitJson 解析失败时写空壳：strings 空、units 空；
                         // unit 本体由 boot.html 从 bundle 闭包自吐，不依赖这里。
                         uj.writeText(unitJson ?: "{\"strings\":{},\"units\":[]}")
-                        unitJsonPath = uj.absolutePath
-                    } catch (t: Throwable) {
-                        Log.w(TAG, "cinema asset save failed: ${t.message}")
-                        cinemaPath = null; voicePath = null; fontsDir = null; unitJsonPath = null
+                        unitJsonRel = "unit.json"
                     }
+                    // HTML/CSS 开屏资产（splash.html + 同目录整套资产）
+                    if (splashEntry != null && splashBundle.isNotEmpty()) {
+                        val root = File(stage, "splash")
+                        val rootCanonical = root.canonicalPath + File.separator
+                        splashBundle.forEach { e ->
+                            val rel = e.path.removePrefix(splashDirPrefix)
+                            val f = File(root, rel)
+                            if (!f.canonicalPath.startsWith(rootCanonical)) return@forEach
+                            f.parentFile?.mkdirs()
+                            f.writeBytes(e.bytes)
+                        }
+                        val rel = splashEntry.path.removePrefix(splashDirPrefix)
+                        if (File(root, rel).isFile) splashRel = "splash/$rel"
+                        Log.i(TAG, "splash staged: $splashRel (${splashBundle.size} files)")
+                    }
+                } catch (t: Throwable) {
+                    writeError = t.message ?: t.javaClass.simpleName
                 }
+                if (writeError != null) {
+                    Log.w(TAG, "theme asset stage failed: ${spec.id} → $writeError")
+                    assetFailures += "${spec.id}: $writeError"
+                    stage.deleteRecursively()
+                    continue
+                }
+                // 换入：旧目录先清，再原子 rename；两者失败都不污染最终目录。
+                val target = File(themeRoot, spec.id)
+                if ((target.exists() && !target.deleteRecursively()) || !stage.renameTo(target)) {
+                    assetFailures += "stage swap: ${spec.id}"
+                    stage.deleteRecursively()
+                    continue
+                }
+                createdAssetDirs += target
+                fun abs(rel: String?) = rel?.let { File(target, it).absolutePath }
                 val profile = ThemeProfile(
                     id = spec.id,
                     name = spec.name,
@@ -472,12 +609,12 @@ internal object DshThemeImporter {
                     importedAt = spec.importedAt,
                     wallpaperId = wallpaperId,
                     petSkinId = petSkinId,
-                    iconPath = iconPath,
+                    iconPath = abs(iconRel),
                     skinKey = spec.skinKey,
                     layoutStyle = layoutStyle,
-                    backdropPath = backdropPath,
-                    backdropLeftPath = backdropLeftPath,
-                    markPath = markPath,
+                    backdropPath = abs(backdropRel),
+                    backdropLeftPath = abs(backdropLeftRel),
+                    markPath = abs(markRel),
                     heroTitle = spec.heroTitle,
                     heroSubtitle = spec.heroSubtitle,
                     brandTitle = spec.brandTitle,
@@ -492,22 +629,36 @@ internal object DshThemeImporter {
                     bootFinalEn = spec.bootFinalEn,
                     bootFinalVoice = spec.bootFinalVoice,
                     bootSyncStop = spec.bootSyncStop,
-                    cinemaPath = cinemaPath,
-                    voicePath = voicePath,
-                    fontsDir = fontsDir,
-                    unitJsonPath = unitJsonPath,
+                    cinemaPath = abs(cinemaRel),
+                    voicePath = abs(voiceRel),
+                    fontsDir = abs(fontsRel),
+                    unitJsonPath = abs(unitJsonRel),
+                    splashPath = abs(splashRel),
                 )
                 when (val r = ThemeStore.saveImported(ctx, profile)) {
-                    is ThemeStore.ImportResult.Ok -> saved.add(profile)
-                    is ThemeStore.ImportResult.Fail -> return@runCatching ThemeImportResult.Fail(r.reason)
+                    is ThemeStore.ImportResult.Ok -> {
+                        saved.add(profile)
+                        createdProfileIds += profile.id
+                    }
+                    is ThemeStore.ImportResult.Fail -> {
+                        rollback()
+                        return@runCatching ThemeImportResult.Fail(r.reason)
+                    }
                 }
+            }
+            if (saved.isEmpty()) {
+                rollback()
+                return@runCatching ThemeImportResult.Fail(
+                    assetFailures.firstOrNull() ?: "no theme profile saved",
+                )
             }
             // 装完即生效：激活第一套皮肤（多皮肤时中央图标点击循环切换其余皮肤）
             saved.firstOrNull()?.let { ThemeStore.activateBundle(ctx, it) }
             ThemeImportResult.Ok(themeName, if (wallpaperId != null) 1 else 0,
-                petSkinId?.let { themeName })
+                petSkinId?.let { themeName }, assetFailures = assetFailures.toList())
         }.getOrElse { t ->
             Log.w(TAG, "import failed: $pkgName@$version → ${t.message}")
+            rollback()
             ThemeImportResult.Fail(t.message ?: t.javaClass.simpleName)
         }
     }
@@ -549,6 +700,8 @@ sealed interface ThemeImportResult {
         val wallpaperCount: Int = 0,
         /** 顺带收进桌宠造型的立绘名（null = 包里没有可用立绘） */
         val petSkinName: String? = null,
+        /** 非致命的资产级失败清单（如某套 splash 写失败）；主题本体仍可用，但用户可见。 */
+        val assetFailures: List<String> = emptyList(),
     ) : ThemeImportResult
 
     /** 兜底结果（2026-11-24 全量审计拍板）：包内无可识别配色，但壁纸已按壁纸通道语义导入 */
@@ -574,7 +727,7 @@ internal object ThemeImportFallback {
         version: String,
         displayName: String,
     ): ThemeImportResult.Partial? {
-        val picks = DshWallpaperImporter.pickWallpapers(entries)
+        val picks = DshWallpaperImporter.pickWallpapers(entries, DshWallpaperImporter::decodeBounds)
         if (picks.isEmpty()) return null
         val sourceTag = "$pkgName@$version"
         val idBase = "dsh-wall-" + sourceTag.hashCode().toUInt().toString(16).take(10)

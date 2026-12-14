@@ -159,10 +159,11 @@ class ProjectionRegistryTest {
     }
 
     @Test
-    fun `unit throw stops later units but earlier changes still reach event listeners`() {
+    fun `unit throw is isolated to its key and later units still advance`() {
+        // 2026-12-12：对齐官方 0.3.0 的 per-cell failure —— 一个单元抛错不再拖垮后续单元
         val reg = registry()
         reg.register(def("ok", 1))
-        reg.register(
+        val boomHandle = reg.register(
             ProjectionRegistry.Definition<Int, Ev>(
                 key = "boom", stateVersion = 0,
                 init = { _, _ -> 0 }, apply = { _, _ -> throw IllegalStateException("unit blew up") },
@@ -171,13 +172,23 @@ class ProjectionRegistryTest {
         reg.register(def("after", 1))
         var batchKeys: List<String>? = null
         reg.onEventChanged { _, changes, _ -> batchKeys = changes.map { it.key } }
-        assertThrows(IllegalStateException::class.java) {
-            reg.drive("s1", Ev(0, "inc"))
-        }
-        // boom 之前的 ok 变更已到达；after 没被驱动
-        assertEquals(listOf("ok"), batchKeys)
-        // after 单元未驱动，读面拿到 init 态
-        assertEquals("after:0", reg.snapshot("s1", setOf("after")).values["after"])
+
+        val failures = reg.drive("s1", Ev(0, "inc"))
+
+        // 失败只落在 boom：返回清单、不抛错
+        assertEquals(1, failures.size)
+        assertEquals("boom", failures[0].key)
+        // seq = 失败前最后成功水位；首事件就失败 ⇒ 仍是初始值 -1（停在失败事件之前）
+        assertEquals(-1L, failures[0].seq)
+        // boom 之前的 ok 与之后的 after 都被驱动（不再被 boom 拖垮）
+        assertEquals(listOf("ok", "after"), batchKeys)
+        assertEquals("after:1", reg.snapshot("s1", setOf("after")).values["after"])
+        // 失败可见：读 boom 抛回原始异常，而不是拿失败前的旧值冒充
+        assertThrows(IllegalStateException::class.java) { boomHandle.stateOf("s1") }
+        // 粘性：下一次事件 boom 不再尝试（失败不重复计），after 继续前进
+        val next = reg.drive("s1", Ev(1, "inc"))
+        assertTrue(next.isEmpty())
+        assertEquals("after:2", reg.snapshot("s1", setOf("after")).values["after"])
     }
 
     // ── 快照 / 摘要键 ────────────────────────────────────────

@@ -98,6 +98,9 @@ data class ThemeProfile(
     val fontsDir: String? = null,
     /** unit.json（unit 数据 + 包 locale 界面文案，UnitParser 静态提取）；null = 同上 */
     val unitJsonPath: String? = null,
+    // ── HTML/CSS 开屏通道（2026-12-13）──
+    /** 主题自带 splash.html（Endfield 等主题的开屏动画）；null = 该主题没有 HTML 开屏 */
+    val splashPath: String? = null,
 )
 
 object ThemeStore {
@@ -140,6 +143,7 @@ object ThemeStore {
     private const val KEY_VOICE_PATH = "voicePath"
     private const val KEY_FONTS_DIR = "fontsDir"
     private const val KEY_UNIT_JSON_PATH = "unitJsonPath"
+    private const val KEY_SPLASH_PATH = "splashPath"
 
     fun rootDir(ctx: Context): File = File(ctx.filesDir, DIR)
 
@@ -207,7 +211,7 @@ object ThemeStore {
             .forEach { WallpaperStore.remove(ctx, it.id) }
         PetSkinStore.listAllImported(ctx)
             .filter { it.source == profile.source || it.id == profile.petSkinId }
-            .forEach { PetSkinStore.remove(ctx, it.id) }
+            .forEach { DshPetSkinImporter.uninstall(ctx, it.id) }
         list(ctx).filter { it.source == profile.source }.forEach { remove(ctx, it.id) }
     }
 
@@ -256,6 +260,7 @@ object ThemeStore {
             voicePath = o.optString(KEY_VOICE_PATH).ifBlank { null },
             fontsDir = o.optString(KEY_FONTS_DIR).ifBlank { null },
             unitJsonPath = o.optString(KEY_UNIT_JSON_PATH).ifBlank { null },
+            splashPath = o.optString(KEY_SPLASH_PATH).ifBlank { null },
         )
     } catch (_: Throwable) {
         null
@@ -306,6 +311,7 @@ object ThemeStore {
         m.voicePath?.let { put(KEY_VOICE_PATH, it) }
         m.fontsDir?.let { put(KEY_FONTS_DIR, it) }
         m.unitJsonPath?.let { put(KEY_UNIT_JSON_PATH, it) }
+        m.splashPath?.let { put(KEY_SPLASH_PATH, it) }
     }
 
     private fun readMeta(ctx: Context, themeId: String): ThemeProfile? {
@@ -317,7 +323,7 @@ object ThemeStore {
         // 路径安全：meta 里的图片路径必须真在主题自己的目录里（与壁纸通道同款防线，
         // 防 meta 被外部改动指向别处）
         val dirPath = dir.canonicalPath + File.separator
-        val pathsOk = listOfNotNull(p.iconPath, p.backdropPath, p.backdropLeftPath, p.markPath)
+        val pathsOk = listOfNotNull(p.iconPath, p.backdropPath, p.backdropLeftPath, p.markPath, p.splashPath)
             .all { File(it).canonicalPath.startsWith(dirPath) }
         return if (pathsOk) p else null
     }

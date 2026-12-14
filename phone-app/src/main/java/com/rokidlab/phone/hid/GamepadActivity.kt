@@ -9,6 +9,10 @@ import android.content.SharedPreferences
 import android.os.Bundle
 import android.util.Log
 import android.view.WindowManager
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Keyboard
+import androidx.compose.material.icons.filled.Mouse
+import androidx.compose.material3.Icon
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.animation.core.animateFloatAsState
@@ -363,7 +367,7 @@ private fun MouseTouchpad(hidManager: BluetoothHidManager, prefs: SharedPreferen
                 contentAlignment = Alignment.Center,
             ) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    Text("🖱", fontSize = 36.sp)
+                    Icon(Icons.Filled.Mouse, contentDescription = null, tint = BrewDim, modifier = Modifier.size(36.dp))
                     Spacer(Modifier.height(8.dp))
                     Text(ctx.getString(R.string.touchpad_area), color = BrewDim, fontSize = 13.sp, fontWeight = FontWeight.Bold)
                     Spacer(Modifier.height(4.dp))
@@ -416,7 +420,7 @@ private fun KeyboardInputDialog(
     BrewDialog(
         onDismiss = onDismiss,
         title = ctx.getString(R.string.keyboard_dialog_title),
-        icon = "⌨",
+        iconVector = Icons.Filled.Keyboard,
         color = BrewCoral,
     ) {
         Column(

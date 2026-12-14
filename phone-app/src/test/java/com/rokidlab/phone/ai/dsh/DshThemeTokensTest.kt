@@ -207,16 +207,17 @@ class DshThemeTokensTest {
     fun `reverse mapping round-trips the alias tokens back to slots`() {
         val slots = mapOf(
             "bg" to "#111111", "panel" to "#222222", "textBright" to "#eeeeee",
-            "chat" to "#00B894", "store" to "#7c5cff", // 无 token 对应物，反向不会产出
+            "chat" to "#00B894", "store" to "#7c5cff", // 模块色走 --dsw-lab-*（2026-12-14 起有对应物）
         )
         val back = DshThemeTokens.slotsFromAliasTokens(DshThemeTokens.aliasTokensFromSlots(slots))
-        // 10 个可映射槽位全回来（本例 4 个非空）
+        // 可映射槽位全回来（本例 5 个非空，含 store 的 lab token）
         assertEquals("#111111", back["bg"])
         assertEquals("#222222", back["panel"])
         assertEquals("#eeeeee", back["textBright"])
         assertEquals("#00B894", back["chat"])
-        // 无 token 对应物的槽位绝不凭空产出
-        assertFalse(back.containsKey("store"))
+        assertEquals("#7c5cff", back["store"])
+        // 官方 alias 中无槽位对应物的（border-l2 / state-* / sidebar-fill）绝不凭空产出
+        assertFalse(back.containsKey("mirror"))
     }
 
     @Test
@@ -237,7 +238,50 @@ class DshThemeTokensTest {
         assertEquals("#0a0a0f", effective["bg"]) // token 胜出
         assertEquals("#334455", effective["border"]) // token 补进缺失槽位
         assertEquals("#222222", effective["panel"]) // 未覆盖的槽位保留
-        assertEquals("#7c5cff", effective["store"]) // 模块色不受 token 影响
+        assertEquals("#7c5cff", effective["store"]) // alias token 不映射模块色（模块色走 --dsw-lab-*）
+    }
+
+    // ── 2026-12-14 模块色 token（--dsw-lab-*，双向）──────────────
+
+    @Test
+    fun `模块色槽位派生 lab token 且反向回填`() {
+        val slots = mapOf("store" to "#7c5cff", "bg" to "#111111")
+        val tokens = DshThemeTokens.aliasTokensFromSlots(slots)
+        assertEquals("#7c5cff", tokens["--dsw-lab-store"])
+        assertEquals("#111111", tokens["--dsw-alias-bg-base"])
+        // 反向：lab token 回填槽位
+        val back = DshThemeTokens.slotsFromAliasTokens(mapOf("--dsw-lab-store" to "#00ff00"))
+        assertEquals("#00ff00", back["store"])
+    }
+
+    @Test
+    fun `插件覆盖 dsw-lab token 时 Compose 模块色跟手`() {
+        val slots = mapOf("store" to "#7c5cff")
+        val tokens = mapOf("--dsw-lab-store" to "#00ff00")
+        assertEquals("#00ff00", DshThemeTokens.effectiveSlotPalette(slots, tokens)["store"])
+    }
+
+    @Test
+    fun `官方无槽位对应的 alias 不回填 Compose 槽位`() {
+        val back = DshThemeTokens.slotsFromAliasTokens(
+            mapOf(
+                "--dsw-alias-border-l2" to "#123456",
+                "--dsw-alias-state-error-primary" to "#ff0000",
+                "--dsw-specific-sidebar-fill" to "#abcdef",
+            ),
+        )
+        assertTrue(back.isEmpty())
+    }
+
+    @Test
+    fun `模块色槽位派生 token 等于原色板（同值回填不变异）`() {
+        val slots = mapOf(
+            "bg" to "#111111", "store" to "#7c5cff", "mirror" to "#00d2d3",
+            "projection" to "#00b894", "fileManager" to "#6c5ce7", "adbTools" to "#f39c12",
+            "hidGamepad" to "#0984e3", "settings" to "#e17055", "chat" to "#ff6b81",
+        )
+        val tokens = DshThemeTokens.aliasTokensFromSlots(slots)
+        assertEquals(slots, DshThemeTokens.effectiveSlotPalette(slots, tokens))
     }
 
     @Test

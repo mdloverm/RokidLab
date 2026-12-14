@@ -39,11 +39,48 @@ class AiMainLoopContractTest {
         }
     }
 
-    /** 外部调用点零改动的前提：宿主类的成员方法名一个都不能少。 */
+    /**
+     * 外部调用点零改动的前提：宿主类的**可调用**方法名一个都不能少。
+     *
+     * 2026-12-13 Step 4 口径升级：物理拆文件后 `prepareAgentTurn` / `runAgentLoop` /
+     * `deliverGlassesResult` 不再是"类内成员函数"，而是**同包顶层扩展函数**
+     * （`internal fun AiConversationService.xxx(...)`）——宿主类内裸调用照样解析，
+     * 外部调用点依然零改动。故集合口径 = 成员函数 ∪ 同包扩展函数，语义比原来更强
+     * （同时防"方法搬走后既没留成员、也没建扩展 ⇒ 调用点断链"）。
+     */
     @Test
     fun `宿主类成员函数名集合不缩小`() {
-        val missing = HOST_MEMBER_FUNS - memberFunctions(serviceSource().readText(Charsets.UTF_8))
-        assertTrue("宿主类丢失成员方法：$missing", missing.isEmpty())
+        val callable = memberFunctions(serviceSource().readText(Charsets.UTF_8)) +
+            extensionFunctions()
+        val missing = HOST_MEMBER_FUNS - callable
+        assertTrue("宿主类丢失可调用方法（成员与扩展都没有）：$missing", missing.isEmpty())
+    }
+
+    /**
+     * 主对话的模型配置必须走**有效配置**（分组专属 ?: 全局），不允许直接读全局槽位。
+     *
+     * 事故原型（2026-12-13 用户实测）：2026-10-19 把分组级模型覆盖整段删掉（"走全局唯一份"），
+     * 12-12 多角色一期又把分组模型加回来，但只喂给「角色派活」一条链 —— 主对话仍
+     * `session.getAiConfig()`，于是同一份分组配置"派活时生效、自己聊天时不生效"。
+     * 那次是**语义漂移**不是编译错误，单测全绿也发现不了，只能用结构契约钉住。
+     *
+     * 判据：装配点必须且只能有一处 `val cfg = session.getEffectiveChatAiConfig()`，
+     * 且该文件里不出现 `session.getAiConfig()`（全局槽位）。下游 8 处消费共用这一个 cfg，
+     * 因此钉住这一行等价于钉住"整轮用什么模型"。
+     */
+    @Test
+    fun `主对话模型配置必须走有效配置而不是全局槽位`() {
+        val src = sourceContaining("fun AiConversationService.prepareAgentTurn(")
+        assertEquals(
+            "装配点必须正好一处读有效配置（分组压全局）",
+            1,
+            occurrences(src, "val cfg = session.getEffectiveChatAiConfig()"),
+        )
+        assertEquals(
+            "装配点不允许再读全局槽位 getAiConfig()（会把分组模型整个盖掉）",
+            0,
+            occurrences(src, "session.getAiConfig()"),
+        )
     }
 
     /** 入口大量使用位置参数，参数表顺序漂移会静默错位。 */
@@ -64,12 +101,14 @@ class AiMainLoopContractTest {
     @Test
     fun `装配段回传字段与调用点抄回一一对应`() {
         val src = serviceSource().readText(Charsets.UTF_8)
-        val clsStart = src.indexOf("private class AgentTurnPreparation(")
+        // Step 4：AgentTurnPreparation 与 prepareAgentTurn 已物理搬到 AiTurnPreparation.kt
+        val declSrc = sourceContaining("class AgentTurnPreparation(")
+        val clsStart = declSrc.indexOf("class AgentTurnPreparation(")
         assertTrue("AgentTurnPreparation 声明消失", clsStart >= 0)
-        val clsEnd = src.indexOf("\n    )", clsStart)
+        val clsEnd = declSrc.indexOf("\n    )", clsStart)
         assertTrue("AgentTurnPreparation 结束符消失", clsEnd > clsStart)
         val fields = Regex("""val (\w+):""")
-            .findAll(src.substring(clsStart, clsEnd))
+            .findAll(declSrc.substring(clsStart, clsEnd))
             .map { it.groupValues[1] }
             .toSet()
         assertEquals("回传字段数漂移", 28, fields.size)
@@ -84,10 +123,10 @@ class AiMainLoopContractTest {
             .toSet()
         assertEquals("回传字段与抄回点不一致：缺=${fields - copied} 多=${copied - fields}", fields, copied)
 
-        val fnStart = src.indexOf("private fun prepareAgentTurn(")
-        val fnEnd = src.indexOf("private fun residentNames(", fnStart)
-        assertTrue("prepareAgentTurn 边界异常", fnStart >= 0 && fnEnd > fnStart)
-        val body = src.substring(fnStart, fnEnd)
+        // prepareAgentTurn 是 AiTurnPreparation.kt 的最后一块 ⇒ 函数体到文件末尾
+        val fnStart = declSrc.indexOf("fun AiConversationService.prepareAgentTurn(")
+        assertTrue("prepareAgentTurn 声明在新文件中消失", fnStart >= 0)
+        val body = declSrc.substring(fnStart)
         assertEquals("装配段残留标签 return", 0, occurrences(body, "return@launchAiGeneration"))
         // projectRules() 局部 fun 内也有一条 `if (...) return null`，故只数独立成行的快路退出。
         assertEquals("快路退出必须独立成行返回 null", 1, Regex("""^\s*return null$""", RegexOption.MULTILINE)
@@ -102,20 +141,22 @@ class AiMainLoopContractTest {
     @Test
     fun `主循环状态回传与依赖实参一一对应`() {
         val src = serviceSource().readText(Charsets.UTF_8)
-        val stStart = src.indexOf("private class AgentLoopState(")
+        // Step 4：AgentLoopState/AgentLoopDeps/runAgentLoop 已搬到 AiMainLoopRunner.kt
+        val declSrc = sourceContaining("class AgentLoopState(")
+        val stStart = declSrc.indexOf("class AgentLoopState(")
         assertTrue("AgentLoopState 声明消失", stStart >= 0)
-        val stEnd = src.indexOf("\n    )", stStart)
+        val stEnd = declSrc.indexOf("\n    )", stStart)
         val stFields = Regex("""var (\w+):""")
-            .findAll(src.substring(stStart, stEnd))
+            .findAll(declSrc.substring(stStart, stEnd))
             .map { it.groupValues[1] }
             .toSet()
         assertEquals("循环状态字段数漂移", 35, stFields.size)
 
-        val depStart = src.indexOf("private class AgentLoopDeps(")
+        val depStart = declSrc.indexOf("class AgentLoopDeps(")
         assertTrue("AgentLoopDeps 声明消失", depStart >= 0)
-        val depEnd = src.indexOf("\n    )", depStart)
+        val depEnd = declSrc.indexOf("\n    )", depStart)
         val depFields = Regex("""val (\w+):""")
-            .findAll(src.substring(depStart, depEnd))
+            .findAll(declSrc.substring(depStart, depEnd))
             .map { it.groupValues[1] }
             .toSet()
         assertEquals("主循环依赖字段数漂移", 34, depFields.size)
@@ -137,9 +178,10 @@ class AiMainLoopContractTest {
             .map { it.groupValues[1] }.toSet()
         assertEquals("状态抄回点与字段不一致：缺=${stFields - copyBack} 多=${copyBack - stFields}", stFields, copyBack)
 
-        val fnStart = src.indexOf("private fun runAgentLoop(")
-        val fnEnd = src.indexOf("internal fun sendAiTextViaLink(", fnStart)
-        val body = src.substring(fnStart, fnEnd)
+        // runAgentLoop 是 AiMainLoopRunner.kt 的最后一块 ⇒ 函数体到文件末尾
+        val fnStart = declSrc.indexOf("fun AiConversationService.runAgentLoop(")
+        assertTrue("runAgentLoop 声明在新文件中消失", fnStart >= 0)
+        val body = declSrc.substring(fnStart)
         assertEquals("主循环残留标签 return", 0, occurrences(body, "return@launchAiGeneration"))
         assertEquals("轮边界退出点数漂移", 2,
             Regex("""^\s*return AgentLoopOutcome\(exitTurn = true\)$""", RegexOption.MULTILINE)
@@ -156,11 +198,13 @@ class AiMainLoopContractTest {
     @Test
     fun `下行段依赖实参与共享变量搬入一一对应`() {
         val src = serviceSource().readText(Charsets.UTF_8)
-        val depStart = src.indexOf("private class AiReplyDeliverDeps(")
+        // Step 4：AiReplyDeliverDeps 与 deliverGlassesResult 已搬到 AiGlassesDelivery.kt
+        val declSrc = sourceContaining("class AiReplyDeliverDeps(")
+        val depStart = declSrc.indexOf("class AiReplyDeliverDeps(")
         assertTrue("AiReplyDeliverDeps 声明消失", depStart >= 0)
-        val depEnd = src.indexOf("\n    )", depStart)
+        val depEnd = declSrc.indexOf("\n    )", depStart)
         val depFields = Regex("""val (\w+):""")
-            .findAll(src.substring(depStart, depEnd))
+            .findAll(declSrc.substring(depStart, depEnd))
             .map { it.groupValues[1] }
             .toSet()
         assertEquals("下行依赖字段数漂移", 14, depFields.size)
@@ -176,10 +220,10 @@ class AiMainLoopContractTest {
             .findAll(seg).map { it.groupValues[1] }.toSet()
         assertEquals("依赖实参与字段不一致：缺=${depFields - depArgs} 多=${depArgs - depFields}", depFields, depArgs)
 
-        val fnStart = src.indexOf("private fun deliverGlassesResult(")
-        val fnEnd = src.indexOf("internal fun sendAiTextViaLink(", fnStart)
-        assertTrue("deliverGlassesResult 边界异常", fnStart >= 0 && fnEnd > fnStart)
-        val body = src.substring(fnStart, fnEnd)
+        // deliverGlassesResult 是 AiGlassesDelivery.kt 的最后一块 ⇒ 函数体到文件末尾
+        val fnStart = declSrc.indexOf("fun AiConversationService.deliverGlassesResult(")
+        assertTrue("deliverGlassesResult 声明在新文件中消失", fnStart >= 0)
+        val body = declSrc.substring(fnStart)
         for (name in depFields) {
             assertTrue("依赖 $name 缺别名", Regex("""val $name = deps\.$name""").containsMatchIn(body))
         }
@@ -224,12 +268,16 @@ class AiMainLoopContractTest {
          */
         val MARK_COUNTS = mapOf(
             "[NEED_TOOLS]" to 55,
-            "isSuperseded" to 41,
+            // 2026-12-13 基线调整：`isSuperseded` 41→45（门面委派 Step 3d：生成体 catch
+            // 收尾仪式外提为成员 `handleGenerationException`——闭包捕获改为参数传递，
+            // 调用点传参 2 次 + 签名 1 次 + 函数体调用 1 次，共 +4；无语义变更）。
+            // 同批：`visionRejectedRef` 10→14（同上，图被拒分支随仪式外提参数化 +4）。
+            "isSuperseded" to 45,
             "onTrace?.invoke" to 42,
             "onResult?.invoke" to 31,
             "agentTurn?.finish" to 8,
             "sendCustomCmd" to 106,
-            "visionRejectedRef" to 10,
+            "visionRejectedRef" to 14,
             "pauseHitRef" to 13,
             "heartbeatStop" to 4,
             "readOnlyTools" to 63,
@@ -261,10 +309,16 @@ class AiMainLoopContractTest {
             "fun residentNames(", "fun projectRules(", "fun neutralizeMenuTail(",
             "fun codeFileTargetOf(", "fun artifactBaseDirOf(", "fun saveCodeArtifact(",
             "fun callModel(", "fun runToolWorker(", "fun sendTtsPlay(",
-            "fun sendTtsPlayWithRetry(", "fun prepareAgentTurn(", "fun runAgentLoop(", "fun deliverGlassesResult(", "for (round in", "runSummaryPhase(",
+            "fun sendTtsPlayWithRetry(", "fun AiConversationService.prepareAgentTurn(",
+            "fun AiConversationService.runAgentLoop(", "fun AiConversationService.deliverGlassesResult(",
+            "for (round in", "runSummaryPhase(",
             "while (!heartbeatStop.get())", "synchronized(aiSendLock)",
         )
 
+        val EXT_FUN = Regex(
+            "^\\s*internal fun AiConversationService\\.([A-Za-z_]\\w*)",
+            RegexOption.MULTILINE,
+        )
         val MEMBER_FUN = Regex(
             """^    (?:private |internal |protected |public |override |suspend |inline |open |tailrec )*(?:suspend )?fun ([A-Za-z_]\w*)""",
             RegexOption.MULTILINE,
@@ -284,6 +338,23 @@ class AiMainLoopContractTest {
 
     private fun memberFunctions(text: String): Set<String> =
         MEMBER_FUN.findAll(text).map { it.groupValues[1] }.toSet()
+
+    /** Step 4：全 main 源集里「宿主类的同包扩展函数」名集合（物理拆分后的调用点承载形态）。 */
+    private fun extensionFunctions(): Set<String> =
+        mainSources().flatMap { f ->
+            EXT_FUN.findAll(f.readText(Charsets.UTF_8)).map { it.groupValues[1] }.toList()
+        }.toSet()
+
+    /** 找到包含指定声明的那个源文件原文（Step 4 后声明可能不在宿主文件里）。 */
+    private fun sourceContaining(declMark: String): String {
+        val hits = mainSources().filter { it.readText(Charsets.UTF_8).contains(declMark) }
+        assertTrue(
+            "全 main 源集里找不到声明 [$declMark]（既没在宿主留成员、也没在拆分文件里）",
+            hits.isNotEmpty(),
+        )
+        assertEquals("声明 [$declMark] 在多处出现（影子副本？）：${hits.map { it.name }}", 1, hits.size)
+        return hits.single().readText(Charsets.UTF_8)
+    }
 
     private fun sendParams(text: String): List<String> {
         val start = text.indexOf("fun sendAiTextViaLink(")

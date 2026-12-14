@@ -155,3 +155,16 @@ internal object DshServiceBus {
         val stubConsumers = ArrayList<String>()
     }
 }
+
+/**
+ * surface 生命周期唯一释放钩子（2026-12-14）：插件覆盖层/面板 dispose 时三份台账必须同生同灭。
+ * 此前只有 [DshSlotLedger.clearSurface] 被生产调用，命令与服务台账残留 ⇒ 卸载/换肤后
+ * 陈旧命令仍进 `/` 菜单、诊断快照被污染。调用方一律用这里，不要再单点清一个台账。
+ */
+object DshSurfaceLifecycle {
+    fun clear(surface: String) {
+        DshSlotLedger.clearSurface(surface)
+        DshServiceBus.clearSurface(surface)
+        DshCommandLedger.clearSurface(surface)
+    }
+}

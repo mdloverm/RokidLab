@@ -36,6 +36,7 @@ import com.rokidlab.phone.ai.dsh.DshCommandLedger
 import com.rokidlab.phone.ai.dsh.DshSandbox
 import com.rokidlab.phone.ai.dsh.DshServiceBus
 import com.rokidlab.phone.ai.dsh.DshSlotLedger
+import com.rokidlab.phone.ai.dsh.DshSurfaceLifecycle
 import com.rokidlab.phone.ai.dsh.DshThemeBridge
 import com.rokidlab.phone.ai.dsh.DshThemeTokens
 import com.rokidlab.phone.design.BrewMuted
@@ -441,7 +442,7 @@ internal fun DshPluginWebView(
                                 // 渲染进程崩溃：销毁 WebView 防连锁崩溃，留在信息卡视图
                                 Log.e(TAG, "render process gone")
                                 DshThemePush.unregister(view)
-                                DshSlotLedger.clearSurface(DSH_SURFACE_PANEL)
+                                DshSurfaceLifecycle.clear(DSH_SURFACE_PANEL)
                                 DshCommandDispatch.unregister(DSH_SURFACE_PANEL, view)
                                 (view.parent as? android.view.ViewGroup)?.removeView(view)
                                 view.destroy()
@@ -473,7 +474,7 @@ internal fun DshPluginWebView(
                 // 组合离开即摘出推送注册表（强引用防泄漏）；槽位台账整面摘除
                 onRelease = {
                     DshThemePush.unregister(it)
-                    DshSlotLedger.clearSurface(DSH_SURFACE_PANEL)
+                    DshSurfaceLifecycle.clear(DSH_SURFACE_PANEL)
                     DshCommandDispatch.unregister(DSH_SURFACE_PANEL, it)
                 },
             )

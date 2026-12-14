@@ -1,12 +1,14 @@
 package com.rokidlab.phone.store
 
 import android.content.Context
+import android.util.Log
 import com.rokidlab.phone.ai.dsh.DshStatusDriver
 import com.rokidlab.phone.ai.llm.LlmRegistry
 import com.rokidlab.phone.ai.session.ProjectionCheckpointCache
 import com.rokidlab.phone.ai.session.SessionLog
 import com.rokidlab.phone.app.LabApplication
 import com.rokidlab.phone.domain.AiConfig
+import com.rokidlab.phone.util.LogCollector
 import java.io.File
 import java.util.concurrent.Executors
 
@@ -31,6 +33,8 @@ import java.util.concurrent.Executors
  * - 观察者在 [ensureInit] 时注册。
  */
 internal object DshStatusPush {
+
+    private const val TAG = "DshStatusPush"
 
     private val executor = Executors.newSingleThreadExecutor { r -> Thread(r, "dsh-status-adapter") }
 
@@ -66,6 +70,21 @@ internal object DshStatusPush {
                 },
                 loadHistory = { sessionId ->
                     SessionLog(SessionLog.fileFor(filesDir, sessionId)).read()
+                },
+                // 投影失败可观测（2026-12-12）：单 key 折叠失败粘性可见但不拖垮其它 key
+                // （DshStatusDriver 逐 key 隔离的另一半——失败必须进 App 内日志面板，
+                // 否则"别的 key 照常推、坏 key 悄悄停更"无从察觉）。回调在本执行器线程
+                // 触发（onRecord / coldReplay 均入队），LogCollector.record 自带同步。
+                onFailure = { sessionId, failures ->
+                    for (f in failures) {
+                        Log.w(TAG, "projection '${f.key}' fold failed at seq ${f.seq} (session $sessionId)", f.error)
+                        LogCollector.w(
+                            TAG,
+                            "投影 '${f.key}' 折叠失败 seq=${f.seq}（会话 $sessionId）：${f.error.message ?: f.error.javaClass.simpleName}" +
+                                " —— 该键此后停更（粘性），其余键不受影响",
+                            f.error,
+                        )
+                    }
                 },
             )
             driver = driverObj

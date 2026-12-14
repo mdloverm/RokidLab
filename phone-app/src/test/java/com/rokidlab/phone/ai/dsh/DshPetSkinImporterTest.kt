@@ -1,9 +1,11 @@
 package com.rokidlab.phone.ai.dsh
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
 
 /** 桌宠素材挑选纯逻辑：确定性规则逐条钉死（关键词优先、兜底、排除项）。 */
 class DshPetSkinImporterTest {
@@ -487,5 +489,31 @@ class DshPetSkinImporterTest {
             listOf("lib/standalone.js", "package.json", "assets/config.jsonc"),
             DshPetHostRuntime.REQUIRED_FILES,
         )
+    }
+
+    @Test
+    fun `三处卸载入口都走闭环 uninstall 不再只删皮肤目录`() {
+        val root = findSourceSet()
+        val files = listOf(
+            "java/com/rokidlab/phone/store/PluginCenterPage.kt",
+            "java/com/rokidlab/phone/store/ChatSidePanel.kt",
+            "java/com/rokidlab/phone/ai/dsh/ThemeStore.kt",
+        )
+        files.forEach { rel ->
+            val src = File(root, rel).readText(Charsets.UTF_8)
+            assertTrue("$rel 必须调用 DshPetSkinImporter.uninstall", src.contains("DshPetSkinImporter.uninstall"))
+            assertFalse("$rel 不得绕过 uninstall 直接 PetSkinStore.remove", src.contains("PetSkinStore.remove(ctx"))
+        }
+    }
+
+    private fun findSourceSet(): File {
+        val anchor = "java/com/rokidlab/phone/ai/dsh/DshPetSkinImporter.kt"
+        var dir: File? = File(System.getProperty("user.dir") ?: ".")
+        while (dir != null) {
+            if (File(dir, anchor).isFile) return dir
+            if (File(dir, "phone-app/src/main/$anchor").isFile) return File(dir, "phone-app/src/main")
+            dir = dir.parentFile
+        }
+        error("cannot locate $anchor from ${System.getProperty("user.dir") ?: "."}")
     }
 }

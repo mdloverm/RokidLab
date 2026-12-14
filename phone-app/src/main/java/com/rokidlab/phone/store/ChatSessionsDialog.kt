@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -23,15 +24,19 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.DriveFileMove
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.AccountTree
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CreateNewFolder
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedTextField
@@ -61,6 +66,7 @@ import androidx.compose.ui.window.DialogProperties
 import com.rokidlab.phone.R
 import com.rokidlab.phone.ai.SkillRegistry
 import com.rokidlab.phone.ai.ToolRegistry
+import com.rokidlab.phone.ai.llm.ProviderStore
 import com.rokidlab.phone.ai.mcp.McpRegistry
 import com.rokidlab.phone.design.BrewAmber
 import com.rokidlab.phone.design.BrewBg
@@ -314,6 +320,14 @@ internal fun ChatSessionsDialog(
                             item(key = "group:${g.id}") {
                                 GroupHeaderRow(
                                     group = g,
+                                    // 进入该分组：优先打开组内最近用过的会话，没有就按该组新建
+                                    onEnter = {
+                                        val inGroup = sessions.filter { it.groupId == g.id }
+                                        val latest = inGroup.maxByOrNull { it.updatedAt }
+                                        if (latest != null) ChatStateHolder.switchTo(latest.id)
+                                        else ChatStateHolder.newSession(g.id)
+                                        onDismiss()
+                                    },
                                     onAddSession = {
                                         ChatStateHolder.newSession(g.id)
                                         onDismiss()
@@ -390,7 +404,7 @@ internal fun ChatSessionsDialog(
         BrewDialog(
             onDismiss = { deleting = null },
             title = stringResource(R.string.chat_sessions_delete_title),
-            icon = "🗑",
+            iconVector = Icons.Filled.Delete,
             color = BrewRed,
         ) {
             BrewDialogContent {
@@ -429,10 +443,13 @@ internal fun ChatSessionsDialog(
             initialDisabledTools = emptySet(),
             initialDisabledMcpServers = emptySet(),
             initialDisabledSkills = emptySet(),
+            initialModelProviderId = "",
+            initialModelName = "",
             onConfirm = { r ->
                 ChatStateHolder.createGroup(
                     r.name, r.prompt,
                     r.disabledTools, r.disabledMcpServers, r.disabledSkills,
+                    r.modelProviderId, r.modelName,
                 )
                 creatingGroup = false
             },
@@ -447,10 +464,13 @@ internal fun ChatSessionsDialog(
             initialDisabledTools = g.disabledTools,
             initialDisabledMcpServers = g.disabledMcpServers,
             initialDisabledSkills = g.disabledSkills,
+            initialModelProviderId = g.modelProviderId,
+            initialModelName = g.modelName,
             onConfirm = { r ->
                 ChatStateHolder.updateGroup(
                     g.id, r.name, r.prompt,
                     r.disabledTools, r.disabledMcpServers, r.disabledSkills,
+                    r.modelProviderId, r.modelName,
                 )
                 editingGroup = null
             },
@@ -462,7 +482,7 @@ internal fun ChatSessionsDialog(
         BrewDialog(
             onDismiss = { deletingGroup = null },
             title = stringResource(R.string.chat_groups_delete_title),
-            icon = "🗑",
+            iconVector = Icons.Filled.Delete,
             color = BrewRed,
         ) {
             BrewDialogContent {
@@ -638,7 +658,7 @@ internal fun SessionPromptDialog(
     BrewDialog(
         onDismiss = onDismiss,
         title = stringResource(R.string.chat_prompt_title),
-        icon = "📝",
+        iconVector = Icons.Filled.Tune,
         color = BrewPurple,
     ) {
         BrewDialogContent {
@@ -708,6 +728,17 @@ private fun GroupHeaderRow(
     onAddSession: () -> Unit,
     onEdit: (() -> Unit)?,
     onDelete: (() -> Unit)?,
+    /**
+     * 「进入这个分组」（2026-12-13）：点分组名 = 走进该分组的对话（有会话就打开最近一条，
+     * 没有就新建一条）。
+     *
+     * 为什么必须给这个入口：分组 = 一套独立 agent 配置（人设 + 模型覆盖 + 能力收窄），
+     * 而「当前分组」这个概念**只由活跃会话的 groupId 体现**。此前唯一能真正落进分组的
+     * 路径是段头那颗 ＋，用户建完分组、在编辑页选好模型、关掉弹窗回到对话页，
+     * 用的还是原来那个未分组会话 ⇒ 模型仍走全局，看起来就像「分组模型没生效」。
+     * null = 该段不支持进入（未分组段）。
+     */
+    onEnter: (() -> Unit)? = null,
 ) {
     Row(
         modifier = Modifier
@@ -722,8 +753,22 @@ private fun GroupHeaderRow(
             fontWeight = FontWeight.Medium,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f),
+            modifier = Modifier
+                .weight(1f)
+                .then(
+                    if (onEnter != null) Modifier.clickable(onClick = onEnter) else Modifier,
+                ),
         )
+        if (onEnter != null) {
+            IconButton(onClick = onEnter, modifier = Modifier.size(30.dp)) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                    contentDescription = stringResource(R.string.chat_groups_enter),
+                    tint = BrewMuted,
+                    modifier = Modifier.size(16.dp),
+                )
+            }
+        }
         IconButton(onClick = onAddSession, modifier = Modifier.size(30.dp)) {
             Icon(
                 imageVector = Icons.Filled.Add,
@@ -765,13 +810,16 @@ private data class GroupEditResult(
     val disabledTools: Set<String>,
     val disabledMcpServers: Set<String>,
     val disabledSkills: Set<String>,
+    /** 专属模型：供应商 id + 模型名（选择式；任一为空 = 跟随全局，存储层整组清空） */
+    val modelProviderId: String,
+    val modelName: String,
 )
 
 /**
  * 分组的创建 / 编辑对话框（同一套表单，创建时字段全空）。
  *
- * 字段分两组：基本（名称 + 提示词）→ **能力收窄**（工具 / MCP server / 技能
- * 三张排除表）。
+ * 字段分三组：基本（名称 + 提示词）→ **专属模型**（从已配置供应商里选 + 选模型，
+ * 2026-12-13 由手填改为选择式）→ **能力收窄**（工具 / MCP server / 技能三张排除表）。
  *
  * 能力收窄的交互约束：
  *  - 勾选 = 停用（排除语义），不是勾选 = 启用 —— 与「只收窄不放宽」的实现同向，
@@ -789,6 +837,8 @@ private fun GroupEditorDialog(
     initialDisabledTools: Set<String>,
     initialDisabledMcpServers: Set<String>,
     initialDisabledSkills: Set<String>,
+    initialModelProviderId: String,
+    initialModelName: String,
     onConfirm: (GroupEditResult) -> Unit,
     onDismiss: () -> Unit,
 ) {
@@ -797,9 +847,33 @@ private fun GroupEditorDialog(
     var disabledTools by remember { mutableStateOf(initialDisabledTools) }
     var disabledMcpServers by remember { mutableStateOf(initialDisabledMcpServers) }
     var disabledSkills by remember { mutableStateOf(initialDisabledSkills) }
+    var modelProviderId by remember { mutableStateOf(initialModelProviderId) }
+    var modelName by remember { mutableStateOf(initialModelName) }
     var toolQuery by remember { mutableStateOf("") }
 
     val ctx = LocalContext.current
+    // 已配置供应商（与主页面同一把钥匙串：ProviderStore.configured，密钥非空才算配好）
+    val providers = remember { ProviderStore.configured(ctx) }
+    var providerMenuExpanded by remember { mutableStateOf(false) }
+    var modelMenuExpanded by remember { mutableStateOf(false) }
+    // 选中供应商的可用模型：优先用上次保存的 model（离线也能选），后台再拉 /models 补全
+    var modelOptions by remember { mutableStateOf(listOf<String>()) }
+    androidx.compose.runtime.LaunchedEffect(modelProviderId) {
+        val p = providers.firstOrNull { it.id == modelProviderId }
+        if (p == null) {
+            modelOptions = emptyList()
+        } else {
+            // 先把已保存的 model 摆上去（秒开、离线可用），再后台拉最新列表补全
+            modelOptions = listOf(p.model).filter { it.isNotBlank() }.distinct()
+            val fetched = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                runCatching { com.rokidlab.phone.ai.llm.LlmRegistry.listModels(p.baseUrl, p.apiKey, p.model) }
+                    .getOrDefault(emptyList())
+            }
+            if (fetched.isNotEmpty()) {
+                modelOptions = (listOf(p.model) + fetched.filter { it.isNotBlank() }).distinct().take(100)
+            }
+        }
+    }
     // 工具清单：排除 MCP（走 server 粒度勾选）与 hidden（设置页同样不展示的内部机制）
     val toolMetas = remember {
         ToolRegistry.toolList.filter {
@@ -865,10 +939,74 @@ private fun GroupEditorDialog(
         )
     }
 
+    // 只读选择框：点击弹出下拉，样式与字段对齐（选择式模型的统一入口）
+    @Composable
+    fun selectField(
+        label: String,
+        display: String,
+        expanded: Boolean,
+        onToggle: () -> Unit,
+        onDismiss: () -> Unit,
+        options: List<Pair<String, String>>, // value -> 显示文本
+        onPick: (String) -> Unit,
+    ) {
+        Box(modifier = Modifier.fillMaxWidth()) {
+            OutlinedTextField(
+                value = display,
+                onValueChange = {},
+                readOnly = true,
+                label = { Text(label, color = BrewMuted, fontSize = 12.sp) },
+                trailingIcon = {
+                    Icon(
+                        Icons.Filled.KeyboardArrowDown,
+                        contentDescription = null,
+                        tint = BrewMuted,
+                        modifier = Modifier.clickable { onToggle() },
+                    )
+                },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { onToggle() },
+                textStyle = TextStyle(color = BrewTextBright, fontSize = 13.sp),
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedBorderColor = BrewChat,
+                    unfocusedBorderColor = BrewBorder,
+                    disabledBorderColor = BrewBorder,
+                    focusedTextColor = BrewTextBright,
+                    unfocusedTextColor = BrewTextBright,
+                    cursorColor = BrewChat,
+                ),
+            )
+            DropdownMenu(
+                expanded = expanded,
+                onDismissRequest = onDismiss,
+                modifier = Modifier.widthIn(max = 320.dp),
+            ) {
+                options.forEach { (value, text) ->
+                    DropdownMenuItem(
+                        text = {
+                            Text(
+                                text = text,
+                                color = if (value == display) BrewChat else BrewTextBright,
+                                fontSize = 13.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        },
+                        onClick = {
+                            onPick(value)
+                            onDismiss()
+                        },
+                    )
+                }
+            }
+        }
+    }
+
     BrewDialog(
         onDismiss = onDismiss,
         title = stringResource(R.string.chat_groups_edit_title),
-        icon = "🗂",
+        iconVector = Icons.Filled.CreateNewFolder,
         color = BrewChat,
     ) {
         BrewDialogContent {
@@ -886,6 +1024,52 @@ private fun GroupEditorDialog(
                         )
                         Text(
                             text = stringResource(R.string.chat_groups_prompt_hint),
+                            color = BrewMuted,
+                            fontSize = 11.sp,
+                        )
+                        // ── 专属模型（可选，2026-12-13 改为选择式）──
+                        // 放在「能力收窄」之前：心智顺序是"这个 agent 是谁（人设）→
+                        // 用什么脑子（模型）→ 能碰什么（收窄）"。
+                        sectionTitle(stringResource(R.string.chat_groups_model_section))
+                        selectField(
+                            label = stringResource(R.string.chat_groups_model_provider_label),
+                            display = providers.firstOrNull { it.id == modelProviderId }
+                                ?.let { com.rokidlab.phone.ai.llm.ProviderCatalog.byId(it.id)?.name ?: it.id }
+                                ?: stringResource(R.string.chat_groups_model_follow_global),
+                            expanded = providerMenuExpanded,
+                            onToggle = {
+                                providerMenuExpanded = true
+                                modelMenuExpanded = false
+                            },
+                            onDismiss = { providerMenuExpanded = false },
+                            options = listOf("" to stringResource(R.string.chat_groups_model_follow_global)) +
+                                providers.map { p ->
+                                    p.id to (com.rokidlab.phone.ai.llm.ProviderCatalog.byId(p.id)?.name ?: p.id)
+                                },
+                            onPick = { picked ->
+                                // 换供应商即清模型：旧模型不属于新供应商，留着会派错
+                                if (picked != modelProviderId) {
+                                    modelProviderId = picked
+                                    modelName = ""
+                                }
+                            },
+                        )
+                        if (modelProviderId.isNotBlank()) {
+                            selectField(
+                                label = stringResource(R.string.chat_groups_model_name_label),
+                                display = modelName.ifBlank { stringResource(R.string.chat_groups_model_pick_hint) },
+                                expanded = modelMenuExpanded,
+                                onToggle = {
+                                    modelMenuExpanded = true
+                                    providerMenuExpanded = false
+                                },
+                                onDismiss = { modelMenuExpanded = false },
+                                options = modelOptions.map { it to it },
+                                onPick = { modelName = it },
+                            )
+                        }
+                        Text(
+                            text = stringResource(R.string.chat_groups_model_hint),
                             color = BrewMuted,
                             fontSize = 11.sp,
                         )
@@ -1005,6 +1189,8 @@ private fun GroupEditorDialog(
                             disabledTools = disabledTools,
                             disabledMcpServers = disabledMcpServers,
                             disabledSkills = disabledSkills,
+                            modelProviderId = modelProviderId,
+                            modelName = modelName,
                         )
                     )
                 },
@@ -1083,7 +1269,7 @@ private fun MoveSessionDialog(
     BrewDialog(
         onDismiss = onDismiss,
         title = stringResource(R.string.chat_groups_move_title),
-        icon = "📁",
+        iconVector = Icons.AutoMirrored.Filled.DriveFileMove,
         color = BrewInfo,
     ) {
         BrewDialogContent {
@@ -1150,7 +1336,7 @@ private fun RenameSessionDialog(
     BrewDialog(
         onDismiss = onDismiss,
         title = stringResource(R.string.chat_sessions_rename_title),
-        icon = "✏️",
+        iconVector = Icons.Filled.Edit,
         color = BrewInfo,
     ) {
         BrewDialogContent {

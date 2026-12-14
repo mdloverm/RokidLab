@@ -235,6 +235,11 @@ internal class DshStatusDriver(
     private val saveCheckpoint: (sessionId: String, rows: Map<String, ProjectionRegistry.CheckpointRow>) -> Unit,
     /** 某会话的全部历史事件（含触发本次调用的这条）；冷重放数据源。 */
     private val loadHistory: (sessionId: String) -> List<SessionRecord>,
+    /**
+     * 投影单元折叠失败的出口（2026-12-12）。默认 no-op 保持既有单测与调用方不变；
+     * 生产装配应接入日志面板——单个投影 key 失败必须可见，但不能拖垮其它 key。
+     */
+    private val onFailure: (sessionId: String, failures: List<ProjectionRegistry.Failure>) -> Unit = { _, _ -> },
 ) {
 
     private val registry = ProjectionRegistry<SessionRecord> { it.seq }
@@ -272,7 +277,8 @@ internal class DshStatusDriver(
             return
         }
         if (record.seq <= lastDrivenSeq) return
-        runCatching { registry.drive(sessionId, record) }
+        val failures = registry.drive(sessionId, record)
+        if (failures.isNotEmpty()) onFailure(sessionId, failures)
         lastDrivenSeq = record.seq
     }
 
@@ -301,9 +307,12 @@ internal class DshStatusDriver(
         val covered = events.any { it.seq == trigger.seq }
         replaying = true
         try {
-            // 单事件折叠抛错不中断重放（与增量路径同口径：一个单元的 bug 不拖垮整个会话）
-            for (event in events) runCatching { registry.drive(sessionId, event) }
-            if (!covered) runCatching { registry.drive(sessionId, trigger) }
+            // 逐 key 隔离失败（2026-12-12）：drive 不再抛错、也不中断后续事件，
+            // 失败以清单返回，统一在末尾报出——一个投影 key 的 bug 不拖垮整个会话。
+            val failures = ArrayList<ProjectionRegistry.Failure>()
+            for (event in events) failures += registry.drive(sessionId, event)
+            if (!covered) failures += registry.drive(sessionId, trigger)
+            if (failures.isNotEmpty()) onFailure(sessionId, failures)
         } finally {
             replaying = false
         }

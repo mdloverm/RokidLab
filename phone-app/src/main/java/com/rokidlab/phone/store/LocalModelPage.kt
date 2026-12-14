@@ -1,6 +1,8 @@
 package com.rokidlab.phone.store
 
 import android.widget.Toast
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.SmartToy
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
@@ -830,7 +832,7 @@ internal fun LocalModelPage(
         BrewDialog(
             onDismiss = { pendingDelete = null },
             title = stringResource(R.string.local_model_delete_title),
-            icon = "🤖",
+            iconVector = Icons.Filled.SmartToy,
             color = BrewRed,
         ) {
             BrewDialogContent {

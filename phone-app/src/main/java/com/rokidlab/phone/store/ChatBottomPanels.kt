@@ -127,8 +127,10 @@ internal fun ProviderPickPanel(
 
     // 已配置供应商（钥匙串；在线槽位在用但没进钥匙串的旧配置会就地收编）
     var entries by remember { mutableStateOf(listOf<Pair<ProviderPreset, ProviderConfig>>()) }
-    // 在线槽位快照（判断"哪条模型是当前在用"）
-    var activeCfg by remember { mutableStateOf(session?.getOnlineAiConfig()) }
+    // 「当前在用」快照 = **有效对话模型**（分组专属 ?: 在线槽位）：
+    // 判断"哪条模型打对勾"必须和主循环真正发请求的那个模型同源，否则分组会话里
+    // 会对勾打在一家、实际打另一家（2026-12-13 用户实测 bug 的观感面）。
+    var activeCfg by remember { mutableStateOf(session?.getEffectiveChatAiConfig()) }
     // id → 余额展示串（不支持查余额的品牌不进这个 map，行尾显示 "--"）
     var balances by remember { mutableStateOf(mapOf<String, String>()) }
     // id → 模型列表（预置推荐清单已移除：填 key 后实拉 /models，最新优先；拉取失败则只显示在用模型）
@@ -151,7 +153,7 @@ internal fun ProviderPickPanel(
     val stateLock = remember { Mutex() }
 
     LaunchedEffect(Unit) {
-        activeCfg = session?.getOnlineAiConfig()
+        activeCfg = session?.getEffectiveChatAiConfig()
         val merged = ProviderStore.configured(ctx).toMutableList()
         activeCfg?.let { a ->
             val id = ProviderCatalog.matchBaseUrl(a.baseUrl)?.id
@@ -312,23 +314,36 @@ internal fun ProviderPickPanel(
                                     .background(if (isActive) BrewChat.copy(alpha = 0.12f) else BrewPanelHi.copy(alpha = 0.35f))
                                     .clickable {
                                         if (!isActive && session != null) {
-                                            // 保留拍照答题指令等其余字段，只换「哪家 + 哪个模型」
-                                            session.setAiConfig(
-                                                AiConfig(
-                                                    baseUrl = cfg.baseUrl,
-                                                    apiKey = cfg.apiKey,
-                                                    model = m,
-                                                    mode = AiChannel.AI_MODE_CUSTOM,
-                                                    quizInstruction = activeCfg?.quizInstruction.orEmpty(),
-                                                ),
-                                            )
+                                            // 写哪一层 = 这一轮模型归谁管（与 getEffectiveChatAiConfig 同一条规则）：
+                                            //   分组会话 ⇒ 写**分组**（providerId + modelName）。分组模型压全局，
+                                            //   若这里仍只写全局槽位，刚点完就被分组覆盖 ⇒ 面板"点了没反应"。
+                                            //   注意这是**分组语义**：同一分组的其余会话一起换模型（分组=一套配置，
+                                            //   要单独换就新建分组或把该会话移出分组）。
+                                            //   未分组 ⇒ 沿用原行为写全局槽位 + 下发眼镜端。
+                                            val gid = ChatStateHolder.currentGroupId()
+                                            if (gid.isNotBlank()) {
+                                                ChatStateHolder.setGroupModel(gid, preset.id, m)
+                                            } else {
+                                                // 保留拍照答题指令等其余字段，只换「哪家 + 哪个模型」
+                                                session.setAiConfig(
+                                                    AiConfig(
+                                                        baseUrl = cfg.baseUrl,
+                                                        apiKey = cfg.apiKey,
+                                                        model = m,
+                                                        mode = AiChannel.AI_MODE_CUSTOM,
+                                                        quizInstruction = activeCfg?.quizInstruction.orEmpty(),
+                                                    ),
+                                                )
+                                            }
                                             // ⚠️ 钥匙串必须同步（2026-10-29 用户报「外部选模型后 AI 设置里不变」）：
                                             // 供应商管理页折叠行显示的是 ProviderStore 记住的模型（不是在线槽位），
                                             // 这里只写槽位不写钥匙串 ⇒ 同一家换模型后，AI 设置里看到的还是旧模型名。
                                             // 与 ProviderManagePage.saveAndUse（两边都写）保持对称；
                                             // 「每家记住最近使用的模型」也符合钥匙串「切换零输入」的语义。
+                                            // 写分组时同样要写：分组存的是引用，钥匙串里那把"记住的模型"仍是
+                                            // 供应商管理页的唯一显示源。
                                             ProviderStore.save(ctx, cfg.copy(model = m))
-                                            activeCfg = session.getOnlineAiConfig()
+                                            activeCfg = session.getEffectiveChatAiConfig()
                                             onSwitched(preset.name, m)
                                         }
                                     }

@@ -1,5 +1,7 @@
 package com.rokidlab.phone.store
 
+import com.rokidlab.phone.ai.llm.ProviderConfig
+import com.rokidlab.phone.domain.AiConfig
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -85,5 +87,148 @@ class ChatGroupStoreTest {
     fun `缺 id 的条目照旧跳过`() {
         val json = """[{"name":"没有 id","createdAt":1}]"""
         assertTrue(ChatGroupStore.parseGroupsOrNull(json)!!.isEmpty())
+    }
+
+    // ── 专属模型（2026-12-12 多角色一期）──
+
+    // ── 专属模型：选择式（2026-12-13）──
+
+    @Test
+    fun `选择式只落引用不落密钥`() {
+        val groups = listOf(
+            ChatGroupMeta(
+                id = "g1", name = "财经分析", createdAt = 1L,
+                modelProviderId = "deepseek", modelName = "deepseek-chat",
+            )
+        )
+        val json = ChatGroupStore.toGroupsJson(groups)
+        assertTrue("providerId 该落盘", json.contains("modelProviderId"))
+        assertTrue("模型名该落盘", json.contains("deepseek-chat"))
+        assertFalse("key 绝不能明文落盘", json.contains("modelApiKey"))
+
+        val g = ChatGroupStore.parseGroupsOrNull(json)!![0]
+        assertTrue("选择式也算配好", g.hasModelOverride())
+        assertTrue(g.usesProviderRef())
+        assertEquals("deepseek", g.modelProviderId)
+        assertEquals("deepseek-chat", g.modelName)
+    }
+
+    @Test
+    fun `选择式解析用钥匙串的 base和key 加分组的模型名`() {
+        val g = ChatGroupMeta(
+            id = "g1", name = "x", createdAt = 1L,
+            modelProviderId = "deepseek", modelName = "deepseek-chat",
+        )
+        val provider = ProviderConfig(
+            id = "deepseek",
+            baseUrl = "https://api.deepseek.com",
+            apiKey = "sk-from-keystore",
+            model = "deepseek-reasoner", // 供应商默认模型；分组选了 chat，应以分组的为准
+        )
+        val cfg = ChatGroupStore.resolveModelConfig(g, provider)!!
+        assertEquals("https://api.deepseek.com", cfg.baseUrl)
+        assertEquals("sk-from-keystore", cfg.apiKey)
+        assertEquals("deepseek-chat", cfg.model)
+    }
+
+    @Test
+    fun `选择式钥匙失效则跟随全局`() {
+        val g = ChatGroupMeta(
+            id = "g1", name = "x", createdAt = 1L,
+            modelProviderId = "deepseek", modelName = "deepseek-chat",
+        )
+        assertEquals(null, ChatGroupStore.resolveModelConfig(g, null))
+        assertEquals(
+            null,
+            ChatGroupStore.resolveModelConfig(g, ProviderConfig("deepseek", "https://x", "", "m")),
+        )
+    }
+
+    @Test
+    fun `只选供应商没选模型视作未配置`() {
+        val g = ChatGroupMeta(id = "g1", name = "x", createdAt = 1L, modelProviderId = "deepseek")
+        assertFalse(g.hasModelOverride())
+        assertFalse(ChatGroupStore.toGroupsJson(listOf(g)).contains("modelProviderId"))
+    }
+
+    // ── 旧版手填：升级兼容（12-13 前的数据照常工作）──
+
+    @Test
+    fun `旧版手填三项齐 round-trip 保真且可解析`() {
+        val groups = listOf(
+            ChatGroupMeta(
+                id = "g1", name = "财经分析", createdAt = 1L,
+                modelBaseUrl = "https://api.deepseek.com",
+                modelApiKey = "sk-legacy",
+                modelName = "deepseek-chat",
+            )
+        )
+        val g = ChatGroupStore.parseGroupsOrNull(ChatGroupStore.toGroupsJson(groups))!![0]
+        assertTrue(g.hasModelOverride())
+        assertTrue(g.usesLegacyModel())
+        val cfg = ChatGroupStore.resolveModelConfig(g, provider = null)!!
+        assertEquals("https://api.deepseek.com", cfg.baseUrl)
+        assertEquals("sk-legacy", cfg.apiKey)
+        assertEquals("deepseek-chat", cfg.model)
+    }
+
+    @Test
+    fun `残缺的手填配置不落盘且不生效`() {
+        val groups = listOf(
+            ChatGroupMeta(
+                id = "g1", name = "半配置", createdAt = 1L,
+                modelBaseUrl = "https://api.deepseek.com",
+                modelApiKey = "",
+                modelName = "deepseek-chat",
+            )
+        )
+        val json = ChatGroupStore.toGroupsJson(groups)
+        assertFalse("残缺配置不该落盘", json.contains("modelBaseUrl"))
+        assertFalse("残缺配置不该生效", groups[0].hasModelOverride())
+    }
+
+    @Test
+    fun `旧版分组索引缺模型字段按未配置解析`() {
+        val legacy = """[{"id":"g1","name":"老分组","createdAt":1}]"""
+        val parsed = ChatGroupStore.parseGroupsOrNull(legacy)!!
+        assertFalse(parsed[0].hasModelOverride())
+        assertEquals("", parsed[0].modelProviderId)
+        assertEquals("", parsed[0].modelBaseUrl)
+    }
+
+    // ── 有效对话模型（2026-12-13 修复「分组选了模型但对话仍用普通模型」的核心口径）──
+
+    @Test
+    fun `分组模型压全局_三要素全取分组`() {
+        val global = AiConfig(baseUrl = "https://api.deepseek.com", apiKey = "sk-global", model = "deepseek-chat")
+        val group = AiConfig(baseUrl = "https://open.bigmodel.cn/api/paas/v4", apiKey = "sk-group", model = "glm-5.3")
+        val eff = ChatGroupStore.resolveEffective(global, group)
+        assertEquals("端点必须取分组", "https://open.bigmodel.cn/api/paas/v4", eff.baseUrl)
+        assertEquals("密钥必须取分组", "sk-group", eff.apiKey)
+        assertEquals("模型名必须取分组", "glm-5.3", eff.model)
+    }
+
+    @Test
+    fun `分组没配或残缺时原样跟随全局`() {
+        val global = AiConfig(baseUrl = "https://api.deepseek.com", apiKey = "sk-global", model = "deepseek-chat")
+        // resolveModelConfig 对"没配 / 选式残缺 / 钥匙失效"一律返回 null ⇒ 这里必须是同一个对象
+        assertEquals("null 必须原样回落全局", global, ChatGroupStore.resolveEffective(global, null))
+        // 端到端补一条：残缺分组（只选供应商没选模型）解析出来就是 null
+        val broken = ChatGroupMeta(id = "g1", name = "半配置", createdAt = 1L, modelProviderId = "deepseek", modelName = "")
+        assertFalse("残缺配置必须解析成 null（跟随全局）", broken.hasModelOverride())
+    }
+
+    @Test
+    fun `分组接管模型但不吞掉全局的拍照答题指令`() {
+        val global = AiConfig(
+            baseUrl = "https://api.deepseek.com", apiKey = "sk-global",
+            model = "deepseek-chat", quizInstruction = "只显示答案",
+        )
+        val group = AiConfig(baseUrl = "https://api.moonshot.cn/v1", apiKey = "sk-group", model = "kimi-k2")
+        assertEquals(
+            "答题指令是全局偏好，不属于『用哪个模型』，必须保留",
+            "只显示答案",
+            ChatGroupStore.resolveEffective(global, group).quizInstruction,
+        )
     }
 }

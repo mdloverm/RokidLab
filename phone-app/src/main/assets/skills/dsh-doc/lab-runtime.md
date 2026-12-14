@@ -44,3 +44,28 @@
 用户说「DSH」「DeepSeek Harness」「cordis」「dsh 插件/bundle/preset/skill」「dsh 主题契约」
 「lab 兼容 dsh」时加载本技能。与 `aiui-dev` 的边界：那是给 Rokid 眼镜做 AIUI 应用的，
 本技能只讲 DSH 自身契约；HUD 悬浮层一律走 `glass_hud`，两者都不用。
+
+## Lab 主题 token 支持矩阵（2026-12-14）
+
+插件经 `ctx.theme` overrideTokens 改 token 时，Lab 的消费范围如下（代码权威：
+`DshThemeTokens.kt`，双向映射 + 覆盖层透传）：
+
+| Token | Lab 槽位 | 语义 |
+|---|---|---|
+| `--dsw-alias-bg-base` | `bg` | 应用底色 |
+| `--dsw-alias-bg-layer-1` / `-2` / `-overlay` | `panel` / `panelAlt` / `panelHi` | 面板层级 |
+| `--dsw-alias-border-l1` | `border` | 主边框 |
+| `--dsw-alias-label-primary/secondary/tertiary/dimmed` | `textBright` / `text` / `muted` / `dim` | 文字四档 |
+| `--dsw-alias-brand-primary` | `chat` | 品牌色（聊天） |
+| `--dsw-lab-store` / `-mirror` / `-projection` / `-file-manager` / `-adb-tools` / `-hid-gamepad` / `-settings` | 同名模块槽位 | **Lab 私有**模块色（非官方 alias） |
+
+- 上表全部**双向**：Lab 改槽位 → token 随注册表下发到 WebView；插件 overrideTokens 改 token
+  → Compose 槽位真实跟手（`effectiveSlotPalette`，token 侧胜出）。
+- `label-tertiary/-dimmed` 与全部 `--dsw-lab-*` 按**动态 token** 注入（官方允许，非内置检查项）。
+- **只透传、不回填 Compose**（插件可改、web 页面可见，Lab 原生 UI 不受影响）：
+  `--dsw-alias-border-l2`、`--dsw-alias-state-{error,idle,success,warn}-primary`、
+  `--dsw-specific-sidebar-fill`。
+- **插件私有 token**（任意其它 CSS 变量名）：按官方 dynamic token 机制原样注入
+  documentElement，Lab 不拦不改；但只有上表列出的会影响 Lab 原生 UI。
+- light/dark：所有 token 强制双值（`requiresLightAndDark`）；Lab 槽位派生时 light=dark 同值
+  （官方教学：scheme 不变就重复同一值）。

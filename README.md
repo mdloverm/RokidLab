@@ -25,7 +25,7 @@ Rokid 眼镜配套手机应用。核心是一个 **AI Agent**（乐奇）：对�
 - **拍照问 AI**：眼镜拍照 → 本地 OCR（PP-OCRv4，首次需联网下载约 15MB 模型，之后离线可用）→ 知识库检索 → AI 生成答案并语音播报
 - **眼镜语音播报**：AI 回复经 CXR-L 通道发送到眼镜端朗读；支持云萌多音色 TTS
 
-### 工具系统（134 个工具 / 18 个域）
+### 工具系统（136 个工具 / 18 个域）
 
 Agent 通过工具与真实世界交互，覆盖 18 个域：info / knowledge / glasses / timer / goal / media / display / web / files / aiui / phone / research / vision / hearing / shell / mcp / browser / screen。
 
@@ -37,6 +37,15 @@ Agent 通过工具与真实世界交互，覆盖 18 个域：info / knowledge / 
 - **联网与媒体**：搜索、天气（Open-Meteo 免 Key）、音乐播放（酷我音源）、网页预览
 - **外部 MCP**：stdio / HTTP server + OAuth 授权，动态工具统一进审批闸门
 - **子代理**：只读研究子代理 + 可写执行子代理，各自独立槽位
+
+### 多角色编排
+
+分组即「一套独立的 agent 配置」：人设（systemPrompt）、专属模型、工具 / MCP / 技能的**纯排除式收窄**，分组之间数据隔离。给分组配了人设或专属模型后，它就成为一个可被派活的「角色」。
+
+- **专属模型（选择式）**：在分组设置里从已配置好的供应商下拉选择、再选模型；API Key 走 AndroidKeyStore 加密，不写进分组配置，留空即跟随全局模型
+- **角色派活**（`dispatch_role_task` / `dispatch_write_role_task`）：主对话模型按角色名把任务派给指定角色，复用子代理的槽位 / 轮次预算 / 审批闸门 / 过程上报链路。只读版派调研、写版派本机执行（写文件 / 设定时器等）；两者是独立工具，写版按本机副作用档走串行泳道、失败不重试
+- **能力收窄**：角色可独立禁用工具 / MCP / 技能（纯排除式）；派活时以**目标角色分组**的收窄为准，不继承发起会话的收窄
+- **边界不因角色放宽**：角色人设前置注入 systemPrompt，但工具边界、轮数预算、外部副作用拒发、Ask 不代确认等硬约束始终在后；角色只换模型 / 人设 / 收窄，不改安全档次
 
 ### 安全与审批
 
@@ -101,7 +110,7 @@ Agent 通过工具与真实世界交互，覆盖 18 个域：info / knowledge / 
 
 - **语言**: Kotlin | **UI**: Jetpack Compose (Material 3)
 - **通信**: CXR-L SDK（手机↔眼镜）、ADB over TCP（自实现）、蓝牙 HID、RFCOMM 隧道 + WiFi 双线路
-- **AI**: OpenAI 兼容客户端、`ToolRegistry`（132 工具/18 域）、`ApprovalGate` 审批闸门、滚动摘要、长期记忆（SQLite + RRF 混合检索）、知识库 RAG（BM25 + 可选向量）、本地 OCR（PP-OCRv4 + ONNX）、proot Ubuntu 容器、MCP 客户端、子代理
+- **AI**: OpenAI 兼容客户端、`ToolRegistry`（136 工具/18 域）、`ApprovalGate` 审批闸门、滚动摘要、长期记忆（SQLite + RRF 混合检索）、知识库 RAG（BM25 + 可选向量）、本地 OCR（PP-OCRv4 + ONNX）、proot Ubuntu 容器、MCP 客户端、子代理
 - **投屏**: MediaProjection + Socket；屏幕镜像 scrcpy-server + MediaCodec
 - **本地化**: Android 原生资源（values/ + values-en/），构建期 zh↔en key 对齐门禁
 - **设计风格**: 双主题（丝绒炭黑 / 冰蓝冰川），模块色配色，详见 [UI-DESIGN.md](./UI-DESIGN.md)
@@ -123,7 +132,7 @@ $env:JAVA_HOME = "C:\Program Files\Eclipse Adoptium\jdk-17.0.11.9-hotspot"
 ### 安装
 
 ```powershell
-adb -s 9fc033b0 install -r phone-app/build/outputs/apk/debug/RokidLab-v6.1-debug.apk   # 手机（版本号以 phone-app/build.gradle.kts 的 versionName 为准）
+adb -s 9fc033b0 install -r phone-app/build/outputs/apk/debug/RokidLab-v6.2-debug.apk   # 手机（版本号以 phone-app/build.gradle.kts 的 versionName 为准）
 adb -s 1901092534015091 install RokidLink/build/outputs/apk/debug/RokidLink-debug.apk   # 眼镜
 ```
 

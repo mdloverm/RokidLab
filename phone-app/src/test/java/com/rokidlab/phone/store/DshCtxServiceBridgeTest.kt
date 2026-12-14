@@ -19,6 +19,28 @@ class DshCtxServiceBridgeTest {
         assertFalse(o.has("value")) // 不含凭证
     }
 
+    /**
+     * provider 标注三态互不重叠（2026-12-13 修复）。
+     *
+     * 旧实现 `preset?.id ?: "local"` 把**目录未收录的自定义端点**也标成 `local` ——
+     * 而 `local` 是"本机 Ollama"的专用值（无 key、能力面不同）。插件据此选协议适配器，
+     * 误标会让它的判断前提从第一步就错。三个值必须各管一摊：
+     * local（本机）/ custom（自填端点）/ unknown（无配置，fail-closed 不猜）。
+     */
+    @Test
+    fun `provider label separates local custom and unknown`() {
+        // 本机 Ollama：无论 presetId 有没有，local 优先
+        assertEquals("local", DshCtxServiceBridge.selectionProvider("http://127.0.0.1:11434/v1", null, true))
+        assertEquals("local", DshCtxServiceBridge.selectionProvider("http://localhost:11434/v1", "deepseek", true))
+        // 目录命中的供应商 → 它的 id
+        assertEquals("deepseek", DshCtxServiceBridge.selectionProvider("https://api.deepseek.com", "deepseek", true))
+        // 自填端点（目录未收录）→ custom，**绝不能是 local**
+        assertEquals("custom", DshCtxServiceBridge.selectionProvider("https://my-gateway.example.com/v1", null, true))
+        // 根本没有可用配置 → unknown（不猜一个 provider 名）
+        assertEquals("unknown", DshCtxServiceBridge.selectionProvider("", null, false))
+        assertEquals("unknown", DshCtxServiceBridge.selectionProvider("https://api.deepseek.com", "deepseek", false))
+    }
+
     @Test
     fun `credential ref only matches current provider or generic alias`() {
         assertTrue(DshCtxServiceBridge.credentialRefMatches("DEEPSEEK_API_KEY", "deepseek"))

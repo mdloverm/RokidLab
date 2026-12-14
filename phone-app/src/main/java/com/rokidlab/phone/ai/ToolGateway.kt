@@ -163,18 +163,64 @@ object ToolGateway {
         val domain: String,
     )
 
+    /**
+     * 工具失败的**机读原因码**（2026-12-12，借鉴 DSH 的 code/message 双层）。
+     *
+     * ## 为什么要有它
+     * 改造前 [CallResult.error] 是唯一的失败信息，且被页面按**字面**分支处理
+     * （见 [Precheck] doc「勿改动」）。后果：
+     * - 调用方/诊断只能 `error.contains(...)` 猜原因，改一个字就误判；
+     * - 失败无法在日志/回放里按类型聚合（「超时」和「被拒」在结构上没有区别）；
+     * - 与 DSH `TOOL_TIMEOUT`/`SANDBOX_UNAVAILABLE` 的机读码体系对不上。
+     *
+     * ## 纪律（与 DSH 一致）
+     * - [reason] 是**给代码分支消费的**，[error] 只给人读、文案保持逐字稳定；
+     * - 新增失败点必须显式选一个 reason，**不得**从 [error] 文案反推；
+     * - 成功调用 [reason] 恒为 null（不会有一个 "OK" 码和 ok 字段打架）。
+     *
+     * 这里放在 gateway 而非 approval 包，是为了避免 approval → gateway 的反向依赖；
+     * 审批侧已用 [com.rokidlab.phone.ai.approval.DecisionOrigin] 表达「谁拒的」，
+     * 本枚举把它收敛成页面/诊断可用的**失败类别**（多个 origin 可归一到同一 reason）。
+     */
+    enum class ToolFailureReason {
+        /** 网关总开关关闭 */
+        DISABLED,
+        /** 工具名为空 */
+        EMPTY_NAME,
+        /** 未知工具（含域映射缺失的防御分支） */
+        UNKNOWN_TOOL,
+        /** 黑名单 / 域不在白名单 */
+        NOT_ALLOWED,
+        /** 参数不是合法 JSON 对象 */
+        INVALID_ARGUMENTS,
+        /** 审批闸门拒绝（含限流、眼镜确认、页面域等所有 guard） */
+        DENIED,
+        /** 同一 cbId 的上一次调用仍在执行 */
+        CONCURRENT,
+        /** 执行超过本次 join 预算（线程继续跑完，不中断） */
+        TIMEOUT,
+        /** 结果超过下行字符上限 */
+        RESULT_TOO_LARGE,
+        /** 工具执行抛异常（真因留在 App 内日志面板） */
+        EXECUTION_FAILED,
+    }
+
     /** 调用结果，直接序列化成 JSON 回传页面 */
     data class CallResult(
         val ok: Boolean,
         val name: String,
         val result: String? = null,
         val error: String? = null,
+        /** 机读失败原因；仅失败时非空，成功恒 null。见 [ToolFailureReason] */
+        val reason: ToolFailureReason? = null,
     ) {
         fun toJson(): JSONObject = JSONObject().apply {
             put("ok", ok)
             put("name", name)
             if (result != null) put("result", result)
             if (error != null) put("error", error)
+            // 新增键，不影响旧的 error 文案消费者（向后兼容）
+            if (reason != null) put("reason", reason.name)
         }
     }
 
@@ -241,8 +287,18 @@ object ToolGateway {
     internal sealed class Precheck {
         /** 校验通过，[normalizedArgs] 为归一化后的 JSON 对象字符串 */
         data class Ok(val normalizedArgs: String) : Precheck()
-        /** 校验拒绝，[error] 为回给页面的错误消息 */
-        data class Reject(val error: String) : Precheck()
+
+        /**
+         * 校验拒绝。[error] 为回给页面的错误消息（文案逐字稳定），
+         * [reason] 为机读原因码。
+         *
+         * ⚠️ [reason] 默认值只为兼容既有测试构造而留；**生产路径一律显式传值**——
+         * 本函数每条 return 都必须带正确 reason，由单测反向锁定，不得依赖默认值。
+         */
+        data class Reject(
+            val error: String,
+            val reason: ToolFailureReason = ToolFailureReason.UNKNOWN_TOOL,
+        ) : Precheck()
     }
 
     /**
@@ -260,27 +316,38 @@ object ToolGateway {
         toolDomain: (String) -> String? = PageScope::domainOf,
     ): Precheck {
         if (toolName.isEmpty()) {
-            return Precheck.Reject("empty tool name")
+            return Precheck.Reject("empty tool name", ToolFailureReason.EMPTY_NAME)
         }
-        // 准入域判定（黑名单 → 未知工具 → 域白名单）：逻辑与文案的唯一产地是 [PageScope]，
-        // 审批链里的 PageScopeGuard 用的是同一份 —— 「页面安全边界」只有一处可改。
-        // 这里保留调用是为了让网关入口仍能挡住非法请求（避免白白跑一次 dedupe/审批）。
-        // 默认参数（knownTools/toolDomain/allowedDomains/denyTools）与审批链逐字同源
-        // （2026-10-18 修：此前 knownTools 默认取全量 toolList，准入比审批链宽一截
-        // —— hidden 工具「清单里看不见却调得动」，与 listAllowed 能力发现也不一致）。
-        PageScope.rejectReason(
+        // 准入判定：先用 PageScope.rejectReason 拿到**唯一的文案**，reason 由本函数的
+        // 结构化判定推导，不从文案反推（这正是 DSH 反对的 code-from-message 反模式）。
+        // PageScope 的判定顺序是 黑名单 → 未知工具 → 域白名单，这里按同样顺序独立判一次
+        // reason，但准入结论仍以 PageScope 为准（唯一产地，避免两套逻辑漂移）。
+        // 空名已在上游挡掉；这里只映射 PageScope 会拒绝的三种情况。
+        val pageReject = PageScope.rejectReason(
             toolName = toolName,
             knownTools = knownTools,
             toolDomain = toolDomain,
             allowedDomains = allowedDomains,
             denyTools = denyTools,
-        )?.let { return Precheck.Reject(it) }
+        )
+        if (pageReject != null) {
+            val reason = when {
+                toolName in denyTools -> ToolFailureReason.NOT_ALLOWED
+                toolName !in knownTools -> ToolFailureReason.UNKNOWN_TOOL
+                toolDomain(toolName) == null -> ToolFailureReason.UNKNOWN_TOOL
+                else -> ToolFailureReason.NOT_ALLOWED // 域不在白名单
+            }
+            return Precheck.Reject(pageReject, reason)
+        }
         // 参数必须是合法 JSON 对象：ToolRegistry.execute 内部直接 JSONObject(arguments)，
         // 传入非法串会在那里抛异常，页面侧只会看到一个无信息的超时。
         val normalizedArgs = try {
             if (arguments.isBlank()) "{}" else JSONObject(arguments).toString()
         } catch (e: Exception) {
-            return Precheck.Reject("arguments is not valid JSON: ${e.message}")
+            return Precheck.Reject(
+                "arguments is not valid JSON: ${e.message}",
+                ToolFailureReason.INVALID_ARGUMENTS,
+            )
         }
         return Precheck.Ok(normalizedArgs)
     }
@@ -321,7 +388,7 @@ object ToolGateway {
         val startedAt = System.currentTimeMillis()
         val toolName = name.trim()
         if (!isEnabled(context)) {
-            return CallResult(false, toolName, error = "tool gateway is disabled")
+            return CallResult(false, toolName, error = "tool gateway is disabled", reason = ToolFailureReason.DISABLED)
         }
         // 能力发现走同一条通道，页面不必额外学一套协议：
         // 结果就是 listAllowedJson，页面 JSON.parse 后得到 {tools:[{name,description}]}
@@ -341,7 +408,7 @@ object ToolGateway {
                 precheckToolCall(toolName, arguments, knownTools = capabilityAllowlist)
             }
         ) {
-            is Precheck.Reject -> return CallResult(false, toolName, error = pre.error)
+            is Precheck.Reject -> return CallResult(false, toolName, error = pre.error, reason = pre.reason)
             is Precheck.Ok -> pre.normalizedArgs
         }
 
@@ -416,7 +483,7 @@ object ToolGateway {
         if (decision is ToolDecision.Deny) {
             // 撤占位：被拒的调用不占坑，后续重试重新走完整判定（而不是等到 TTL 过期）
             if (dedupeKey.isNotEmpty()) dedupeMap.remove(dedupeKey, entry)
-            return CallResult(false, toolName, error = decision.reason)
+            return CallResult(false, toolName, error = decision.reason, reason = denyReasonOf(decision))
         }
 
         worker.isDaemon = true
@@ -434,6 +501,24 @@ object ToolGateway {
             .coerceIn(PAGE_MIN_JOIN_MS, CALL_TIMEOUT_MS)
 
     /**
+     * 审批拒绝 → 机读原因码。判据是 [ToolDecision.Deny.origin] 这个**类型**，
+     * 不是 reason 文案（与 [ToolDecision.Deny] doc「判据落在类型上」一致）。
+     *
+     * 这里刻意把多个 origin 收敛到同一个 DENIED：页面/诊断关心的是「没跑成，被拒了」，
+     * 细分到「哪个 guard 拒的」由 origin 在 App 内日志里回答，不塞进页面协议。
+     * 唯一的例外是 PAGE_SCOPE —— 它与 precheck 的域/黑名单同属一类，保持 reason 一致。
+     */
+    private fun denyReasonOf(decision: ToolDecision.Deny): ToolFailureReason =
+        when (decision.origin) {
+            com.rokidlab.phone.ai.approval.DecisionOrigin.PAGE_SCOPE,
+            com.rokidlab.phone.ai.approval.DecisionOrigin.UNKNOWN_TOOL,
+            com.rokidlab.phone.ai.approval.DecisionOrigin.TOOL_DISABLED,
+            com.rokidlab.phone.ai.approval.DecisionOrigin.GROUP_SCOPE,
+            com.rokidlab.phone.ai.approval.DecisionOrigin.UNATTENDED_SCOPE -> ToolFailureReason.NOT_ALLOWED
+            else -> ToolFailureReason.DENIED
+        }
+
+    /**
      * 等待一次已登记的调用结束，并按统一口径转成 [CallResult]。
      *
      * [duplicate] 区分首次调用与重复调用：两者都在超时后返回错误，
@@ -449,18 +534,24 @@ object ToolGateway {
             return if (duplicate) {
                 Log.w(TAG, "tool $toolName duplicate call, previous still running")
                 LogCollector.w(TAG, "工具 $toolName 重复调用，上一次仍在执行（页面 15s 重试触发）")
-                CallResult(false, toolName, error = "tool '$toolName' is already in progress")
+                CallResult(
+                    false, toolName, error = "tool '$toolName' is already in progress",
+                    reason = ToolFailureReason.CONCURRENT,
+                )
             } else {
                 Log.w(TAG, "tool $toolName timed out after ${timeoutMs}ms")
                 LogCollector.w(TAG, "工具 $toolName 执行超时 ${timeoutMs}ms（线程继续跑完，不中断）")
-                CallResult(false, toolName, error = "tool '$toolName' timed out")
+                CallResult(
+                    false, toolName, error = "tool '$toolName' timed out",
+                    reason = ToolFailureReason.TIMEOUT,
+                )
             }
         }
 
         entry.errorRef.get()?.let {
             Log.w(TAG, "tool $toolName failed: $it")
             LogCollector.e(TAG, "工具 $toolName 失败: $it")
-            return CallResult(false, toolName, error = it)
+            return CallResult(false, toolName, error = it, reason = ToolFailureReason.EXECUTION_FAILED)
         }
 
         var result = entry.resultRef.get() ?: ""
@@ -473,7 +564,10 @@ object ToolGateway {
                 TAG,
                 "工具 $toolName 结果 ${result.length} 字符超过大结果通道上限 $toolLimit，已拒绝下行（R13）",
             )
-            return CallResult(false, toolName, error = "result of '$toolName' is too large for the glasses downlink")
+            return CallResult(
+                false, toolName, error = "result of '$toolName' is too large for the glasses downlink",
+                reason = ToolFailureReason.RESULT_TOO_LARGE,
+            )
         }
         result = truncateResult(toolName, result)
         Log.i(TAG, "tool $toolName ok, ${result.length} chars")

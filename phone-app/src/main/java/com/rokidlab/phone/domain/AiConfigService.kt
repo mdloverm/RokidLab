@@ -130,16 +130,11 @@ class AiConfigService(private val session: com.rokidlab.phone.glasses.CxrLHiRoki
     /**
      * 读取「在线」配置槽位原始值（设置页表单回填用），
      * 不叠加本地开关——即使当前在本地模型模式，也返回用户最后保存的在线服务配置。
+     *
+     * 2026-12-13：实现搬到 [AiConfigResolver.online]（桌宠/插件也要读同一份，
+     * 别让它们各自抄一遍——上一版 `DshPetHostBridge` 抄的时候就抄漏了本地档判定）。
      */
-    fun getOnlineAiConfig(): AiConfig {
-        val prefs = session.appContext.getSharedPreferences(AI_PREFS, 0)
-        val baseUrl = prefs.getString(KEY_AI_BASE_URL, "").orEmpty().ifBlank { "https://api.deepseek.com" }
-        val apiKey = SecretStore.get(prefs, KEY_AI_API_KEY).orEmpty()
-        val model = prefs.getString(KEY_AI_MODEL, "").orEmpty().ifBlank { "deepseek-chat" }
-        val mode = prefs.getString(KEY_AI_MODE, AiChannel.AI_MODE_CUSTOM).orEmpty().ifBlank { AiChannel.AI_MODE_CUSTOM }
-        val quizInstruction = prefs.getString(KEY_QUIZ_INSTRUCTION, "").orEmpty()
-        return AiConfig(baseUrl, apiKey, model, mode, quizInstruction)
-    }
+    fun getOnlineAiConfig(): AiConfig = AiConfigResolver.online(session.appContext)
 
     /**
      * 切换到本地模型并设为眼镜对话模型（[modelName] 如 qwen2.5:0.5b）。
@@ -307,28 +302,29 @@ class AiConfigService(private val session: com.rokidlab.phone.glasses.CxrLHiRoki
     /**
      * 读取「有效」AI 配置（对话/下发眼镜端实际使用）：
      * 本地模型开启且已选模型 → 指向本机 Ollama；否则返回在线槽位配置。
+     *
+     * 2026-12-13：实现搬到 [AiConfigResolver.global]（桌宠/子代理要读同一份）。
      */
-    fun getAiConfig(): AiConfig {
-        val prefs = session.appContext.getSharedPreferences(AI_PREFS, 0)
-        val quizInstruction = prefs.getString(KEY_QUIZ_INSTRUCTION, "").orEmpty()
-        if (prefs.getBoolean(KEY_AI_USE_LOCAL, false)) {
-            val localModel = prefs.getString(KEY_AI_LOCAL_MODEL, "").orEmpty()
-            if (localModel.isNotBlank()) {
-                return AiConfig(
-                    baseUrl = com.rokidlab.phone.ai.LocalOllamaManager.CHAT_BASE,
-                    apiKey = "",
-                    model = localModel,
-                    mode = AiChannel.AI_MODE_CUSTOM,
-                    quizInstruction = quizInstruction,
-                )
-            }
-        }
-        return getOnlineAiConfig()
-    }
+    fun getAiConfig(): AiConfig = AiConfigResolver.global(session.appContext)
 
     /** 取消进行中的配置下发协程（Session.cleanup 调用） */
     fun cancelPushJob() {
         aiConfigPushJob?.cancel()
         aiConfigPushJob = null
     }
+
+    /**
+     * **这一轮对话实际会用的模型** = 分组专属模型 ?: 全局有效配置（本地 Ollama 档 / 在线槽位）。
+     *
+     * 为什么要有这个出口（2026-12-13 用户实测 bug）：分组专属模型在 12-12 多角色一期
+     * 只接进了「角色派活」一条链，主对话仍读 [getAiConfig] ⇒ 用户在某分组里选好模型、
+     * 进入该组会话却发现还是普通对话的模型。修法不是给每条链各加一次判断，而是把
+     * 「用哪个模型」收成**一个"问题一个答案"**：主循环装配、输入栏模型标识、
+     * 选择器「在用」对勾、**桌宠**全部从这里取，谁也不再自己拼。
+     *
+     * 实现委托 [AiConfigResolver.effectiveForCurrentSession]：桌宠/插件只有 Context、
+     * 没有 session 实例，必须能走同一条路 —— 否则又会长出第二份"分组 ?: 全局"的拼装。
+     */
+    fun getEffectiveChatAiConfig(): AiConfig =
+        AiConfigResolver.effectiveForCurrentSession(session.appContext)
 }

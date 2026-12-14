@@ -3,6 +3,9 @@ package com.rokidlab.phone.store
 import android.content.Intent
 import android.graphics.Bitmap
 import android.widget.Toast
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Palette
+import androidx.compose.material.icons.filled.Schedule
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
@@ -302,7 +305,7 @@ internal fun HudThemeManagePage(
         BrewDialog(
             onDismiss = { pendingDelete = null },
             title = stringResource(R.string.hud_theme_delete_confirm_title),
-            icon = "🎨",
+            iconVector = Icons.Filled.Palette,
             color = BrewRed,
         ) {
             BrewDialogContent {
@@ -547,7 +550,7 @@ private fun HudRuleEditor(
     BrewDialog(
         onDismiss = onDismiss,
         title = stringResource(R.string.hud_theme_sched_edit_title),
-        icon = "⏱",
+        iconVector = Icons.Filled.Schedule,
         color = BrewChat,
     ) {
         BrewDialogContent(modifier = Modifier.verticalScroll(rememberScrollState())) {

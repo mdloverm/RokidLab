@@ -127,4 +127,137 @@ class AiMainLoopPureTest {
     private fun tc(args: String) = ToolCallInfo("call-1", "save_code_file", args)
 
     private fun system(content: String) = JSONObject().put("role", "system").put("content", content)
+
+    // ═══════════ 终态定稿（Step 3a/3b 外提，2026-12-13）═══════════
+
+    // ═══ 3b finalizeTurnReply：模型可见文本的唯一出口（链序不得重排）═══
+
+    @Test
+    fun `finalizeTurnReply 正常正文直通且无泄漏`() {
+        val (reply, leaked) = AiMainLoopPure.finalizeTurnReply(
+            rawReply = "今天天气不错",
+            budgetExhausted = false, tokenExhausted = false, taskTokenExhausted = false,
+            markerLeakSeenBefore = false,
+            stopNoteProvider = { error("未触顶不得调用 stopNoteProvider") },
+            log = {},
+        )
+        assertEquals("今天天气不错", reply)
+        assertFalse(leaked)
+    }
+
+    @Test
+    fun `finalizeTurnReply 标记泄漏轮走如实兜底且回传泄漏位`() {
+        val logs = ArrayList<String>()
+        // 整条只有内部标记 ⇒ strip 后为空 ⇒ 走"标记轮"兜底（不是"换个说法"）
+        val (reply, leaked) = AiMainLoopPure.finalizeTurnReply(
+            rawReply = "[NEED_TOOLS]",
+            budgetExhausted = false, tokenExhausted = false, taskTokenExhausted = false,
+            markerLeakSeenBefore = false,
+            stopNoteProvider = { error("未触顶不得调用 stopNoteProvider") },
+            log = { logs.add(it) },
+        )
+        assertTrue(leaked)
+        assertEquals(
+            "抱歉，这次我没能完成。我已经拿到了需要的工具但仍没给出结论，请再说一次，或把要求拆小一点。",
+            reply,
+        )
+        assertTrue("泄漏必须留观测日志", logs.any { it.contains("internal marker") })
+    }
+
+    @Test
+    fun `finalizeTurnReply 主循环累计泄漏位参与兜底判定但不回传`() {
+        // markerLeakSeenBefore=true（主循环内 ：4088 置位抄回）+ 本轮最终回复无标记泄漏：
+        // 空兜底走"标记轮"文案（累计值），second=false（本轮未新增泄漏）
+        val (reply, leaked) = AiMainLoopPure.finalizeTurnReply(
+            rawReply = "<answer></answer>",
+            budgetExhausted = false, tokenExhausted = false, taskTokenExhausted = false,
+            markerLeakSeenBefore = true,
+            stopNoteProvider = { error("未触顶不得调用 stopNoteProvider") },
+            log = {},
+        )
+        assertFalse("本轮 strip 后泄漏不成立", leaked)
+        assertEquals(
+            "累计泄漏位必须参与兜底文案选择（与改造前 markerLeakSeen 语义一致）",
+            "抱歉，这次我没能完成。我已经拿到了需要的工具但仍没给出结论，请再说一次，或把要求拆小一点。",
+            reply,
+        )
+    }
+
+    @Test
+    fun `finalizeTurnReply 空包裹先 sanitize 再兜底（链序锚点）`() {
+        // 整段空包裹：sanitize 返回 "" ⇒ 兜底"换个说法"（不是泄漏轮文案）
+        // —— 2026-10-17 审计修的锚点：sanitize 在空兜底之前
+        val (reply, leaked) = AiMainLoopPure.finalizeTurnReply(
+            rawReply = "<answer></answer>",
+            budgetExhausted = false, tokenExhausted = false, taskTokenExhausted = false,
+            markerLeakSeenBefore = false,
+            stopNoteProvider = { error("未触顶不得调用 stopNoteProvider") },
+            log = {},
+        )
+        assertFalse(leaked)
+        assertEquals("抱歉，我暂时无法处理这个问题，请换个说法再试一次。", reply)
+    }
+
+    @Test
+    fun `finalizeTurnReply 预算触顶追加停做说明且不重排清洗`() {
+        val (reply, leaked) = AiMainLoopPure.finalizeTurnReply(
+            rawReply = "做了一半，文件还没写",
+            budgetExhausted = true, tokenExhausted = false, taskTokenExhausted = false,
+            markerLeakSeenBefore = false,
+            stopNoteProvider = { "（本轮工具轮次预算用尽，先做到这里。）" },
+            log = {},
+        )
+        assertFalse(leaked)
+        assertEquals(
+            "停做说明必须以空行拼在正文之后（框架拼，不走清洗器）",
+            "做了一半，文件还没写\n\n（本轮工具轮次预算用尽，先做到这里。）",
+            reply,
+        )
+    }
+
+    // ═══ 3a finalizeCodeGenTurn：codeGen 收敛（空 map 时纯 JVM 可测）═══
+
+    @Test
+    fun `finalizeCodeGenTurn 零落盘且回复形似代码时给失败结论不放假成功`() {
+        val reply = AiMainLoopPure.finalizeCodeGenTurn(
+            // 形似代码的回复（带围栏）才会被收敛成权威结论 —— 正常散文原样放行是
+            // finalizeCodeGenReply 的既有语义（本外提逐字保真，不顺手改）
+            reply = "```html\n<button>点我</button>\n```",
+            genFilesByProject = LinkedHashMap(),
+            appContext = null,
+            onArtifactFile = null,
+            log = {},
+        )
+        assertEquals(
+            "一次 save_code_file 都没成功时必须如实报败（2026-10 审计：落兜底=假成功）",
+            "抱歉，这次没能成功生成文件，生成被中断了。请再说一次，或把需求拆小一点（比如先只做首页）。",
+            reply,
+        )
+    }
+
+    @Test
+    fun `finalizeCodeGenTurn 正常散文回复原样放行（既有语义）`() {
+        val reply = AiMainLoopPure.finalizeCodeGenTurn(
+            reply = "已经帮你把首页写好了",
+            genFilesByProject = LinkedHashMap(),
+            appContext = null,
+            onArtifactFile = null,
+            log = {},
+        )
+        assertEquals("已经帮你把首页写好了", reply)
+    }
+
+    @Test
+    fun `finalizeCodeGenTurn 空回复收敛为已生成结论`() {
+        val files = LinkedHashMap<String, MutableSet<String>>()
+        files["2048"] = mutableSetOf("index.html")
+        val reply = AiMainLoopPure.finalizeCodeGenTurn(
+            reply = "",
+            genFilesByProject = files,
+            appContext = null,
+            onArtifactFile = null,
+            log = {},
+        )
+        assertEquals("已生成 1 个文件，保存在手机下载目录的“2048”项目。", reply)
+    }
 }

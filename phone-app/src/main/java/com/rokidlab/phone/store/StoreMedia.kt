@@ -12,6 +12,8 @@ import com.rokidlab.phone.settings.*
 import com.rokidlab.phone.store.*
 import com.rokidlab.phone.util.*
 import android.graphics.drawable.Drawable
+import androidx.compose.animation.Crossfade
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.Image
@@ -76,10 +78,18 @@ internal fun AppIcon(app: BrewApp, iconLoader: IconLoader, mediaLoader: MediaLoa
             .border(1.dp, BrewBorder, RoundedCornerShape(14.dp)),
         contentAlignment = Alignment.Center,
     ) {
-        if (painter != null) {
-            Image(painter, app.name, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
-        } else {
-            FallbackVisual(app.name, Modifier.fillMaxSize())
+        // 渐显过渡（2026-12-14）：位图加载完成从 FallbackVisual 淡入，替代「空块→突然蹦出」。
+        // 占位本身由 FallbackVisual 承担（首帧即有内容），这里只补缺失的转场。
+        Crossfade(
+            targetState = painter,
+            animationSpec = tween(durationMillis = 220),
+            label = "app-icon-fade",
+        ) { p ->
+            if (p != null) {
+                Image(p, app.name, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
+            } else {
+                FallbackVisual(app.name, Modifier.fillMaxSize())
+            }
         }
     }
 }

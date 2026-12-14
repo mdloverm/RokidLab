@@ -15,6 +15,7 @@ import com.rokidlab.phone.util.AppConfig
 import com.rokidlab.phone.util.LogCollector
 import com.rokidlab.phone.util.decodeSampledBitmap
 import com.rokidlab.phone.R
+import androidx.compose.ui.res.stringResource
 import android.content.Intent
 import android.content.ActivityNotFoundException
 import android.content.SharedPreferences
@@ -140,7 +141,7 @@ fun DeleteConfirmDialog(count: Int, onConfirm: () -> Unit, onDismiss: () -> Unit
     val ctx = LocalContext.current
     BrewDialog(onDismiss = onDismiss, color = BrewRed) {
         BrewDialogContent {
-            Icon(Icons.Outlined.Warning, contentDescription = "Warning", tint = BrewWarning, modifier = Modifier.size(48.dp))
+            Icon(Icons.Outlined.Warning, contentDescription = stringResource(R.string.a11y_warning), tint = BrewWarning, modifier = Modifier.size(48.dp))
             Spacer(modifier = Modifier.height(16.dp))
             Text(ctx.getString(R.string.confirm_delete_files, count), fontWeight = FontWeight.Bold, color = BrewTextBright)
             Text(ctx.getString(R.string.cannot_undo), color = BrewMuted)
@@ -193,7 +194,7 @@ fun PreviewDialog(fileName: String, content: String?, isLoading: Boolean, onDism
             ) {
                 Text(fileName, fontWeight = FontWeight.Bold, color = BrewTextBright)
                 IconButton(onClick = onDismiss) {
-                    Icon(Icons.Outlined.Close, contentDescription = "Close")
+                    Icon(Icons.Outlined.Close, contentDescription = stringResource(R.string.close))
                 }
             }
             
@@ -228,7 +229,7 @@ internal fun ImagePreview(imagePath: String) {
     if (bitmap != null) {
         Image(
             bitmap = bitmap.asImageBitmap(),
-            contentDescription = "Preview Image",
+            contentDescription = stringResource(R.string.a11y_preview_image),
             modifier = Modifier
                 .fillMaxSize()
                 .padding(16.dp),
@@ -240,7 +241,7 @@ internal fun ImagePreview(imagePath: String) {
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.Center
         ) {
-            Icon(Icons.Outlined.BrokenImage, contentDescription = "Broken Image", tint = BrewMuted)
+            Icon(Icons.Outlined.BrokenImage, contentDescription = stringResource(R.string.a11y_broken_image), tint = BrewMuted)
             Text(ctx.getString(R.string.image_load_failed), color = BrewMuted)
         }
     }
@@ -335,7 +336,7 @@ internal fun FileManagerScreen(
             title = {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     IconButton(onClick = onBack) {
-                        Icon(Icons.AutoMirrored.Outlined.ArrowBack, contentDescription = "Back")
+                        Icon(Icons.AutoMirrored.Outlined.ArrowBack, contentDescription = stringResource(R.string.a11y_back))
                     }
                     Text(currentPath, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
@@ -364,7 +365,7 @@ internal fun FileManagerScreen(
                 onValueChange = { onSearchChange(it) },
                 placeholder = { Text(ctx.getString(R.string.search_files)) },
                 modifier = Modifier.weight(1f),
-                leadingIcon = { Icon(Icons.Outlined.Search, contentDescription = "Search") },
+                leadingIcon = { Icon(Icons.Outlined.Search, contentDescription = stringResource(R.string.search_label)) },
                 singleLine = true,
                 colors = OutlinedTextFieldDefaults.colors(
                     focusedBorderColor = BrewCoral,
@@ -415,19 +416,19 @@ internal fun FileManagerScreen(
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                     IconButton(onClick = onCopy, enabled = !hasClipboard) {
-                        Icon(Icons.Outlined.FileCopy, contentDescription = "Copy")
+                        Icon(Icons.Outlined.FileCopy, contentDescription = stringResource(R.string.a11y_copy))
                     }
                     IconButton(onClick = onCut, enabled = !hasClipboard) {
-                        Icon(Icons.Outlined.ContentCut, contentDescription = "Cut")
+                        Icon(Icons.Outlined.ContentCut, contentDescription = stringResource(R.string.a11y_cut))
                     }
                     IconButton(onClick = onPaste, enabled = hasClipboard) {
-                        Icon(Icons.Outlined.ContentPaste, contentDescription = "Paste")
+                        Icon(Icons.Outlined.ContentPaste, contentDescription = stringResource(R.string.a11y_paste))
                     }
                     IconButton(onClick = onRename, enabled = selectedFiles.size == 1) {
-                        Icon(Icons.Outlined.DriveFileRenameOutline, contentDescription = "Rename")
+                        Icon(Icons.Outlined.DriveFileRenameOutline, contentDescription = stringResource(R.string.rename))
                     }
                     IconButton(onClick = onDelete) {
-                        Icon(Icons.Outlined.Delete, contentDescription = "Delete", tint = BrewRed)
+                        Icon(Icons.Outlined.Delete, contentDescription = stringResource(R.string.delete), tint = BrewRed)
                     }
                 }
             }
@@ -444,7 +445,7 @@ internal fun FileManagerScreen(
         ) {
             // 当前目录显示
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(Icons.Outlined.FolderOpen, contentDescription = "Current Path", tint = BrewMuted, modifier = Modifier.size(18.dp))
+                Icon(Icons.Outlined.FolderOpen, contentDescription = stringResource(R.string.a11y_current_path), tint = BrewMuted, modifier = Modifier.size(18.dp))
                 Spacer(modifier = Modifier.width(8.dp))
                 Text(currentPath, color = BrewText, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
@@ -474,7 +475,7 @@ internal fun FileManagerScreen(
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(Icons.Outlined.ContentPaste, contentDescription = "Paste", tint = BrewAmber, modifier = Modifier.size(18.dp))
+                    Icon(Icons.Outlined.ContentPaste, contentDescription = stringResource(R.string.a11y_paste), tint = BrewAmber, modifier = Modifier.size(18.dp))
                     Spacer(modifier = Modifier.width(8.dp))
                     Text(ctx.getString(R.string.clipboard_has_items), color = BrewAmber, fontSize = 14.sp)
                 }
@@ -804,7 +805,7 @@ fun ErrorScreen(error: String, onRetry: () -> Unit, onBack: () -> Unit) {
             verticalArrangement = Arrangement.Center,
             modifier = Modifier.padding(32.dp)
         ) {
-            Icon(Icons.Outlined.Error, contentDescription = "Error", tint = BrewRed, modifier = Modifier.size(64.dp))
+            Icon(Icons.Outlined.Error, contentDescription = stringResource(R.string.a11y_error), tint = BrewRed, modifier = Modifier.size(64.dp))
             Spacer(modifier = Modifier.height(16.dp))
             Text(error, color = BrewText, textAlign = androidx.compose.ui.text.style.TextAlign.Center)
             Spacer(modifier = Modifier.height(24.dp))

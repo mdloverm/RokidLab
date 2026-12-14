@@ -325,7 +325,14 @@ internal object ApprovalGate {
             // 分组收窄同样在这里结算（二期）：读 store 层的 resolver，与装配侧
             // （schemasFor 的 groupScope）**同一个函数** ⇒ "不下发"与"调不动"不可能分裂。
             // context 为 null（无 Context 的调用路径/单测）时不表态。
-            groupDisabled = context?.let {
+            //
+            // ⚠️ 对 [ToolSource.DSH_PLUGIN] 直接跳过（2026-12-13）：插件是**全局表面**
+            // （桌宠悬浮在桌面上），没有「当前会话属于哪个分组」这回事 —— 让它的能力
+            // 随"用户上次打开的是哪个会话"漂移是错的。GroupScopeGuard 的 sources 本就
+            // 排除了它（所以这里算了也不会生效），跳过是为了：
+            //   ① 不做无意义的 store 快照读（每次插件调工具都读一遍 Compose 状态 + 建集合）；
+            //   ② 万一将来有人放宽 GroupScopeGuard.sources，插件不会被动继承会话级收窄。
+            groupDisabled = context?.takeIf { source != ToolSource.DSH_PLUGIN }?.let {
                 com.rokidlab.phone.store.ChatStateHolder.currentGroupToolScope()?.excludes(name)
             },
             // dsh 插件能力授权面（纯数据，由插件桥结算后带进来）

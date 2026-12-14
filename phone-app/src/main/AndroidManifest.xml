@@ -53,6 +53,8 @@
     <uses-permission android:name="com.termux.permission.RUN_COMMAND" />
     <!-- 双端录像：手机端 MediaRecorder 收麦克风（合成演示视频里的手机音轨） -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <!-- 触感反馈：应用级短震（按钮/发送/宠物点击）+ WebView 插件 navigator.vibrate -->
+    <uses-permission android:name="android.permission.VIBRATE" />
     <!-- 本机执行环境：proot 容器的 /mnt/lab 直通公共「下载/Lab」目录（分区存储下 File 路径直读写必需） -->
     <uses-permission
         android:name="android.permission.MANAGE_EXTERNAL_STORAGE"

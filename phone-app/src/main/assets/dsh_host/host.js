@@ -57,10 +57,89 @@
 			return m ? parseInt(m[2], 10) : null;
 		} catch (e) { return null; }
 	})();
-	if (PROXY_PORT != null && !window.__dshHostProxyInstalled) {
+	// ★ 2026-12-13 修复：安装条件从「有 proot 端口」放宽为「有 bridge 或 有端口」。
+	//
+	// 旧实现的整块 fetch 垫片（含下面三个**完全不碰 proot** 的接桥端点）都包在
+	// `PROXY_PORT != null` 里，于是：
+	//   - 有皮肤（jsPath）：Kotlin 侧 canLoad 要求端口就绪才 loadUrl ⇒ 垫片总能装上，能用；
+	//   - 无皮肤、回落侧栏插件（skinId == null ⇒ proxyPort == null）：
+	//     页面照常加载，但垫片**永不安装** ⇒ 右键菜单的余额/对话/碎碎念 100% 静默失效。
+	// 而这三个端点的实现全在 Kotlin 侧（LabHost.queryBalanceJson / chatJson），
+	// 与 proot 端口毫无关系 —— 端口只是"其余 dsh 请求要不要改写 URL"的条件。
+	// 分界点很清楚：**路由改写**看端口，**能力接桥**看 bridge。
+	if (!window.__dshHostProxyInstalled && (PROXY_PORT != null || bridge)) {
 		window.__dshHostProxyInstalled = true;
 		var nativeFetch = window.fetch ? window.fetch.bind(window) : null;
-		var hostProxyBase = "http://127.0.0.1:" + PROXY_PORT;
+		// 端口缺失时为 null：dsh 原生请求原样透传（不改写），接桥端点照常接管。
+		// 端口可延迟下发（2026-12-14 启动提速）：宿主页在 proot 启动期间就预载，宿主端口
+		// 就绪后由 Kotlin 执行 `window.__labProxyPort = <port>` 再注入 client；所有路径
+		// 必须**调用时**读端口，不能沿用页面加载时的静态快照。
+		function labProxyBase() {
+			var p = (typeof window.__labProxyPort === "number") ? window.__labProxyPort : PROXY_PORT;
+			return (p !== null && p !== undefined && p > 0) ? "http://127.0.0.1:" + p : null;
+		}
+
+		// ── 异步桥（2026-12-14 真机「操作非常卡」修复）──────────────────────
+		// JavaBridge 方法在 WebView **JS 线程上同步执行**：阻塞的 dshFetch / queryBalanceJson /
+		// chatJson 会把整个页面冻结到 HTTP 返回——插件 /state 是 1s 长轮询（?since=&timeout=1000）
+		// 且循环不断 ⇒ JS 线程几乎连续冻结 1s，rAF/事件/React 渲染全部停摆（操作卡、动画慢、
+		// 显示慢）；余额/对话更久。Kotlin 侧新增 *Async(…, reqId)：后台线程做完后
+		// evaluateJavascript 回调 window.__labBridgeDone(reqId, json)，这里用 Promise 接。
+		// 老宿主/测试 bridge 没有异步方法时才退回同步实现（行为不变）。
+		var labBridgeSeq = 0;
+		var labBridgePending = {};
+		window.__labBridgeDone = function (id, raw) {
+			var cb = labBridgePending[id];
+			if (!cb) return;
+			delete labBridgePending[id];
+			try { cb(raw); } catch (e) { /* 回调异常静默：不影响页面 */ }
+		};
+		/**
+		 * 调 Kotlin 侧异步桥方法，返回 Promise<string>（原始 JSON 串）。
+		 * @param asyncName dshFetchAsync | queryBalanceJsonAsync | chatJsonAsync
+		 * @param syncArgs 同步退回时的位置参数（与 Kotlin 同步方法签名一致，不含 reqId）
+		 */
+		function labBridgeAsync(asyncName, syncArgs) {
+			return new Promise(function (resolve, reject) {
+				if (!bridge) { reject(new Error("[dsh-host] no bridge")); return; }
+				var fn = null, syncFn = null;
+				try {
+					if (asyncName === "dshFetchAsync") {
+						fn = bridge.dshFetchAsync || null;
+						syncFn = function () { return bridge.dshFetch(syncArgs[0], syncArgs[1], syncArgs[2]); };
+					} else if (asyncName === "queryBalanceJsonAsync") {
+						fn = bridge.queryBalanceJsonAsync || null;
+						syncFn = function () { return bridge.queryBalanceJson(); };
+					} else if (asyncName === "chatJsonAsync") {
+						fn = bridge.chatJsonAsync || null;
+						syncFn = function () { return bridge.chatJson(syncArgs[0]); };
+					}
+				} catch (e) { fn = null; }
+				if (typeof fn === "function") {
+					var id = "lab" + (++labBridgeSeq);
+					labBridgePending[id] = function (raw) { resolve(String(raw)); };
+					try {
+						if (asyncName === "dshFetchAsync") bridge.dshFetchAsync(syncArgs[0], syncArgs[1], syncArgs[2], id);
+						else if (asyncName === "queryBalanceJsonAsync") bridge.queryBalanceJsonAsync(id);
+						else bridge.chatJsonAsync(syncArgs[0], id);
+					} catch (e) { delete labBridgePending[id]; reject(e); }
+					return;
+				}
+				// 老宿主端（无 *Async）：退回同步方法，保持兼容
+				try {
+					if (!syncFn || typeof syncFn !== "function") throw new Error("[dsh-host] no bridge for " + asyncName);
+					resolve(String(syncFn()));
+				} catch (e) { reject(e); }
+			});
+		}
+		/** bridge 是否具备任一给定方法（异步或同步）。 */
+		function labHasBridge(/* names... */) {
+			if (!bridge) return false;
+			for (var i = 0; i < arguments.length; i++) {
+				try { if (typeof bridge[arguments[i]] === "function") return true; } catch (e) { }
+			}
+			return false;
+		}
 
 		// ── 桌宠右键菜单接桥（2026-11-25）：/state.balance + /chat + /whisper ──
 		// 独立宿主端 standalone.js 的 ctx 是空壳（llm.stream 抛「独立模式未接入模型」、
@@ -69,7 +148,10 @@
 		// 🚨 不伪冒其余叶子：/state 仍先请求原生响应，只在它之上「归并覆盖」balance
 		//    与 say；原生失败时降级为只含 Lab 数据的 state（workStatus/anim 等缺席，诚实）。
 		var BALANCE_TTL_MS = 30000; // client 每秒轮询 /state，绝不每秒打余额 API
-		if (!window.__labDshBalance) window.__labDshBalance = { counter: 0, data: null, at: 0 };
+		// P2-E：失败不进 30s TTL，否则刚配好 key 仍显示 30s 前的失败；
+		// 但也不能每秒打爆 API —— 失败后短退避，到期立刻重试。
+		var BALANCE_FAIL_RETRY_MS = 3000;
+		if (!window.__labDshBalance) window.__labDshBalance = { counter: 0, data: null, at: 0, failAt: 0 };
 		if (!window.__labDshSay) window.__labDshSay = {};
 		if (typeof window.__labDshCounter !== "number") window.__labDshCounter = 0;
 		function labNextCounter() { return ++window.__labDshCounter; }
@@ -85,14 +167,16 @@
 		function labResp(json) {
 			return { ok: true, json: function () { return Promise.resolve(json); } };
 		}
-		function labCallChat(reqJson) {
-			if (!bridge || typeof bridge.chatJson !== "function") {
-				return { ok: false, reason: "config-error" };
+		function labCallChatAsync(reqJson) {
+			if (!labHasBridge("chatJson", "chatJsonAsync")) {
+				return Promise.resolve({ ok: false, reason: "config-error" });
 			}
-			try {
-				var o = JSON.parse(String(bridge.chatJson(reqJson)));
-				return o && typeof o === "object" ? o : { ok: false, reason: "generate-error" };
-			} catch (e) { return { ok: false, reason: "generate-error" }; }
+			return labBridgeAsync("chatJsonAsync", [reqJson]).then(function (raw) {
+				try {
+					var o = JSON.parse(String(raw));
+					return o && typeof o === "object" ? o : { ok: false, reason: "generate-error" };
+				} catch (e) { return { ok: false, reason: "generate-error" }; }
+			}, function () { return { ok: false, reason: "generate-error" }; });
 		}
 		function labQueueSay(petId, reply) {
 			window.__labDshSay[petId || "lab"] = {
@@ -100,23 +184,35 @@
 				data: { text: String(reply) }
 			};
 		}
-		function labHandleState(rewritten, init) {
+		function labHandleState(raw, rewritten, init) {
 			var cache = window.__labDshBalance;
 			var now = Date.now();
-			var needRefresh = !cache.data || (now - cache.at) > BALANCE_TTL_MS;
+			var needRefresh = (!cache.data || (now - cache.at) > BALANCE_TTL_MS) &&
+				(now - (cache.failAt || 0)) > BALANCE_FAIL_RETRY_MS;
 			var balancePromise;
-			if (needRefresh && bridge && typeof bridge.queryBalanceJson === "function") {
-				try {
-					balancePromise = Promise.resolve(JSON.parse(String(bridge.queryBalanceJson())));
-				} catch (e) { balancePromise = Promise.resolve(labFailBalance("fetch-error")); }
+			if (needRefresh && labHasBridge("queryBalanceJson", "queryBalanceJsonAsync")) {
+				balancePromise = labBridgeAsync("queryBalanceJsonAsync", []).then(function (raw) {
+					try {
+						var parsed = JSON.parse(String(raw));
+						return parsed && typeof parsed === "object" ? parsed : labFailBalance("fetch-error");
+					} catch (e) { return labFailBalance("fetch-error"); }
+				}, function () { return labFailBalance("fetch-error"); });
 			} else {
 				balancePromise = Promise.resolve(cache.data || labFailBalance("unsupported"));
 			}
 			return balancePromise.then(function (balanceData) {
 				if (needRefresh) {
-					cache.data = balanceData;
+					var ok = balanceData && balanceData.ok !== false;
+					if (ok) {
+						cache.data = balanceData;
+						cache.at = Date.now();
+						cache.failAt = 0;
+					} else {
+						// 失败只记退避时间戳，不污染成功缓存；下一次轮询到点立刻重试。
+						cache.failAt = Date.now();
+					}
+					// counter 仍推进，保证 UI 能观察到本轮查询已发生。
 					cache.counter = labNextCounter();
-					cache.at = Date.now();
 				}
 				function merge(nativeJson) {
 					var json = nativeJson && typeof nativeJson === "object" ? nativeJson : {};
@@ -131,14 +227,29 @@
 					}
 					return json;
 				}
-				if (!nativeFetch) return labResp(merge(null));
-				return nativeFetch(rewritten, init).then(function (res) {
-					if (!res || !res.json) return labResp(merge(null));
-					return res.json().then(
-						function (j) { return labResp(merge(j)); },
-						function () { return labResp(merge(null)); }
-					);
-				}, function () { return labResp(merge(null)); });
+			// 有端口时 /state 与 /config 必须走同一条原生代理：standalone 0.4.x 的
+			// Origin 门禁是路由分发前的全局闸，publicRead 也拦；浏览器 fetch 带
+			// Origin: null ⇒ 必 403，这里静默 merge(null) 会丢掉全部原生叶子。
+			var nativePromise;
+			var proxyBase = labProxyBase();
+			if (proxyBase != null && labHasBridge("dshFetch", "dshFetchAsync")) {
+				nativePromise = labHandleProxy(raw, init).then(function (res) {
+					return res && res.json ? res.json() : null;
+				});
+			} else if (nativeFetch && proxyBase != null) {
+				// 老宿主端没有 dshFetch 时保留原路径（向后兼容），不伪冒数据。
+				nativePromise = nativeFetch(rewritten, init).then(function (res) {
+					return res && res.json ? res.json() : null;
+				});
+			} else {
+				// 端口缺失（无皮肤的侧栏插件路径）：原生 /state 不可达，
+				// 直接用只含 Lab 数据的 state —— 与"原生请求失败"降级同一条路径。
+				nativePromise = Promise.resolve(null);
+			}
+			return nativePromise.then(
+				function (j) { return labResp(merge(j)); },
+				function () { return labResp(merge(null)); }
+			);
 			});
 		}
 		function labHandleChat(rewritten, input, init, whisper) {
@@ -147,30 +258,140 @@
 			if (!whisper && init && init.body) {
 				try { text = String(JSON.parse(init.body).text || ""); } catch (e) { }
 			}
-			var r = labCallChat(JSON.stringify({ text: text, whisper: whisper === true }));
-			if (!r || r.ok !== true) {
-				return Promise.resolve(labResp({ ok: false, reason: (r && r.reason) || "generate-error" }));
+			return labCallChatAsync(JSON.stringify({ text: text, whisper: whisper === true })).then(function (r) {
+				if (!r || r.ok !== true) {
+					return labResp({ ok: false, reason: (r && r.reason) || "generate-error" });
+				}
+				labQueueSay(petId, r.reply || "");
+				return labResp({ ok: true });
+			});
+		}
+
+		// ── 原生代理（2026-12-13）：绕过 standalone 0.4.x 的 Origin 门禁 ──
+		//
+		// 🚨 真机现场（dsh-pet@0.4.13）：`[dsh-pet] 配置加载失败 Error: config HTTP 403`，
+		// 宿主端日志显示 403 = "不允许跨站请求"。根因在 standalone.js 的 authorize()：
+		//     const fileOrigin = allowFileOrigin && (origin === "null" || ...);
+		//     if (!fileOrigin && (origin !== void 0 && origin !== "http://"+host || ...)) 403
+		// 我们是 file:// 页面，Chromium 给跨源请求强制加 `Origin: null`，而 config 路由
+		// 用的是默认 `allowFileOrigin = false` ⇒ 永远过不去。注意 config 本身其实是
+		// publicRead（GET 且匹配 /^\/dsh-pet-\d+\//），**本该放行**——是 Origin 门禁先把它拦了。
+		// 浏览器里改不掉 Origin（forbidden header），所以只能不过浏览器：转给 Kotlin 用
+		// HttpURLConnection 直连回环 —— 原生请求不带 Origin / Sec-Fetch-*，两步都能过。
+		// 顺带的好处：图片（/pic /thumb /font）与 JSON 走同一条通道，不再受 CORS 影响。
+		function labBase64ToBytes(b64) {
+			var bin = atob(b64 || "");
+			var bytes = new Uint8Array(bin.length);
+			for (var i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+			return bytes;
+		}
+		function labHandleProxy(raw, init) {
+			var method = (init && init.method) || "GET";
+			var body = (init && typeof init.body === "string") ? init.body : "";
+			var proxyBase = labProxyBase();
+			if (proxyBase == null) {
+				return Promise.reject(new Error("[dsh-host] proxy port not ready"));
 			}
-			labQueueSay(petId, r.reply || "");
-			return Promise.resolve(labResp({ ok: true }));
+			// 必须异步：同步 bridge.dshFetch 会把 JS 线程冻结到 HTTP 返回（/state 长轮询 1s）。
+			return labBridgeAsync("dshFetchAsync", [proxyBase + raw, method, body]).then(function (rawOut) {
+				var out;
+				try {
+					out = JSON.parse(String(rawOut));
+				} catch (e) {
+					throw new Error("[dsh-host] proxy failed: " + e);
+				}
+				if (!out || out.ok !== true) {
+					throw new Error("[dsh-host] " + ((out && out.error) || "proxy error"));
+				}
+				var headers = { "content-type": out.contentType || "application/octet-stream" };
+				return new Response(labBase64ToBytes(out.bodyBase64), {
+					status: out.status || 200,
+					headers: headers
+				});
+			});
+		}
+
+		/**
+		 * 通用化 AI 请求判定（2026-12-13）：不预知名，按语义路由。
+		 *
+		 * 硬编码 /chat /whisper 只对 dsh-pet 系列生效——其他桌宠插件可能命名为 /prompt /generate
+		 * /react 等。统一规则：只要是 POST 请求，method 不是 GET/HEAD/OPTIONS，且请求体含 text /
+		 * prompt / message 字段（模型生成回复的典型形态），就路由到 chatJson 桥接端点。
+		 *
+		 * whisper 特判：body 里带 whisper:true / speak:true → 走碎碎念分支。
+		 * GET /state 单独处理（余额归并），其余一律不拦截（保持原生/代理链路）。
+		 */
+		function isAiGeneratePost(raw, init) {
+			if (!init) return false;
+			var method = (init.method || "GET").toUpperCase();
+			if (method === "GET" || method === "HEAD" || method === "OPTIONS") return false;
+			var body = typeof init.body === "string" ? init.body : "";
+			// 空 body 也可能是 AI 请求（dsh-pet 的 /whisper 就是 POST + 空 body，URL 本身=语义）
+			if (!body) {
+				// URL 端点名暗示 AI 语义：whisper/prompt/generate/speak/chat 等
+				var pathMatch = raw.match(/^\/dsh-[^/]+-[0-9]+\/([^/?#]+)/);
+				var ep = pathMatch ? pathMatch[1].toLowerCase() : "";
+				var urlAiEndpoints = ["whisper", "prompt", "generate", "speak", "chat", "react", "action", "reply", "respond"];
+				if (ep && urlAiEndpoints.indexOf(ep) >= 0) return true;
+				// 或者 URL 查询串带 whisper=1 / speak=1
+				if (/(?:^|[?&])whisper(?:=1|=true|=yes)?(?:[&]|$)/i.test(raw)) return true;
+				if (/(?:^|[?&])speak(?:=1|=true|=yes)?(?:[&]|$)/i.test(raw)) return true;
+				return false;
+			}
+			var parsed;
+			try { parsed = JSON.parse(body); } catch (e) { return false; }
+			if (!parsed || typeof parsed !== "object") return false;
+			// 典型生成回复字段：text / prompt / message（不区分大小写，trim 后非空）
+			var keys = ["text", "prompt", "message", "query", "input"];
+			for (var i = 0; i < keys.length; i++) {
+				var v = parsed[keys[i]];
+				if (typeof v === "string" && v.trim().length > 0) return true;
+			}
+			return false;
+		}
+		function isWhisperRequest(raw, init) {
+			var body = init && typeof init.body === "string" ? init.body : "";
+			// 1) body 明确标 whisper:true / speak:true
+			if (body) {
+				try {
+					var p = JSON.parse(body);
+					if (p && (p.whisper === true || p.speak === true)) return true;
+				} catch (e) { }
+			}
+			// 2) URL 端点名本身就是 whisper/speak
+			var pathMatch = raw.match(/^\/dsh-[^/]+-[0-9]+\/([^/?#]+)/);
+			var ep = pathMatch ? pathMatch[1].toLowerCase() : "";
+			if (ep === "whisper" || ep === "speak") return true;
+			// 3) URL 查询串带 whisper=1 / speak=1
+			if (/(?:^|[?&])whisper(?:=1|=true|=yes)?(?:[&]|$)/i.test(raw)) return true;
+			if (/(?:^|[?&])speak(?:=1|=true|=yes)?(?:[&]|$)/i.test(raw)) return true;
+			return false;
 		}
 
 		window.fetch = function (input, init) {
 			var raw = typeof input === "string" ? input : (input && input.url) || "";
 			var isDsh = /^\/dsh-[^/]+-[0-9]+\//.test(raw);
-			// 三个接桥端点只在有 bridge 时拦截；无 bridge 一律透传原生（fail-closed，不伪冒）。
-			if (isDsh && bridge && typeof bridge.chatJson === "function") {
+			var hostProxyBase = labProxyBase();
+			// AI 相关端点只在有 bridge 时拦截；无 bridge 一律透传原生（fail-closed，不伪冒）。
+			// ⚠️ 这些分支**不要求 hostProxyBase**：实现全在 Kotlin 侧，
+			// 与 proot 端口无关（无皮肤的侧栏插件路径也能用）。
+			if (isDsh && labHasBridge("chatJson", "chatJsonAsync")) {
+				// ① 硬编码 /state（余额归并 + say 回灌）——只有 dsh-pet 系列调这个端点，通用模式未出现过。
 				if (/^\/dsh-[^/]+-[0-9]+\/state(?:[?&#]|$)/.test(raw)) {
-					return labHandleState(hostProxyBase + raw, init);
+					return labHandleState(raw, hostProxyBase == null ? raw : hostProxyBase + raw, init);
 				}
-				if (/^\/dsh-[^/]+-[0-9]+\/chat(?:[?&#]|$)/.test(raw)) {
-					return labHandleChat(hostProxyBase + raw, input, init, false);
-				}
-				if (/^\/dsh-[^/]+-[0-9]+\/whisper(?:[?&#]|$)/.test(raw)) {
-					return labHandleChat(hostProxyBase + raw, input, init, true);
+				// ② 通用化 AI 生成路由：按 method+body 字段判定，不硬编码端点名。
+				if (isAiGeneratePost(raw, init)) {
+					var whisper = isWhisperRequest(raw, init);
+					return labHandleChat(hostProxyBase == null ? raw : hostProxyBase + raw, input, init, whisper);
 				}
 			}
-			var rewritten = isDsh ? hostProxyBase + raw : raw;
+			// 其余 dsh 请求：有端口就交给原生代理（不带 Origin，绕开 0.4.x 门禁）。
+			// 无端口 ⇒ 原样透传，插件照旧失败但可诊断（不伪冒数据）。
+			if (isDsh && hostProxyBase != null && labHasBridge("dshFetch", "dshFetchAsync")) {
+				return labHandleProxy(raw, init);
+			}
+			var rewritten = (isDsh && hostProxyBase != null) ? hostProxyBase + raw : raw;
 			if (rewritten === raw) {
 				return nativeFetch
 					? nativeFetch(input, init)
@@ -1713,19 +1934,75 @@
 		//    overlay WebView 里 body 下只有宠物插件自身与其 portal，没有「背后功能」（聊天页是
 		//    原生下层，靠矩形外返回 false 穿透过去），把浮层纳入并集是安全且通用的。
 		var lastRectJson = "";
-		setInterval(function () {
+		/**
+		 * 首次揭示前才生效的「媒体就绪门」：画面里存在通过尺寸筛选的 <video>/<img> 但都还
+		 * 没出首帧时，本拍按「无内容」处理——否则覆盖层会在插件「DOM 已建、视频未解码」的
+		 * 空窗期被揭示，原生桌宠同步隐藏，用户看到的就是空白/加载占位。
+		 *
+		 * ⚠️ 只在 `rectRevealed === false`（还没揭示过）时生效（2026-12-14 真机「操作非常卡」）：
+		 * 揭示之后点击换动作（<video> 换 src → readyState 短暂回落 < 2）如果再清空矩形，
+		 * `overlayHasContent` 会跟着 false↔true 反复翻转 → 原生 ChatPet 反复挂载/卸载
+		 * （webm 皮肤还会反复新建 WebView 解码视频）+ Compose 全页重组 ⇒ 操作时严重卡顿。
+		 */
+		var rectRevealed = false;
+		/**
+		 * 指针按住期间跳过扫描（2026-12-14 真机卡顿修复）。
+		 *
+		 * 插件拖拽/弹跳用 rAF 每帧改 `el.style.left/top`（60fps）。Android 侧
+		 * `decidePetTouch` 在 DOWN 命中矩形后已锁定把后续 MOVE/UP 续传给 WebView，
+		 * 拖拽**不需要**矩形实时更新；这段时间扫描只会跟插件的动画帧抢主线程。
+		 * 抬起/取消后补扫一拍；800ms 无新指针事件的安全阀防止漏掉 up 事件卡死。
+		 */
+		var pointerActive = false;
+		var lastPointerAt = 0;
+		function pointerBusy() {
+			return pointerActive && (Date.now() - lastPointerAt) < 800;
+		}
+		var rectTimer = null;
+		var rectLastRun = 0;
+		function scheduleRectScan(delay) {
+			if (rectTimer !== null) return; // 已有排期 → 合并（节流）
+			rectTimer = setTimeout(function () {
+				rectTimer = null;
+				if (pointerBusy()) return;
+				var wait = 120 - (Date.now() - rectLastRun);
+				if (wait > 0) { scheduleRectScan(wait); return; }
+				reportPetRect();
+			}, Math.max(0, delay || 0));
+		}
+		/**
+		 * 扫描可见元素并集并上报。
+		 *
+		 * 性能（2026-12-14 真机卡顿修复）：先做几何筛选（零样式开销）再查可见性——旧实现
+		 * 对每个元素无条件 getComputedStyle，配合属性监听每秒扫几十次，把 WebView 主线程
+		 * 占满。现在只对通过尺寸筛选的候选查样式，并且只在结构变动/低频定时器时扫。
+		 */
+		function reportPetRect() {
 			try {
+				if (pointerBusy()) return;
+				rectLastRun = Date.now();
 				var vp = { w: window.innerWidth, h: window.innerHeight };
 				var union = null;
+				var mediaSeen = 0;
+				var mediaReady = 0;
 				var els = document.querySelectorAll("body *");
 				for (var i = 0; i < els.length; i++) {
 					var el = els[i];
-					var st = window.getComputedStyle(el);
-					if (st.display === "none" || st.visibility === "hidden" || parseFloat(st.opacity || "1") === 0) continue;
+					var tag = el.tagName;
+					if (tag === "SCRIPT" || tag === "STYLE" || tag === "LINK" || tag === "META" || tag === "TITLE" || tag === "TEMPLATE" || tag === "NOSCRIPT") continue;
 					var r = el.getBoundingClientRect();
 					if (r.width < 12 || r.height < 12) continue;
 					// 全屏透明容器（宠物插件的画布层）不算进交互矩形，否则穿透失效
 					if (r.width > vp.w * 0.7 && r.height > vp.h * 0.7) continue;
+					var st = window.getComputedStyle(el);
+					if (st.display === "none" || st.visibility === "hidden" || parseFloat(st.opacity || "1") === 0) continue;
+					if (tag === "VIDEO") {
+						mediaSeen++;
+						if (el.readyState >= 2) mediaReady++;
+					} else if (tag === "IMG") {
+						mediaSeen++;
+						if (el.complete && el.naturalWidth > 0) mediaReady++;
+					}
 					if (!union) union = { x: r.left, y: r.top, w: r.width, h: r.height };
 					else {
 						var x2 = Math.max(union.x + union.w, r.right), y2 = Math.max(union.y + union.h, r.bottom);
@@ -1733,15 +2010,38 @@
 						union.w = x2 - union.x; union.h = y2 - union.y;
 					}
 				}
+				if (!rectRevealed && union && mediaSeen > 0 && mediaReady === 0) union = null;
 				var json = union ? JSON.stringify({
 					x: Math.round(union.x * (window.devicePixelRatio || 1)),
 					y: Math.round(union.y * (window.devicePixelRatio || 1)),
 					w: Math.round(union.w * (window.devicePixelRatio || 1)),
 					h: Math.round(union.h * (window.devicePixelRatio || 1))
 				}) : "";
+				if (json) rectRevealed = true;
 				if (json !== lastRectJson) { lastRectJson = json; try { bridge.setPetRect(json); } catch (e2) { } }
 			} catch (e) { /* 上报失败静默：Android 侧保留旧矩形 */ }
-		}, 300);
+		}
+		if (typeof document.addEventListener === "function") {
+			document.addEventListener("pointerdown", function () { pointerActive = true; lastPointerAt = Date.now(); }, true);
+			document.addEventListener("pointermove", function () { if (pointerActive) lastPointerAt = Date.now(); }, true);
+			document.addEventListener("pointerup", function () { pointerActive = false; lastPointerAt = Date.now(); scheduleRectScan(120); }, true);
+			document.addEventListener("pointercancel", function () { pointerActive = false; lastPointerAt = Date.now(); scheduleRectScan(120); }, true);
+		}
+		reportPetRect();
+		// 稳态轮询：揭示前 120ms 快扫（缩短首帧等待）；揭示后降到 300ms（降低动画期开销）
+		setInterval(function () {
+			if (pointerBusy()) return;
+			if (rectRevealed && Date.now() - rectLastRun < 300) return;
+			reportPetRect();
+		}, 120);
+		// 只看结构变动（挂载/卸载/菜单弹出）并合并节流。**绝不能监听 style/class/src**：
+		// 插件拖拽/弹跳动画每帧改 style → 监听属性会让扫描每秒跑几十次，跟动画帧抢主线程。
+		try {
+			if (typeof MutationObserver === "function") {
+				var rectObserver = new MutationObserver(function () { scheduleRectScan(60); });
+				rectObserver.observe(document.body, { childList: true, subtree: true });
+			}
+		} catch (e) { /* 老 WebView 无 MutationObserver：保底走定时器 */ }
 		// 3) AI 状态轮询：Kotlin 侧 bridge.getLabAgentState() → sessions 快照 →
 		//    插件宠物（codex-pet 类）播 working/failed/得意 动画（dsh 桌面同源机制）
 		var lastAgentState = "";

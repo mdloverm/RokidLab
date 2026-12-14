@@ -61,9 +61,8 @@ import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import com.rokidlab.phone.platform.LabHaptics
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
@@ -176,8 +175,7 @@ internal fun ChatBubble(
     // HUD 预览卡「关闭」用：收起眼镜端是 Binder 下行（可能含拉活等待），必须离开主线程
     val previewCloseScope = rememberCoroutineScope()
     val isUser = msg.isUser
-    val haptic = LocalHapticFeedback.current
-    fun hapticTick() = haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+    fun hapticTick() = LabHaptics.tap(ctx)
 
     // 流程状态消息：居中灰字，无气泡
     if (msg.isStatus) {

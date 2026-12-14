@@ -34,6 +34,16 @@
     <string name="exit">Exit</string>
     <string name="cancel">Cancel</string>
     <string name="close">Close</string>
+    <!-- Accessibility labels (2026-12-14): for icon-only button contentDescription -->
+    <string name="a11y_back">Back</string>
+    <string name="a11y_copy">Copy</string>
+    <string name="a11y_cut">Cut</string>
+    <string name="a11y_paste">Paste</string>
+    <string name="a11y_preview_image">Preview image</string>
+    <string name="a11y_broken_image">Failed to load image</string>
+    <string name="a11y_current_path">Current path</string>
+    <string name="a11y_warning">Warning</string>
+    <string name="a11y_error">Error</string>
     <string name="retry">Retry</string>
     <string name="done">Done</string>
     <string name="confirm">Confirm</string>
@@ -378,12 +388,19 @@
     <!-- Chat groups (2026-10-19): one group = one standalone agent config (persona/capability narrowing), isolated between groups -->
     <string name="chat_groups_new">New group</string>
     <string name="chat_groups_new_session">New chat in this group</string>
+    <string name="chat_groups_enter">Open this group\'s chat</string>
     <string name="chat_groups_ungrouped">Default</string>
     <string name="chat_groups_edit_title">Group settings</string>
     <string name="chat_groups_name_label">Group name</string>
     <string name="chat_groups_prompt_label">Group prompt</string>
     <string name="chat_groups_prompt_hint">Applies to every chat in this group; appended after the global persona and before the session prompt. Does not override tool-use rules. Leave blank for none.</string>
     <string name="chat_groups_prompt_placeholder">e.g. You are a senior Kotlin engineer; show code first, then explain</string>
+    <string name="chat_groups_model_section">Dedicated model (optional)</string>
+    <string name="chat_groups_model_hint">Pick a provider already configured in AI Settings, then a model; leave blank to follow the global model. The provider credentials are reused - changing the key in AI Settings takes effect here too. A configured group becomes a dispatchable role.</string>
+    <string name="chat_groups_model_provider_label">Model provider</string>
+    <string name="chat_groups_model_follow_global">Follow global (no override)</string>
+    <string name="chat_groups_model_pick_hint">Pick a model</string>
+    <string name="chat_groups_model_name_label">Dedicated model</string>
     <string name="chat_groups_cap_section">Capability narrowing</string>
     <string name="chat_groups_cap_hint">Checked = disabled in this group. Narrowing only: anything off globally stays off in every group.</string>
     <string name="chat_groups_cap_tools">Tools (%1$d off)</string>
@@ -894,6 +911,7 @@
     <string name="chat_settings">AI Settings</string>
     <string name="chat_settings_title">AI Service Settings</string>
     <string name="chat_settings_hint">Supports OpenAI-compatible APIs</string>
+    <string name="chat_settings_group_model_hint">This chat is in group \"%1$s\"; the model is decided by the group, so changes here only affect ungrouped chats</string>
     <string name="chat_settings_base_url">Base URL</string>
     <string name="chat_settings_api_key">API Key</string>
     <string name="chat_settings_model">Model</string>
@@ -1071,6 +1089,7 @@
     <string name="plugin_center_compat_incompatible">DSH version incompatible</string>
     <string name="plugin_center_compat_unverified">DSH version unverified</string>
     <string name="plugin_center_compat_baseline">Baseline: %1$s (%2$s)</string>
+    <string name="plugin_center_install_blocked_compat">%1$s, install blocked: %2$s</string>
     <string name="plugin_center_evidence_static">static contract</string>
     <string name="plugin_center_evidence_unverified">unverified</string>
     <string name="plugin_center_evidence_runtime">runtime probe</string>
@@ -1105,6 +1124,8 @@
     <string name="dsh_side_corrupted">Corrupted plugin card</string>
     <string name="plugin_center_skill_tar_start">Downloading and unpacking skill package…</string>
     <string name="plugin_center_skill_tar_ok">Skill “%1$s” installed</string>
+    <string name="plugin_center_skill_tar_ok_count">(%1$d total)</string>
+    <string name="plugin_center_skill_tar_partial">(%1$d failed)</string>
     <string name="plugin_center_skill_fail_no_skill">No installable SKILL.md in the package (not a skill package)</string>
     <string name="plugin_center_skill_fail_too_large">Skill package exceeds the 1MB text limit</string>
     <string name="plugin_target_mcp">External MCP</string>
@@ -1173,6 +1194,7 @@
     <string name="plugin_center_theme_start">Extracting theme…</string>
     <string name="plugin_center_theme_ok">Applied theme "%1$s" (switch/restore in Side panel → Style → Themes)</string>
     <string name="plugin_center_theme_ok_walls">; bundled wallpaper activated with the theme</string>
+    <string name="plugin_center_theme_asset_fail">(%1$d bundled asset(s) not imported)</string>
     <string name="plugin_center_theme_ok_pet">; bundled pet skin "%1$s" activated with the theme</string>
     <string name="plugin_center_theme_fail">Theme extraction failed: %1$s</string>
     <string name="plugin_center_theme_wall_only">No recognizable theme colors in package; imported %1$d wallpaper(s) to the wallpaper library instead</string>
@@ -1760,6 +1782,10 @@
     <string name="ai_tool_session_trace_desc">See which tools ran in a turn</string>
     <string name="ai_tool_research_subtask_name">Delegate Research</string>
     <string name="ai_tool_research_subtask_desc">A sub-agent researches and reports back</string>
+    <string name="ai_tool_dispatch_role_task_name">Delegate to Role</string>
+    <string name="ai_tool_dispatch_role_task_desc">Send a research task to a group configured as a role (persona / dedicated model)</string>
+    <string name="ai_tool_dispatch_write_role_name">Delegate Action to Role</string>
+    <string name="ai_tool_dispatch_write_role_desc">Send a hands-on local task to a role, using its persona and model to write files, set timers, etc.</string>
     <string name="ai_tool_execute_subtask_name">Delegate Task</string>
     <string name="ai_tool_execute_subtask_desc">A sub-agent runs local tools to finish a task</string>
     <string name="ai_tool_open_navigation_name">Maps &amp; Navigation</string>

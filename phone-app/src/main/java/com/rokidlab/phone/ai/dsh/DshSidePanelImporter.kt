@@ -61,6 +61,8 @@ internal object DshSidePanelImporter {
         val readmeIntro: String?,
         /** client.js 里检测到的侧栏插槽指纹（如 sidebar.panellist） */
         val slots: List<String>,
+        /** 上面 slots 的来源 client.js 路径：落盘必须用同一份，否则声明与运行不一致 */
+        val slotClientPath: String? = null,
         val homepage: String?,
         /** 阶段 D（2026-11-24）：package.json 的 dsh.capabilities（沙箱策略输入） */
         val capabilities: List<String> = emptyList(),
@@ -125,7 +127,11 @@ internal object DshSidePanelImporter {
     ): ExtractResult {
         val clients = findClientEntries(entries)
         if (clients.isEmpty()) return ExtractResult.Fail("no client.js in package")
-        val slots = clients.flatMap { detectSlots(readTextCapped(it)) }.distinct()
+        // P2-F：槽位声明必须与实际落盘的是同一份 client.js。旧做法把所有 client 的
+        // 指纹并起来，落盘却取路径最浅的一份——声明了 lib/client.js 的槽位，
+        // 跑的却是顶层没有该槽位的 client.js ⇒ seat 静默空座。
+        val slotEntry = clients.firstOrNull { detectSlots(readTextCapped(it)).isNotEmpty() }
+        val slots = slotEntry?.let { detectSlots(readTextCapped(it)) }.orEmpty()
         if (slots.isEmpty()) return ExtractResult.Fail("client.js registers no sidebar slot")
 
         // npm tar 顶层是 package/，git tar 是 <repo>-<sha>/——前缀无关地找 package.json
@@ -161,6 +167,7 @@ internal object DshSidePanelImporter {
                 description = description,
                 readmeIntro = intro?.takeIf { it != description },
                 slots = slots,
+                slotClientPath = slotEntry?.path,
                 homepage = homepage,
                 // 阶段 D：能力声明进 Extract → 落盘进 section.json（WebView 沙箱策略的输入）
                 capabilities = DshCapabilities.parseFromPackageJson(pkg.toString()),
@@ -205,8 +212,8 @@ internal object DshSidePanelImporter {
             // 落盘 web 客户端（2026-11-21 升级：client 是自包含 bundle，可在 Lab 侧栏的
             // WebView 宿主里真实运行；原来只做指纹扫描后丢弃）。多个 client.js 时取路径最浅的
             // （顶层 client.js 优先于 lib/client.js——npm 包入口语义）。超限不存 → 降级信息卡。
-            val clientEntry = findClientEntries(entries)
-                .minByOrNull { it.path.count { c -> c == '/' } }
+            val clientEntry = extract.slotClientPath?.let { p -> entries.firstOrNull { it.path == p } }
+                ?: findClientEntries(entries).minByOrNull { it.path.count { c -> c == '/' } }
             val clientBytes = clientEntry?.bytes?.takeIf { it.size in 1..MAX_CLIENT_SAVE_BYTES }
             var clientPath: String? = null
             if (clientBytes != null) {

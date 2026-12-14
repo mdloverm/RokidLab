@@ -790,6 +790,73 @@ internal object ChatStateHolder {
         groups.firstOrNull { it.id == currentGroupId() }?.disabledSkills ?: emptySet()
 
     /**
+     * 某个分组的专属模型配置；未配置（或配置残缺、钥匙失效）返回 null = 跟随全局。
+     *
+     * 为什么要 `ctx`：UI 产出的选择式配置只存 `providerId + modelName`，baseUrl / apiKey
+     * 在 [com.rokidlab.phone.ai.llm.ProviderStore] 钥匙串里 —— 解析必须读钥匙串。
+     *
+     * ⚠️ 2026-12-13 修复（用户实测：「分组选好模型后，外面对话窗口还是普通对话的模型」）：
+     *   旧实现是一个 `provider = null` 的版本，对**选择式**（也就是 UI 唯一产出的形态）
+     *   恒返回 null —— 于是「分组选的模型」只有角色派活那条链自己带 Context 另解析了一次，
+     *   主对话永远读全局。那个恒 null 的重载已删除，避免再被当成"跟随全局的合理实现"误用。
+     *
+     * 与 [currentGroupToolScope] 同一套「读快照、返回不可变值」模式：要么完整可用，要么明确 null。
+     */
+    fun groupModelConfig(groupId: String, ctx: Context): com.rokidlab.phone.domain.AiConfig? {
+        val g = groups.firstOrNull { it.id == groupId } ?: return null
+        if (!g.hasModelOverride()) return null
+        val provider = g.modelProviderId.takeIf { it.isNotBlank() }
+            ?.let { com.rokidlab.phone.ai.llm.ProviderStore.get(ctx, it) }
+        return ChatGroupStore.resolveModelConfig(g, provider)
+    }
+
+    /** 当前会话所属分组的专属模型；未配置返回 null = 跟随全局 */
+    fun currentGroupModelConfig(ctx: Context): com.rokidlab.phone.domain.AiConfig? =
+        currentGroupId().let { if (it.isBlank()) null else groupModelConfig(it, ctx) }
+
+    /**
+     * 只改分组的专属模型（对话窗口模型选择器 / 供应商页「使用」的写入口）。
+     *
+     * 为什么不复用 [updateGroup]：那个是**全量覆盖**（人设 + 收窄 + 模型一次全写），
+     * 从对话窗口改模型时手上只有「分组 id + 供应商 + 模型」，拿旧快照回填其余字段
+     * 会把并发的分组编辑覆盖掉（读旧+改+写回的典型丢更新）。
+     *
+     * @param providerId 供应商 id（空 = 清掉分组模型，回到「跟随全局」）
+     */
+    fun setGroupModel(groupId: String, providerId: String, modelName: String) {
+        val idx = groups.indexOfFirst { it.id == groupId }
+        if (idx < 0) return
+        // 两项要么全落要么全清 —— 与 ChatGroupStore.usesProviderRef 同一条纪律的两端；
+        // 同时清掉旧版手填三项（选择式一旦生效，明文 key 不该继续留在分组文件里）
+        val useRef = providerId.isNotBlank() && modelName.isNotBlank()
+        groups[idx] = groups[idx].copy(
+            modelProviderId = if (useRef) providerId.trim() else "",
+            modelName = if (useRef) modelName.trim() else "",
+            modelBaseUrl = "",
+            modelApiKey = "",
+        )
+        persistGroups()
+    }
+
+    /**
+     * 任意分组的工具收窄范围（[currentGroupToolScope] 的按 id 版本）。
+     *
+     * 为什么收口在 store 侧而不是让调用方自己拼：`GroupToolScope.resolve` 的
+     * `mcpToolNamesOfServer` 参数要接 [McpRegistry]——这个依赖只有 store 层该有，
+     * ai 层（角色派活）按分组 id 取范围时必须走同一入口，才能保证
+     * 「装配侧与审批侧同源」的既有承诺不破。
+     */
+    fun groupToolScopeOf(groupId: String): GroupToolScope? {
+        val g = groups.firstOrNull { it.id == groupId } ?: return null
+        return GroupToolScope.resolve(
+            groupId = g.id,
+            disabledTools = g.disabledTools,
+            disabledMcpServers = g.disabledMcpServers,
+            mcpToolNamesOfServer = McpRegistry::activeToolNamesOfServer,
+        )
+    }
+
+    /**
      * 分组名去重：与既有分组重名时追加「（2）」「（3）」…（2026-10-19 三期）。
      *
      * 为什么不拒绝重名而是自动加后缀：对话框确认即生效，弹错误让用户重新想名字
@@ -820,6 +887,8 @@ internal object ChatStateHolder {
         disabledTools: Set<String> = emptySet(),
         disabledMcpServers: Set<String> = emptySet(),
         disabledSkills: Set<String> = emptySet(),
+        modelProviderId: String = "",
+        modelName: String = "",
     ): String {
         val id = newGroupId()
         groups.add(
@@ -831,6 +900,8 @@ internal object ChatStateHolder {
                 disabledTools = disabledTools.filterTo(LinkedHashSet()) { it.isNotBlank() },
                 disabledMcpServers = disabledMcpServers.filterTo(LinkedHashSet()) { it.isNotBlank() },
                 disabledSkills = disabledSkills.filterTo(LinkedHashSet()) { it.isNotBlank() },
+                modelProviderId = modelProviderId.trim(),
+                modelName = modelName.trim(),
             )
         )
         persistGroups()
@@ -845,15 +916,26 @@ internal object ChatStateHolder {
         disabledTools: Set<String> = emptySet(),
         disabledMcpServers: Set<String> = emptySet(),
         disabledSkills: Set<String> = emptySet(),
+        modelProviderId: String = "",
+        modelName: String = "",
     ) {
         val idx = groups.indexOfFirst { it.id == id }
         if (idx < 0) return
+        // 两项要么全落、要么全清：只选供应商没选模型（或反之）按未配置整体清空 —— 与
+        // ChatGroupStore.usesProviderRef 的"两项全齐才生效"是同一条纪律的两端。
+        // 顺带把旧版手填三项清掉：UI 已改为选择式，保存一次即完成迁移，
+        // 不再让 apiKey 明文留在新写出的分组文件里。
+        val useRef = modelProviderId.isNotBlank() && modelName.isNotBlank()
         groups[idx] = groups[idx].copy(
             name = uniqueGroupName(name, excludeId = id),
             systemPrompt = systemPrompt.trim(),
             disabledTools = disabledTools.filterTo(LinkedHashSet()) { it.isNotBlank() },
             disabledMcpServers = disabledMcpServers.filterTo(LinkedHashSet()) { it.isNotBlank() },
             disabledSkills = disabledSkills.filterTo(LinkedHashSet()) { it.isNotBlank() },
+            modelProviderId = if (useRef) modelProviderId.trim() else "",
+            modelName = if (useRef) modelName.trim() else "",
+            modelBaseUrl = "",
+            modelApiKey = "",
         )
         persistGroups()
     }

@@ -18,6 +18,8 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.Psychology
+import androidx.compose.material.icons.filled.Storage
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -296,7 +298,7 @@ internal fun AgentSectionPage(
         BrewDialog(
             onDismiss = { showClearConfirm = false },
             title = stringResource(R.string.agent_memory_clear),
-            icon = "🧠",
+            iconVector = Icons.Filled.Psychology,
             color = BrewRed,
         ) {
             BrewDialogContent {
@@ -330,7 +332,7 @@ internal fun AgentSectionPage(
         BrewDialog(
             onDismiss = { showLongClearConfirm = false },
             title = stringResource(R.string.agent_longterm_clear),
-            icon = "💾",
+            iconVector = Icons.Filled.Storage,
             color = BrewRed,
         ) {
             BrewDialogContent {

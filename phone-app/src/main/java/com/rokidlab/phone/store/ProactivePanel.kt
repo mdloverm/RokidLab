@@ -2,6 +2,8 @@ package com.rokidlab.phone.store
 
 import android.content.Context
 import android.content.Intent
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.DoNotDisturb
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -532,7 +534,7 @@ private fun QuietTimeInputDialog(
             onConfirm(m)
         }
     }
-    BrewDialog(onDismiss = onDismiss, title = title, icon = "🌙", color = BrewWarning) {
+    BrewDialog(onDismiss = onDismiss, title = title, iconVector = Icons.Filled.DoNotDisturb, color = BrewWarning) {
         BrewDialogContent {
             OutlinedTextField(
                 value = text,

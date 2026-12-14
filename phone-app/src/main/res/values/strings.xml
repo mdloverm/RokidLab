@@ -34,6 +34,16 @@
     <string name="exit">退出</string>
     <string name="cancel">取消</string>
     <string name="close">关闭</string>
+    <!-- 无障碍标签（2026-12-14）：图标按钮 contentDescription 专用，替代硬编码英文 -->
+    <string name="a11y_back">返回</string>
+    <string name="a11y_copy">复制</string>
+    <string name="a11y_cut">剪切</string>
+    <string name="a11y_paste">粘贴</string>
+    <string name="a11y_preview_image">预览图片</string>
+    <string name="a11y_broken_image">图片加载失败</string>
+    <string name="a11y_current_path">当前路径</string>
+    <string name="a11y_warning">警告</string>
+    <string name="a11y_error">错误</string>
     <string name="retry">重试</string>
     <string name="done">完成</string>
     <string name="confirm">确定</string>
@@ -377,12 +387,19 @@
     <!-- 会话分组（2026-10-19）：一个分组 = 一套独立 agent 配置（人设/能力收窄），分组间数据不互通 -->
     <string name="chat_groups_new">新分组</string>
     <string name="chat_groups_new_session">在该分组新建对话</string>
+    <string name="chat_groups_enter">进入该分组对话</string>
     <string name="chat_groups_ungrouped">默认</string>
     <string name="chat_groups_edit_title">分组设置</string>
     <string name="chat_groups_name_label">分组名称</string>
     <string name="chat_groups_prompt_label">分组提示词</string>
     <string name="chat_groups_prompt_hint">对分组内全部对话生效；追加在全局人设之后、会话提示词之前，不会覆盖工具使用规则。留空表示不附加。</string>
     <string name="chat_groups_prompt_placeholder">例如：你是资深 Kotlin 工程师，回答先给代码再解释</string>
+    <string name="chat_groups_model_section">专属模型（可选）</string>
+    <string name="chat_groups_model_hint">从「AI 设置」里已配置的供应商中选一家、再选模型；留空跟随全局。密钥沿用该供应商的配置——主页面换了 key，这里立刻生效。配好后该分组成为可派单的「角色」。</string>
+    <string name="chat_groups_model_provider_label">模型供应商</string>
+    <string name="chat_groups_model_follow_global">跟随全局（不单独配置）</string>
+    <string name="chat_groups_model_pick_hint">选一个模型</string>
+    <string name="chat_groups_model_name_label">专属模型</string>
     <string name="chat_groups_cap_section">能力收窄</string>
     <string name="chat_groups_cap_hint">勾选 = 该分组停用这项能力。只收窄不放宽：全局已关闭的能力，任何分组都开不了。</string>
     <string name="chat_groups_cap_tools">工具（已停用 %1$d）</string>
@@ -913,6 +930,7 @@
     <string name="chat_settings">AI 设置</string>
     <string name="chat_settings_title">AI 服务设置</string>
     <string name="chat_settings_hint">支持 OpenAI 兼容接口</string>
+    <string name="chat_settings_group_model_hint">当前会话在分组「%1$s」内，模型由分组决定；本页修改只影响未分组会话</string>
     <string name="chat_settings_base_url">服务地址</string>
     <string name="chat_settings_api_key">API 密钥</string>
     <string name="chat_settings_model">模型名</string>
@@ -1090,6 +1108,7 @@
     <string name="plugin_center_compat_incompatible">DSH 版本不兼容</string>
     <string name="plugin_center_compat_unverified">DSH 版本未验证</string>
     <string name="plugin_center_compat_baseline">判定基线：%1$s（%2$s）</string>
+    <string name="plugin_center_install_blocked_compat">%1$s，已阻止安装：%2$s</string>
     <string name="plugin_center_evidence_static">静态契约</string>
     <string name="plugin_center_evidence_unverified">未验证</string>
     <string name="plugin_center_evidence_runtime">运行时探查</string>
@@ -1124,6 +1143,8 @@
     <string name="dsh_side_corrupted">损坏的插件区块</string>
     <string name="plugin_center_skill_tar_start">正在下载并解包技能包…</string>
     <string name="plugin_center_skill_tar_ok">已装好技能「%1$s」</string>
+    <string name="plugin_center_skill_tar_ok_count">（共 %1$d 项）</string>
+    <string name="plugin_center_skill_tar_partial">（%1$d 项失败）</string>
     <string name="plugin_center_skill_fail_no_skill">包内没有可安装的 SKILL.md（这不是技能包）</string>
     <string name="plugin_center_skill_fail_too_large">技能包文本总量超过 1MB 上限</string>
     <string name="plugin_target_mcp">外部 MCP</string>
@@ -1192,6 +1213,7 @@
     <string name="plugin_center_theme_start">正在提取主题…</string>
     <string name="plugin_center_theme_ok">已应用主题「%1$s」（侧栏 → 美化 → 主题可切换/恢复默认）</string>
     <string name="plugin_center_theme_ok_walls">；已随主题激活配套壁纸</string>
+    <string name="plugin_center_theme_asset_fail">（%1$d 项附带资产未导入）</string>
     <string name="plugin_center_theme_ok_pet">；已随主题激活配套桌宠「%1$s」</string>
     <string name="plugin_center_theme_fail">主题提取失败：%1$s</string>
     <string name="plugin_center_theme_wall_only">包内没有可识别的主题配色，已将 %1$d 张背景图导入壁纸库</string>
@@ -1783,6 +1805,10 @@
     <string name="ai_tool_session_trace_desc">查看某轮调过哪些工具</string>
     <string name="ai_tool_research_subtask_name">派子任务查资料</string>
     <string name="ai_tool_research_subtask_desc">让子助手多轮查资料并给结论</string>
+    <string name="ai_tool_dispatch_role_task_name">派任务给角色</string>
+    <string name="ai_tool_dispatch_role_task_desc">把调研任务派给配置了人设或专属模型的分组（角色），按角色的人设与模型执行</string>
+    <string name="ai_tool_dispatch_write_role_name">派执行任务给角色</string>
+    <string name="ai_tool_dispatch_write_role_desc">把要动手的本机任务派给角色，按角色的人设与模型执行写文件、设定时器等</string>
     <string name="ai_tool_execute_subtask_name">派子任务执行</string>
     <string name="ai_tool_execute_subtask_desc">让子助手多轮调用本机工具完成一件任务</string>
     <string name="ai_tool_open_navigation_name">地图导航</string>

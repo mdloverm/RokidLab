@@ -35,6 +35,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import com.rokidlab.phone.platform.LabHaptics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -310,6 +311,10 @@ internal fun StoreModule(
 ) {
     val ctx = LocalContext.current
     val isRefreshing = state.refreshing
+    // 下拉刷新触发（越过阈值松手）时轻震动一下，给「已开始刷新」的物理确认
+    LaunchedEffect(isRefreshing) {
+        if (isRefreshing) LabHaptics.tap(ctx)
+    }
     val pullRefreshState = rememberPullRefreshState(
         refreshing = isRefreshing,
         onRefresh = { actions.onRefresh() },
@@ -449,6 +454,24 @@ internal fun StoreModule(
                     }
                 }
                 Spacer(modifier = Modifier.height(16.dp))
+            }
+
+            // 骨架屏（2026-12-14）：只在「正在刷新且没有任何内容」的首载窗口显示——
+            // 有缓存内容时保持 stale-while-revalidate，绝不闪骨架；真注册表为空时
+            // 刷新结束后回落到原有空态分支。
+            if (isRefreshing && lists.featuredApps.isEmpty() && lists.categories.isEmpty() &&
+                lists.visibleApps.isEmpty()
+            ) {
+                item(key = "first-load-skeleton") {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        repeat(5) { BrewSkeletonCard() }
+                    }
+                }
             }
             
             if (lists.featuredApps.isNotEmpty()) {

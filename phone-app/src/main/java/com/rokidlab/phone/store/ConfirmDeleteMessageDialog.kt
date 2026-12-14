@@ -1,5 +1,7 @@
 package com.rokidlab.phone.store
 
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Delete
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.width
 import androidx.compose.material3.Text
@@ -34,7 +36,7 @@ internal fun ConfirmDeleteMessageDialog(
     BrewDialog(
         onDismiss = onDismiss,
         title = stringResource(R.string.chat_msg_delete_title),
-        icon = "🗑",
+        iconVector = Icons.Filled.Delete,
         color = BrewRed,
     ) {
         BrewDialogContent {

@@ -47,8 +47,19 @@ internal object DshPetHostRuntime {
     /** 宿主端文件在 /mnt/lab 下的根目录（guest 与宿主共享） */
     internal const val GUEST_ROOT = "/mnt/lab/dsh-host"
 
+    /**
+     * 宿主端私有副本目录（filesDir 下，2026-12-13）。
+     *
+     * 共享盘（`Download/Lab/dsh-host/<id>`）会被用户清理下载目录/迁移存储整个抹掉，
+     * 而宿主端的唯一写入点是导入流程 ⇒ 抹掉后永不重建。导入时在这里留一份
+     * 不含 webm 的小副本，[restoreFromCache] 在共享盘缺失时补回，
+     * 用户无需重新下载整个插件包。
+     */
+    internal const val CACHE_DIR = "dsh_host_cache"
+
     private const val HEALTH_WAIT_MS = 12_000L
-    private const val HEALTH_POLL_MS = 300L
+    /** 健康轮询间隔：proot+Node 启动后 100ms 级发现就绪，缩短首帧等待（原 300ms）。 */
+    private const val HEALTH_POLL_MS = 100L
 
     /** 宿主端必备文件（缺一不可，缺了不启动、不伪冒） */
     internal val REQUIRED_FILES = listOf(
@@ -67,6 +78,32 @@ internal object DshPetHostRuntime {
 
     private val sessions = ConcurrentHashMap<String, Session>()
     private val startLocks = ConcurrentHashMap<String, Any>()
+    /**
+     * 正在启动中的皮肤（2026-12-14 看门狗修复）：首次 ensureStarted 要 1~5s（proot+Node），
+     * 旧看门狗 3s 后看到 portOf 为 null 就误判「无响应，重启」，与启动锁竞争并白打一次日志。
+     * 值为在途调用计数（同皮肤并发 ensureStarted 时逐个进出，避免先结束的线程把标记清掉）。
+     */
+    private val starting = ConcurrentHashMap<String, Int>()
+    /** 取消代次：换肤/停止时递增，让在途的 doEnsureStarted 在健康轮询里及时放弃并收尸。 */
+    private val stopGen = ConcurrentHashMap<String, Long>()
+    private val stopEpoch = java.util.concurrent.atomic.AtomicLong(0)
+
+    private fun currentGen(skinId: String): Long = stopGen[skinId] ?: 0L
+    private fun cancelled(skinId: String, gen: Long, epoch: Long): Boolean =
+        stopEpoch.get() != epoch || currentGen(skinId) != gen
+
+    /**
+     * 前置条件不满足的皮肤（2026-12-13）：值 = 本次失败的特征串。
+     *
+     * 这类失败**重试一万次也一样**（rootfs 没装 / Node 没装 / 宿主端文件缺失）。
+     * 旧实现的看门狗每 7s 空转重试一次，真机上稳定刷日志、白烧 CPU，
+     * 而用户看到的仍是原生回落宠物 —— 没有任何收益。记下来后同特征不再尝试；
+     * 目录内容变了（重新导入 → mtime 变）或 rootfs 装卸（[stopAll]）才重来一次。
+     */
+    private val permanentFailures = ConcurrentHashMap<String, String>()
+
+    /** 该皮肤的永久失败特征（null = 没有）。看门狗据此停掉无意义的重试。 */
+    fun permanentFailure(skinId: String): String? = permanentFailures[skinId]
 
     /** 该皮肤的宿主端是否在跑（诊断/UI 用） */
     fun isRunning(skinId: String): Boolean = sessions.containsKey(skinId)
@@ -83,13 +120,21 @@ internal object DshPetHostRuntime {
     fun ensureStarted(ctx: Context, skinId: String): Result<Int> {
         sessions[skinId]?.let { return Result.success(it.port) }
         val lock = startLocks.computeIfAbsent(skinId) { Any() }
-        synchronized(lock) {
-            sessions[skinId]?.let { return Result.success(it.port) }
-            return doEnsureStarted(ctx, skinId)
+        starting.merge(skinId, 1, Int::plus)
+        try {
+            synchronized(lock) {
+                sessions[skinId]?.let { return Result.success(it.port) }
+                return doEnsureStarted(ctx, skinId, currentGen(skinId), stopEpoch.get())
+            }
+        } finally {
+            starting.computeIfPresent(skinId) { _, v -> if (v <= 1) null else v - 1 }
         }
     }
 
-    private fun doEnsureStarted(ctx: Context, skinId: String): Result<Int> {
+    /** 该皮肤是否正在首次启动（看门狗据此跳过误判）。 */
+    fun isStarting(skinId: String): Boolean = (starting[skinId] ?: 0) > 0
+
+    private fun doEnsureStarted(ctx: Context, skinId: String, gen: Long, epoch: Long): Result<Int> {
         if (!ProotShell.rootfsReady(ctx)) {
             Log.w(TAG, "ensureStarted FAIL: rootfs 未就绪")
             return Result.failure(IllegalStateException("本机执行环境（Ubuntu 容器）尚未安装，无法启动桌宠宿主端。"))
@@ -100,9 +145,21 @@ internal object DshPetHostRuntime {
         }
         val hostDir = File(ProotShell.shareStatus(ctx).hostPath, "dsh-host/$skinId")
         Log.i(TAG, "ensureStarted: hostDir=${hostDir.absolutePath} exists=${hostDir.exists()}")
+        // 共享盘被清理过（用户清 Download / 迁移存储）→ 先从私有副本补回，不必重新导入
+        if (!hostFilesReady(hostDir) && restoreFromCache(ctx, hostDir, skinId)) {
+            permanentFailures.remove(skinId)
+        }
         val missing = REQUIRED_FILES.filter { !File(hostDir, it).isFile }
         if (missing.isNotEmpty()) {
-            Log.w(TAG, "ensureStarted FAIL: 缺文件 ${missing.joinToString(",")}")
+            // 同一份目录内容不重复尝试（重新导入会改变目录 mtime → 允许再试一次）
+            val signature = "${hostDir.exists()}|${hostDir.lastModified()}|${missing.joinToString(",")}"
+            if (permanentFailures[skinId] == signature) {
+                return Result.failure(IllegalStateException(
+                    "桌宠宿主端文件缺失（${missing.joinToString("、")}），未启动。",
+                ))
+            }
+            permanentFailures[skinId] = signature
+            Log.w(TAG, "ensureStarted FAIL: 缺文件 ${missing.joinToString(",")}（不再重试，重新导入后自动恢复）")
             return Result.failure(IllegalStateException(
                 "桌宠宿主端文件缺失（${missing.joinToString("、")}），未启动。" +
                     "该插件可能是纯素材皮肤或旧版本导入的，请重新导入一次。",
@@ -165,6 +222,13 @@ internal object DshPetHostRuntime {
         val deadline = System.currentTimeMillis() + HEALTH_WAIT_MS
         var reachable = false
         while (System.currentTimeMillis() < deadline) {
+            // 启动被换肤/停止取消：立即收尸，别让旧皮肤的 Node 进程在后台占着端口
+            if (cancelled(skinId, gen, epoch)) {
+                Log.i(TAG, "ensureStarted 已取消：$skinId（换肤/停止）")
+                runCatching { resident.process.destroy() }
+                runCatching { resident.scriptFile.delete() }
+                return Result.failure(IllegalStateException("启动已取消（换肤/停止）。"))
+            }
             if (!resident.process.isAlive) {
                 resident.process.waitFor(2, TimeUnit.SECONDS)
                 runCatching { resident.scriptFile.delete() }
@@ -180,16 +244,25 @@ internal object DshPetHostRuntime {
         }
         if (!reachable) {
             Log.w(TAG, "ensureStarted FAIL: 健康检查超时 (port=$port)")
-            stop(ctx, skinId)
+            // 直接清理本次进程（不走 stop()：这里不该递增取消代次，免得误伤下一次启动）
+            runCatching { resident.process.destroy() }
+            runCatching { resident.scriptFile.delete() }
             return Result.failure(IllegalStateException("宿主端口 $port 在 ${HEALTH_WAIT_MS / 1000}s 内未就绪，已停止。"))
+        }
+        if (cancelled(skinId, gen, epoch)) {
+            Log.i(TAG, "ensureStarted 就绪时已取消：$skinId")
+            runCatching { resident.process.destroy() }
+            runCatching { resident.scriptFile.delete() }
+            return Result.failure(IllegalStateException("启动已取消（换肤/停止）。"))
         }
         sessions[skinId] = Session(skinId, port, resident.process, resident.scriptFile, log)
         Log.i(TAG, "桌宠宿主已启动：$skinId -> 127.0.0.1:$port")
         return Result.success(port)
     }
 
-    /** 停掉某皮肤的宿主端（SIGTERM → 宽限后 SIGKILL） */
+    /** 停掉某皮肤的宿主端（SIGTERM → 宽限后 SIGKILL）；同时取消该皮肤在途的启动 */
     fun stop(ctx: Context, skinId: String) {
+        stopGen.merge(skinId, 1L, Long::plus)
         sessions.remove(skinId)?.let(::stopSession)
     }
 
@@ -203,6 +276,9 @@ internal object DshPetHostRuntime {
     fun reviveIfDead(ctx: Context, skinId: String): Int? {
         val port = portOf(skinId)
         if (port != null && probe(port)) return port
+        // 首次启动在途（proot+Node 要 4~5s）：portOf 还是 null 不能当「无响应」，
+        // 否则看门狗会 stop() 掉正在启动的进程、与启动锁竞争白耗 1~2s。
+        if (port == null && isStarting(skinId)) return null
         Log.w(TAG, "宿主端无响应，重启：$skinId（旧端口 $port）")
         stop(ctx, skinId)
         return ensureStarted(ctx, skinId).getOrNull()
@@ -216,6 +292,10 @@ internal object DshPetHostRuntime {
 
     /** rootfs 安装/重装/卸载前的强制清场 */
     fun stopAll(reason: String) {
+        // 执行环境可能就变了（rootfs 装卸 / 快照恢复）→ 永久失败记录作废，允许重试一次
+        permanentFailures.clear()
+        // 取消所有在途启动（epoch 递增 ⇒ 任何代次的启动都会在轮询里自行收尸）
+        stopEpoch.incrementAndGet()
         if (sessions.isEmpty()) return
         Log.i(TAG, "stopAll：$reason（${sessions.size} 个宿主）")
         sessions.keys.toList().forEach { sessions.remove(it)?.let(::stopSession) }
@@ -251,6 +331,35 @@ internal object DshPetHostRuntime {
 
     /** 该皮肤是否具备启动宿主的完整文件（纯函数化的路径检查，便于诊断） */
     fun hostFilesReady(hostDir: File): Boolean = REQUIRED_FILES.all { File(hostDir, it).isFile }
+
+    /**
+     * 从私有副本恢复宿主端（2026-12-13）。
+     *
+     * 只在共享盘三件套不齐时调用。副本里也带 Electron stub，所以恢复后即可直接启动。
+     * 已存在且大小相同的文件跳过（幂等，避免每次进聊天页重写）。
+     *
+     * @return 恢复后三件套是否齐（false = 这台设备从没在"有副本"的版本里导入过，
+     *         只能重新导入一次皮肤）
+     */
+    internal fun restoreFromCache(ctx: Context, hostDir: File, skinId: String): Boolean {
+        val cache = File(File(ctx.filesDir, CACHE_DIR), skinId)
+        if (!REQUIRED_FILES.all { File(cache, it).isFile }) return false
+        return runCatching {
+            cache.walkTopDown().filter { it.isFile }.forEach { f ->
+                val rel = f.relativeTo(cache).invariantSeparatorsPath
+                val target = File(hostDir, rel)
+                if (target.isFile && target.length() == f.length()) return@forEach
+                target.parentFile?.mkdirs()
+                f.copyTo(target, overwrite = true)
+            }
+            val ok = hostFilesReady(hostDir)
+            Log.i(TAG, "宿主端已从私有副本恢复：$skinId → ${hostDir.absolutePath} ok=$ok")
+            ok
+        }.getOrElse { t ->
+            Log.w(TAG, "宿主端从副本恢复失败：$skinId → ${t.message}")
+            false
+        }
+    }
 
     /**
      * 端口分配：**优先按皮肤取稳定端口**（2026-11-26）。

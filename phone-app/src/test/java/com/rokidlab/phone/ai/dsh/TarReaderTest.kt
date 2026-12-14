@@ -76,4 +76,24 @@ class TarReaderTest {
         val entries = read(tarEntry("package/a.png", byteArrayOf(1, 2)))
         assertEquals(1, entries.size)
     }
+
+    @Test
+    fun `pax path 扩展作为下一条长路径 两条读取路径一致`() {
+        val longName = "package/${"very/deep/assets/".repeat(9)}idle.png"
+        assertTrue(longName.length > 100)
+        val paxData = "${longName.length + 7} path=$longName\n".toByteArray(Charsets.UTF_8)
+        val pax = tarEntry("PaxHeaders/0", paxData, 'x'.code.toByte())
+        val file = tarEntry("placeholder.png", byteArrayOf(7, 8))
+
+        val entries = read(pax, file, tarEnd())
+        assertEquals(longName, entries.single().path)
+        assertArrayEquals(byteArrayOf(7, 8), entries.single().bytes)
+
+        val all = ByteArrayOutputStream()
+        listOf(pax, file, tarEnd()).forEach { all.write(it) }
+        val filtered = TarReader.readFiltered(
+            ByteArrayInputStream(all.toByteArray()),
+        ) { true }
+        assertEquals(longName, filtered.single().path)
+    }
 }

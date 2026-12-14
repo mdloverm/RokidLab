@@ -52,6 +52,7 @@ object VoiceNodeAnnouncer {
         "search_web",
         "fetch_webpage",
         "research_subtask",
+        "dispatch_role_task",
         "search_knowledge_base",
     )
 

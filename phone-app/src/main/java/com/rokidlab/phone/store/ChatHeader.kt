@@ -11,10 +11,10 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.ClearAll
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Hearing
 import androidx.compose.material.icons.filled.PhoneAndroid
+import androidx.compose.material.icons.filled.RestartAlt
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -185,10 +185,11 @@ internal fun ChatHeader(
                 .size(ICON_BUTTON_SIZE)
                 .revealable(TourKey.CHAT_CLEAR, revealState, RevealShape.Circle, PaddingValues(2.dp)),
         ) {
-            // 清空对话（2026-12-10 用户反馈：此前用 DeleteSweep 垃圾桶造型 + 红色，
-            // 观感是"删除对话"——实际语义是清空消息、对话本身保留。换 ClearAll 去"删除"化。）
+            // 清空对话（2026-12-12 用户选定 RestartAlt：与确认框图标统一。
+            // 历史：DeleteSweep 垃圾桶（"删除对话"观感）→ ClearAll（像列表）→ RestartAlt（重开一轮）。
+            // 这里和 ConfirmClearChatDialog 必须用同一个图标，别再各画各的。）
             Icon(
-                imageVector = Icons.Filled.ClearAll,
+                imageVector = Icons.Filled.RestartAlt,
                 contentDescription = stringResource(R.string.chat_clear),
                 tint = BrewCoral,
                 modifier = Modifier.size(ICON_SIZE),

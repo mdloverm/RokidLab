@@ -42,16 +42,17 @@ internal object DshIndexCache {
         etagFile(ctx, url).takeIf { it.isFile }?.readText()?.trim()?.takeIf { it.isNotBlank() }
     }.getOrNull()
 
-    /** 缓存正文 + ETag（etag 空则清掉旧 etag 文件——服务器不再下发协商头）。 */
+    /**
+     * 缓存正文 + ETag（etag 空则清掉旧 etag 文件——服务器不再下发协商头）。
+     * P2-C：先撤旧 etag 再原子换入正文，最后原子写新 etag——杜绝「新正文配旧 etag」
+     * 导致下次 304 把旧协商头用到新正文上；中途失败也只留下「无 etag」，下次全量重验。
+     */
     fun write(ctx: Context, url: String, etag: String?, body: String) {
         runCatching {
             dir(ctx).mkdirs()
+            etagFile(ctx, url).delete()
             writeTextFileAtomically(bodyFile(ctx, url), body)
-            if (etag.isNullOrBlank()) {
-                etagFile(ctx, url).delete()
-            } else {
-                etagFile(ctx, url).writeText(etag)
-            }
+            if (!etag.isNullOrBlank()) writeTextFileAtomically(etagFile(ctx, url), etag)
         }
     }
 

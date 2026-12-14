@@ -596,6 +596,14 @@ class CxrLHiRokidSession(
     /** 思考深度档位（auto/deep/off）；下游决策必须读它，不能只读旧布尔 */
     fun thinkMode(): String = aiConfig.getThinkMode()
     fun getAiConfig(): AiConfig = aiConfig.getAiConfig()
+    /**
+     * 有效对话模型（分组专属模型 ?: 全局）。
+     *
+     * 与 [getAiConfig] 的区别：后者是**全局槽位**的答案（设置页表单 / 下发眼镜端用它），
+     * 前者是**当前会话这一轮真的会用谁**。聊天主循环、输入栏模型标识、模型选择器
+     * 「在用」对勾一律用这个（2026-12-13 修复「分组选了模型但对话仍用普通模型」）。
+     */
+    fun getEffectiveChatAiConfig(): AiConfig = aiConfig.getEffectiveChatAiConfig()
 
     // ═══════════════════════════════════════════════════
     // Phase 3 · L3 domain 服务装配（Connection / DeviceControl / AiConversation）

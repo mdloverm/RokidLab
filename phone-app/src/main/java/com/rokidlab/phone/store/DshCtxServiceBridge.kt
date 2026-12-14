@@ -52,15 +52,42 @@ internal object DshCtxServiceBridge {
 
     /**
      * 同步返回 `{"provider":"deepseek","model":"deepseek-chat"}`；reasoningEffort 有则带上。
-     * 本地模型档返回 provider = `local`、model = 配置里的模型名。
+     * 本地模型档 provider = `local`、model = 配置里的模型名。
+     *
+     * ★ 2026-12-13 修两处：
+     * ① 配置来源改用 [DshPetHostBridge.chatConfig] —— 旧实现走 `onlineConfig`，
+     *    本地模型档被整段判成"未配置"，开 Ollama 的插件拿到的永远是 unknown；
+     * ② provider 标注：旧实现 `preset?.id ?: "local"` 把**目录里没有的自定义端点**
+     *    也标成 `local`（那是"本地 Ollama"的专用值，语义被污染）。现在三态分开：
+     *    本地端点 → `local`；目录命中的供应商 → 它的 id；其余 → `custom`。
      */
     fun currentSelectionJson(ctx: Context): String {
-        val cfg = DshPetHostBridge.onlineConfig(ctx)
-        val preset = cfg?.let { ProviderCatalog.matchBaseUrl(it.baseUrl) }
-        return selectionJson(
-            provider = preset?.id ?: "local",
-            model = cfg?.model.orEmpty().ifBlank { "local-model" },
+        val cfg = DshPetHostBridge.chatConfig(ctx)
+        // 无可用配置时 fail-closed：给 "unknown" 而不是猜一个 provider 名
+        val provider = selectionProvider(
+            baseUrl = cfg?.baseUrl.orEmpty(),
+            presetId = cfg?.let { ProviderCatalog.matchBaseUrl(it.baseUrl)?.id },
+            hasConfig = cfg != null,
         )
+        return selectionJson(
+            provider = provider,
+            model = cfg?.model?.takeIf { it.isNotBlank() } ?: "unknown",
+        )
+    }
+
+    /**
+     * provider 标注口径（纯函数，JVM 可测）。
+     *
+     * 这三个值的含义必须互不重叠，否则插件侧无法据此选协议适配器：
+     * - `local` = 本机 Ollama（无 key、OpenAI 兼容但能力面不同）；
+     * - `custom` = 用户自填端点（目录未收录）——**它不是本地**，旧实现把它错标成 local；
+     * - `unknown` = 根本没有可用配置（fail-closed，不猜）。
+     */
+    internal fun selectionProvider(baseUrl: String, presetId: String?, hasConfig: Boolean): String = when {
+        !hasConfig -> "unknown"
+        com.rokidlab.phone.ai.llm.LlmRegistry.isLocalBase(baseUrl) -> "local"
+        presetId != null -> presetId
+        else -> "custom"
     }
 
     // ── ② credentials.resolve(ref) ────────────────────────────
@@ -68,9 +95,12 @@ internal object DshCtxServiceBridge {
     /**
      * @param refEnv 形如 `DEEPSEEK_API_KEY` 的凭证引用（官方 CredentialRef = 环境变量名）。
      * @return `{"value":"sk-…","source":"lab"}`；ref 不属于当前 provider 或未配置 key → `null`。
+     *
+     * 本地模型档：没有 key 可给（Ollama 不需要凭证）⇒ 恒 null。
      */
     fun resolveCredentialJson(ctx: Context, refEnv: String): String {
-        val cfg = DshPetHostBridge.onlineConfig(ctx) ?: return "null"
+        val cfg = DshPetHostBridge.chatConfig(ctx) ?: return "null"
+        if (cfg.apiKey.isBlank()) return "null"
         val preset = ProviderCatalog.matchBaseUrl(cfg.baseUrl) ?: return "null"
         if (!credentialRefMatches(refEnv, preset.id)) return "null"
         return JSONObject()
@@ -90,8 +120,11 @@ internal object DshCtxServiceBridge {
         val options = runCatching { JSONObject(optionsJson) }
             .getOrElse { return@callBlocking errorChunks("bad-options", "invalid GenerateOptions") }
 
-        val cfg = DshPetHostBridge.onlineConfig(ctx)
-            ?: return@callBlocking errorChunks("credential-missing", "online model not configured")
+        val cfg = DshPetHostBridge.chatConfig(ctx)
+            ?: return@callBlocking errorChunks(
+                "config-error",
+                "no usable chat model: set an API key in AI settings, or enable a local model",
+            )
 
         val messages = toChatMessages(options)
         if (messages.length() == 0) {

@@ -140,26 +140,49 @@ internal object DshThemeTokens {
     )
 
     /**
-     * Lab 17 槽位 → 官方别名 token。槽位缺哪个就不产哪个（token 缺失可降级，§7.5），
+     * Lab 模块色槽位（store/mirror/…）的 Lab 私有 token（2026-12-14 补齐支持矩阵）：
+     * 官方 14 alias token 没有这 7 个槽位的对应物（官方也没定义 state 色之外的模块概念），
+     * 但插件经 `overrideTokens` 改模块色的需求真实存在——按官方 dynamic token 机制
+     * 用 `--dsw-lab-*` 私有命名空间补齐，不占用/不猜测官方 alias 语义。
+     * 与 [ALIAS_SLOT_PAIRS] 同样**双向**：插件改 token → [slotsFromAliasTokens] 回填槽位
+     * → Compose 模块色跟手；Lab 改槽位 → token 随注册表下发到 WebView。
+     */
+    private val LAB_MODULE_PAIRS: List<Pair<String, String>> = listOf(
+        "--dsw-lab-store" to "store",
+        "--dsw-lab-mirror" to "mirror",
+        "--dsw-lab-projection" to "projection",
+        "--dsw-lab-file-manager" to "fileManager",
+        "--dsw-lab-adb-tools" to "adbTools",
+        "--dsw-lab-hid-gamepad" to "hidGamepad",
+        "--dsw-lab-settings" to "settings",
+    )
+
+    /** 全部双向槽位对（官方 alias 10 + Lab 模块色 7）。 */
+    private val ALL_SLOT_PAIRS: List<Pair<String, String>> = ALIAS_SLOT_PAIRS + LAB_MODULE_PAIRS
+
+    /**
+     * Lab 17 槽位 → token。槽位缺哪个就不产哪个（token 缺失可降级，§7.5），
      * 不硬造默认值。`--dsw-alias-label-tertiary/-dimmed` 不是官方内置检查 token，
-     * 但 host.html 基线在用、官方允许动态 token（dynamicToken）——按动态 token 注入。
+     * 但 host.html 基线在用、官方允许动态 token（dynamicToken）——按动态 token 注入；
+     * `--dsw-lab-*` 7 条为 Lab 私有模块色 token（见 [LAB_MODULE_PAIRS]）。
      */
     fun aliasTokensFromSlots(slots: Map<String, String>): Map<String, String> {
         val out = LinkedHashMap<String, String>()
-        for ((token, slot) in ALIAS_SLOT_PAIRS) {
+        for ((token, slot) in ALL_SLOT_PAIRS) {
             slots[slot]?.takeIf { it.isNotBlank() }?.let { out[token] = it }
         }
         return out
     }
 
     /**
-     * 反向回填（阶段 A 第二批）：注册表 token → Lab 槽位。
-     * 只有 [ALIAS_SLOT_PAIRS] 覆盖的 10 个槽位会产出；空值忽略。
-     * 其余 7 个模块色（store/mirror/…）没有 token 对应物，永远来自槽位原值。
+     * 反向回填（阶段 A 第二批）：token → Lab 槽位。
+     * 官方 alias 覆盖的 10 个槽位 + Lab 模块色 7 个会产出；空值忽略。
+     * 官方 alias 中 Lab 无槽位对应物的 6 条（border-l2 / 4 个 state-* / specific-sidebar-fill）
+     * 不在此表——它们只做覆盖层透传（插件可改、web 页面可见），不回填 Compose。
      */
     fun slotsFromAliasTokens(tokens: Map<String, String>): Map<String, String> {
         val out = LinkedHashMap<String, String>()
-        for ((token, slot) in ALIAS_SLOT_PAIRS) {
+        for ((token, slot) in ALL_SLOT_PAIRS) {
             tokens[token]?.takeIf { it.isNotBlank() }?.let { out[slot] = it }
         }
         return out
@@ -169,7 +192,8 @@ internal object DshThemeTokens {
      * Compose 生效色板 = 槽位打底 + 注册表 token 回填覆盖（token 侧胜出）。
      * 语义：槽位是用户导入的一手数据；注册表快照里槽位派生的 token 与槽位同值，
      * 但插件经 overrideTokens 的运行时变更会真实覆盖——Compose 侧由此跟手，
-     * 不需要感知覆盖层机制。8 个模块色不受影响（token 无对应物）。
+     * 不需要感知覆盖层机制。模块色：chat 走 `--dsw-alias-brand-primary`，
+     * 其余 7 个走 `--dsw-lab-*`（2026-12-14 起可被插件 token 覆盖）。
      */
     fun effectiveSlotPalette(slots: Map<String, String>, tokens: Map<String, String>): Map<String, String> =
         slots.toMutableMap().apply { putAll(slotsFromAliasTokens(tokens)) }

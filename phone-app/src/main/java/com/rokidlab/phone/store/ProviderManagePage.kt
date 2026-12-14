@@ -87,8 +87,9 @@ internal fun ProviderManagePage(
         null
     }
 
-    // 当前在线槽位（= 正在生效的自定义服务配置；本地模型模式下也保留其最后保存值）
-    var activeCfg by remember { mutableStateOf(session?.getOnlineAiConfig()) }
+    // 「当前在用」= **有效对话模型**（分组专属 ?: 在线槽位）：与主循环真正发请求的模型同源，
+    // 否则分组会话里「在用」标记会打在全局那家身上（2026-12-13 修复分组模型不生效时同步修）
+    var activeCfg by remember { mutableStateOf(session?.getEffectiveChatAiConfig()) }
     // 已保存（有密钥）的供应商 id 集合；展开态的编辑字段
     var savedIds by remember { mutableStateOf(ProviderStore.configured(ctx).map { it.id }.toSet()) }
     var expandedId by remember { mutableStateOf<String?>(null) }
@@ -173,18 +174,27 @@ internal fun ProviderManagePage(
         }
         ProviderStore.save(ctx, ProviderConfig(preset.id, base, key, model))
         savedIds = savedIds + preset.id
-        // 写入在线槽位并下发眼镜端（答题指令等其余字段保持原值）
+        // 写哪一层 = 这一轮模型归谁管（与 getEffectiveChatAiConfig 同一条规则）：
+        // 分组会话 ⇒ 写回**分组**（providerId + modelName），否则分组模型压全局、
+        // 这里的「使用」按下去等于没生效；未分组 ⇒ 沿用原行为写全局槽位并下发眼镜端。
+        val gid = ChatStateHolder.currentGroupId()
+        if (gid.isNotBlank()) {
+            ChatStateHolder.setGroupModel(gid, preset.id, model)
+        }
         if (session != null) {
-            session.setAiConfig(
-                AiConfig(
-                    baseUrl = base,
-                    apiKey = key,
-                    model = model,
-                    mode = AiChannel.AI_MODE_CUSTOM,
-                    quizInstruction = activeCfg?.quizInstruction.orEmpty(),
-                ),
-            )
-            activeCfg = session.getOnlineAiConfig()
+            if (gid.isBlank()) {
+                // 写入在线槽位并下发眼镜端（答题指令等其余字段保持原值）
+                session.setAiConfig(
+                    AiConfig(
+                        baseUrl = base,
+                        apiKey = key,
+                        model = model,
+                        mode = AiChannel.AI_MODE_CUSTOM,
+                        quizInstruction = activeCfg?.quizInstruction.orEmpty(),
+                    ),
+                )
+            }
+            activeCfg = session.getEffectiveChatAiConfig()
         }
         collapse()
         Toast.makeText(ctx, ctx.getString(R.string.chat_settings_provider_saved, preset.name), Toast.LENGTH_SHORT).show()
@@ -234,14 +244,28 @@ internal fun ProviderManagePage(
                     .weight(1f)
                     .verticalScroll(rememberScrollState()),
             ) {
+                // OAuth 登录卡（WB / Trae）内部只写「钥匙串 + 全局槽位」。分组会话里全局槽位
+                // 被分组压着，登录成功也不会换模型 ⇒ 激活后把刚写好的全局配置**回写成分组模型**，
+                // 让「登录并使用」在分组里同样立刻生效（2026-12-13 与主循环修复同批）。
+                fun adoptActivatedIntoCurrentGroup() {
+                    val gid = ChatStateHolder.currentGroupId()
+                    if (gid.isBlank()) return
+                    val g = session?.getOnlineAiConfig() ?: return
+                    val pid = ProviderCatalog.matchBaseUrl(g.baseUrl)?.id ?: return
+                    if (g.model.isBlank()) return
+                    ChatStateHolder.setGroupModel(gid, pid, g.model)
+                }
+
                 // WorkBuddy 原生 provider：浏览器 OAuth 登录，独立于下面的「填 key」预设列表
                 WorkBuddyLoginCard(app = app, onActivated = {
-                    activeCfg = session?.getOnlineAiConfig()
+                    adoptActivatedIntoCurrentGroup()
+                    activeCfg = session?.getEffectiveChatAiConfig()
                 })
 
                 // Trae 原生 provider：同样是浏览器授权（回调走本机回环），也不填 key
                 TraeLoginCard(app = app, onActivated = {
-                    activeCfg = session?.getOnlineAiConfig()
+                    adoptActivatedIntoCurrentGroup()
+                    activeCfg = session?.getEffectiveChatAiConfig()
                 })
 
                 ProviderCatalog.PRESETS.filter { it.id != "workbuddy" && it.id != "trae" }.forEach { preset ->

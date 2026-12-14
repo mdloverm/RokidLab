@@ -66,6 +66,8 @@ import com.rokidlab.phone.ai.dsh.DshCapabilities
 import com.rokidlab.phone.ai.dsh.DshCategorySupport
 import com.rokidlab.phone.ai.dsh.DshDownloadEvent
 import com.rokidlab.phone.ai.dsh.DshDownloadPhase
+import com.rokidlab.phone.ai.dsh.DshImportErrorCode
+import com.rokidlab.phone.ai.dsh.DshImportErrors
 import com.rokidlab.phone.ai.dsh.DshIndexCache
 import com.rokidlab.phone.ai.dsh.DshIndexSourceStore
 import com.rokidlab.phone.ai.dsh.DshPetSkinImporter
@@ -88,6 +90,7 @@ import com.rokidlab.phone.ai.dsh.ThemeStore
 import com.rokidlab.phone.ai.mcp.McpServerStore
 import com.rokidlab.phone.app.LabApplication
 import com.rokidlab.phone.design.BrewAmber
+import com.rokidlab.phone.design.BrewSkeletonCard
 import com.rokidlab.phone.design.BrewBg
 import com.rokidlab.phone.design.BrewBorder
 import com.rokidlab.phone.design.BrewChat
@@ -170,6 +173,27 @@ internal fun PluginCenterPage(
     var installStatus by remember { mutableStateOf<String?>(null) }
     var confirm by remember {
         mutableStateOf<Pair<DshPluginIndex.Plugin, PluginClassifier.Route>?>(null)
+    }
+    // DSH 版本兼容闸门（2026-12-14）：compatInfo 以前只展示不拦截，不兼容插件照样可装。
+    // 判定必须落在安装入口（三个 onInstall 共用），否则详情页徽章再显眼也只是提示。
+    fun requestInstall(plugin: DshPluginIndex.Plugin, route: PluginClassifier.Route) {
+        val info = DshPluginCenterSupport.compatInfo(plugin)
+        if (info != null && info.state != DshPluginCenterSupport.CompatState.COMPATIBLE) {
+            val label = ctx.getString(compatLabelRes(info.state))
+            val reason = info.detail?.takeIf { it.isNotBlank() }
+                ?: ctx.getString(
+                    R.string.plugin_center_compat_baseline,
+                    info.version,
+                    ctx.getString(compatEvidenceRes(info.evidence)),
+                )
+            Toast.makeText(
+                ctx,
+                ctx.getString(R.string.plugin_center_install_blocked_compat, label, reason),
+                Toast.LENGTH_LONG,
+            ).show()
+            return
+        }
+        confirm = plugin to route
     }
     // ① 分类 chips：当前选中的 category key（null = 全部分类）
     var selectedCategory by remember { mutableStateOf<String?>(null) }
@@ -581,6 +605,20 @@ internal fun PluginCenterPage(
                             onTrailing = { showUninstallable = !showUninstallable },
                         )
                     }
+                    // 骨架屏（2026-12-14）：首次进入索引未回（busy + results 空）时占位，
+                    // 替代「chips 下大片空白」；已有缓存内容走静默刷新，绝不闪骨架。
+                    if (busy && results.isEmpty()) {
+                        item(key = "first-load-skeleton") {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                                verticalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                repeat(6) { BrewSkeletonCard() }
+                            }
+                        }
+                    }
                     // ③ 精选榜单（2026-11-23 版一化：Chrome 商店式 2 列网格大卡）：
                     // 榜单顺序 = 榜优先级 + 名次；**跟随类型/分类过滤**（2026-11-23 用户反馈
                     // 「选分类后精选区纹丝不动 = 没重新显示」）——先取 60 条再过滤再截 4 条。
@@ -628,7 +666,7 @@ internal fun PluginCenterPage(
                                                         funcCategory = funcCategoryByName[e.plugin.name],
                                                         onClick = { detail = e.plugin },
                                                         onInstall = { route ->
-                                                            confirm = e.plugin to route
+                                                            requestInstall(e.plugin, route)
                                                         },
                                                     )
                                                 }
@@ -684,7 +722,7 @@ internal fun PluginCenterPage(
                                     PluginCard(
                                         p,
                                         installed = installed,
-                                        onInstall = { plugin, route -> confirm = plugin to route },
+                                        onInstall = { plugin, route -> requestInstall(plugin, route) },
                                         onOpen = { detail = p },
                                     )
                                 }
@@ -733,9 +771,10 @@ internal fun PluginCenterPage(
                             skins.forEach { s ->
                                 InstalledRow(label = s.name, onRemove = {
                                     scope.launch {
-                                        // remove 会回默认皮肤（写 snapshot state）⇒ 必须主线程调；
-                                        // 皮肤目录就几个小文件，主线程删的开销可忽略
-                                        PetSkinStore.remove(ctx, s.id)
+                                        // uninstall 会回默认皮肤（写 snapshot state）⇒ 必须主线程调；
+                                        // 皮肤目录就几个小文件，主线程删的开销可忽略；宿主进程/共享盘/
+                                        // 私有留底副本一并清，避免孤儿 Node 与旧文件复用（12-14）。
+                                        DshPetSkinImporter.uninstall(ctx, s.id)
                                         reloadTick++
                                         Toast.makeText(
                                             ctx,
@@ -928,11 +967,26 @@ internal fun PluginCenterPage(
                                 importingSkill = false
                                 installStatus = null
                                 when (result) {
-                                    is DshSkillTarballInstaller.InstallResult.Ok -> Toast.makeText(
-                                        ctx,
-                                        ctx.getString(R.string.plugin_center_skill_tar_ok, result.skillName),
-                                        Toast.LENGTH_LONG,
-                                    ).show().also { reloadTick++ } // 已装技能清单快照重读
+                                    is DshSkillTarballInstaller.InstallResult.Ok -> {
+                                        // P2-F：多技能包如实报数量，不再用首个成功冒充全部成功。
+                                        val msg = buildString {
+                                            append(ctx.getString(R.string.plugin_center_skill_tar_ok, result.skillName))
+                                            if (result.installedCount > 1) {
+                                                append(ctx.getString(
+                                                    R.string.plugin_center_skill_tar_ok_count,
+                                                    result.installedCount,
+                                                ))
+                                            }
+                                            if (result.failedCount > 0) {
+                                                append(ctx.getString(
+                                                    R.string.plugin_center_skill_tar_partial,
+                                                    result.failedCount,
+                                                ))
+                                            }
+                                        }
+                                        Toast.makeText(ctx, msg, Toast.LENGTH_LONG).show()
+                                        reloadTick++ // 已装技能清单快照重读
+                                    }
                                     is DshSkillTarballInstaller.InstallResult.Fail -> Toast.makeText(
                                         ctx,
                                         ctx.getString(R.string.plugin_center_fail_generic, localizeFailReason(ctx, result.reason)),
@@ -1093,6 +1147,13 @@ internal fun PluginCenterPage(
                                             result.petSkinName?.let {
                                                 append(ctx.getString(R.string.plugin_center_theme_ok_pet, it))
                                             }
+                                            // P2-B：主题本体可用但某套资产失败时如实告知，不再静默吞掉。
+                                            if (result.assetFailures.isNotEmpty()) {
+                                                append(ctx.getString(
+                                                    R.string.plugin_center_theme_asset_fail,
+                                                    result.assetFailures.size,
+                                                ))
+                                            }
                                         }
                                         Toast.makeText(ctx, msg, Toast.LENGTH_LONG).show()
                                         reloadTick++
@@ -1139,28 +1200,34 @@ internal fun PluginCenterPage(
             metaTick = metaTick,
             onMetaChanged = { metaTick++ },
             onDismiss = { detail = null },
-            onInstall = { route -> confirm = detailPlugin to route },
+            onInstall = { route -> requestInstall(detailPlugin, route) },
         )
     }
 }
 
 /**
- * 失败原因本地化：导入器的 reason 是内部英文技术串，直接弹给用户不可读——
- * 按已知模式映射成语言包文案，未知模式才落到带原始串的兜底。
+ * 失败原因本地化：只消费 [DshImportErrors] 给出的机读 code，不再用 contains 猜英文串
+ * （旧写法里 "no package.json" 与 "entry"、"oversize" 与 "too large" 会跨类型误命中）。
+ * UNKNOWN 才落到带原始串的兜底，原文同时保留给排查。
  */
-private fun localizeFailReason(ctx: android.content.Context, reason: String): String = when {
-    reason.contains("no usable image") -> ctx.getString(R.string.plugin_center_fail_no_image)
-    reason.contains("no usable wallpaper") -> ctx.getString(R.string.plugin_center_fail_no_wallpaper)
-    reason.contains("no recognizable theme") -> ctx.getString(R.string.plugin_center_theme_fail_no_vars)
-    reason.contains("no client.js") -> ctx.getString(R.string.plugin_center_side_fail_no_client)
-    reason.contains("registers no sidebar slot") -> ctx.getString(R.string.plugin_center_side_fail_no_slot)
-    reason.contains("no package.json") -> ctx.getString(R.string.plugin_center_side_fail_no_manifest)
-    reason.contains("no SKILL.md") -> ctx.getString(R.string.plugin_center_skill_fail_no_skill)
-    reason.contains("oversize") -> ctx.getString(R.string.plugin_center_skill_fail_too_large)
-    reason.contains("entry") -> ctx.getString(R.string.plugin_center_mcp_fail_no_entry)
-    reason.contains("404") -> ctx.getString(R.string.plugin_center_fail_not_found)
-    reason.contains("too large") -> ctx.getString(R.string.plugin_center_fail_too_large)
-    else -> ctx.getString(R.string.plugin_center_fail_generic, reason)
+private fun localizeFailReason(ctx: android.content.Context, reason: String): String {
+    val failure = DshImportErrors.classify(reason)
+    return when (failure.code) {
+        DshImportErrorCode.NO_IMAGE -> ctx.getString(R.string.plugin_center_fail_no_image)
+        DshImportErrorCode.NO_WALLPAPER -> ctx.getString(R.string.plugin_center_fail_no_wallpaper)
+        DshImportErrorCode.NO_THEME_VARS -> ctx.getString(R.string.plugin_center_theme_fail_no_vars)
+        DshImportErrorCode.NO_CLIENT -> ctx.getString(R.string.plugin_center_side_fail_no_client)
+        DshImportErrorCode.NO_SLOT -> ctx.getString(R.string.plugin_center_side_fail_no_slot)
+        DshImportErrorCode.NO_MANIFEST -> ctx.getString(R.string.plugin_center_side_fail_no_manifest)
+        DshImportErrorCode.NO_SKILL -> ctx.getString(R.string.plugin_center_skill_fail_no_skill)
+        DshImportErrorCode.SKILL_TOO_LARGE -> ctx.getString(R.string.plugin_center_skill_fail_too_large)
+        DshImportErrorCode.NO_ENTRY -> ctx.getString(R.string.plugin_center_mcp_fail_no_entry)
+        DshImportErrorCode.NOT_FOUND -> ctx.getString(R.string.plugin_center_fail_not_found)
+        DshImportErrorCode.TOO_LARGE -> ctx.getString(R.string.plugin_center_fail_too_large)
+        DshImportErrorCode.TIMEOUT -> ctx.getString(R.string.plugin_center_fail_timeout)
+        DshImportErrorCode.UNREACHABLE -> ctx.getString(R.string.plugin_center_fail_unreachable)
+        DshImportErrorCode.UNKNOWN -> ctx.getString(R.string.plugin_center_fail_generic, failure.detail)
+    }
 }
 
 /**
@@ -1186,18 +1253,18 @@ private fun humanBytes(bytes: Long): String = when {
 }
 
 /**
- * 下载层失败原因压缩：与 [localizeFailReason] 的「导入层语义失败」不同，这里只翻译
- * 网络层错误（超时/不可达/404），塞进 FALLBACK 状态行短句；未知模式落兜底文案。
+ * 下载层失败原因压缩：与 [localizeFailReason] 共用同一个机读错误码层，这里只消费
+ * 网络层 code（超时/不可达/404），塞进 FALLBACK 状态行短句；未知模式落兜底文案。
  */
-private fun briefFailReason(ctx: android.content.Context, error: String): String = when {
-    error.contains("budget exceeded") || error.contains("timed out", true) ||
-        error.contains("timeout", true) -> ctx.getString(R.string.plugin_center_fail_timeout)
-    error.contains("Unable to resolve host") || error.contains("Connection refused") ||
-        error.contains("Network is unreachable") || error.contains("Failed to connect") ->
-        ctx.getString(R.string.plugin_center_fail_unreachable)
-    error.contains("404") -> ctx.getString(R.string.plugin_center_fail_not_found)
-    error.isBlank() -> ctx.getString(R.string.plugin_center_fail_unknown)
-    else -> ctx.getString(R.string.plugin_center_fail_generic, error)
+private fun briefFailReason(ctx: android.content.Context, error: String): String {
+    if (error.isBlank()) return ctx.getString(R.string.plugin_center_fail_unknown)
+    val failure = DshImportErrors.classify(error)
+    return when (failure.code) {
+        DshImportErrorCode.TIMEOUT -> ctx.getString(R.string.plugin_center_fail_timeout)
+        DshImportErrorCode.UNREACHABLE -> ctx.getString(R.string.plugin_center_fail_unreachable)
+        DshImportErrorCode.NOT_FOUND -> ctx.getString(R.string.plugin_center_fail_not_found)
+        else -> ctx.getString(R.string.plugin_center_fail_generic, failure.detail)
+    }
 }
 
 /**
@@ -1318,8 +1385,8 @@ private fun PluginCard(
             contentAlignment = Alignment.Center,
         ) {
             val catIcon = DshCategorySupport.icon(plugin.category)
-            if (catIcon != DshCategorySupport.FALLBACK_ICON) {
-                Text(text = catIcon, fontSize = 17.sp)
+            if (catIcon != null) {
+                Icon(catIcon, contentDescription = null, tint = BrewInfo, modifier = Modifier.size(20.dp))
             } else {
                 Text(
                     text = (plugin.title?.display("zh") ?: plugin.name).take(1).uppercase(),
@@ -1343,12 +1410,12 @@ private fun PluginCard(
                 )
                 // 类型签（2026-11-23 demo 对齐）：仅四条可装通道显示，色随通道
                 when (route.target) {
-                    PluginClassifier.Target.MCP -> TypeTag("🔌", R.string.plugin_type_mcp, BrewCyan)
-                    PluginClassifier.Target.SKILL -> TypeTag("📚", R.string.plugin_type_skill, BrewSuccess)
-                    PluginClassifier.Target.PET_SKIN -> TypeTag("🐱", R.string.plugin_type_pet, BrewWarning)
-                    PluginClassifier.Target.SIDEBAR -> TypeTag("🧩", R.string.plugin_type_sidebar, BrewPurple)
-                    PluginClassifier.Target.WALLPAPER -> TypeTag("🖼", R.string.plugin_type_wallpaper, BrewCoral)
-                    PluginClassifier.Target.THEME -> TypeTag("🎨", R.string.plugin_type_theme, BrewMagenta)
+                    PluginClassifier.Target.MCP -> TypeTag(R.string.plugin_type_mcp, BrewCyan)
+                    PluginClassifier.Target.SKILL -> TypeTag(R.string.plugin_type_skill, BrewSuccess)
+                    PluginClassifier.Target.PET_SKIN -> TypeTag(R.string.plugin_type_pet, BrewWarning)
+                    PluginClassifier.Target.SIDEBAR -> TypeTag(R.string.plugin_type_sidebar, BrewPurple)
+                    PluginClassifier.Target.WALLPAPER -> TypeTag(R.string.plugin_type_wallpaper, BrewCoral)
+                    PluginClassifier.Target.THEME -> TypeTag(R.string.plugin_type_theme, BrewMagenta)
                     else -> {}
                 }
             }
@@ -1483,9 +1550,9 @@ private fun capGrantColor(grant: DshCapabilities.Grant): Color = when (grant) {
 }
 
 /** 商店行尾随药丸：实心（可点）或描边（纯状态展示）。 */
-/** 类型小色签（2026-11-23）：全宽卡标题旁的通道徽章，色随安装通道；emoji 小图标已撤下。 */
+/** 类型小色签（2026-11-23）：全宽卡标题旁的通道徽章，色随安装通道。 */
 @Composable
-private fun TypeTag(icon: String, labelRes: Int, color: Color) {
+private fun TypeTag(labelRes: Int, color: Color) {
     Row(
         verticalAlignment = Alignment.CenterVertically,
         modifier = Modifier
@@ -1771,8 +1838,17 @@ private class IndexLoad(val result: DshPluginIndex.Result, val err: String?, val
  */
 private suspend fun loadIndexUrl(ctx: android.content.Context, url: String, lastLoadedAt: Long): IndexLoad =
     withContext(Dispatchers.IO) {
-        val cached = DshIndexCache.readBody(ctx, url)
-        val etag = DshIndexCache.readEtag(ctx, url)
+        var cached = DshIndexCache.readBody(ctx, url)
+        var etag = DshIndexCache.readEtag(ctx, url)
+        // P2-C：坏正文不配 304 复用。有 etag 时先验本地副本能解析；坏则连 etag
+        // 一起清掉，强制全量重拉——否则服务器一 304，坏正文就永久粘在市场里。
+        if (etag != null && cached != null &&
+            DshPluginIndex.parse(cached) is DshPluginIndex.Result.Invalid
+        ) {
+            DshIndexCache.purge(ctx, url)
+            cached = null
+            etag = null
+        }
         when (val d = DshIndexCache.decide(System.currentTimeMillis(), lastLoadedAt, cached, etag)) {
             is DshIndexCache.Decision.Cache ->
                 // 新鲜期内不刷新时间戳（到期仍会重验）
@@ -1798,7 +1874,13 @@ private suspend fun loadIndexUrl(ctx: android.content.Context, url: String, last
                     }
                     raw != null && raw.ok -> {
                         val parsed = DshPluginIndex.parse(raw.body)
-                        DshIndexCache.write(ctx, url, raw.headers["etag"], raw.body)
+                        if (parsed is DshPluginIndex.Result.Invalid) {
+                            // P2-C：解析失败的 200 绝不写缓存；同时清掉旧副本+etag，
+                            // 避免下一次条件请求拿旧 etag 换来 304 继续复用坏正文。
+                            DshIndexCache.purge(ctx, url)
+                        } else {
+                            DshIndexCache.write(ctx, url, raw.headers["etag"], raw.body)
+                        }
                         IndexLoad(
                             parsed,
                             (parsed as? DshPluginIndex.Result.Invalid)?.let { "${it.jsonPath}: ${it.reason}" },
@@ -1876,10 +1958,12 @@ private fun CategoryChipRow(
             }
         }
         items(chips, key = { it.key }) { c ->
-            // chip 带分类 emoji（收录的 16 类才有专属图标；标题用索引自带本地化名）
-            val icon = DshCategorySupport.icon(c.key)
-            val label = if (icon != DshCategorySupport.FALLBACK_ICON) "$icon ${c.title} ${c.count}" else "${c.title} ${c.count}"
-            ChipBox(label = label, selected = selected == c.key) { onSelect(c.key) }
+            // chip 带分类矢量图标（收录的 16 类才有专属图标；标题用索引自带本地化名）
+            ChipBox(
+                label = "${c.title} ${c.count}",
+                icon = DshCategorySupport.icon(c.key),
+                selected = selected == c.key,
+            ) { onSelect(c.key) }
         }
         item(key = "trailing") {
             // 分隔 + 尾随过滤 chip：与分类 chips 在同一行（2026-11-22 从顶部按钮条撤下）
@@ -1889,7 +1973,12 @@ private fun CategoryChipRow(
 }
 
 @Composable
-private fun ChipBox(label: String, selected: Boolean, onClick: () -> Unit) {
+private fun ChipBox(
+    label: String,
+    selected: Boolean,
+    icon: androidx.compose.ui.graphics.vector.ImageVector? = null,
+    onClick: () -> Unit,
+) {
     Box(
         modifier = Modifier
             .clip(RoundedCornerShape(14.dp))
@@ -1898,7 +1987,13 @@ private fun ChipBox(label: String, selected: Boolean, onClick: () -> Unit) {
             .clickable(onClick = onClick)
             .padding(horizontal = 10.dp, vertical = 5.dp),
     ) {
-        Text(label, color = if (selected) BrewChat else BrewMuted, fontSize = 12.sp, maxLines = 1)
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            if (icon != null) {
+                Icon(icon, contentDescription = null, tint = if (selected) BrewChat else BrewMuted, modifier = Modifier.size(13.dp))
+                Spacer(Modifier.size(4.dp))
+            }
+            Text(label, color = if (selected) BrewChat else BrewMuted, fontSize = 12.sp, maxLines = 1)
+        }
     }
 }
 
@@ -1929,12 +2024,11 @@ private fun FeaturedCard(
                 .padding(12.dp),
         ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            // 图标三级兜底（2026-11-23 修「精选没图标」）：功能索引反查 16 类 emoji
+            // 图标三级兜底（2026-11-23 修「精选没图标」）：功能索引反查 16 类矢量图标
             // → 榜单专属图标 → 标题首字符。top-rank 的 category 是榜单名，不是功能分类。
             val icon = remember(p, funcCategory, entry.boardKey) {
-                funcCategory?.let { DshCategorySupport.icon(it).takeIf { ic -> ic != DshCategorySupport.FALLBACK_ICON } }
+                funcCategory?.let { DshCategorySupport.icon(it) }
                     ?: DshCategorySupport.topRankIcon(entry.boardKey)
-                    ?: (p.title?.display("zh") ?: p.name).take(1).uppercase()
             }
             Box(
                 modifier = Modifier
@@ -1943,7 +2037,16 @@ private fun FeaturedCard(
                     .background(BrewInfo.copy(alpha = 0.16f)),
                 contentAlignment = Alignment.Center,
             ) {
-                Text(text = icon, fontSize = if (icon.length == 1 && icon[0].code < 0x2B00) 17.sp else 22.sp)
+                if (icon != null) {
+                    Icon(icon, contentDescription = null, tint = BrewInfo, modifier = Modifier.size(24.dp))
+                } else {
+                    Text(
+                        text = (p.title?.display("zh") ?: p.name).take(1).uppercase(),
+                        color = BrewChat,
+                        fontSize = 17.sp,
+                        fontWeight = FontWeight.Bold,
+                    )
+                }
             }
             Spacer(Modifier.width(8.dp))
             Text(
@@ -2075,10 +2178,8 @@ private fun PluginDetailPage(
     val dateFormat = remember { SimpleDateFormat("yyyy-MM-dd", Locale.US) }
     // 图标三级兜底（与 FeaturedCard 同款）：功能索引反查分类 → 索引自带 category → 标题首字符
     val heroIcon = remember(plugin, funcCategory) {
-        funcCategory
-            ?.let { DshCategorySupport.icon(it).takeIf { ic -> ic != DshCategorySupport.FALLBACK_ICON } }
-            ?: DshCategorySupport.icon(plugin.category).takeIf { ic -> ic != DshCategorySupport.FALLBACK_ICON }
-            ?: (plugin.title?.display("zh") ?: plugin.name).take(1).uppercase()
+        funcCategory?.let { DshCategorySupport.icon(it) }
+            ?: DshCategorySupport.icon(plugin.category)
     }
 
     Dialog(
@@ -2125,10 +2226,16 @@ private fun PluginDetailPage(
                                 .background(BrewInfo.copy(alpha = 0.16f)),
                             contentAlignment = Alignment.Center,
                         ) {
-                            Text(
-                                text = heroIcon,
-                                fontSize = if (heroIcon.length == 1 && heroIcon[0].code < 0x2B00) 32.sp else 40.sp,
-                            )
+                            if (heroIcon != null) {
+                                Icon(heroIcon, contentDescription = null, tint = BrewInfo, modifier = Modifier.size(48.dp))
+                            } else {
+                                Text(
+                                    text = (plugin.title?.display("zh") ?: plugin.name).take(1).uppercase(),
+                                    color = BrewChat,
+                                    fontSize = 32.sp,
+                                    fontWeight = FontWeight.Bold,
+                                )
+                            }
                         }
                         Column(
                             modifier = Modifier

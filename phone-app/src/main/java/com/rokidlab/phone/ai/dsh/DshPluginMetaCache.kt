@@ -40,8 +40,24 @@ internal object DshPluginMetaCache {
     private const val FILE = "dsh_meta_cache.json"
     private const val CONCURRENCY = 8
 
+    /**
+     * 负缓存 TTL（P2-C）：全空 Meta 表示「拉过但没拿到」，以前永久不再重试——
+     * 一次临时网络故障会把插件钉死成 UNKNOWN。24h 后允许重试；正缓存仍然长期有效。
+     */
+    const val NEGATIVE_TTL_MS = 24L * 60 * 60 * 1000
+
     /** 单条元数据。两个槽位都可空：全空 = 负缓存（拉过但没拿到）。 */
-    data class Meta(val description: String? = null, val packageJson: String? = null)
+    data class Meta(
+        val description: String? = null,
+        val packageJson: String? = null,
+        /** 写入时刻（epoch ms）；0 = 老格式条目，负缓存按已过期处理。 */
+        val at: Long = 0,
+    )
+
+    /** 负缓存是否过期：全空条目超过 TTL（或无时间戳的旧条目）视为失效。 */
+    internal fun isExpired(meta: Meta, now: Long = System.currentTimeMillis()): Boolean =
+        meta.description == null && meta.packageJson == null &&
+            (meta.at <= 0 || now - meta.at >= NEGATIVE_TTL_MS)
 
     private val mem = ConcurrentHashMap<String, Meta>()
     @Volatile private var loaded = false
@@ -67,6 +83,7 @@ internal object DshPluginMetaCache {
                         mem[key] = Meta(
                             description = o.optString("d").takeIf { it.isNotEmpty() },
                             packageJson = o.optString("pj").takeIf { it.isNotEmpty() },
+                            at = o.optLong("at", 0),
                         )
                     }
                 }
@@ -84,7 +101,10 @@ internal object DshPluginMetaCache {
                 for ((name, m) in mem) {
                     root.put(
                         name,
-                        JSONObject().put("d", m.description ?: "").put("pj", m.packageJson ?: ""),
+                        JSONObject()
+                            .put("d", m.description ?: "")
+                            .put("pj", m.packageJson ?: "")
+                            .put("at", m.at),
                     )
                 }
                 val tmp = File(fileOf(ctx).parentFile, "$FILE.tmp")
@@ -98,10 +118,10 @@ internal object DshPluginMetaCache {
         }
     }
 
-    /** 只读（UI/分类用）。不触发磁盘加载之外的动作。 */
+    /** 只读（UI/分类用）。不触发磁盘加载之外的动作；过期的负缓存按「未补全」返回。 */
     fun cached(ctx: Context, name: String): Meta? {
         ensureLoaded(ctx)
-        return mem[name]
+        return mem[name]?.takeIf { !isExpired(it) }
     }
 
     /**
@@ -111,7 +131,7 @@ internal object DshPluginMetaCache {
     fun peek(name: String): Meta? = appCtx?.let { cached(it, name) }
 
     private fun put(ctx: Context, name: String, meta: Meta) {
-        mem[name] = meta
+        mem[name] = meta.copy(at = System.currentTimeMillis())
         dirty = true
     }
 
@@ -131,7 +151,7 @@ internal object DshPluginMetaCache {
         val targets = plugins
             .filter { it.versions.firstOrNull()?.source is DshPluginIndex.Source.Npm }
             .distinctBy { it.name }
-            .filter { mem[it.name] == null }
+            .filter { m -> mem[m.name]?.let { !isExpired(it) } != true }
         if (targets.isEmpty()) return@withContext
         Log.i(TAG, "enrichBatch: ${targets.size} npm plugins to fetch")
         val sem = Semaphore(CONCURRENCY)
@@ -165,7 +185,7 @@ internal object DshPluginMetaCache {
     suspend fun probeManifest(ctx: Context, plugin: DshPluginIndex.Plugin): Meta = withContext(Dispatchers.IO) {
         ensureLoaded(ctx)
         val name = plugin.name
-        mem[name]?.let { return@withContext it }
+        mem[name]?.takeIf { !isExpired(it) }?.let { return@withContext it }
         val meta = when (plugin.versions.firstOrNull()?.source) {
             is DshPluginIndex.Source.Npm -> fetchNpmMeta(ctx, name)
             else -> Meta() // git 源：负缓存（方案 D 接手）

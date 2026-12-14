@@ -66,6 +66,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Bolt
+import androidx.compose.material.icons.filled.SmartToy
 import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.Cloud
 import androidx.compose.material.icons.filled.Edit
@@ -75,6 +76,9 @@ import androidx.compose.material.icons.filled.PhotoCamera
 import androidx.compose.material.icons.filled.Psychology
 import androidx.compose.material.icons.filled.PsychologyAlt
 import androidx.compose.material.icons.filled.Send
+import androidx.compose.material.icons.filled.Lightbulb
+import androidx.compose.material.icons.filled.Schedule
+import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.outlined.Extension
 import androidx.compose.material.icons.automirrored.outlined.MenuBook
 import androidx.compose.material.icons.outlined.Psychology
@@ -118,10 +122,9 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
-import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import com.rokidlab.phone.platform.LabHaptics
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.TextStyle
@@ -479,8 +482,7 @@ internal fun ChatModule(app: LabApplication, revealState: RevealState) {
     // 消息级操作弹层（点气泡内「···」触发：复制 / 编辑重发 / 重新生成 / 删除）
     var actionTarget by remember { mutableStateOf<ChatMsg?>(null) }
     // 触感反馈：发送/停止/菜单/建议词等关键动作给一次轻触确认（CompareTo ChatGPT 的做法）
-    val haptic = LocalHapticFeedback.current
-    fun hapticTick() = haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+    fun hapticTick() = LabHaptics.tap(ctx)
     // 正在编辑重发的消息（null = 未进入编辑态）。
     // 编辑**就地发生在底部输入框**里，不再弹独立窗口 —— 见 startEdit()
     var editingTarget by remember { mutableStateOf<ChatMsg?>(null) }
@@ -538,14 +540,16 @@ internal fun ChatModule(app: LabApplication, revealState: RevealState) {
     }
     // 生成中点了发送（有输入）→ 弹「排队 / 停止并发送」选择弹窗
     var showBusySendMenu by remember { mutableStateOf(false) }
-    // 输入栏供应商图标显示谁：**已配置（在线槽位有密钥）时显示该品牌图标，否则默认云图标**。
+    // 输入栏供应商图标显示谁：**本轮实际会用的那家**（分组会话 = 分组模型，未分组/没配 = 在线槽位）。
     // null = 未配置 / 官方档 / 本地模型档 ⇒ 画默认图标。
     var activeProviderId by remember { mutableStateOf<String?>(null) }
 
     // ⚠️ 声明必须早于用到它的 LaunchedEffect（Kotlin 局部函数不能前向引用）
     fun refreshActiveProvider() {
         val sess = try { app.cxrL } catch (e: Exception) { null }
-        val online = sess?.getOnlineAiConfig()
+        // 与主循环同源（getEffectiveChatAiConfig）：否则分组会话里图标画的是全局那家，
+        // 与实际打请求的模型对不上（2026-12-13 分组模型修复的显示面）
+        val online = sess?.getEffectiveChatAiConfig()
         activeProviderId = online
             ?.takeIf { it.apiKey.isNotBlank() }
             ?.let { com.rokidlab.phone.ai.llm.ProviderCatalog.matchBaseUrl(it.baseUrl)?.id }
@@ -1043,7 +1047,23 @@ internal fun ChatModule(app: LabApplication, revealState: RevealState) {
     // ── 供应商 / 思考深度弹出面板 + 输入栏供应商图标 ──────────────
     // 面板互斥（同时只开一块），都以普通卡片形式插在输入栏上方（见 ChatBottomPanels）。
     // 状态与 refreshActiveProvider 声明在本文件靠前处（局部函数不能前向引用）。
-    LaunchedEffect(Unit) { refreshActiveProvider() }
+    //
+    // ★ 2026-12-13 用户实测（第二次）：「我进新分组后下面的还是全局的模型」。
+    //   上一版把口径改成了 getEffectiveChatAiConfig（分组压全局），但**触发时机**没跟着改：
+    //   仍然只有「App 启动 / 设置页关闭 / 面板换供应商」三处会刷新，而「切会话」
+    //   （包括从会话列表点进分组、从分组名右侧箭头进入该组对话）不在其中 ——
+    //   于是图标停在进组之前算出的结果（全局那家）上。数据层与主循环都是对的
+    //   （AiTurnPreparation:133 用的就是分组模型），纯粹是这行少了键。
+    //
+    // 键 = 图标真正依赖的两件快照状态，不要退回 Unit：
+    //   · currentSessionId 变 ⇒ 换会话 ⇒ 所属分组可能变（进组/出组/切到别组的会话）；
+    //   · groups 变 ⇒ 在当前分组里改了专属模型（setGroupModel 换掉整条 meta）⇒ 同组也须重算。
+    // 两者都是 Compose 快照状态（ChatStateHolder:85 / :94），在这里读即被订阅；
+    // ChatGroupMeta 是 data class，列表按结构相等比较，不会因为每次重组新建 List 就重复触发。
+    LaunchedEffect(
+        ChatStateHolder.currentSessionId,
+        ChatStateHolder.groups.toList(),
+    ) { refreshActiveProvider() }
 
     /**
      * 刚收尾那一轮的**轮号 + token 成本**，一起落到那条 AI 消息上。
@@ -1921,7 +1941,8 @@ internal fun ChatModule(app: LabApplication, revealState: RevealState) {
                     }
                 } else {
                     // 2026-11-23：欢迎页图标回落 = 桌宠头像（当前激活皮肤的 idle 帧）；
-                    // 没装皮肤时回落闪电（主题图标解出前的短暂帧也走这里）
+                    // 没装皮肤时回落 SmartToy 机器人（主题图标解出前的短暂帧也走这里）——
+                    // 必须与默认桌宠（ChatPet 无皮肤回落）同一个图标，不能一边闪电一边机器人。
                     LaunchedEffect(Unit) { PetSkinStore.loadActive(ctx) }
                     val skin = PetSkinStore.activeSkin
                     var face by remember(skin?.id) { mutableStateOf<android.graphics.Bitmap?>(null) }
@@ -1944,7 +1965,7 @@ internal fun ChatModule(app: LabApplication, revealState: RevealState) {
                             )
                         } else {
                             Icon(
-                                imageVector = Icons.Filled.Bolt,
+                                imageVector = Icons.Filled.SmartToy,
                                 contentDescription = null,
                                 tint = BrewBg,
                                 modifier = Modifier.size(30.dp),
@@ -2000,7 +2021,7 @@ internal fun ChatModule(app: LabApplication, revealState: RevealState) {
                     BrewDialog(
                         onDismiss = { editSuggest = null },
                         title = stringResource(R.string.chat_suggest_edit_title),
-                        icon = "💡",
+                        iconVector = Icons.Filled.Lightbulb,
                         color = BrewCoral,
                     ) {
                         BrewDialogContent {
@@ -2345,7 +2366,7 @@ internal fun ChatModule(app: LabApplication, revealState: RevealState) {
             BrewDialog(
                 onDismiss = { showBusySendMenu = false },
                 title = stringResource(R.string.chat_busy_send_title),
-                icon = "⏳",
+                iconVector = Icons.Filled.Schedule,
                 color = BrewWarning,
             ) {
                 BrewDialogContent {
@@ -2954,7 +2975,10 @@ internal fun ChatModule(app: LabApplication, revealState: RevealState) {
     LaunchedEffect(sending) { DshStatusPush.onSendingEdge(sending, app, ctx); DshEventPush.setBusy(sending) }
     // 进聊天页先无条件恢复持久化状态（prefs 开关 + 侧栏插件勾选）——之前 sync 藏在
     // DshPetOverlay 里、而它只在 liveEnabled=true 时才组合，重启后永远读不回开关（死锁）。
-    LaunchedEffect(Unit) { DshPetOverlayState.sync(ctx) }
+    LaunchedEffect(Unit) {
+        DshPetOverlayState.sync(ctx)
+        DshPetOverlayState.refreshSidePanel(ctx)
+    }
     // 聊天背景壁纸：进页恢复激活壁纸（prefs → snapshot state，壁纸层据此重组）
     LaunchedEffect(Unit) { WallpaperStore.loadActive(ctx) }
     // 主题开机动画（2026-11-24 完整复刻 DSH cinema 剧本）：整块抽到 ThemeBootHost
@@ -3149,7 +3173,7 @@ internal fun ChatModule(app: LabApplication, revealState: RevealState) {
                 prefs.edit().putBoolean(KEY_NOTIF_PERM_PROMPTED, true).apply()
             },
             title = stringResource(R.string.notif_perm_title),
-            icon = "🔔",
+            iconVector = Icons.Filled.Notifications,
             color = BrewInfo,
         ) {
             BrewDialogContent {

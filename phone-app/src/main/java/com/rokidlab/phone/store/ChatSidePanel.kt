@@ -69,6 +69,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.findRootCoordinates
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInParent
 import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
@@ -91,6 +92,7 @@ import com.rokidlab.phone.ai.AgentTaskStore
 import com.rokidlab.phone.ai.SkillRegistry
 import com.rokidlab.phone.adb.ui.TimerSchedule
 import com.rokidlab.phone.adb.ui.TimerTask
+import com.rokidlab.phone.ai.dsh.DshPetSkinImporter
 import com.rokidlab.phone.ai.dsh.DshSeat
 import com.rokidlab.phone.ai.dsh.DshSlotLedger
 import com.rokidlab.phone.ai.dsh.PetSkin
@@ -117,6 +119,7 @@ import com.rokidlab.phone.design.BrewMuted
 import com.rokidlab.phone.design.BrewPanel
 import com.rokidlab.phone.design.BrewShapeStandard
 import com.rokidlab.phone.design.BrewTextBright
+import androidx.compose.animation.Crossfade
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
@@ -1073,12 +1076,12 @@ internal fun ChatSidePanel(
                                     // 插件桌宠开关（2026-11-22）：开启 = 全屏透明 WebView 跑
                                     // "可点击桌宠"插件（自绘宠物 + 自带点击/拖拽/AI 反应），
                                     // 原生宠物隐藏；关闭 = 回归原生 ChatPet
-                                    // 来源显示（T2）：激活皮肤自带 client.js 时优先于侧栏插件
+                                    // 来源显示（2026-12-13 修复）：只认激活皮肤自带的 client.js
+                                    // （侧栏插件不再作为桌宠候选，避免生图/翻译插件误启动 WebView）
                                     item(key = "pet-overlay") {
                                         PetOverlaySwitchRow(
                                             enabled = DshPetOverlayState.liveEnabled,
-                                            pluginName = (PetSkinStore.activeSkin?.jsPath
-                                                ?: DshPetOverlayState.clientPath)
+                                            pluginName = PetSkinStore.activeSkin?.jsPath
                                                 ?.let { java.io.File(it).parentFile?.name },
                                             onToggle = { DshPetOverlayState.setEnabled(ctx, it) },
                                         )
@@ -1119,7 +1122,7 @@ internal fun ChatSidePanel(
                                             active = PetSkinStore.activeSkin?.id == skin.id,
                                             onPick = { PetSkinStore.setActive(ctx, skin.id) },
                                             onDelete = {
-                                                PetSkinStore.remove(ctx, skin.id)
+                                                DshPetSkinImporter.uninstall(ctx, skin.id)
                                                 scope.launch {
                                                     petSkins = withContext(Dispatchers.IO) {
                                                         runCatching { PetSkinStore.list(ctx) }.getOrDefault(emptyList())
@@ -1272,7 +1275,7 @@ private fun PluginCard(
                     .background(BrewInfo.copy(alpha = 0.16f)),
                 contentAlignment = Alignment.Center,
             ) {
-                Text(text = "🧩", fontSize = 21.sp)
+                Icon(Icons.Filled.Extension, contentDescription = null, tint = BrewInfo, modifier = Modifier.size(21.dp))
             }
             Spacer(Modifier.width(10.dp))
             Column(Modifier.weight(1f)) {
@@ -2046,6 +2049,20 @@ internal fun ChatPet(
     // 锚点几何：桌宠未拖动时的窗内坐标 + 窗口尺寸——全屏拖动的钳制依据。
     // positionInRoot 已包含 offset，减掉即得基准锚点；窗口尺寸取 root 坐标系。
     var geo by remember { mutableStateOf(PetGeo()) }
+    /**
+     * 位置自愈是否已做过（每次进组合只做一次）。
+     *
+     * 🚨 2026-12-13 真机「桌宠不显示了」（用户反馈）：持久化的 offset 只在下一次拖动时
+     * 才被 [SidePanelLogic.clampOffset] 约束，**冷启动直接按原值渲染**。而 offset 是在
+     * 当时那套几何下被合法存下来的——最典型的是**键盘弹起时**：输入区被顶高、锚点跟着上移，
+     * 此时把桌宠拖到屏幕底部存下 `offset_y=+167px`；键盘收起后锚点回落，这个 +167 就落到
+     * 输入区下面（后绘制的输入条背景盖住它）⇒ 用户看到「桌宠消失了」。
+     * 设备实测正是这一形态：chat_pet.xml offset_y=167.26（96dp 桌宠 ≈ 312px）。
+     *
+     * 修法：拿到第一个有效几何时，按**父容器（聊天内容区）**口径把持久化偏移夹一遍——
+     * 只夹这一次，拖动期仍按窗口口径自由拖（保留 2026-11-20「全屏任意位置」的要求）。
+     */
+    var healed by remember { mutableStateOf(false) }
     // 瞬态与拖拽（dsh playTransient 同款）：transient 非空时播一轮自动清 null 回基态
     var transient by remember { mutableStateOf<String?>(null) }
     var dragging by remember { mutableStateOf(false) }
@@ -2112,6 +2129,31 @@ internal fun ChatPet(
                     rootW = root.size.width.toFloat(),
                     rootH = root.size.height.toFloat(),
                 )
+                // 一次性自愈（见 healed 注释）：按可见父容器口径纠正持久化偏移。
+                if (!healed) {
+                    val parent = coords.parentLayoutCoordinates
+                    val boxW = parent?.size?.width?.toFloat() ?: 0f
+                    val boxH = parent?.size?.height?.toFloat() ?: 0f
+                    // 兜底判据：父容器必须明显大于桌宠，否则（拿到的是一层包装节点）不夹，
+                    // 宁可不自愈也不能把桌宠按到角落里。
+                    if (boxW > petSizePx * 2f && boxH > petSizePx * 2f) {
+                        healed = true
+                        val inParent = coords.positionInParent()
+                        val (cx, cy) = SidePanelLogic.clampOffset(
+                            offset.x, offset.y,
+                            inParent.x - offset.x, inParent.y - offset.y,
+                            boxW, boxH, petSizePx,
+                        )
+                        if (cx != offset.x || cy != offset.y) {
+                            Log.i(
+                                "ChatPet",
+                                "桌宠位置自愈：(${offset.x},${offset.y}) -> ($cx,$cy) 父容器 ${boxW}x$boxH",
+                            )
+                            offset = Offset(cx, cy)
+                            prefs.edit().putFloat("offset_x", cx).putFloat("offset_y", cy).apply()
+                        }
+                    }
+                }
             }
             // 2026-11-20 用户要求：去掉圆形底（那圈底板挡形象），裸图渲染；
             // 忙闲状态改用右下角小圆点表达（原来靠底板变色）。
@@ -2144,6 +2186,7 @@ internal fun ChatPet(
             }
             .clickable {
                 wake()
+                com.rokidlab.phone.platform.LabHaptics.tap(ctx)
                 PetSoundPlayer.play("click")
                 petScope.launch {
                     bounce.snapTo(0.82f)
@@ -2307,17 +2350,19 @@ private fun SkinPetImage(skin: PetSkin, busy: Boolean) {
     }
 }
 
-/** gif/动画 webp 逐帧播放（AndroidView + ImageView 承载 AnimatedImageDrawable）；解码失败回落静态。 */
+/** gif/动画 webp 逐帧播放（AndroidView + ImageView 承载 AnimatedImageDrawable）；解码失败回落静态。
+ *  换路径（busy↔idle / 换肤）时保留上一张动图做占位，新动图解好后原地替换，避免闪 SmartToy。 */
 @Composable
 private fun AnimatedPetImage(path: String) {
-    var drawable by remember(path) { mutableStateOf<Drawable?>(null) }
-    var decodeFailed by remember(path) { mutableStateOf(false) }
+    // 不 remember(path)：shown 保留「上一张(path, drawable)」直到新路径解完
+    var shown by remember { mutableStateOf<Pair<String, Drawable?>?>(null) }
     LaunchedEffect(path) {
+        if (shown?.first == path && shown?.second != null) return@LaunchedEffect
         val d = withContext(Dispatchers.IO) { decodeAnimatedDrawable(path) }
-        drawable = d
-        decodeFailed = d == null
+        shown = path to d
     }
-    val d = drawable
+    val d = shown?.second
+    val failed = shown?.first == path && shown?.second == null
     when {
         d != null -> AndroidView(
             factory = { ctx ->
@@ -2332,7 +2377,7 @@ private fun AnimatedPetImage(path: String) {
                 (d as? AnimatedImageDrawable)?.let { if (!it.isRunning) it.start() }
             },
         )
-        decodeFailed -> StaticBitmapImage(path = path)
+        failed -> StaticBitmapImage(path = path)
         else -> Icon(
             imageVector = Icons.Filled.SmartToy,
             contentDescription = stringResource(R.string.chat_pet_desc),
@@ -2356,26 +2401,68 @@ private fun decodeAnimatedDrawable(path: String): Drawable? = runCatching {
     }
 }.getOrNull()
 
-/** 静态位图渲染（png/jpg/老皮肤；也是动图解码失败的兜底）。 */
+/**
+ * 静态位图渲染（png/jpg/老皮肤；也是动图解码失败的兜底）。
+ *
+ * 顺滑切换（2026-12-14）：
+ * - 命中 [SkinBitmapCache] 时首帧直接有图，不再先闪一下 SmartToy 图标；
+ * - 不 `remember(path)`：换图（busy↔idle / 换肤）期间旧图继续显示，新图解好后
+ *   `Crossfade(180ms)` 过渡；解码失败才淡回 SmartToy。
+ */
 @Composable
 private fun StaticBitmapImage(path: String) {
-    var bmp by remember(path) { mutableStateOf<android.graphics.Bitmap?>(null) }
-    LaunchedEffect(path) { bmp = decodeSkinImage(path) }
-    val face = bmp
-    if (face != null) {
-        Image(
-            bitmap = face.asImageBitmap(),
-            contentDescription = stringResource(R.string.chat_pet_desc),
-            contentScale = ContentScale.Fit,
-            modifier = Modifier.size(96.dp),
+    var shown by remember {
+        mutableStateOf<Pair<String, android.graphics.Bitmap?>?>(
+            SkinBitmapCache.get(path)?.let { path to it },
         )
-    } else {
-        Icon(
-            imageVector = Icons.Filled.SmartToy,
-            contentDescription = stringResource(R.string.chat_pet_desc),
-            tint = BrewChat,
-            modifier = Modifier.size(48.dp),
-        )
+    }
+    LaunchedEffect(path) {
+        if (shown?.first == path && shown?.second != null) return@LaunchedEffect
+        val bmp = decodeSkinImage(path)
+        shown = path to bmp
+    }
+    Crossfade(targetState = shown?.second, animationSpec = tween(180), label = "pet-face") { face ->
+        if (face != null) {
+            Image(
+                bitmap = face.asImageBitmap(),
+                contentDescription = stringResource(R.string.chat_pet_desc),
+                contentScale = ContentScale.Fit,
+                modifier = Modifier.size(96.dp),
+            )
+        } else {
+            Icon(
+                imageVector = Icons.Filled.SmartToy,
+                contentDescription = stringResource(R.string.chat_pet_desc),
+                tint = BrewChat,
+                modifier = Modifier.size(48.dp),
+            )
+        }
+    }
+}
+
+/**
+ * 皮肤静态位图内存缓存（LRU，16 张，384px 长边 × 4B ≈ 0.6MB/张上限）。
+ * key 带 `lastModified:length`：重新导入同路径覆盖文件时自然失效，不会显示旧图。
+ */
+private object SkinBitmapCache {
+    private const val MAX = 16
+    private val map = object : LinkedHashMap<String, android.graphics.Bitmap>(8, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, android.graphics.Bitmap>?): Boolean =
+            size > MAX
+    }
+
+    private fun key(path: String): String {
+        val f = File(path)
+        return "$path@${f.lastModified()}:${f.length()}"
+    }
+
+    @Synchronized
+    fun get(path: String): android.graphics.Bitmap? =
+        map[key(path)]?.takeIf { !it.isRecycled }
+
+    @Synchronized
+    fun put(path: String, bmp: android.graphics.Bitmap) {
+        map[key(path)] = bmp
     }
 }
 
@@ -2485,10 +2572,33 @@ private fun WebmPetView(skin: PetSkin, phase: String, scale: Float) {
     }
     val loop = phase == "idle" || phase == "busy"
     val html = remember(path, loop) { petVideoHtml(path, loop) }
+    /**
+     * 视频是否真的出帧（null = 还在等）。
+     *
+     * 🚨 2026-12-13：旧实现「轮询 30 次仍没就绪 ⇒ 兜底 alpha=1」是假兜底——alpha 只决定
+     * **合成**，video 没解出帧时那块区域照样是空的：桌宠等于消失，且没有任何回落。
+     * 现在把判据改成**真出帧**（readyState >= 3）才算成功，否则降级成静态立绘
+     * （皮肤都有 idle.png），屏幕右下角永远有东西。
+     */
+    // 注意：状态对象不按 path 重建——AndroidView 的 WebViewClient 闭包捕获的是同一个
+    // State；按 path remember 会让换片后的回调写到已废弃的旧 State 上。
+    var videoReady by remember { mutableStateOf<Boolean?>(null) }
+    LaunchedEffect(path) { videoReady = null }
+    if (videoReady == false) {
+        // 降级静态立绘：淡入而不是硬切（视频块 alpha 一直是 0，硬切会显得突兀）
+        val fade = remember { Animatable(0f) }
+        LaunchedEffect(Unit) { fade.animateTo(1f, tween(180)) }
+        Box(Modifier.alpha(fade.value)) {
+            SkinPetImage(skin = skin, busy = phase == "busy" || phase == "done" || phase == "failed")
+        }
+        return
+    }
     AndroidView(
         modifier = Modifier.size(96.dp * scale, 128.dp * scale),
         factory = { ctx ->
+            val holder = WebmPageTag()
             android.webkit.WebView(ctx).apply {
+                tag = holder
                 setBackgroundColor(android.graphics.Color.TRANSPARENT)
                 // 首帧前不可见（与覆盖层同因，见 DshPetOverlay.buildWebView 的长注释）：
                 // video WebView 冷启动同样会先画出浅色/杂色底。只在首次装载时置 0，
@@ -2507,21 +2617,31 @@ private fun WebmPetView(skin: PetSkin, phase: String, scale: Float) {
                 webViewClient = object : android.webkit.WebViewClient() {
                     override fun onPageFinished(view: android.webkit.WebView, url: String?) {
                         super.onPageFinished(view, url)
-                        // 等 video.readyState >= HAVE_FUTURE_DATA(3) 再淡入；最多轮询 30 次
-                        // （约 1.5s）后兜底显示——宁可显示一个空透明块，也不能让宠物消失。
+                        // 等 video.readyState >= HAVE_FUTURE_DATA(3) 再淡入；30 次
+                        // （约 1.5s）仍不就绪 ⇒ 判失败，交给上面的静态立绘兜底。
+                        // token 区分页面代次：换片后上一页残留的 poll 自动失效。
+                        val token = ++holder.token
                         var tries = 0
+                        var done = false
                         fun poll() {
-                            if (view.alpha >= 1f) return
+                            if (done || holder.token != token) return
                             view.evaluateJavascript(
                                 "(function(){var v=document.querySelector('video');return v?v.readyState:-1})()",
                             ) { raw ->
+                                if (holder.token != token) return@evaluateJavascript
                                 val st = raw?.trim()?.toIntOrNull() ?: -1
-                                if (st >= 3) {
-                                    view.animate().alpha(1f).setDuration(120L).start()
-                                } else if (tries++ < 30) {
-                                    view.postDelayed({ poll() }, 50L)
-                                } else {
-                                    view.alpha = 1f
+                                when {
+                                    st >= 3 -> {
+                                        done = true
+                                        videoReady = true
+                                        view.animate().alpha(1f).setDuration(120L).start()
+                                    }
+                                    tries++ < 30 -> view.postDelayed({ poll() }, 50L)
+                                    else -> {
+                                        done = true
+                                        Log.w("ChatPet", "webm 未出帧（readyState=$st），降级静态立绘：$path")
+                                        videoReady = false
+                                    }
                                 }
                             }
                         }
@@ -2531,9 +2651,10 @@ private fun WebmPetView(skin: PetSkin, phase: String, scale: Float) {
             }
         },
         update = { wv ->
-            if (wv.tag != html) {
-                val firstLoad = wv.tag == null
-                wv.tag = html
+            val holder = wv.tag as? WebmPageTag ?: return@AndroidView
+            if (holder.html != html) {
+                val firstLoad = holder.html == null
+                holder.html = html
                 if (firstLoad) {
                     // 只在首次装载置 0；显示由 onPageFinished 的 readyState 轮询驱动（自带兜底）
                     wv.alpha = 0f
@@ -2544,6 +2665,9 @@ private fun WebmPetView(skin: PetSkin, phase: String, scale: Float) {
         },
     )
 }
+
+/** WebmPetView 的 WebView tag：记录已装载 HTML + 页面代次（换片时让旧 poll 失效）。 */
+private class WebmPageTag(var html: String? = null, var token: Int = 0)
 
 /** 透明背景 <video> 宿主页：src 用相对名（baseURL 指向皮肤目录），loop 由相位决定。 */
 private fun petVideoHtml(videoPath: String, loop: Boolean): String {
@@ -2558,16 +2682,18 @@ private fun petVideoHtml(videoPath: String, loop: Boolean): String {
 /** 解码皮肤素材：压到 384px 长边（96dp 渲染足够），失败静默回落默认图标。
  *  ⚠️ 占位兜底：边长 ≤8px 的图（1×1 透明 PNG 是 JS-only 皮肤的占位）直接判失败——
  *  UI 上看起来就是"没图标"，回落 SmartToy 比显示一张肉眼不可见的图更友好。 */
-private suspend fun decodeSkinImage(path: String?): android.graphics.Bitmap? = path?.let {
-    withContext(Dispatchers.IO) {
+private suspend fun decodeSkinImage(path: String?): android.graphics.Bitmap? {
+    if (path == null) return null
+    SkinBitmapCache.get(path)?.let { return it }
+    return withContext(Dispatchers.IO) {
         runCatching {
             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            BitmapFactory.decodeFile(it, bounds)
+            BitmapFactory.decodeFile(path, bounds)
             if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@runCatching null
             if (bounds.outWidth <= 8 || bounds.outHeight <= 8) return@runCatching null
             var sample = 1
             while (maxOf(bounds.outWidth, bounds.outHeight) / (sample * 2) >= 384) sample *= 2
-            BitmapFactory.decodeFile(it, BitmapFactory.Options().apply { inSampleSize = sample })
-        }.getOrNull()
+            BitmapFactory.decodeFile(path, BitmapFactory.Options().apply { inSampleSize = sample })
+        }.getOrNull()?.also { SkinBitmapCache.put(path, it) }
     }
 }
