@@ -132,6 +132,9 @@ internal object AskUserChannel {
         } finally {
             pending.remove(id)
             glassesChoiceOptions.remove(id)
+            // lease 改造 P3：归还选择题手势租约。放在 ask() 的 finally 覆盖所有出口
+            // （手机点选 / 眼镜作答 / 超时 / 中断）；无眼镜选择题时 acquire 未发生，release 幂等无发送。
+            GlassToolConfirmChannel.global.liveSession()?.imuLease?.releaseChoice(id)
             // 无论手机点选 / 眼镜作答 / 超时 / 中断：都要关眼镜窗 + 归还显示占用。
             // 关窗幂等（手机已作答时眼镜端 respond 已清过一次，再发一次无害）。
             notifyGlassesClose(id)
@@ -162,7 +165,7 @@ internal object AskUserChannel {
             val link = s.cxrLink ?: return false
             val caps = Caps()
             val hint = appContext?.getString(R.string.ask_user_tts_hint) ?: return false
-            AiChannel.encodeTtsPlay(hint).forEach { caps.write(it) }
+            AiChannel.encodeTtsPlay(hint, isFinal = false, seq = AiChannel.nextTtsPlaySeq()).forEach { caps.write(it) }
             val r = s.rawSendCustomCmd(link, AiChannel.TOPIC_TTS_PLAY, caps)
             if (r == 0) {
                 com.rokidlab.phone.glasses.MouthHudFeed.startSynthetic(
@@ -184,15 +187,15 @@ internal object AskUserChannel {
         val link = s.cxrLink ?: return false
         if (GlassesHandshake.supports(LinkProtocol.Cap.TOOL_CONFIRM) == false) return false
         // 手势作答依赖 IMU 数据流 + 规则引擎活着（与工具确认同一套保活，见
-        // GlassToolConfirmChannel.ensureApprovalGestureAlive）：未武装时点头没反应，
-        // 用户会对着选择题白等。失败只记日志，不影响选择题本身下发。
+        // MotionRuleEngine.ensureGestureAlive）：未武装时点头没反应，用户会对着选择题白等。
+        // lease 改造 P3：按 id 租约保活，ask() 的 finally 对称归还（覆盖手机/眼镜作答/超时/中断）。
+        // 失败只记日志，不影响选择题本身下发。
         runCatching {
             com.rokidlab.phone.glasses.MotionRuleEngine.init(s.appContext)
             com.rokidlab.phone.glasses.MotionRuleEngine.start()
-            val staleMs = System.currentTimeMillis() -
-                (com.rokidlab.phone.glasses.MotionBuffer.latest()?.t ?: 0L)
-            if (staleMs > 15_000L) s.deviceControl.sendImuControl(true)
-        }.onFailure { Log.w(TAG, "choice gesture re-arm failed: ${it.message}") }
+            val d = s.imuLease.acquireChoice(id)
+            Log.i(TAG, "choice lease acquire id=$id -> ${d.reason} ${s.imuLease.snapshot()}")
+        }.onFailure { Log.w(TAG, "choice lease acquire failed: ${it.message}") }
         // 选择题同样是模态层：acquire 清场，避免 HUD/图片盖住题目。
         // token 存进映射，作答/超时/中断时原样归还（防与并发的工具确认串味）。
         val gateToken = GlassesDisplayGate.acquire(GlassesDisplayGate.Layer.CONFIRM)

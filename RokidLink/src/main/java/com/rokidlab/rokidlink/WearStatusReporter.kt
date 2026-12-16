@@ -25,6 +25,15 @@ import java.util.concurrent.TimeUnit
  * 复用 LabLinkServer 的 hasActiveSession 判据：无会话时只读属性更新缓存、不发，
  * 下次会话 up 时用 lastReported 对比强制补发。
  *
+ * ## 合腿退出（2026-12-15 省电）
+ * 连续 [FOLD_CONFIRM_TIMES] 次读到 `spread=false` → 回调 [IdleExitGuard.onGlassesFolded]
+ * 走既有 shutdown 退进程。背景：合腿后手机 keepLabLink + 5s ping 保活把
+ * IdleExitGuard 的「手机失联」判据永远喂活，眼镜端合腿后仍单核 ~43% ——
+ * 「用户是否在场」的物理事实（P-sensor）优先于「手机是否在线」的链路信号。
+ * 防抖：单次 false 不触发（防 P-sensor 抖动误杀）；读到 null 不计数也不清零
+ * （属性读失败不该推进也不该撤销已积累的折叠计数）；读到 true 清零。
+ * 展开恢复由手机端 ensureRokidLinkRunning 自动拉起（实测 ~2s），本类无需处理。
+ *
  * 线程：独立 [HandlerThread]，getprop 子进程 + waitFor 在后台线程执行（实测 am/getprop
  * 在回调线程偶发挂起，绝不占主线程/推送线程）。
  */
@@ -39,6 +48,12 @@ internal object WearStatusReporter {
     /** getprop 子进程等待上限，防半开挂死轮询线程 */
     private const val PROP_TIMEOUT_MS = 1_500L
 
+    /**
+     * 合腿确认次数：连续 N 次读到折叠才触发退出（N×POLL_MS ≈ 防抖窗口）。
+     * 2 次 = 4s：足够过滤 P-sensor 抖动，又不会让「摘下即合」的用户等太久。
+     */
+    private const val FOLD_CONFIRM_TIMES = 2
+
     @Volatile
     private var running = false
 
@@ -49,11 +64,28 @@ internal object WearStatusReporter {
     @Volatile
     private var lastReported: Boolean? = null
 
+    /** 连续读到「折叠」的次数（防抖计数，见 [FOLD_CONFIRM_TIMES]） */
+    private var foldedStreak = 0
+
     private val pollRunnable = object : Runnable {
         override fun run() {
             if (!running) return
             try {
                 val wearing = readSpread()
+                // 合腿退出检测（2026-12-15）：物理事实优先于链路信号，见类注释
+                when (wearing) {
+                    false -> {
+                        foldedStreak++
+                        if (foldedStreak == FOLD_CONFIRM_TIMES) {
+                            Log.i(TAG, "fold confirmed x$foldedStreak (${FOLD_CONFIRM_TIMES * POLL_MS}ms) " +
+                                "— request idle exit")
+                            foldedStreak = 0
+                            IdleExitGuard.onGlassesFolded()
+                        }
+                    }
+                    true -> foldedStreak = 0
+                    null -> { /* 读失败：不推进也不撤销折叠计数 */ }
+                }
                 val server = LabLinkServer.active
                 val sessionUp = server?.hasActiveSession == true
                 if (wearing == null) {
@@ -94,6 +126,7 @@ internal object WearStatusReporter {
         handlerThread?.quitSafely()
         handlerThread = null
         lastReported = null
+        foldedStreak = 0
         Log.i(TAG, "WearStatusReporter stopped")
     }
 

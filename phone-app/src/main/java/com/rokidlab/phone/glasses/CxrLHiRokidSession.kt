@@ -614,6 +614,16 @@ class CxrLHiRokidSession(
     internal val deviceControl = com.rokidlab.phone.domain.DeviceControlService(this)
     internal val aiConversation = com.rokidlab.phone.domain.AiConversationService(this)
 
+    /**
+     * IMU 流所有权仲裁器（lease 改造，挂在 session 上：会话重建后自动指向新 deviceControl，
+     * 无静态全局状态）。sender 绑定本会话的 deviceControl，clock 用系统 monotonic 时钟。
+     * P2 阶段只服务常驻开关（syncImuStreamWithRules）；交互入口 P3、probe P4 陆续收敛。
+     */
+    internal val imuLease = ImuStreamLease(
+        sender = { start, keep -> deviceControl.sendImuControl(start, keep) },
+        clock = { android.os.SystemClock.elapsedRealtime() },
+    )
+
     /** L4 工具确认通道（Phase 4：副作用工具的眼镜端用户确认，注入 ApprovalGate） */
     /** Phase 4：副作用工具确认通道 —— 用全局常驻单例（会话重建/清理都不会让通道消失） */
     internal val toolConfirm = com.rokidlab.phone.ai.GlassToolConfirmChannel.global
@@ -1106,6 +1116,9 @@ class CxrLHiRokidSession(
      * 这里用反射取 ExternalAppClient 私有字段 b（IMediaStreamService）绕过黑名单直发。
      */
     internal fun rawSendCustomCmd(link: CXRLink, cmd: String, caps: Caps): Int {
+        // ── 全量下行速率计数（2026-12-15 耗电诊断）：route 判定之前先计数，
+        // 保证 CXR 与 LabLink 双路径都被计入；10s 窗口自动汇总打日志 ──
+        LabDownlinkRouter.noteOutbound(cmd)
         // ── LabLink 下行改道（任务 #4，docs/lablink-protocol-design.md §13）──
         // 本方法是全部下行大流量（图片/HUD/图表/过程/歌词/工具确认/配置/HELLO_REQ）
         // 的下层单点。accepts() 是纯字符串判定：未命中时零额外开销（不触发
@@ -1961,18 +1974,39 @@ class CxrLHiRokidSession(
             asrBridge.ensurePushUp()
             // 同类横扫（审批手势保活）：probe 复活不走 onOpenAppResult，此前只补 IMU 流不补引擎 ——
             // 引擎没 start 时 MotionBuffer 有数据也没人消费（点头确认无反应）。init/start 均幂等。
-            MotionRuleEngine.init(appContext)
-            MotionRuleEngine.start()
-            // IMU 流活性兜底：会话恢复（probe 复活）不走 onOpenAppResult，imu_start 可能永远补不上；
-            // 眼镜端 IMU 默认关 + 断连自停 —— 数据 stale > 15s 时补发拉流（眼镜端幂等，重复 start 会被忽略）
-            appScope.launch(Dispatchers.IO) {
-                runCatching {
-                    val staleMs = System.currentTimeMillis() - (MotionBuffer.latest()?.t ?: 0L)
-                    if (staleMs > 15_000L) {
-                        val r = deviceControl.sendImuControl(true)
-                        Log.i(TAG, "probe: imu stale ${staleMs}ms, re-armed -> $r")
+            //
+            // lease 改造 P4（H1 根治）：门禁从「三个常驻开关」改为「lease 是否有活租约」。
+            // - 常驻开关（抬头/摇头/规则）由 syncImuStreamWithRules 登记 RESIDENT 租约；
+            // - 交互手势（审批/选择题/头动）由 P3 各入口登记 INTERACTION 租约。
+            // probe 只看租约、不自己判断谁该用流 —— 彻底没有 stop 权。删掉的 else 分支曾以
+            // 「数据新鲜但常驻全关」判流该停，而交互手势本身正产生新鲜数据（审批/选择题等待中），
+            // 于是 probe 一停就掐断用户正在做的手势（H1）。停流权只归 reconcile：最后一个 owner
+            // release / TTL 到期才发 stop；显式停流由关开关路径的 syncResident 触发。
+            val lease = imuLease
+            if (lease.hasActive()) {
+                MotionRuleEngine.init(appContext)
+                MotionRuleEngine.start()
+                // IMU 流活性兜底：会话恢复（probe 复活）不走 onOpenAppResult，imu_start 可能永远补不上；
+                // 眼镜端 IMU 默认关 + 断连自停 —— 数据 stale > 15s 时 force 补发 start。
+                // reconcile(force=true) 只在「有租约且流断了」时补发；期望态没变时幂等零发送，
+                // keepAlive 从 RESIDENT 租约自动算，churn 不再有。
+                appScope.launch(Dispatchers.IO) {
+                    runCatching {
+                        val staleMs = System.currentTimeMillis() - (MotionBuffer.latest()?.t ?: 0L)
+                        if (staleMs > 15_000L) {
+                            val d = lease.reconcile(force = true)
+                            Log.i(
+                                TAG,
+                                "probe: imu stale ${staleMs}ms, re-arm via lease (${d.reason}) leases=${lease.snapshot()}",
+                            )
+                        }
                     }
                 }
+            } else {
+                // 无常驻也无交互租约：probe 一律不发 start、不发 stop，只留痕。
+                // 显式停流已由租约归还触发（关开关 → syncResident → release → reconcile 发 stop），
+                // 不再需要 probe 以「数据新鲜度」代理判断。
+                Log.d(TAG, "probe: imu skipped (no active lease)")
             }
             return
         }

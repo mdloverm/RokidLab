@@ -24,6 +24,13 @@ class MuxSession(
     private val listener: Listener,
     /** 任意入站帧到达时回调（keepalive lastRx 对表用），读线程上下文 */
     private val activityHook: Runnable? = null,
+    /**
+     * 帧速率诊断出口（2026-12-15 耗电诊断）：null=完全关闭（默认，测试与生产零开销感知）。
+     * 非 null 时按帧类型+方向计数，每 10s 窗口输出一条速率日志（tx:/rx: 前缀 + DATA 带标志明细）。
+     * 背景：息屏态实测 7700 mux 上 ~260 帧/秒微型帧洪水（12~36B），烧穿蓝牙协议栈，
+     * 但业务层计数全零 —— 需要按帧类型终审洪水成分（PING 回显/WINDOW_UPDATE/小 DATA）。
+     */
+    private val frameLog: ((String) -> Unit)? = null,
 ) {
 
     interface Listener {
@@ -60,6 +67,9 @@ class MuxSession(
 
     private var autoIdCursor = if (isClient) 1 else 2
 
+    /** 最近应答过的 PING opaque（仅 reader 线程写/读）：防旧端回显同一 opaque 造成乒乓 */
+    private var lastRepliedPingOpaque = Int.MIN_VALUE
+
     @Volatile
     var closed = false
         private set
@@ -73,6 +83,9 @@ class MuxSession(
 
     val resyncCount: Int get() = parser.resyncCount
     val pendingBytes: Int get() = queue.totalPendingBytes()
+
+    /** 帧速率计数器（frameLog=null 时恒 null，热路径只有一次可空判） */
+    private val frameRate: TopicRateCounter? = frameLog?.let { TopicRateCounter(it) }
 
     init {
         queue.host = object : SendQueue.Host {
@@ -157,8 +170,8 @@ class MuxSession(
     }
 
     /** 会话级 PING（streamId=0），对端回显。 */
-    fun ping(opaque: Int) {
-        if (!closed) queue.enqueueControl(Frame.ping(opaque))
+    fun ping(opaque: Int, reply: Boolean = false) {
+        if (!closed) queue.enqueueControl(Frame.ping(opaque, reply))
     }
 
     /** 优雅关闭：GoAway 优先出队写完，随后写线程退出。 */
@@ -210,6 +223,7 @@ class MuxSession(
                     output.flush()
                 }
                 framesSent.incrementAndGet()
+                frameRate?.note("tx:${describeFrame(frame)}")
                 // 发送窗口扣减（yamux 语义）：允许短暂透支（帧 ≤ 32KB，窗口 > 0 即可发）
                 if (frame.type == FrameType.DATA && frame.length > 0) {
                     val cur = sendWindows[frame.streamId]
@@ -242,6 +256,7 @@ class MuxSession(
                 val frames = parser.drain()
                 for (f in frames) {
                     framesReceived.incrementAndGet()
+                    frameRate?.note("rx:${describeFrame(f)}")
                     dispatch(f)
                     if (closed || parser.fatal != null) break
                 }
@@ -264,7 +279,18 @@ class MuxSession(
 
     private fun dispatch(f: Frame) {
         when (f.type) {
-            FrameType.PING -> if (!closed) queue.enqueueControl(Frame.ping(f.length))
+            FrameType.PING -> if (!closed) {
+                // 只回应答请求（无 ACK），且同一 opaque 只回一次：
+                // ACK 应答不再回 → 新端-新端不会乒乓；
+                // 旧端（不识别 ACK，收到任何 PING 都回显）会原样弹回同一 opaque →
+                // 被 lastRepliedPingOpaque 去重拦下 → 新旧混跑也不会形成风暴。
+                val isReply = f.flags and FrameFlags.ACK != 0
+                val opaque = f.length
+                if (!isReply && opaque != lastRepliedPingOpaque) {
+                    lastRepliedPingOpaque = opaque
+                    queue.enqueueControl(Frame.ping(opaque, reply = true))
+                }
+            }
             FrameType.GO_AWAY -> {
                 closed = true
                 listener.onGoAway(f.value)
@@ -359,5 +385,24 @@ class MuxSession(
         closed = true
         releaseAll("fatal")
         queue.wake()
+    }
+
+    /** 帧类型诊断描述：类型名 + DATA 上的非零标志（SYN/ACK/FIN/RST），区分小 DATA 与控制帧风暴 */
+    private fun describeFrame(f: Frame): String {
+        val type = when (f.type) {
+            FrameType.DATA -> "DATA"
+            FrameType.WINDOW_UPDATE -> "WINDOW_UPDATE"
+            FrameType.PING -> "PING"
+            FrameType.GO_AWAY -> "GO_AWAY"
+            else -> "EXT"
+        }
+        if (f.type != FrameType.DATA || f.flags == 0) return type
+        val flags = buildList {
+            if (f.flags and FrameFlags.SYN != 0) add("SYN")
+            if (f.flags and FrameFlags.ACK != 0) add("ACK")
+            if (f.flags and FrameFlags.FIN != 0) add("FIN")
+            if (f.flags and FrameFlags.RST != 0) add("RST")
+        }
+        return "DATA[${flags.joinToString("+")}]"
     }
 }

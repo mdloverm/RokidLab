@@ -438,7 +438,9 @@ import com.rokidlab.phone.domain.AiConversationService.Companion.AI_HEARTBEAT_IN
             fun sendTtsPlay(): Int? {
                 if (!abortAiSendIfLinkInvalid(outLink!!, onResult)) return -99
                 val ttsPlayCaps = Caps()
-                AiChannel.encodeTtsPlay(glassSpoken).forEach { ttsPlayCaps.write(it) }
+                // 最终回复：isFinal=true → 眼镜端播完后做对话收尾（续听/息屏）。
+                // 过程话（节点播报/开场白）走 sendTtsToGlass 默认 false，不做收尾。
+                AiChannel.encodeTtsPlay(glassSpoken, isFinal = true, seq = AiChannel.nextTtsPlaySeq()).forEach { ttsPlayCaps.write(it) }
                 val r = outLink!!.sendCustomCmd(AiChannel.TOPIC_TTS_PLAY, ttsPlayCaps)
                 // 口型数据面：眼镜端离线 TTS 手机无 PCM → 文本伪包络（音节节奏鼓包）。
                 // 时长为估算值，实际播完由包络自终止兕底；云萌链路不进这里（ VoiceBroadcast 钩子管）。

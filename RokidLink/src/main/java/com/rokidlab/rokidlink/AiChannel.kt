@@ -122,13 +122,39 @@ object AiChannel {
     }
 
     /**
-     * 编码 tts_play（手机端 → 眼镜端本地 TTS 播报）：[cmd, version, text]
+     * 编码 tts_play（手机端 → 眼镜端本地 TTS 播报）：[cmd, version, text, isFinal?]
      * 注意：v0 载荷为 [cmd, text]，text 是自由文本。为避免 v1 的 version 字段
-     * 与纯数字文本（如播报"1"）歧义，v1 编码恒为 3 字段，
+     * 与纯数字文本（如播报"1"）歧义，v1 编码恒为 3 字段起步，
      * 解码规则见 decodeTtsPlay。
+     *
+     * 第 4 字段 [isFinal]（2026-12-15 可选扩展，不升 SCHEMA_VERSION，旧端忽略多出字段）：
+     * true  = 本条是一轮对话的**最终回复**，播完后眼镜端做播完收尾（续听/息屏）；
+     *         此时**省略第 4 字段**（仍输出 3 字段），完全兼容旧载荷与既有测试。
+     * false = 过程中的**节点播报**（"资料查完了"/"这一步完成了"/开场白等），
+     *         输出第 4 字段 "false"，播完不做任何收尾 —— 否则每段过程话都会触发
+     *         一次官方 startNewTalk，一轮任务里 itemId 一路自增、最后被官方超时 Exit
+     *         （用户看到"对话被关掉"）。
+     * 缺省 true：兼容既有调用点，保持原行为。
+     *
+     * 第 5 字段 [seq]（2026-12-15 可选扩展，不升 SCHEMA_VERSION）：
+     * 单调递增序号，供眼镜端按序号精确识别「同帧双投递」重复。
+     * 传 seq 时第 4 字段必须占位输出 "true"/"false"（不能省略，否则错位）。
+     * 旧端忽略多出字段；seq 缺省不输出，保持旧载荷与既有测试兼容。
      */
-    fun encodeTtsPlay(text: String): List<String> =
-        listOf(CMD_TTS_PLAY, SCHEMA_VERSION.toString(), text)
+    fun encodeTtsPlay(text: String, isFinal: Boolean = true, seq: Int? = null): List<String> =
+        when {
+            seq != null -> listOf(
+                CMD_TTS_PLAY, SCHEMA_VERSION.toString(), text, isFinal.toString(), seq.toString(),
+            )
+            isFinal -> listOf(CMD_TTS_PLAY, SCHEMA_VERSION.toString(), text)
+            else -> listOf(CMD_TTS_PLAY, SCHEMA_VERSION.toString(), text, "false")
+        }
+
+    /** tts_play 序号发号器（手机端发号；眼镜端只读不调用，同源文件保持逐字一致）。 */
+    private val ttsPlaySeq = java.util.concurrent.atomic.AtomicInteger(0)
+
+    /** 取得下一条 tts_play 的单调递增序号（进程内唯一，1 起步）。 */
+    fun nextTtsPlaySeq(): Int = ttsPlaySeq.incrementAndGet()
 
     /**
      * 解析 tts_play 载荷，返回待播报文本。
@@ -141,12 +167,26 @@ object AiChannel {
         return when {
             // v0：[cmd, text]，文本可为任意字符串（含纯数字，如播报"1"）
             fields.size == 2 -> fields[1]
-            // v1：[cmd, version, text]，文本必须为字符串
+            // v1：[cmd, version, text, (isFinal?)]，文本必须为字符串
             fields[1]?.toIntOrNull() == SCHEMA_VERSION && fields[2] != null -> fields[2]
             // 文本字段缺失（非字符串）或未知未来版本：显式拒绝，防止错位解析
             else -> null
         }
     }
+
+    /**
+     * 解析 tts_play 的 isFinal 标志（配合 [encodeTtsPlay] 第 4 字段）。
+     * 缺字段 / 非布尔 / 载荷非法一律按 true（最终回复）处理 —— 兼容旧端与旧载荷，
+     * 保证只有明确标记 false 的过程话才会跳过播完收尾。
+     */
+    fun decodeTtsPlayFinal(fields: List<String?>): Boolean =
+        fields.getOrNull(3)?.toBooleanStrictOrNull() ?: true
+
+    /**
+     * 解析 tts_play 的单调序号（第 5 字段，配合 [encodeTtsPlay] 的 seq 参数）。
+     * 缺字段 / 非整数返回 null —— 调用方应回退旧的内容去重（兼容旧手机端载荷）。
+     */
+    fun decodeTtsPlaySeq(fields: List<String?>): Int? = fields.getOrNull(4)?.toIntOrNull()
 
     /** 解析 quiz_enabled 载荷。
      * @return null = 载荷非法/版本不支持；否则返回开关状态。
@@ -734,9 +774,17 @@ object AiChannel {
         return samples
     }
 
-    /** 编码 IMU 采集控制：[imu_start | imu_stop, version] */
-    fun encodeImuControl(start: Boolean): List<String> =
-        listOf(if (start) CMD_IMU_START else CMD_IMU_STOP, SCHEMA_VERSION.toString())
+    /**
+     * 编码 IMU 采集控制载荷。
+     * 第 3 字段 [screenOffKeepAlive]（2026-12-15 可选扩展，不升 SCHEMA_VERSION，旧手机端发 2 字段 → 此端按 false 处理）：
+     * true = 息屏期间保持 5Hz 采样不自动停；false = 按灭屏宽限自动停流。
+     */
+    fun encodeImuControl(start: Boolean, screenOffKeepAlive: Boolean = false): List<String> =
+        listOf(
+            if (start) CMD_IMU_START else CMD_IMU_STOP,
+            SCHEMA_VERSION.toString(),
+            if (screenOffKeepAlive) "1" else "0",
+        )
 
     /**
      * 解析 IMU 采集控制载荷。
@@ -750,6 +798,13 @@ object AiChannel {
             else -> null
         }
     }
+
+    /**
+     * 解析 imu_ctrl 可选第 3 字段：息屏保活标志（2026-12-15 扩展）。
+     * 旧手机端载荷只有 2 字段 → false，行为与历史版本完全一致。
+     */
+    fun decodeImuControlKeepAlive(fields: List<String?>): Boolean =
+        fields.size >= 3 && fields[2] == "1"
 
     // ── 过程时间线（手机端 → 眼镜端）：AgentStep 步骤流上眼镜 ──
     // 手机侧把「过程」汇聚点（setAgentTraceSink）收到的每个 AgentStep 转成本帧下行，

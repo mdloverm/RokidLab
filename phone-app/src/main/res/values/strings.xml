@@ -1187,6 +1187,16 @@
     <string name="dsh_panel_back">返回插件列表</string>
     <string name="dsh_panel_loading">正在加载插件面板…</string>
     <string name="dsh_panel_fallback_empty">此插件没有注册可渲染的侧栏面板</string>
+    <string name="dsh_plugin_config">插件配置</string>
+    <string name="dsh_plugin_config_empty">此插件没有可配置项</string>
+    <string name="dsh_plugin_config_action">配置</string>
+    <string name="dsh_theme_config_hint">已映射到 Lab：配色方案、皮肤切换、启用开关；其余项仅在主题自带页面内生效</string>
+    <string name="dsh_theme_config_hint_none">此主题的配置项暂未映射到 Lab，仅在主题自带页面内生效</string>
+    <string name="dsh_pet_config_empty">此桌宠没有可配置项</string>
+    <string name="dsh_pet_config_loading">正在准备桌宠配置…</string>
+    <string name="dsh_theme_config_caption">主题配置</string>
+    <string name="dsh_pet_config_caption">桌宠配置</string>
+    <string name="dsh_plugin_version_tag">版本 %1$s</string>
     <string name="plugin_center_fail_not_found">该包在镜像与官方源都不存在（404），可能已下架</string>
     <string name="plugin_center_fail_no_image">包内没有可用的静态图片素材（Live2D/动画类桌宠暂不支持）</string>
     <string name="plugin_center_fail_no_wallpaper">包内没有可用的壁纸图片（可能只是纯色主题包）</string>
@@ -2467,6 +2477,14 @@
     <!-- 开发者工具 -->
     <string name="developer_title">开发者工具</string>
     <string name="developer_subtitle">提交应用到 RokidLab 商店</string>
+    <!-- 开发者模式 · 蓝牙 HCI 逐包日志（排障卡，默认关闭） -->
+    <string name="devtools_hci_log_title">蓝牙 HCI 逐包日志</string>
+    <string name="devtools_hci_log_desc">排障用：记录蓝牙链路每一帧（btsnoop 抓包 + logcat 逐包刷屏）。会冲爆日志缓冲、增加耗电，默认关闭，仅排查蓝牙问题时临时开启。</string>
+    <string name="devtools_hci_log_state_on">当前：开启（点击关闭）</string>
+    <string name="devtools_hci_log_state_off">当前：关闭（点击开启抓包）</string>
+    <string name="devtools_hci_log_restart_hint">已写入系统设置，重启蓝牙（关再开）后生效</string>
+    <string name="devtools_hci_log_need_grant">缺少 WRITE_SECURE_SETTINGS 授权，无法代为开关。请先执行：\nadb shell pm grant %s android.permission.WRITE_SECURE_SETTINGS\n授权后重新进入本页。</string>
+    <string name="devtools_hci_log_open_dev">打开系统开发者选项（手动开关）</string>
     <string name="bug_report">问题反馈</string>
     <string name="bug_report_desc">一键提交到 Gitee Issue，自动附带日志与兼容性诊断</string>
     <string name="bug_report_desc_title">问题描述</string>

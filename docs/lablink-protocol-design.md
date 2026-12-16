@@ -685,6 +685,29 @@ preBuild 六道门禁 + 双端 `compileDebugKotlin` 通过。按约定**未打�
 
 ---
 
+### 14.15 WiFi↔BT 回落 churn 定性结论（2026-12-15，对外/官方侧口径）
+
+**结论：链路反复重建（churn）的根因在底层 RFCOMM 批量断连，App 层不可解 ——
+`WifiRouteCircuitBreaker` 只是缓解（把每次重连的无谓等待从约 2.13s 压到约 0.13s），
+不构成根治，不得记为「已修复」。**
+
+- **现象**：真机对话期间可见 5 次会话重建（churn），间隔 37s~2min41s；每次重建都先
+  `connect(WiFi)` 白等 2s 超时才回落蓝牙隧道（`glassesIp` 持久化在
+  `LabApplication.glassesIp`，即使实际只走蓝牙，每次仍先试 WiFi）。
+- **根因**：底层 RFCOMM 通道被系统/CXR 侧批量关闭（共享 SPP 通道互相争抢等，见
+  §14.9 根因 B 与 §14.10 的 `RFCOMM connection closed, reason=Closed[19]` 记录）。
+  LabLink 走专用 UUID 已能隔离（表现为 EOF + 2~4s 自愈），但「断连本身」由下层触发，
+  App 进程内无法阻止。
+- **App 层已做的缓解**：`WifiRouteCircuitBreaker` —— 连续 2 次 WiFi 建连失败 →
+  熔断 300s（冷却期内跳过 WiFi 直接走蓝牙），冷却到期放一次探测，成功即清零。
+  收益：每次重连不必白等 2s，恢复从 ~2.13s 降到 ~0.13s。
+- **不应宣称**：不要把 churn 记为已根治；不要把熔断当作降低 churn 频率的手段
+  （它只减少每次 churn 的恢复耗时）。
+- **需官方/系统侧解决**：RFCOMM 共享 SPP 通道的争抢/批量断连（本 App 只使用专用
+  UUID 的 LabLink 通道；既有 5556/7660/8849 等仍在同一底层上）。
+
+---
+
 ## 15. 参考规范
 
 - hashicorp/yamux `spec.md`（12B 帧头、四类帧、窗口流控、SYN 免等待语义）

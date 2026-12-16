@@ -42,6 +42,13 @@ internal class KeepAliveManager(
         /** startForeground 被拒后的重试上限与间隔（与 BtTunnelService 同策略） */
         private const val MAX_FOREGROUND_RETRIES = 5
         private const val FOREGROUND_RETRY_INTERVAL_MS = 5_000L
+
+        /**
+         * suspend 唤醒实验专用调试开关（docs/glasses-suspend-bt-wakeup-experiment.md 阶段 2）。
+         * =1 时本类不再持有任何 PARTIAL 锁，让设备验证「服务活着但可睡、入站蓝牙能否唤醒」。
+         * 默认关闭（属性不存在/非"1"），行为与线上完全一致；实验结束置 0 即恢复。
+         */
+        private const val DEBUG_IDLE_WAKELOCK_PROP = "persist.debug.lab.idle_wakelock"
     }
 
     /** PARTIAL_WAKE_LOCK — 防止 CPU 深度休眠导致广播投递失败 */
@@ -216,13 +223,38 @@ internal class KeepAliveManager(
     }
 
     /**
+     * 读实验调试开关。getprop 子进程开销极小且只在 onCreate / 30s 心跳路径被触达，
+     * 正式路径（开关关闭）仅为一次 exec + 读 stdout，可忽略。
+     */
+    private fun debugIdleWakelockEnabled(): Boolean {
+        return try {
+            val p = Runtime.getRuntime().exec(arrayOf("getprop", DEBUG_IDLE_WAKELOCK_PROP))
+            val value = p.inputStream.bufferedReader().use { it.readText().trim() }
+            p.waitFor(1, java.util.concurrent.TimeUnit.SECONDS)
+            p.destroy()
+            value == "1"
+        } catch (e: Exception) {
+            false
+        }
+    }
+
+    /**
      * 获取 PARTIAL_WAKE_LOCK 长期持有（无超时）：只要服务存活就保持 CPU 唤醒，
      * 确保蓝牙隧道/ASR/按键随时可达。
      * 之前用超时获取 + 心跳续期，存在"到期释放→心跳补锁"的空窗：设备在空窗内
      * 休眠后蓝牙 RFCOMM 全断、手机端所有功能连接失败（实测 16:02 眼镜 suspend 后全断）。
      * onDestroy 时释放。
+     *
+     * ⚠️ 心跳的 WakeLock 重取分支（startHeartbeat 内）同样走本函数 —— 门控收在这里
+     * 即可「acquire + 心跳重取」两点同关（只关 acquire 会被心跳补回，见实验方案 §5）。
      */
     fun acquireWakeLock() {
+        if (debugIdleWakelockEnabled()) {
+            Log.i(TAG, "WakeLock acquire suppressed by $DEBUG_IDLE_WAKELOCK_PROP=1 (suspend experiment)")
+            // 开关运行中置位时主动放掉已持有的锁：心跳 ≤30s 内必重入本分支兜底
+            releaseWakeLock()
+            return
+        }
         try {
             val pm = service.getSystemService(Context.POWER_SERVICE) as PowerManager
             wakeLock = pm.newWakeLock(

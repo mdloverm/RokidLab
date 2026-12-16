@@ -140,4 +140,41 @@ class DshThemeImporterTest {
         assertTrue(legacy?.wallpaperId == null && legacy?.petSkinId == null)
         assertTrue(legacy?.tokens?.isEmpty() == true)
     }
+
+    // ── 多皮肤合并显示 / 主题配置 unit 字段（2026-12-16）────────
+
+    @Test
+    fun `resolveUnitSkinKey 支持精确与前导零归一匹配`() {
+        val keys = listOf("01", "02")
+        assertEquals("01", ThemeStore.resolveUnitSkinKey("01", keys))
+        assertEquals("02", ThemeStore.resolveUnitSkinKey("02", keys))
+        assertEquals("02", ThemeStore.resolveUnitSkinKey("2", keys))
+        assertEquals("01", ThemeStore.resolveUnitSkinKey(" 1 ", keys))
+        assertNull(ThemeStore.resolveUnitSkinKey("03", keys))
+        assertNull(ThemeStore.resolveUnitSkinKey(null, keys))
+        assertNull(ThemeStore.resolveUnitSkinKey("", keys))
+        assertNull(ThemeStore.resolveUnitSkinKey("01", emptyList()))
+    }
+
+    @Test
+    fun `groupBySource 同源多皮肤只出一行且激活皮肤优先作代表`() {
+        fun profile(id: String, source: String, skinKey: String?, at: Long) = ThemeProfile(
+            id = id, name = id, source = source,
+            colors = mapOf("bg" to "#111111", "panel" to "#222222", "chat" to "#333333"),
+            importedAt = at, skinKey = skinKey,
+        )
+        val one = profile("dsh-theme-aaa-01", "Eva@1.0", "01", 10)
+        val two = profile("dsh-theme-aaa-02", "Eva@1.0", "02", 10)
+        val other = profile("dsh-theme-bbb", "Nahida@2.0", null, 20)
+        val all = listOf(two, one, other)
+
+        // 未激活：同源取 skinKey 最小者作代表，组按 importedAt 倒序
+        val idle = ThemeStore.groupBySource(all, null)
+        assertEquals(listOf("dsh-theme-bbb", "dsh-theme-aaa-01"), idle.map { it.id })
+
+        // 激活 02：同源代表变成 02，不再重复出现
+        val active02 = ThemeStore.groupBySource(all, "dsh-theme-aaa-02")
+        assertEquals(listOf("dsh-theme-bbb", "dsh-theme-aaa-02"), active02.map { it.id })
+        assertEquals(2, active02.size)
+    }
 }

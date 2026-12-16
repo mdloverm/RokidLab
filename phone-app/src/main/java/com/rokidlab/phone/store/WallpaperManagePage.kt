@@ -20,6 +20,8 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -31,6 +33,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -49,9 +53,7 @@ import com.rokidlab.phone.design.BrewBorder
 import com.rokidlab.phone.design.BrewChat
 import com.rokidlab.phone.design.BrewCoral
 import com.rokidlab.phone.design.BrewMuted
-import com.rokidlab.phone.design.BrewPanel
 import com.rokidlab.phone.design.BrewPanelHi
-import com.rokidlab.phone.design.BrewSuccess
 import com.rokidlab.phone.design.BrewTextBright
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -167,21 +169,28 @@ internal fun WallpaperRow(
             }.getOrNull()
         }
     }
+    val rowShape = RoundedCornerShape(12.dp)
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(12.dp))
-            .background(BrewPanel)
-            .border(1.dp, if (active) BrewChat else BrewBorder, RoundedCornerShape(12.dp))
+            .clip(rowShape)
+            .background(BrewBg)
+            .drawBehind {
+                if (active) {
+                    drawRect(color = BrewChat, size = Size(3.dp.toPx(), size.height))
+                }
+            }
+            .border(1.dp, if (active) BrewChat else BrewBorder, rowShape)
             .clickable(onClick = onClick)
-            .padding(10.dp),
+            .padding(start = 10.dp, end = 8.dp, top = 8.dp, bottom = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Box(
             modifier = Modifier
-                .size(56.dp)
+                .size(44.dp)
                 .clip(RoundedCornerShape(10.dp))
-                .background(BrewPanelHi),
+                .background(BrewPanelHi)
+                .border(1.dp, BrewBorder, RoundedCornerShape(10.dp)),
             contentAlignment = Alignment.Center,
         ) {
             val t = thumb
@@ -194,14 +203,14 @@ internal fun WallpaperRow(
                 )
             }
         }
-        Spacer(Modifier.width(10.dp))
+        Spacer(Modifier.width(9.dp))
         Column(Modifier.weight(1f)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
                     text = wall.name,
                     color = BrewTextBright,
                     fontSize = 13.sp,
-                    fontWeight = FontWeight.Medium,
+                    fontWeight = FontWeight.Bold,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f, fill = false),
@@ -209,31 +218,35 @@ internal fun WallpaperRow(
                 if (active) {
                     Spacer(Modifier.width(6.dp))
                     Text(
-                        stringResource(R.string.wallpaper_manage_active),
-                        color = BrewSuccess,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Bold,
+                        text = stringResource(R.string.wallpaper_manage_active).uppercase(),
+                        color = BrewChat,
+                        fontSize = 8.5.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        letterSpacing = 1.5.sp,
+                        maxLines = 1,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(999.dp))
+                            .border(1.dp, BrewChat.copy(alpha = 0.5f), RoundedCornerShape(999.dp))
+                            .padding(horizontal = 6.dp, vertical = 1.dp),
                     )
                 }
             }
             Text(
                 text = wall.source,
                 color = BrewMuted,
-                fontSize = 11.sp,
+                fontSize = 10.5.sp,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.padding(top = 1.dp),
             )
         }
-        Spacer(Modifier.width(8.dp))
-        Text(
-            text = stringResource(R.string.wallpaper_manage_delete),
-            color = BrewCoral,
-            fontSize = 13.sp,
-            fontWeight = FontWeight.Bold,
-            modifier = Modifier
-                .clip(RoundedCornerShape(8.dp))
-                .clickable(onClick = onDelete)
-                .padding(horizontal = 8.dp, vertical = 6.dp),
+        Spacer(Modifier.width(5.dp))
+        SideIconActionButton(
+            icon = Icons.Filled.Close,
+            contentDescription = stringResource(R.string.wallpaper_manage_delete),
+            tint = BrewCoral,
+            borderColor = BrewBorder,
+            onClick = onDelete,
         )
     }
 }

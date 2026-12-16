@@ -168,4 +168,26 @@ function contains(outer, inner) {
     console.log("ok 4 dpr 换算正确");
 }
 
+// ── 5. 位置锚点 rx/ry 取宠物根节点中心（不被右键菜单并集带偏）─────
+{
+    const petRoot = makeEl({ rect: { left: 200, top: 400, width: 174, height: 206 } });
+    const menu = makeEl({ rect: { left: 215, top: 506, width: 150, height: 128 } });
+    const elements = {
+        "#root *": [petRoot],
+        "body *": [petRoot, menu],
+        ".dsh-pet-root": [petRoot],
+    };
+    const { intervals, reported, win } = boot(elements, 1);
+    attachStyles(win, new Map());
+    intervals[0]();
+    const rect = lastReportedRect(reported);
+    const wantRx = (200 + 174 / 2) / 369;
+    const wantRy = (400 + 206 / 2) / 714;
+    assert(Math.abs(rect.rx - wantRx) < 0.001,
+        "rx 必须取宠物根节点中心而非并集中心：" + rect.rx + " vs " + wantRx);
+    assert(Math.abs(rect.ry - wantRy) < 0.001,
+        "ry 必须取宠物根节点中心而非并集中心：" + rect.ry + " vs " + wantRy);
+    console.log("ok 5 位置锚点取 .dsh-pet-root 中心（菜单不把位置带偏）");
+}
+
 console.log("\nPET RECT SMOKE: ALL GREEN");

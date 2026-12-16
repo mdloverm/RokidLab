@@ -39,6 +39,8 @@ internal object DshThemeBridge {
     private data class ThemeHandle(
         override val pluginId: String,
         override val dispose: () -> Unit,
+        /** theme-register 注册的主题 id（override 句柄为 null）；同 owner 重注册时按它回收旧句柄。 */
+        val themeId: String? = null,
     ) : Handle
 
     private val handles = ConcurrentHashMap<String, Handle>()
@@ -87,13 +89,23 @@ internal object DshThemeBridge {
         } catch (t: Throwable) {
             return Result.failure(IllegalArgumentException("bad theme definition: ${t.message}"))
         }
+        // 2026-12-16 真机修复：同一 owner 重注册同 id（WebView 重建/换肤/重进配置页时，
+        // 旧页面往往没机会跑 JS cleanup，句柄残留在全局 registry）→ 先回收该 owner 的旧句柄
+        // 再注册，否则 dsh-theme-eva 每次自愈都撞 "already registered" 死循环刷屏。
+        // 跨 owner 撞 id 仍按官方契约抛 already registered（不越权拆别人的主题）。
+        val staleKeys = handles.entries
+            .filter { (_, h) -> h is ThemeHandle && h.pluginId == pluginId && h.themeId == def.id }
+            .map { it.key }
+        for (key in staleKeys) {
+            handles.remove(key)?.let { runCatching { it.dispose() } }
+        }
         val disposer = try {
             registry.register(def)
         } catch (t: Throwable) {
             return Result.failure(t)
         }
         val handle = "theme-" + seq.incrementAndGet()
-        handles[handle] = ThemeHandle(pluginId, disposer)
+        handles[handle] = ThemeHandle(pluginId, disposer, def.id)
         return Result.success(handle)
     }
 

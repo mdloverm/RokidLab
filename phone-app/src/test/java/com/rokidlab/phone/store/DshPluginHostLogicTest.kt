@@ -117,6 +117,57 @@ class DshPluginHostLogicTest {
         )
     }
 
+    // ── 配置页 Lab 令牌注入（2026-12-15）──────────────────────
+
+    @Test
+    fun `labConfigTokens 按 Lab 色板输出完整 dsw 变量`() {
+        val light = DshPluginHostLogic.labConfigTokens(com.rokidlab.phone.design.theme.CoolBlue)
+        val dark = DshPluginHostLogic.labConfigTokens(com.rokidlab.phone.design.theme.VelvetDark)
+        // 底色/文字/边框/品牌色均来自 Lab 当前色板（不再落回 host.html 写死的 dsh 深色）
+        assertEquals("#F0F5FF", light["--dsw-alias-bg-base"])
+        assertEquals("#1A2332", light["--dsw-alias-label-primary"])
+        assertEquals("#00D2D3", light["--dsw-alias-brand-primary"])
+        assertEquals("#0B0B0E", dark["--dsw-alias-bg-base"])
+        assertEquals("#F2EFEA", dark["--dsw-alias-label-primary"])
+        assertEquals("#6EE7B7", dark["--dsw-alias-brand-primary"])
+        // 字体与圆角跟 Lab 规范一致
+        assertTrue(light["--dsw-font-family"]!!.contains("JetBrains Mono"))
+        assertEquals("12px", light["--dsw-radius-md"])
+        // 半透明项走 rgba()
+        assertTrue(light["--dsw-alias-bg-mask"]!!.startsWith("rgba("))
+    }
+
+    @Test
+    fun `configThemeSnapshot 亮度推导 colorScheme 且携带 Lab 令牌`() {
+        val light = DshPluginHostLogic.configThemeSnapshot(com.rokidlab.phone.design.theme.CoolBlue)
+        val dark = DshPluginHostLogic.configThemeSnapshot(com.rokidlab.phone.design.theme.VelvetDark)
+        assertEquals("lab-config", light.themeId)
+        assertEquals(
+            com.rokidlab.phone.ai.dsh.DshThemeTokens.ColorScheme.LIGHT,
+            light.colorScheme,
+        )
+        assertEquals(
+            com.rokidlab.phone.ai.dsh.DshThemeTokens.ColorScheme.DARK,
+            dark.colorScheme,
+        )
+        assertEquals(
+            DshPluginHostLogic.labConfigTokens(com.rokidlab.phone.design.theme.CoolBlue),
+            light.tokens,
+        )
+    }
+
+    @Test
+    fun `labConfigTokens 浮层阴影按底色深浅分档 静态常量不覆写`() {
+        val light = DshPluginHostLogic.labConfigTokens(com.rokidlab.phone.design.theme.CoolBlue)
+        val dark = DshPluginHostLogic.labConfigTokens(com.rokidlab.phone.design.theme.VelvetDark)
+        // 阴影是主题相关的：浅底用轻投影，深底保留深投影
+        assertEquals("0 8px 30px rgba(0, 0, 0, 0.14)", light["--dsw-elevation-prominent"])
+        assertEquals("0 8px 30px rgba(0, 0, 0, 0.45)", dark["--dsw-elevation-prominent"])
+        // 契约里的「静态」中性色与字号是常量，不随主题覆写（落回 host.html :root）
+        assertEquals(null, light["--dsw-static-neutral-00"])
+        assertEquals(null, light["--dsw-font-xxs-12"])
+    }
+
     /** 测试辅助：对称还原 jsQuote 输出（只处理本实现产出的转义形态）。 */
     private fun unquoteSimple(q: String): String {
         val body = q.removeSurrounding("\"")

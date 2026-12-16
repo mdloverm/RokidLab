@@ -102,6 +102,11 @@ internal fun DeveloperModeScreen(
         )
         Spacer(modifier = Modifier.height(12.dp))
 
+        // 蓝牙 HCI 逐包日志（排障用，默认关闭；2026-12-15 真机排障驱动）：
+        // 状态实测 + 一键开关 + 无授权引导。HCI 逐包刷屏会把 logcat 缓冲冲到秒级留存。
+        BtHciLogCard()
+        Spacer(modifier = Modifier.height(12.dp))
+
         // 提交应用到商店注册表（表单页）
         SettingsCard(
             title = ctx.getString(R.string.developer_app_submit),

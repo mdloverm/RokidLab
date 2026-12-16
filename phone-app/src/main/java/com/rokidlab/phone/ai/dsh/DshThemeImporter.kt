@@ -457,9 +457,25 @@ internal object DshThemeImporter {
                 base.endsWith(".woff2") || base.endsWith(".woff")
             }.take(6)
             // cinema 文案（gate/skip/confirm 按钮文字）内嵌在 client.js 的平铺语言表里
-            val clientJsText = entries.firstOrNull {
-                it.path.substringAfterLast('/').endsWith("client.js") && it.bytes.size in 1..MAX_ENTRY_BYTES
-            }?.bytes?.toString(Charsets.UTF_8)
+            // 主题配置页（2026-12-15）：包内客户端 bundle（根 client.js 优先，其次 lib/client.js），
+            // 与 cinema/voice bundle 区分；保存后配置页可在 WebView 里渲染主题自己的 settings.section。
+            val clientEntry = entries
+                .filter {
+                    val base = it.path.substringAfterLast('/')
+                    base.endsWith("client.js") && !it.path.contains("node_modules/") &&
+                        it.bytes.size in 1..MAX_ENTRY_BYTES
+                }
+                .minByOrNull { it.path.count { c -> c == '/' } }
+            val clientJsText = clientEntry?.bytes?.toString(Charsets.UTF_8)
+            // 可映射字段：主题自带的配色变体（body.<class> 规则块）静态提取成 Lab 色板
+            val themePalettes = clientEntry?.let { e ->
+                runCatching { CssThemeParser.extractPalettes(e.bytes.toString(Charsets.UTF_8), cssVars) }
+                    .getOrDefault(emptyMap())
+            }.orEmpty()
+            val themeCapabilities = if (clientEntry != null) DshPetSkinImporter.pickCapabilities(entries) else emptyList()
+            if (themePalettes.isNotEmpty()) {
+                Log.i(TAG, "theme palettes: ${themePalettes.keys.joinToString(",")}")
+            }
             // 14:19：unit 本体会由 boot.html 在 WebView 里从 bundle 闭包自吐，
             // unit.json 退化为只提供 strings（UI 文案）+ 老包兜底。解析失败不再是
             // 「不启用动画」的理由——只要 cinema.js 在，就交给壳去拿 unit。
@@ -528,8 +544,14 @@ internal object DshThemeImporter {
                 var fontsRel: String? = null
                 var unitJsonRel: String? = null
                 var splashRel: String? = null
+                var clientRel: String? = null
                 var writeError: String? = null
                 try {
+                    // 主题配置页 client（与 cinema/voice 分开，原样字节落盘）
+                    clientEntry?.let {
+                        File(stage, "client.js").writeBytes(it.bytes)
+                        clientRel = "client.js"
+                    }
                     iconBytes?.let {
                         File(stage, "icon.img").writeBytes(it)
                         iconRel = "icon.img"
@@ -634,6 +656,9 @@ internal object DshThemeImporter {
                     fontsDir = abs(fontsRel),
                     unitJsonPath = abs(unitJsonRel),
                     splashPath = abs(splashRel),
+                    clientPath = abs(clientRel),
+                    capabilities = if (clientRel != null) themeCapabilities else emptyList(),
+                    palettes = themePalettes,
                 )
                 when (val r = ThemeStore.saveImported(ctx, profile)) {
                     is ThemeStore.ImportResult.Ok -> {

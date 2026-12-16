@@ -506,51 +506,36 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun setAdbProperty() {
-        try {
-            Runtime.getRuntime().exec(arrayOf("setprop", "service.adb.tcp.port", "5555"))
-            Thread.sleep(300)
-        } catch (e: Exception) {
-            Log.e(TAG, getString(R.string.log_setprop_failed, e.message))
-        }
-    }
-
     private fun enableAdbTcp() {
         // ADB 启用已由 BtTunnelService 统一负责（Service 保留），运行中不再重复启动，
         // 避免并发线程反复 ctl.restart adbd。
         if (isServiceRunning(BtTunnelService::class.java)) return
         // 防重入：网络回调/onResume 可能多次触发 startSetup，线程尚存活时不再新建
         if (enableAdbThread?.isAlive == true) return
+        // adbd 重启统一交给 BtTunnelService.ensureAdbTcp()（全局单飞 + 已监听跳过）：
+        // 旧写法在这里自己 ctl.restart，与服务侧线程各杀一次 adbd，把 5555 空窗拉长。
+        BtTunnelService.ensureAdbTcp(this)
         val thread = Thread {
-            Log.i(TAG, getString(R.string.log_try_enable_adb_tcp))
-
-            setAdbProperty()
-
-            for (attempt in 1..3) {
+            // 只轮询等结果更新 UI（最长 15s ≈ 3 轮 ×(1+4)s 的重启探测上限）
+            for (wait in 1..15) {
                 if (Thread.currentThread().isInterrupted) return@Thread
-                Log.i(TAG, getString(R.string.log_try_attempt, attempt))
-                tryExec("setprop", "ctl.restart", "adbd")
-
-                for (wait in 1..4) {
-                    if (Thread.currentThread().isInterrupted) return@Thread
-                    try {
-                        Thread.sleep(1000)
-                    } catch (e: InterruptedException) {
-                        // onDestroy 中断本线程时优雅退出：未捕获的 InterruptedException
-                        // 会把整个进程打崩（FATAL EXCEPTION: enable-adb-tcp），
-                        // 导致 BtTunnelService/KeyButtonService/AsrPushServer 全部随进程死亡。
-                        Thread.currentThread().interrupt()
-                        Log.i(TAG, getString(R.string.log_interrupted))
-                        return@Thread
+                try {
+                    Thread.sleep(1000)
+                } catch (e: InterruptedException) {
+                    // onDestroy 中断本线程时优雅退出：未捕获的 InterruptedException
+                    // 会把整个进程打崩（FATAL EXCEPTION: enable-adb-tcp），
+                    // 导致 BtTunnelService/KeyButtonService/AsrPushServer 全部随进程死亡。
+                    Thread.currentThread().interrupt()
+                    Log.i(TAG, getString(R.string.log_interrupted))
+                    return@Thread
+                }
+                if (isAdbTcpListening()) {
+                    Handler(Looper.getMainLooper()).post {
+                        setDotColor(DOT_READY)
+                        statusText.text = getString(R.string.status_ready)
                     }
-                    if (isAdbTcpListening()) {
-                        Handler(Looper.getMainLooper()).post {
-                            setDotColor(DOT_READY)
-                            statusText.text = getString(R.string.status_ready)
-                        }
-                        Log.i(TAG, getString(R.string.log_adb_tcp_enabled, attempt, wait))
-                        return@Thread
-                    }
+                    Log.i(TAG, getString(R.string.log_adb_tcp_enabled, 1, wait))
+                    return@Thread
                 }
             }
 
@@ -560,19 +545,9 @@ class MainActivity : Activity() {
                 Log.w(TAG, getString(R.string.log_retry_failed))
             }
         }.apply {
-            name = "enable-adb-tcp"
+            name = "enable-adb-tcp-ui"
             enableAdbThread = this
             start()
-        }
-    }
-
-    private fun tryExec(vararg cmd: String) {
-        try {
-            val p = Runtime.getRuntime().exec(cmd)
-            p.waitFor(2, java.util.concurrent.TimeUnit.SECONDS)
-            p.destroy()
-        } catch (e: Exception) {
-            Log.d(TAG, getString(R.string.log_command_failed, cmd.joinToString(" ")))
         }
     }
 

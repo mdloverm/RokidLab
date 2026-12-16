@@ -132,7 +132,7 @@ $env:JAVA_HOME = "C:\Program Files\Eclipse Adoptium\jdk-17.0.11.9-hotspot"
 ### 安装
 
 ```powershell
-adb -s 9fc033b0 install -r phone-app/build/outputs/apk/debug/RokidLab-v6.2-debug.apk   # 手机（版本号以 phone-app/build.gradle.kts 的 versionName 为准）
+adb -s 9fc033b0 install -r phone-app/build/outputs/apk/debug/RokidLab-v6.3-debug.apk   # 手机（版本号以 phone-app/build.gradle.kts 的 versionName 为准）
 adb -s 1901092534015091 install RokidLink/build/outputs/apk/debug/RokidLink-debug.apk   # 眼镜
 ```
 

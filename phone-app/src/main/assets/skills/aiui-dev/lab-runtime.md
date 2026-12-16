@@ -18,7 +18,7 @@
    - **手机上先看不用装**：刚写完的项目直接 open_aiui_app(target=phone, appName=项目名) 就会就地打包并浮出演示卡片 —— 改一版看一眼只要几秒，确认满意了再 install_aiui_project 送到眼镜。
    - install_aiui_project 只负责打包推送到眼镜（只推不自动开）。
 3. **改已有项目**先 read_code_file 读回真源码（只传 project 返回清单，带 file 读全文），只改受影响处后同名覆盖写回再重装。禁止凭印象整页重编。
-4. **多页面项目**：结构固定 `app.json` + `pages/<页面名>/<页面名>.ink`；app.json 的 `pages` 数组列全页面路径、第一个是首页，**增删页面/改页面名后必须同步 pages 数组**（否则眼镜渲染层找不到入口报错）。页面跳转用 `Lab.callTool('open_aiui_page', { page: 'pages/settings/settings' })`（**不是** window.location）。生成顺序：先写 app.json 填满 pages，再逐页写 .ink，最后 install_aiui_project 打包。
+4. **多页面项目**：结构固定 `app.json` + `pages/<页面名>/<页面名>.ink`；app.json 的 `pages` 数组列全页面路径、第一个是首页，**增删页面/改页面名后必须同步 pages 数组**（否则眼镜渲染层找不到入口报错）。⚠️ **不要写页面跳转调用**：`Lab.callTool('open_aiui_page', ...)` 这个工具**不存在**（调了必报 unknown tool）——Lab 工具面没有页面跳转工具；需要多视图时用**单页内状态切换**（同一 .ink 里用变量控制显示哪块），不要依赖 `window.location` 或编造跳转工具名。生成顺序：先写 app.json 填满 pages，再逐页写 .ink，最后 install_aiui_project 打包。
 
 ### 单次输出硬上限（★大文件出错根因）
 
@@ -245,7 +245,7 @@ page { width: 450px; height: 360px; background-color: #000000FF; overflow: hidde
 
 ### 9.02 工具清单与开放边界
 
-**不开放的只有 6 个**：`open_aiui_app`（页面打开自己＝自指递归）、`list_sessions` / `read_session` / `session_trace`（会读到用户的全部会话与完整事件流，页面是第三方制品不该能批量枚举导出）、`research_subtask`（只读子代理）/ `execute_subtask`（**write 型子代理**，能写本机状态——比 research_subtask 更危险，2026-10-02 加入）。调它们只会收到明确的拒绝文案，**别把它当成工具名写错**。
+**不开放的只有 8 个**：`open_aiui_app`（页面打开自己＝自指递归）、`list_sessions` / `read_session` / `session_trace`（会读到用户的全部会话与完整事件流，页面是第三方制品不该能批量枚举导出）、`research_subtask`（只读子代理）/ `execute_subtask`（**write 型子代理**，能写本机状态——比 research_subtask 更危险，2026-10-02 加入）、`dispatch_role_task` / `dispatch_write_role_task`（多角色派活：一次调用会再发起若干次模型调用，页面侧看不到过程也无法取消）。调它们只会收到明确的拒绝文案，**别把它当成工具名写错**（以 `list_tools` 实时清单为准）。
 ⚠️ `shell` 域与 `screen` 域是**带闸门开放**（2026-10-01 起）：能调用，但**每一次都会先向用户弹确认**，用户同意才执行、问不到用户（眼镜/手机都无确认通道）直接拒。页面里调用它们**不会**立刻执行——回调会等到用户点头或超时拒绝；⚠️ 超时可能较长（等用户确认），不要在页面里连续重试刷确认框。
 　· **`shell` 域全部 16 个**：`run_shell`、`install_packages`、`restore_container`、`snapshot_container`、`save_script`、`list_scripts`、`run_script`、`delete_script`、`start_web_preview`、`stop_web_preview`、`list_runs`、`read_run_output`、`write_run_input`、`stop_run`、`ffmpeg_convert`、`ffmpeg_probe`
 　　（2026-10-23 审计修：曾写"14 个"漏了 `ffmpeg_convert`/`ffmpeg_probe`。⚠️ 数字会随新增工具继续漂，**判据以 `list_tools` 实时清单为准**，本文数字只是快照。）

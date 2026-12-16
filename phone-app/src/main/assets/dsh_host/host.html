@@ -20,20 +20,81 @@
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no" />
 <style>
+  /* 配置页等宽字体（2026-12-15）：与 Compose 端 JetBrains Mono 同款，随 assets 携带 */
+  @font-face {
+    font-family: "JetBrains Mono";
+    src: url("fonts/jetbrains_mono_regular.ttf") format("truetype");
+    font-weight: 100 500;
+    font-style: normal;
+    font-display: swap;
+  }
+  @font-face {
+    font-family: "JetBrains Mono";
+    src: url("fonts/jetbrains_mono_bold.ttf") format("truetype");
+    font-weight: 600 900;
+    font-style: normal;
+    font-display: swap;
+  }
   /* dsh web 控制台的别名变量（官方 DesktopPetCard.module.css 等插件 CSS 都引用它们）：
-     深色主题取值对齐 dsh 控制台观感，让插件自带 CSS 原样生效。 */
+     深色主题取值对齐 dsh 控制台观感，让插件自带 CSS 原样生效。
+     2026-12-15 补全：桌宠/主题设置页 CSS 还引用 bg-layer-1、border-l1、button-info-fill、
+     interactive-bg-*/state-*/radius/elevation 等，缺变量会让声明在计算期失效（输入框/面板
+     透明、主按钮无底色），真机看起来“乱七八糟”。这里按深色 dsh 控制台取值一次补齐。 */
   :root {
+    --dsw-alias-bg-base: #17191d;
+    --dsw-alias-bg-primary: #17191d;
+    --dsw-alias-bg-layer-1: #1a1c21;
     --dsw-alias-bg-layer-2: #1e2025;
     --dsw-alias-bg-layer-3: #232529;
+    --dsw-alias-bg-overlay: #232529;
+    --dsw-alias-bg-mask: rgba(0, 0, 0, 0.55);
+    --dsw-alias-bg-multi-select: rgba(77, 107, 254, 0.16);
+    --dsw-alias-bg-skeleton: rgba(255, 255, 255, 0.08);
     --dsw-alias-bg-module-platform: rgba(255, 255, 255, 0.08);
+    --dsw-alias-border-l1: rgba(255, 255, 255, 0.06);
     --dsw-alias-border-l2: rgba(255, 255, 255, 0.10);
+    --dsw-alias-border-l3: rgba(255, 255, 255, 0.16);
+    --dsw-alias-border-l4: rgba(255, 255, 255, 0.22);
     --dsw-alias-border-secondary: rgba(255, 255, 255, 0.14);
+    --dsw-alias-separator-primary: rgba(255, 255, 255, 0.08);
     --dsw-alias-label-primary: #ececec;
     --dsw-alias-label-secondary: #b4b8bf;
     --dsw-alias-label-tertiary: #7f848c;
+    --dsw-alias-label-caption: #70757d;
     --dsw-alias-label-dimmed: rgba(255, 255, 255, 0.35);
     --dsw-alias-label-error: #e5695c;
+    --dsw-alias-label-inverse: #17191d;
+    --dsw-alias-label-primary-foreground: #ffffff;
     --dsw-alias-brand-primary: #4d6bfe;
+    --dsw-alias-brand-text: #8ea2ff;
+    --dsw-alias-interactive-bg-hover: rgba(255, 255, 255, 0.06);
+    --dsw-alias-interactive-bg-hover-solid: rgba(255, 255, 255, 0.12);
+    --dsw-alias-interactive-bg-active: rgba(77, 107, 254, 0.16);
+    --dsw-alias-interactive-bg-hover-danger: rgba(229, 105, 92, 0.16);
+    --dsw-alias-state-business-primary: #4d6bfe;
+    --dsw-alias-state-business-tertiary: rgba(77, 107, 254, 0.14);
+    --dsw-alias-state-error-primary: #e5695c;
+    --dsw-alias-state-error-secondary: rgba(229, 105, 92, 0.5);
+    --dsw-alias-state-success-primary: #4fbf5c;
+    --dsw-alias-state-warn-primary: #ffb700;
+    --dsw-alias-button-info-fill: #4d6bfe;
+    --dsw-alias-button-info-hover: #5f7bff;
+    --dsw-alias-tooltip-bg: #2a2d33;
+    --dsw-elevation-prominent: 0 8px 30px rgba(0, 0, 0, 0.45);
+    --dsw-focus-ring-color: #4d6bfe;
+    --dsw-font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    --dsw-font-s-14: 14px;
+    --dsw-font-xxs-12: 12px;
+    --dsw-font-xxxs-11: 11px;
+    --dsw-radius-xs: 4px;
+    --dsw-radius-sm: 6px;
+    --dsw-radius-md: 10px;
+    --dsw-radius-xl: 14px;
+    --dsw-radius-panel: 14px;
+    --dsw-static-neutral-00: #ffffff;
+    --dsw-static-neutral-bluish-00: #ffffff;
+    --dsw-specific-bubble: #1e2025;
+    --dsw-specific-input-major: #1a1c21;
     color-scheme: dark;
   }
   * { box-sizing: border-box; }
@@ -75,6 +136,29 @@
   /* 设置卡片槽容器（settings.plugin.item 等，插件自带 CSS module 出卡片样式） */
   .dsh-cards { padding: 8px 12px; display: flex; flex-direction: column; gap: 8px; }
   .dsh-cards > * { margin: 0; }
+  /* 配置页容器（2026-12-15）：dsh-pet 等插件的设置页用 @container 做窄屏折叠，
+     必须给容器容器查询上下文，否则手机上仍是 4 列挤在一起；同时统一内边距留白。 */
+  .dsh-config { padding: 12px 12px 28px; container-type: inline-size; }
+  /* 配置模式净化（2026-12-15）：主题 client 的 apply 会在 body 上挂装饰浮层
+     （水印/加载板/背景层等，均 aria-hidden）与伪元素背景；它们属于主界面皮肤，
+     叠在设置表单上会显得凌乱。只清理 body 直属装饰层，不影响配置页自身 DOM。
+     配置页配色令牌由 Kotlin 侧 DshPluginHostLogic.labConfigTokens 按 Lab 当前 17 色板
+     注入（inline style 覆盖上面 :root 基线），因此冰蓝/丝绒等内置主题也跟随。 */
+  html.dsh-config-mode body {
+    background: transparent !important;
+    color: var(--dsw-alias-label-primary);
+    font-family: var(--dsw-font-family, "JetBrains Mono", ui-monospace, monospace);
+  }
+  html.dsh-config-mode body::before,
+  html.dsh-config-mode body::after { display: none !important; }
+  html.dsh-config-mode body > [aria-hidden="true"] { display: none !important; }
+  html.dsh-config-mode .dsh-config { padding: 2px 12px 28px; }
+  html.dsh-config-mode .dsh-config input,
+  html.dsh-config-mode .dsh-config textarea,
+  html.dsh-config-mode .dsh-config button,
+  html.dsh-config-mode .dsh-config select {
+    font-family: inherit;
+  }
 </style>
 </head>
 <body>

@@ -167,6 +167,16 @@ class LabLinkServer(
     val sessionsOpened = AtomicLong(0)
     val authFailures = AtomicLong(0)
 
+    /**
+     * 上行速率计数（2026-12-15 耗电诊断）：眼镜→手机 LabLink 侧的每通道发送。
+     * 合腿退出后本类不再跑；展开息屏态若 lablink-writer 仍高 CPU，这里的
+     * 10s 窗口日志直接给出「是哪个通道在灌」——ctl（wear report）/asr（文本流）。
+     * key 用 [Channels.nameOf] 的通道名（ctl/asr/confirm/media/bulk），两端日志对账。
+     */
+    val uplinkRate = com.rokidlab.protocol.TopicRateCounter(
+        log = { log("uplink rate: $it") },
+    )
+
     // ── 生命周期 ──
 
     fun start(): Boolean {
@@ -250,6 +260,7 @@ class LabLinkServer(
                 isClient = false,
                 listener = sessionListenerFor(slot),
                 onKeepaliveWarning = { detail -> log("keepalive warning: $detail ${snapshot()}") },
+                onFrameRateLog = { detail -> log("frame rate: $detail") },
             )
             // 🚨 会话对象必须在 endpoint.start() 之前放进槽：start() 立刻启动 reader 线程，
             // 手机端 AUTH 一完成就发 SYN，onStreamOpened 可能早于 onSessionUp 到达。
@@ -433,6 +444,7 @@ class LabLinkServer(
         if (!hasActiveSession) return false
         if (pendingUpstream.get() >= MAX_PENDING_UPSTREAM) return false
         val session = synchronized(sessionLock) { currentSession } ?: return false
+        uplinkRate.note(Channels.nameOf(streamId)) // 诊断：已确认提交才计数（含 sendUp/通告/ASR）
         pendingUpstream.incrementAndGet()
         upstreamWriter.execute {
             try {
@@ -541,7 +553,7 @@ class LabLinkServer(
         return "lablink{up=$hasActiveSession remote=${session?.remote ?: "-"} " +
             "tx=${mux?.framesSent ?: 0} rx=${mux?.framesReceived ?: 0} " +
             "latestDropped=${mux?.latestCoalesced ?: 0} sessions=${sessionsOpened.get()} " +
-            "authFail=${authFailures.get()}}"
+            "authFail=${authFailures.get()} uplinkTotal=${uplinkRate.grandTotal()}}"
     }
 
     private fun log(message: String) {

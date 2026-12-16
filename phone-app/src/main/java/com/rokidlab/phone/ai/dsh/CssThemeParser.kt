@@ -63,6 +63,63 @@ internal object CssThemeParser {
         return out
     }
 
+    /**
+     * 主题自带的「配色变体」提取（2026-12-15，主题可映射字段）：不少 dsh 主题把可切换的
+     * 色板写在 `body.<主题类> { --accent: ... }` 规则块里（如 endfield 的武陵青/重燃赤），
+     * 默认配色写在普通 `body { ... }` 块里。这里静态扫描这些规则，按「变体 id → Lab 17 槽位」
+     * 预先映射好，供配置页写入 `palette` 设置时直接换色。
+     *
+     * 纯 JVM、不执行 JS；识别不出默认块或至少一个变体 → 空表（调用方如实回退）。
+     */
+    fun extractPalettes(text: String, baseVars: Map<String, String>): Map<String, Map<String, String>> {
+        if (text.isBlank()) return emptyMap()
+        val cleaned = text.replace(Regex("/\\*.*?\\*/", RegexOption.DOT_MATCHES_ALL), " ")
+        // 显式映射表：const PALETTE_CLASSES = { wuling: 'theme-endfield-wuling', ... }
+        val classMap = LinkedHashMap<String, String>()
+        Regex("PALETTE_CLASSES\\s*=\\s*\\{([^{}]*)\\}")
+            .find(cleaned)?.groupValues?.get(1)?.let { block ->
+                Regex("([A-Za-z0-9_-]+)\\s*:\\s*['\"]([A-Za-z0-9_-]+)['\"]")
+                    .findAll(block).forEach { classMap[it.groupValues[1]] = it.groupValues[2] }
+            }
+        val ruleRe = Regex("(?:^|[{};\\s])body(\\.([A-Za-z0-9_-]+))?\\s*\\{([^{}]*)\\}")
+        val defaultBlock = LinkedHashMap<String, String>()
+        val variantBlocks = LinkedHashMap<String, LinkedHashMap<String, String>>()
+        for (m in ruleRe.findAll(cleaned)) {
+            val cls = m.groupValues[2]
+            val vars = extractVars(m.groupValues[3])
+            if (vars.isEmpty()) continue
+            if (cls.isEmpty()) {
+                defaultBlock.putAll(vars)
+            } else if (vars.values.any { parseColor(it, vars) != null }) {
+                variantBlocks.getOrPut(cls) { LinkedHashMap() }.putAll(vars)
+            }
+        }
+        if (variantBlocks.isEmpty()) return emptyMap()
+        val classToId = HashMap<String, String>()
+        classMap.forEach { (id, cls) -> classToId[cls] = id }
+        // 没有显式映射表时取类名末段（theme-endfield-wuling → wuling）
+        variantBlocks.keys.forEach { cls -> classToId.getOrPut(cls) { cls.substringAfterLast('-') } }
+
+        // baseVars 先叠回普通 body 块：整文件扫描时同名变量是「后者覆盖」，
+        // 默认强调色会被文件后面的变体块污染，必须用默认块还原。
+        val base = LinkedHashMap(baseVars)
+        base.putAll(defaultBlock)
+        val defaultMapped = mapTheme(base)?.slots ?: return emptyMap()
+        val defaultId = Regex("palette\\s*:\\s*['\"]([A-Za-z0-9_-]+)['\"]")
+            .find(cleaned)?.groupValues?.get(1) ?: "default"
+        val out = LinkedHashMap<String, Map<String, String>>()
+        out[defaultId] = defaultMapped
+        for ((cls, vars) in variantBlocks) {
+            val id = classToId[cls] ?: continue
+            if (id == defaultId) continue
+            val merged = LinkedHashMap(base)
+            merged.putAll(vars)
+            val slots = mapTheme(merged)?.slots ?: continue
+            if (slots != defaultMapped) out[id] = slots
+        }
+        return if (out.size >= 2) out else emptyMap()
+    }
+
     private val VAR_REF = Regex("var\\(\\s*--([A-Za-z0-9_-]+)\\s*(?:,\\s*([^)]+))?\\)")
 
     /**

@@ -193,6 +193,41 @@ class MuxLoopbackTest {
     }
 
     @Test
+    fun `ping reply does not loop back into ping-pong storm`() {
+        // 回归 2026-12-15 真机 ~2200fps 帧洪水：PING 应答曾被对端再回显 → 两端无限乒乓。
+        // 修复后：请求有且仅有一个应答，应答（ACK 标志）不再回。
+        val rig = pair()
+        rig.client.ping(4321)
+        Thread.sleep(500) // 给乒乓（此前同一时刻可达数千帧）充分时间暴露
+        val clientRx = rig.client.framesReceived.get()
+        val serverRx = rig.server.framesReceived.get()
+        assertEquals("client 应只收到 1 个 ping 应答", 1L, clientRx)
+        assertEquals("server 应只收到 1 个 ping 请求", 1L, serverRx)
+        // 隔一段时间不再增长（确认无慢速回弹循环）
+        Thread.sleep(300)
+        assertEquals(1L, rig.client.framesReceived.get())
+        assertEquals(1L, rig.server.framesReceived.get())
+    }
+
+    @Test
+    fun `ack ping is ignored (no reply to reply)`() {
+        val rig = pair()
+        rig.server.ping(7, reply = true) // server 发 ACK 应答帧
+        Thread.sleep(300)
+        assertEquals("client 收到 1 个应答帧", 1L, rig.client.framesReceived.get())
+        assertEquals("client 不得应答 ACK ping", 0L, rig.server.framesReceived.get())
+    }
+
+    @Test
+    fun `ping request and reply carry distinct ack flag`() {
+        assertEquals(0, Frame.ping(5).flags)
+        assertEquals(FrameFlags.ACK, Frame.ping(5, reply = true).flags)
+        assertEquals(FrameType.PING, Frame.ping(5, reply = true).type)
+        // ACK 是白名单标志，校验必须放行（否则应答帧会被对端重同步丢弃）
+        assertTrue(FrameCodec.validate(Frame.VERSION, FrameType.PING, FrameFlags.ACK, 0, 5))
+    }
+
+    @Test
     fun `auto stream ids follow parity - client odd server even`() {
         val rig = pair()
         val c = rig.client.openStream()

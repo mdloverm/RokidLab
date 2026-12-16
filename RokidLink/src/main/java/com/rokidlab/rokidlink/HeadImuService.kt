@@ -27,6 +27,9 @@ import java.util.concurrent.atomic.AtomicBoolean
  *  - 灭屏宽限自动停流（2026-10-24 省电实测：batterystats 归因 sensors=5.55mAh，App 侧
  *    最大单项）：息屏超过 [SCREEN_OFF_STOP_GRACE_MS] 自动停，亮屏且手机端开过流则恢复。
  *    手机端查询/审批路径有 stale 懒重启兜底，规则引擎 tick 遇数据陈旧空转不误触发。
+ *  - 息屏保活（2026-12-15，imu_ctrl 第 3 字段 keepAlive）：常驻消费者（抬头显/摇头息屏/
+ *    头动规则）由手机端 probe 以 keep-alive 显式拉流，息屏只降 5Hz 永不停 —— 消灭旧
+ *    「120s 停 → 探针重开」churn 及其抬头无响应死窗；交互触发的按需拉流仍走宽限停流。
  */
 internal class HeadImuService(
     private val service: KeyButtonService,
@@ -64,13 +67,27 @@ internal class HeadImuService(
         /**
          * 灭屏自动停流宽限（2026-10-24 省电实测驱动，见类注释）。
          * 息屏超过该时长且手机端没有新指令就停流让传感器休眠，亮屏恢复。
-         * 取 2min：覆盖「亮屏→灭屏→又亮屏」的正常交互间隙，只砍长时待机。
          *
-         * ⚠️ 2026-10-28：本机制会被手机端探针周期性抵消（见 SAMPLE_PERIOD_OFF_US 注释）。
-         * 保留它是因为「手机端彻底不在场」时仍能归零；正常存量场景的实际收益来自降频。
+         * 2026-12-15：120s → 30s。120s 取值本为覆盖「亮屏→灭屏→又亮屏」交互间隙，
+         * 但 keepAlive 标志（imu_ctrl 第 3 字段）上线后，常驻消费者（抬头显/摇头息屏/
+         * 头动规则）由手机端显式声明 keep-alive、息屏永不停流 —— 本宽限只剩
+         * 「交互触发的按需拉流（确认弹窗等，偶发于息屏中）」一种场景，30s 足够
+         * （点头确认有 HUD=亮屏，不受此限；交互结束后 30s 内回收干净）。
+         * 老手机端（无标志）行为不变：imu_start → 30s 停（原 120s），仅更快省电。
          */
-        private const val SCREEN_OFF_STOP_GRACE_MS = 120_000L
+        private const val SCREEN_OFF_STOP_GRACE_MS = 30_000L
+        /**
+         * keepAlive 流看门狗（2026-12-15，方案 P5 / M2）：keepAlive 期间息屏自动停流被跳过，
+         * 若手机失联（进程被杀 / 半开会话）没有看门狗就会一直空转。
+         * 连续 [KEEPALIVE_WATCHDOG_MS] 未收到手机存活信号（[IdleExitGuard.phoneSilentMs]）→ stop()。
+         * 20s = 漏 4 次 5s 下行 ping：既滤抖动，又在手机真死后快速止损。
+         */
+        private const val KEEPALIVE_WATCHDOG_MS = 20_000L
+        private const val KEEPALIVE_WATCHDOG_INTERVAL_MS = 5_000L
     }
+
+    /** keepAlive 看门狗任务（仅 running && screenOffKeepAlive 时存在） */
+    private var keepAliveWatchTask: Runnable? = null
 
     private var sensorManager: SensorManager? = null
 
@@ -80,6 +97,14 @@ internal class HeadImuService(
      */
     @Volatile
     private var userEnabled = false
+
+    /**
+     * 息屏保活标志（imu_ctrl 第 3 字段，2026-12-15）：手机端声明本流是常驻消费者的
+     * 数据源（抬头显/摇头息屏/头动规则），息屏期间保持 5Hz 采样、跳过自动停流。
+     * 显式 imu_stop 时清零；imu_start 按载荷刷新。
+     */
+    @Volatile
+    private var screenOffKeepAlive = false
 
     /** 灭屏自动停流的宽限任务（亮屏 / 手机端重新开流 / stop 时取消） */
     @Volatile
@@ -105,9 +130,10 @@ internal class HeadImuService(
                     applyRate()
                 }
             } else {
-                // 息屏：先降到 5Hz（保新鲜度、砍 4 倍开销），再按宽限决定是否彻底停流
+                // 息屏：先降到 5Hz（保新鲜度、砍 4 倍开销），再按宽限决定是否彻底停流。
+                // keepAlive 流（常驻消费者）只降频不停流 —— 功能数据源，息屏正是它的工作时段。
                 if (running) applyRate()
-                refreshAutoStop()
+                if (!screenOffKeepAlive) refreshAutoStop()
             }
         }
     }
@@ -222,6 +248,7 @@ internal class HeadImuService(
         scheduleBatch()
         userEnabled = true
         refreshAutoStop()
+        ensureKeepAliveWatch()
         Log.i(TAG, "imu stream started (period=${currentPeriodUs}us, batch=${BATCH_INTERVAL_MS}ms)")
     }
 
@@ -264,6 +291,7 @@ internal class HeadImuService(
 
     /** 停止采集（幂等）：反注册传感器 + 停定时器 + 清缓冲。userEnabled 不动（自动停流靠它恢复） */
     fun stop() {
+        cancelKeepAliveWatch()
         if (!running) return
         running = false
         batchTask?.let { core.mainHandler.removeCallbacks(it) }
@@ -284,9 +312,15 @@ internal class HeadImuService(
     /** 处理手机端控制指令（CxrBridgeCoordinator 订阅 rokidlab_imu_ctrl 后转发到这里） */
     fun handleControl(args: Caps?) {
         when (AiChannel.decodeImuControl(capsToStrings(args))) {
-            true -> start()
+            true -> {
+                screenOffKeepAlive = AiChannel.decodeImuControlKeepAlive(capsToStrings(args))
+                start()
+                // 流已在跑时 start() 早退（幂等直返），看门狗仍需按新 keepAlive 态重摆
+                ensureKeepAliveWatch()
+            }
             false -> {
                 userEnabled = false // 手机端显式停流：亮屏后不自动恢复
+                screenOffKeepAlive = false
                 stop()
             }
             null -> Log.w(TAG, "imu ctrl: rejected invalid/unsupported payload")
@@ -300,7 +334,8 @@ internal class HeadImuService(
      */
     private fun refreshAutoStop() {
         cancelAutoStop()
-        if (!running || ScreenStateHub.isContentActive) return
+        // keepAlive：常驻消费者的数据源，息屏期间必须持续采样（抬头显无死窗），不摆自动停
+        if (!running || ScreenStateHub.isContentActive || screenOffKeepAlive) return
         val task = Runnable {
             autoStopTask = null
             if (!running || ScreenStateHub.isContentActive) return@Runnable
@@ -314,6 +349,40 @@ internal class HeadImuService(
     private fun cancelAutoStop() {
         autoStopTask?.let { core.mainHandler.removeCallbacks(it) }
         autoStopTask = null
+    }
+
+    /**
+     * 武装/解除 keepAlive 看门狗（2026-12-15，M2）：只有「运行中且 keepAlive」才需要。
+     * 第 1 轮延迟一个检查周期；到点若 [IdleExitGuard.phoneSilentMs] ≥ 阈值 → 自停并清 keepAlive
+     * （手机恢复后由手机端 probe/re-arm 重新 acquire 拉起，用户无感）。
+     */
+    private fun ensureKeepAliveWatch() {
+        if (!running || !screenOffKeepAlive) {
+            cancelKeepAliveWatch()
+            return
+        }
+        if (keepAliveWatchTask != null) return
+        val task = object : Runnable {
+            override fun run() {
+                keepAliveWatchTask = null
+                if (!running || !screenOffKeepAlive) return
+                val silentMs = IdleExitGuard.phoneSilentMs()
+                if (silentMs >= KEEPALIVE_WATCHDOG_MS) {
+                    Log.w(TAG, "imu keepAlive watchdog: phone silent ${silentMs}ms, stopping stream")
+                    screenOffKeepAlive = false
+                    stop()
+                    return
+                }
+                ensureKeepAliveWatch()
+            }
+        }
+        keepAliveWatchTask = task
+        core.mainHandler.postDelayed(task, KEEPALIVE_WATCHDOG_INTERVAL_MS)
+    }
+
+    private fun cancelKeepAliveWatch() {
+        keepAliveWatchTask?.let { core.mainHandler.removeCallbacks(it) }
+        keepAliveWatchTask = null
     }
 
     /** 批量上行定时器：500ms 取走缓冲成一批发送，自续期到 running=false */

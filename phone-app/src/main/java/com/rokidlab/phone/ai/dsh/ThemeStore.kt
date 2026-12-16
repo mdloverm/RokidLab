@@ -6,6 +6,7 @@ import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.util.Log
 import com.caverock.androidsvg.SVG
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 
@@ -101,6 +102,15 @@ data class ThemeProfile(
     // ── HTML/CSS 开屏通道（2026-12-13）──
     /** 主题自带 splash.html（Endfield 等主题的开屏动画）；null = 该主题没有 HTML 开屏 */
     val splashPath: String? = null,
+    // ── 主题配置页（2026-12-15）：主题自带 client.js + 可映射字段 ──
+    /** 主题包自带客户端 bundle（配置页在 WebView 里加载其 settings.section）；null = 包内没有 */
+    val clientPath: String? = null,
+    /** 主题包 package.json 声明的 dsh.capabilities（沙箱策略输入，fail-closed） */
+    val capabilities: List<String> = emptyList(),
+    /** 当前选中的配色变体（对应主题配置页的 palette 设置）；null = 用默认 colors */
+    val palette: String? = null,
+    /** 配色变体 id → Lab 17 槽位（导入时从包内 CSS 规则静态提取；空表 = 无可映射变体） */
+    val palettes: Map<String, Map<String, String>> = emptyMap(),
 )
 
 object ThemeStore {
@@ -144,6 +154,11 @@ object ThemeStore {
     private const val KEY_FONTS_DIR = "fontsDir"
     private const val KEY_UNIT_JSON_PATH = "unitJsonPath"
     private const val KEY_SPLASH_PATH = "splashPath"
+    // ── 主题配置页（2026-12-15）──
+    private const val KEY_CLIENT_PATH = "clientPath"
+    private const val KEY_CAPABILITIES = "capabilities"
+    private const val KEY_PALETTE = "palette"
+    private const val KEY_PALETTES = "palettes"
 
     fun rootDir(ctx: Context): File = File(ctx.filesDir, DIR)
 
@@ -180,14 +195,113 @@ object ThemeStore {
     // ── 一整套主题（2026-11-24 用户拍板：主题 = 配色 + 配套壁纸 + 配套桌宠立绘，
     //    侧栏/已装里只显示一个主题条目，配套资产 hidden 不单独展示）──────────
 
+    /** 实际生效色板：配置页选了配色变体且存在映射 → 用变体色板，否则用导入时的默认色板。 */
+    fun effectiveColors(profile: ThemeProfile): Map<String, String> =
+        profile.palette?.let { profile.palettes[it] } ?: profile.colors
+
     /** 激活整套主题：配色 + 附带壁纸/立绘一起生效。 */
     fun activateBundle(ctx: Context, profile: ThemeProfile) {
-        com.rokidlab.phone.design.theme.BrewThemeManager.applyCustomTheme(profile.id, profile.name, profile.colors)
-        profile.wallpaperId?.let { WallpaperStore.setActive(ctx, it) }
-        profile.petSkinId?.let { PetSkinStore.setActive(ctx, it) }
+        // 配置页可能刚改过 palette：以落盘 meta 为准，避免列表里的旧对象把变体选择冲掉
+        val latest = readMeta(ctx, profile.id) ?: profile
+        val effective = if (latest.palette != null) latest.copy(colors = effectiveColors(latest)) else latest
+        com.rokidlab.phone.design.theme.BrewThemeManager.applyCustomTheme(
+            effective.id, effective.name, effective.colors,
+        )
+        latest.wallpaperId?.let { WallpaperStore.setActive(ctx, it) }
+        latest.petSkinId?.let { PetSkinStore.setActive(ctx, it) }
         // 眼镜配色推送预留点（2026-11-27）：所有换色路径都过这里；今天无 sink = no-op。
         // 放在本地生效之后——推送失败不能拖垮手机端换色。
-        ThemePalettePush.publish(profile)
+        ThemePalettePush.publish(effective)
+    }
+
+    /**
+     * 主题配置页的可映射字段写入（2026-12-15）：
+     * - `palette`：切配色变体 → 写回 meta（下次激活也记住），当前激活则立刻换色；
+     * - `enabled`：主题开关 → 关（0/false）恢复默认，开（1/true）激活整套；
+     * - `unit`（2026-12-16）：主题配置页选皮肤（如 EVA 主题 unit=01/02）→ 切换到同源
+     *   拆包的对应皮肤档案并整套激活。此前只落 prefs 不生效（用户反馈「配置无效」）。
+     * 其余字段 Lab 没有对应承载面，忽略（返回 false，不伪冒生效）。
+     */
+    fun applyConfigField(ctx: Context, themeId: String, field: String, value: String?): Boolean {
+        if (!isSafeId(themeId)) return false
+        val profile = readMeta(ctx, themeId) ?: return false
+        return when (field) {
+            "palette" -> {
+                val chosen = value?.trim()?.lowercase().orEmpty()
+                if (chosen.isEmpty() || !profile.palettes.containsKey(chosen)) return false
+                val updated = profile.copy(palette = chosen)
+                if (runCatching { writeMeta(ctx, updated) }.isFailure) return false
+                if (com.rokidlab.phone.design.theme.BrewThemeManager.activeCustomId == themeId) {
+                    val effective = updated.copy(colors = effectiveColors(updated))
+                    com.rokidlab.phone.design.theme.BrewThemeManager.applyCustomTheme(
+                        effective.id, effective.name, effective.colors,
+                    )
+                    ThemePalettePush.publish(effective)
+                }
+                true
+            }
+            "unit" -> {
+                val siblings = list(ctx).filter { it.source == profile.source }
+                val targetKey = resolveUnitSkinKey(value, siblings.mapNotNull { it.skinKey })
+                    ?: return false
+                val target = siblings.firstOrNull { it.skinKey == targetKey } ?: return false
+                if (com.rokidlab.phone.design.theme.BrewThemeManager.activeCustomId != target.id) {
+                    activateBundle(ctx, target)
+                }
+                true
+            }
+            "enabled" -> {
+                val on = value == "1" || value.equals("true", ignoreCase = true)
+                if (on) {
+                    if (com.rokidlab.phone.design.theme.BrewThemeManager.activeCustomId != themeId) {
+                        activateBundle(ctx, profile)
+                    }
+                } else if (com.rokidlab.phone.design.theme.BrewThemeManager.activeCustomId == themeId) {
+                    restoreBundleDefault(ctx)
+                }
+                true
+            }
+            else -> false
+        }
+    }
+
+    /**
+     * 皮肤键归一化（纯函数，2026-12-16）：主题配置页的 unit 设置值（"01"/"1"/"02"…）
+     * → 包内 skinKey（"01"/"02"…）。匹配规则：先精确匹配，再按「去前导零后的数值相等」
+     * 匹配（"2" ↔ "02"）。无匹配 / value 为空 / 包无 skinKey → null（调用方按不支持处理）。
+     */
+    fun resolveUnitSkinKey(value: String?, skinKeys: List<String>): String? {
+        val v = value?.trim().orEmpty()
+        if (v.isEmpty() || skinKeys.isEmpty()) return null
+        skinKeys.firstOrNull { it == v }?.let { return it }
+        val vn = v.trimStart('0').ifEmpty { "0" }
+        return skinKeys.firstOrNull { it.trimStart('0').ifEmpty { "0" } == vn }
+    }
+
+    /**
+     * 同源皮肤组展示代表（纯函数，2026-12-16）：多皮肤拆包（同一包导入出 skinKey
+     * 01/02… 多个档案）在美化页签**只显示一行**——激活中的皮肤优先，否则 skinKey 最小者。
+     * 皮肤间切换统一走主题配置页的 unit 设置（applyConfigField "unit"），
+     * 不再让同一主题在列表里占多行（2026-12-16 用户反馈「既然加了配置就不用分开显示」）。
+     */
+    fun groupBySource(profiles: List<ThemeProfile>, activeId: String?): List<ThemeProfile> =
+        profiles
+            .groupBy { it.source }
+            .map { (_, group) ->
+                group.firstOrNull { it.id == activeId }
+                    ?: group.minByOrNull { it.skinKey ?: "\uffff" }
+                    ?: group.first()
+            }
+            .sortedByDescending { it.importedAt }
+
+    /** 同上，激活 id 取自 [BrewThemeManager]（UI 装载用）。 */
+    fun groupBySource(profiles: List<ThemeProfile>): List<ThemeProfile> =
+        groupBySource(profiles, com.rokidlab.phone.design.theme.BrewThemeManager.activeCustomId)
+
+    private fun writeMeta(ctx: Context, profile: ThemeProfile) {
+        val dir = File(rootDir(ctx), profile.id)
+        dir.mkdirs()
+        File(dir, "meta.json").writeText(toMetaJson(profile).toString())
     }
 
     /** 恢复默认主题：配色回冰蓝；当前壁纸/桌宠若是任何主题包的附带资产则一并卸下（用户自装的保留）。 */
@@ -261,6 +375,21 @@ object ThemeStore {
             fontsDir = o.optString(KEY_FONTS_DIR).ifBlank { null },
             unitJsonPath = o.optString(KEY_UNIT_JSON_PATH).ifBlank { null },
             splashPath = o.optString(KEY_SPLASH_PATH).ifBlank { null },
+            clientPath = o.optString(KEY_CLIENT_PATH).ifBlank { null },
+            capabilities = o.optJSONArray(KEY_CAPABILITIES)?.let { arr ->
+                (0 until arr.length()).mapNotNull { arr.optString(it).ifBlank { null } }
+            } ?: emptyList(),
+            palette = o.optString(KEY_PALETTE).ifBlank { null },
+            palettes = o.optJSONObject(KEY_PALETTES)?.let { pj ->
+                val out = LinkedHashMap<String, Map<String, String>>()
+                for (id in pj.keys()) {
+                    val obj = pj.optJSONObject(id) ?: continue
+                    val slots = LinkedHashMap<String, String>()
+                    for (k in obj.keys()) slots[k] = obj.getString(k)
+                    if (slots.isNotEmpty()) out[id] = slots
+                }
+                out
+            } ?: emptyMap(),
         )
     } catch (_: Throwable) {
         null
@@ -312,6 +441,18 @@ object ThemeStore {
         m.fontsDir?.let { put(KEY_FONTS_DIR, it) }
         m.unitJsonPath?.let { put(KEY_UNIT_JSON_PATH, it) }
         m.splashPath?.let { put(KEY_SPLASH_PATH, it) }
+        m.clientPath?.let { put(KEY_CLIENT_PATH, it) }
+        if (m.capabilities.isNotEmpty()) put(KEY_CAPABILITIES, JSONArray(m.capabilities))
+        m.palette?.let { put(KEY_PALETTE, it) }
+        if (m.palettes.isNotEmpty()) {
+            val pj = JSONObject()
+            m.palettes.forEach { (id, slots) ->
+                val sj = JSONObject()
+                slots.forEach { (k, v) -> sj.put(k, v) }
+                pj.put(id, sj)
+            }
+            put(KEY_PALETTES, pj)
+        }
     }
 
     private fun readMeta(ctx: Context, themeId: String): ThemeProfile? {
@@ -323,8 +464,9 @@ object ThemeStore {
         // 路径安全：meta 里的图片路径必须真在主题自己的目录里（与壁纸通道同款防线，
         // 防 meta 被外部改动指向别处）
         val dirPath = dir.canonicalPath + File.separator
-        val pathsOk = listOfNotNull(p.iconPath, p.backdropPath, p.backdropLeftPath, p.markPath, p.splashPath)
-            .all { File(it).canonicalPath.startsWith(dirPath) }
+        val pathsOk = listOfNotNull(
+            p.iconPath, p.backdropPath, p.backdropLeftPath, p.markPath, p.splashPath, p.clientPath,
+        ).all { File(it).canonicalPath.startsWith(dirPath) }
         return if (pathsOk) p else null
     }
 

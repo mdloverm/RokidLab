@@ -37,8 +37,11 @@ internal object DshPetSkinImporter {
     private val IMAGE_EXT = listOf(".png", ".webp", ".gif", ".jpg", ".jpeg")
     private val AUDIO_EXT = listOf(".mp3", ".wav", ".ogg")
     private val VIDEO_EXT = listOf(".webm")
+    /** 宿主端气泡/聊天字体（2026-12-16）：dsh-pet 的 `@font-face` 读 `/font/<名>.ttf`，
+     *  不入流就永远 404 → 气泡退回系统字体。 */
+    private val FONT_EXT = listOf(".ttf", ".otf", ".woff", ".woff2")
 
-    /** 流式拉取的条目过滤器：图片/音频/webm 素材 + dsh 官方 pet.json（精灵图）+ in-frame manifest.json
+    /** 流式拉取的条目过滤器：图片/音频/webm/字体素材 + dsh 官方 pet.json（精灵图）+ in-frame manifest.json
      *  + JS/JSON 文本条目（T1 内嵌 base64 资产的数据源；总 tar 96MB cap 兜底内存） */
     private fun isImageEntry(path: String): Boolean {
         val lower = path.lowercase()
@@ -46,7 +49,7 @@ internal object DshPetSkinImporter {
         return base.length > 1 && lower.split('/').none { it.startsWith(".") } &&
             !"/$lower".contains("/node_modules/") &&
             (IMAGE_EXT.any { base.endsWith(it) } || AUDIO_EXT.any { base.endsWith(it) } ||
-                VIDEO_EXT.any { base.endsWith(it) } ||
+                VIDEO_EXT.any { base.endsWith(it) } || FONT_EXT.any { base.endsWith(it) } ||
                 base.endsWith(".js") || base.endsWith(".json") ||
                 // 阶段 B：宿主端默认配置源（standalone 的 readAllConfig 必须有它，缺了 500）
                 base.endsWith(".jsonc"))
@@ -553,6 +556,67 @@ internal object DshPetSkinImporter {
         return out
     }
 
+    /** 宿主端静态素材单文件上限（logo/字体/主立绘/表情图都远小于此）。 */
+    private const val MAX_HOST_ASSET_FILE = 8 * 1024 * 1024
+    /** 宿主端静态素材总量上限：dsh-pet 全套 logo+pic+sound+fonts+memes+main-character ≈ 10.4MB。 */
+    private const val MAX_HOST_ASSET_TOTAL = 16 * 1024 * 1024
+
+    /**
+     * 阶段 B 补全（2026-12-16）：宿主端 `assets/` 下的静态资源（头像 logo、主立绘、
+     * 表情图 pic、点击/提示音效 sound、气泡字体 fonts、表情包 memes）。
+     *
+     * 背景：宿主端的 `/logo`、`/pic`、`/sound`、`/font` 路由直接读 `assets/` 里的文件；
+     * 旧导入只写三件套 + webm，宿主端 assets 只有 config.jsonc 和 webm → `/logo` 404
+     * （配置页头像看不到）、`/sound/click-duck.wav` 404（点击没声）、字体/表情图也全缺。
+     *
+     * 规则：只收包根 `assets/` 下的白名单路径（排除 node_modules/隐藏目录），按优先级排序
+     * （logo → 主立绘 → 音效 → 字体 → 表情图 → 表情包）逐项累加；单文件 >8MB 跳过，
+     * 总量超 16MB 跳过后续项（核心项靠优先级保先）。纯函数可测。
+     */
+    internal fun pickHostAssets(entries: List<TarReader.Entry>): Map<String, ByteArray> {
+        data class Pick(val rel: String, val priority: Int, val entry: TarReader.Entry, val depth: Int)
+        val picks = ArrayList<Pick>()
+        for (e in entries) {
+            val segs = e.path.split('/')
+            if (segs.any { it.startsWith(".") }) continue
+            if ("/${e.path.lowercase()}".contains("/node_modules/")) continue
+            // 包内最浅的一段 `assets/` 视为包根素材目录（npm: package/assets/…，git: repo-sha/assets/…）
+            val ai = segs.indexOfFirst { it.equals("assets", ignoreCase = true) }
+            if (ai < 0 || ai == segs.lastIndex) continue
+            val rel = segs.subList(ai, segs.size).joinToString("/")
+            val relLower = rel.lowercase()
+            val base = relLower.substringAfterLast('/')
+            if (base.isEmpty() || base.startsWith(".")) continue
+            val priority = when {
+                relLower == "assets/logo.png" -> 0
+                relLower == "assets/main-character.png" -> 1
+                relLower.startsWith("assets/sound/") && AUDIO_EXT.any { base.endsWith(it) } -> 2
+                relLower.startsWith("assets/fonts/") && FONT_EXT.any { base.endsWith(it) } -> 3
+                relLower.startsWith("assets/pic/") && IMAGE_EXT.any { base.endsWith(it) } -> 4
+                relLower.startsWith("assets/memes/") && IMAGE_EXT.any { base.endsWith(it) } -> 5
+                else -> continue
+            }
+            if (e.bytes.size !in 1..MAX_HOST_ASSET_FILE) continue
+            picks.add(Pick(rel, priority, e, ai))
+        }
+        // 同一相对路径在包内可能出现多次（包根 + 子目录副本）：按优先级/深度取最浅那个
+        val chosen = LinkedHashMap<String, Pick>()
+        for (p in picks.sortedWith(compareBy({ it.priority }, { it.depth }, { it.entry.path.length }))) {
+            val key = p.rel.lowercase()
+            val prev = chosen[key]
+            if (prev == null || p.depth < prev.depth) chosen[key] = p
+        }
+        val out = LinkedHashMap<String, ByteArray>()
+        var total = 0L
+        for (p in chosen.values.sortedWith(compareBy({ it.priority }, { it.entry.path }))) {
+            val bytes = p.entry.bytes
+            if (total + bytes.size > MAX_HOST_ASSET_TOTAL) continue
+            out[p.rel] = bytes
+            total += bytes.size
+        }
+        return out
+    }
+
     /**
      * 阶段 B：把宿主端文件写进 /mnt/lab/dsh-host/<skinId>/（proot 可访问）+ 两个 Electron stub 包。
      *
@@ -564,10 +628,11 @@ internal object DshPetSkinImporter {
     fun installHostFiles(
         ctx: Context, skinId: String,
         files: Map<String, ByteArray>, webm: Map<String, ByteArray> = emptyMap(),
+        hostAssets: Map<String, ByteArray> = emptyMap(),
     ): Boolean = runCatching {
         if (files.size != DshPetHostRuntime.REQUIRED_FILES.size) return false
         val root = File(ProotShell.shareStatus(ctx).hostPath, "dsh-host/$skinId")
-        for ((rel, bytes) in (files + webm)) {
+        for ((rel, bytes) in (files + hostAssets + webm)) {
             val target = File(root, rel)
             target.parentFile?.mkdirs()
             target.writeBytes(bytes)
@@ -685,14 +750,26 @@ internal object DshPetSkinImporter {
             // 只有带 client.js 的插件才有宿主端意义，纯素材皮肤不落。
             val hostFiles = if (clientJs != null) pickHostFiles(entries) else emptyMap()
             val hostWebm = if (hostFiles.isNotEmpty()) pickHostWebm(entries) else emptyMap()
+            // 宿主端静态素材（头像/字体/音效/表情图）：宿主路由直接读文件，缺了就是 404
+            val hostAssets = if (hostFiles.isNotEmpty()) pickHostAssets(entries) else emptyMap()
             // 包图标（2026-11-26）：webm / JS-only 皮肤的 idle 是 1×1 占位，侧边栏缩略图
             // 只能显示默认图标。用包内 icon（DSH 插件管理页同源）承载 idle，缩略图即真图标。
             val iconBytes = pickIconImage(entries)
             fun afterInstall(result: PetSkinStore.ImportResult): PetSkinStore.ImportResult {
-                if (result is PetSkinStore.ImportResult.Ok && hostFiles.isNotEmpty()) {
-                    installHostFiles(ctx, result.skin.id, hostFiles, hostWebm)
+                if (result is PetSkinStore.ImportResult.Ok) {
+                    if (hostFiles.isNotEmpty()) {
+                        installHostFiles(ctx, result.skin.id, hostFiles, hostWebm, hostAssets)
+                    }
+                    // 2026-12-15 修复：更新时清理同 packageName 的旧皮肤（保存成功后）
+                    val sourcePrefix = "$pkgName@"
+                    val oldOnes = PetSkinStore.listAllImported(ctx)
+                        .filter { !it.hidden && it.source.startsWith(sourcePrefix) && it.id != skinId }
+                    if (oldOnes.isNotEmpty()) {
+                        Log.i(TAG, "cleaning ${oldOnes.size} old skin(s) of $pkgName")
+                        oldOnes.forEach { PetSkinStore.remove(ctx, it.id) }
+                    }
+                    PetSkinStore.setActive(ctx, result.skin.id)
                 }
-                if (result is PetSkinStore.ImportResult.Ok) PetSkinStore.setActive(ctx, result.skin.id)
                 return result
             }
             // 优先 1：dsh 官方 Codex 精灵图协议（pet.json + spritesheet）→ 完整逐帧动画

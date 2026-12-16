@@ -172,6 +172,7 @@ internal object DshWallpaperImporter {
             if (picks.isEmpty()) return@runCatching WallpaperImportResult.Fail("no usable wallpaper image")
             val sourceTag = "$pkgName@$version"
             val idBase = "dsh-wall-" + sourceTag.hashCode().toUInt().toString(16).take(10)
+
             var firstName: String? = null
             var saved = 0
             picks.forEachIndexed { i, entry ->
@@ -191,6 +192,14 @@ internal object DshWallpaperImporter {
                 }
             }
             if (saved == 0) return@runCatching WallpaperImportResult.Fail("all wallpaper images failed to decode")
+            // 2026-12-15 修复：保存成功后清理同 packageName 的旧壁纸
+            val sourcePrefix = "$pkgName@"
+            val oldOnes = WallpaperStore.list(ctx)
+                .filter { it.source.startsWith(sourcePrefix) && !it.id.startsWith(idBase) }
+            if (oldOnes.isNotEmpty()) {
+                Log.i(TAG, "cleaning ${oldOnes.size} old wallpaper(s) of $pkgName")
+                oldOnes.forEach { WallpaperStore.remove(ctx, it.id) }
+            }
             // 用户预期：装完即生效——首张设为聊天背景
             WallpaperStore.setActive(ctx, if (picks.size == 1) idBase else "$idBase-0")
             WallpaperImportResult.Ok(saved, firstName.orEmpty())

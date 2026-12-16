@@ -195,7 +195,7 @@ private fun glassTtsSpeak(app: LabApplication, text: String): Boolean {
     val link = session.cxrLink ?: return false
     return runCatching {
         val caps = com.rokid.cxr.Caps()
-        com.rokidlab.phone.glasses.AiChannel.encodeTtsPlay(text).forEach { caps.write(it) }
+        com.rokidlab.phone.glasses.AiChannel.encodeTtsPlay(text, isFinal = false, seq = com.rokidlab.phone.glasses.AiChannel.nextTtsPlaySeq()).forEach { caps.write(it) }
         val ok = link.sendCustomCmd(com.rokidlab.phone.glasses.AiChannel.TOPIC_TTS_PLAY, caps) == 0
         // 口型数据面：试听也驱动数字人嘴动（眼镜端 TTS，文本伪包络）
         if (ok) {

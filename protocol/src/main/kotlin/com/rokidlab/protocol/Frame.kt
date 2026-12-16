@@ -114,7 +114,13 @@ class Frame(
         fun windowUpdate(streamId: Int, delta: Int): Frame =
             Frame(FrameType.WINDOW_UPDATE, 0, streamId, delta)
 
-        fun ping(opaque: Int): Frame = Frame(FrameType.PING, 0, 0, opaque)
+        /**
+         * 会话级 PING（streamId=0）。
+         * @param reply true = 应答帧（带 ACK 标志），收到应答的对端**不得再回**，
+         *              否则两端互相回显形成无限 PING 乒乓（2026-12-15 实测 2200fps 洪水根因）。
+         */
+        fun ping(opaque: Int, reply: Boolean = false): Frame =
+            Frame(FrameType.PING, if (reply) FrameFlags.ACK else 0, 0, opaque)
 
         fun goAway(code: Long): Frame =
             Frame(FrameType.GO_AWAY, 0, 0, code.toInt())

@@ -53,6 +53,16 @@ internal class KeyServiceCore(val service: KeyButtonService) {
         Thread(r, "ai-send").apply { isDaemon = true }
     }
 
+    /**
+     * CXR 上行速率计数（2026-12-15 耗电诊断，protocol/TopicRateCounter.kt）：
+     * 眼镜→手机 CXR 通道的发送（IMU=TOPIC_IMU_DATA / AI 文本=AI:<cmd>）。
+     * 与 LabLinkServer.uplinkRate（LabLink 上行）互补，两条上行通道全覆盖。
+     * 10s 窗口自动打日志：息屏态若仍在灌（如 IMU 未按预期降频/停流），一眼可见。
+     */
+    val uplinkCxrRate = com.rokidlab.protocol.TopicRateCounter(
+        log = { Log.i(KeyButtonService.TAG, "cxr uplink rate: $it") },
+    )
+
     /** 记录一次下行活性：任意经 CXR bridge 订阅收到的消息都证明
      *  cxr-service → 本 App 的分发路由健康（断线重连后可能 stale）。 */
     fun markDownlink() {
@@ -64,6 +74,7 @@ internal class KeyServiceCore(val service: KeyButtonService) {
      *  takeoverExecutor 与回调线程双双失联、后续 ASR 全走官方），必须超时保护调用线程。 */
     fun sendAi(cmd: String, vararg values: String): Int {
         val b = bridge ?: return -1
+        uplinkCxrRate.note("AI:$cmd") // 诊断：按命令细分（AI_TOPIC 只有一个，cmd 才有区分度）
         return try {
             val f = aiSendExecutor.submit<Int> {
                 val caps = Caps()
@@ -85,6 +96,7 @@ internal class KeyServiceCore(val service: KeyButtonService) {
      *  与 [sendAi] 同源风险：蓝牙断/半开时 sendMessage 可能无限阻塞，
      *  调用线程会被永久挂住。所有在按键路径上的 sendMessage 都必须走这里，不要裸调。 */
     fun sendCxrWithTimeout(b: CXRServiceBridge, topic: String, caps: Caps): Int = try {
+        uplinkCxrRate.note(topic) // 诊断：IMU 等非 AI 频道上行也从这里过
         aiSendExecutor.submit<Int> { b.sendMessage(topic, caps) }.get(2, TimeUnit.SECONDS)
     } catch (e: java.util.concurrent.TimeoutException) {
         Log.w(KeyButtonService.TAG, "sendMessage($topic) timeout (CXR channel blocked)")

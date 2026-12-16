@@ -3,6 +3,7 @@ package com.rokidlab.rokidlink
 import android.util.Log
 import com.rokid.cxr.Caps
 import com.rokid.cxr.CXRServiceBridge
+import com.rokidlab.protocol.TopicRateCounter
 import java.util.concurrent.atomic.AtomicLong
 
 /**
@@ -65,6 +66,16 @@ object LabDownlinkDispatcher {
 
     /** LabLink 下行实际到达并成功分发的帧数（进程级累计，跨会话保留用于对账） */
     private val deliveredFrames = AtomicLong(0)
+
+    // ── 全量下行入站速率计数（2026-12-15 耗电诊断）──
+    // 与 deliveredFrames 的口径区别：deliveredFrames 只统计 LabLink 路径（dispatch），
+    // inboundRate 统计「本进程收到的全部下行」——回调包装点在 CxrBridgeCoordinator
+    // .subscribeTopic（CXR 订阅与 LabLink 分发共用同一包装回调，双路径恰好各计一次）。
+    // 回答「息屏态眼镜端在收谁」：与手机端 noteOutbound 两端对照，速率应基本相等，
+    // 差值即传输途中（RFCOMM 隧道/mux）的消耗或丢失。
+    val inboundRate = TopicRateCounter(
+        log = { Log.i(TAG, "downlink inbound rate: $it") },
+    )
 
     /** 由 CxrBridgeCoordinator.subscribeTopic() 调用；重连重订阅时同 topic 覆盖即可。 */
     fun register(topic: String, callback: CXRServiceBridge.MsgCallback) {

@@ -61,6 +61,50 @@ class CssThemeParserTest {
         assertEquals("#9A6B50", vars["sg-accent-editorial"])
     }
 
+    // ── 主题配色变体（主题配置页可映射字段）──
+
+    @Test
+    fun `提取配色变体 默认块还原被整文件覆盖的强调色`() {
+        // 仿 dsh-theme-endfield：默认配色在普通 body 块，变体在 body.theme-xxx-<id> 块；
+        // extractVars 整文件扫描是后者覆盖，默认色会被最后一个变体污染，必须叠回默认块。
+        val js = """
+            const PALETTE_CLASSES = { valley: 'theme-endfield-valley', wuling: 'theme-endfield-wuling', ember: 'theme-endfield-ember' };
+            const defaults = { palette: 'valley' };
+            const css = `
+              body { --edge-paper: #f2f2ec; --edge-accent: #fff500; --edge-accent-deep: #b3ab00; }
+              body.theme-endfield-wuling { --edge-paper: #f2f2ec; --edge-accent: #14d0d0; --edge-accent-deep: #0d9a90; }
+              body.theme-endfield-ember { --edge-paper: #f2f2ec; --edge-accent: #ff5a36; --edge-accent-deep: #b33a1f; }
+            `;
+        """.trimIndent()
+        val baseVars = CssThemeParser.extractVars(js)
+        assertEquals("#ff5a36", baseVars["edge-accent"]) // 整文件扫描确实被末个变体覆盖
+        val palettes = CssThemeParser.extractPalettes(js, baseVars)
+        assertEquals(setOf("valley", "wuling", "ember"), palettes.keys)
+        assertTrue(palettes["valley"] != palettes["wuling"])
+        assertTrue(palettes["wuling"] != palettes["ember"])
+        // 默认变体必须与「只含默认块变量」的映射一致（没有被 ember 污染）
+        val defaultOnly = CssThemeParser.mapTheme(
+            mapOf(
+                "edge-paper" to "#f2f2ec",
+                "edge-accent" to "#fff500",
+                "edge-accent-deep" to "#b3ab00",
+            ),
+        )!!.slots
+        assertEquals(defaultOnly, palettes["valley"])
+    }
+
+    @Test
+    fun `无可变色变体时不产出色板表`() {
+        val js = """
+            const css = `
+              body { --edge-paper: #f2f2ec; --edge-accent: #fff500; }
+              body.theme-endfield-round { border-radius: 18px; }
+            `;
+        """.trimIndent()
+        val palettes = CssThemeParser.extractPalettes(js, CssThemeParser.extractVars(js))
+        assertTrue(palettes.isEmpty())
+    }
+
     @Test
     fun `hex 三位 六位 八位`() {
         assertEquals(0xFFFF0000, CssThemeParser.parseColor("#f00", emptyMap()))

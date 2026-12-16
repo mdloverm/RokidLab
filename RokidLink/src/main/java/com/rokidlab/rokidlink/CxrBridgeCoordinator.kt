@@ -180,8 +180,15 @@ internal class CxrBridgeCoordinator(
      * （返回值仍为 Int?，日志语义不变）。重连时 init() 重新注册按 topic 覆盖。
      */
     private fun subscribeTopic(topic: String, callback: CXRServiceBridge.MsgCallback): Int? {
-        LabDownlinkDispatcher.register(topic, callback)
-        return core.bridge?.subscribe(topic, callback)
+        // 全量下行入站计数（2026-12-15 耗电诊断）：包装后同一回调对象交给 CXR 订阅
+        // 与 LabDownlinkDispatcher，CXR 路径与 LabLink 路径恰好各计一次，零重复。
+        // 只计数不改行为：onReceive 原样透传（含异常语义——原样抛给调用方）。
+        val counted = CXRServiceBridge.MsgCallback { t, c, v ->
+            LabDownlinkDispatcher.inboundRate.note(t)
+            callback.onReceive(t, c, v)
+        }
+        LabDownlinkDispatcher.register(topic, counted)
+        return core.bridge?.subscribe(topic, counted)
     }
 
     fun init() {

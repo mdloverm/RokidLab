@@ -57,6 +57,20 @@ internal object DshPetHostRuntime {
      */
     internal const val CACHE_DIR = "dsh_host_cache"
 
+    /**
+     * 读取当前宿主实例的访问令牌（2026-12-15）：standalone 对非 GET 请求（PUT 保存配置、
+     * POST/DELETE 菜单项）强制 `x-dsh-pet-token`，令牌每次启动随机生成并落在宿主的
+     * `~/.dsh/dsh-pet/standalone-runtime.json`。按端口校验防读到旧会话残留。
+     */
+    fun tokenByPort(ctx: Context, port: Int): String? = runCatching {
+        val file = File(ProotShell.rootfsDir(ctx), "root/.dsh/dsh-pet/standalone-runtime.json")
+        if (!file.isFile) return@runCatching null
+        val o = org.json.JSONObject(file.readText())
+        if (o.optInt("port") != port) return@runCatching null
+        val token = o.optString("token")
+        token.takeIf { Regex("^[A-Za-z0-9_-]{43}$").matches(it) }
+    }.getOrNull()
+
     private const val HEALTH_WAIT_MS = 12_000L
     /** 健康轮询间隔：proot+Node 启动后 100ms 级发现就绪，缩短首帧等待（原 300ms）。 */
     private const val HEALTH_POLL_MS = 100L
@@ -149,6 +163,9 @@ internal object DshPetHostRuntime {
         if (!hostFilesReady(hostDir) && restoreFromCache(ctx, hostDir, skinId)) {
             permanentFailures.remove(skinId)
         }
+        // 宿主端静态素材自愈（2026-12-16）：旧版导入只写了三件套 + webm，宿主端 assets 缺
+        // logo/pic/sound/fonts/memes → /logo 404（配置页头像看不到）、点击音效/字体也 404。
+        healHostAssets(ctx, hostDir, skinId)
         val missing = REQUIRED_FILES.filter { !File(hostDir, it).isFile }
         if (missing.isNotEmpty()) {
             // 同一份目录内容不重复尝试（重新导入会改变目录 mtime → 允许再试一次）
@@ -184,6 +201,15 @@ internal object DshPetHostRuntime {
             append("rm -rf $workDir && mkdir -p $workDir\n")
             append("cp -r ${ProotShell.shellQuote(guestDir + "/lib")} $workDir/lib\n")
             append("cp -r ${ProotShell.shellQuote(guestDir + "/assets")} $workDir/assets\n")
+            // 手机端 Lab 默认「关闭体感倾斜重力」（只改本次 /tmp 运行副本，不动皮肤原文件）：
+            // WebView 会向页面投递真实的 deviceorientation 事件，手持轻微倾斜（>2°）就会触发
+            // tiltGravity 体感常驻飞行（宠物跟着重力到处飘）。关闭倾斜重力后只有主动摇一摇/拖拽
+            // 才会飞。
+            // 注意：**不在这里强制 fixedEnabled**——它只关掉随机链里的转向/移动抽取，
+            // 不影响拖拽位置（2026-12-16 源码核对 dsh-pet@0.4.14：拖拽位置 customPos 是
+            // React 内存态、不落任何持久化存储；位置记忆由 Lab 侧在 DshPetOverlay 用
+            // POST /dsh-pet-N/position 指令回放，见 DshPetPosStore）。
+            append("sed -i -E 's/(\"tiltGravity\"[[:space:]]*:[[:space:]]*)true/\\1false/' $workDir/assets/config.jsonc 2>/dev/null || true\n")
             append("cp ${ProotShell.shellQuote(guestDir + "/package.json")} $workDir/package.json\n")
             append("mkdir -p $workDir/node_modules\n")
             append("# 皮肤自带的 @electron 等 stub 包（glob * 故意不 shellQuote，让 bash 展开）\n")
@@ -359,6 +385,45 @@ internal object DshPetHostRuntime {
             Log.w(TAG, "宿主端从副本恢复失败：$skinId → ${t.message}")
             false
         }
+    }
+
+    /**
+     * 宿主端静态素材自愈（2026-12-16）：
+     * 1) 私有副本里有 `assets/` 下素材（logo/pic/sound/fonts/memes/main-character）→ 把共享盘缺失或
+     *    大小不同的文件补回；
+     * 2) `assets/logo.png` 仍缺 → 用该皮肤已落盘的 idle 图回填（dsh-pet JS 皮肤的 idle 就是
+     *    包内 logo.png；旧版导入只存了 idle/icon，宿主端没有 logo，靠这步让**已装皮肤**
+     *    不必重新导入也能显示头像）。
+     * 失败只记日志，不影响宿主启动。
+     */
+    private fun healHostAssets(ctx: Context, hostDir: File, skinId: String) {
+        runCatching {
+            var healed = 0
+            val cacheAssets = File(File(File(ctx.filesDir, CACHE_DIR), skinId), "assets")
+            if (cacheAssets.isDirectory) {
+                cacheAssets.walkTopDown().filter { it.isFile }.forEach { f ->
+                    val rel = f.relativeTo(cacheAssets).invariantSeparatorsPath
+                    if (rel == "webm" || rel.startsWith("webm/")) return@forEach
+                    val target = File(File(hostDir, "assets"), rel)
+                    if (target.isFile && target.length() == f.length()) return@forEach
+                    target.parentFile?.mkdirs()
+                    f.copyTo(target, overwrite = true)
+                    healed++
+                }
+            }
+            val logo = File(hostDir, "assets/logo.png")
+            if (!logo.isFile || logo.length() <= 0L) {
+                val skin = PetSkinStore.listAllImported(ctx).firstOrNull { it.id == skinId }
+                val idle = skin?.idlePath?.takeIf { it.isNotBlank() }?.let { File(it) }
+                if (idle != null && idle.isFile && idle.length() in 65..PetSkinStore.MAX_IMAGE_BYTES) {
+                    logo.parentFile?.mkdirs()
+                    idle.copyTo(logo, overwrite = true)
+                    healed++
+                    Log.i(TAG, "宿主端头像自愈：从皮肤 idle 回填 logo.png（$skinId）")
+                }
+            }
+            if (healed > 0) Log.i(TAG, "宿主端素材自愈：$skinId 补齐 $healed 个文件")
+        }.onFailure { Log.w(TAG, "宿主端素材自愈失败：$skinId → ${it.message}") }
     }
 
     /**

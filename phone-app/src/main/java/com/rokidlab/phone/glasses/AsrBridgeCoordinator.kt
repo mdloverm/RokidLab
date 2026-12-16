@@ -126,6 +126,14 @@ internal class AsrBridgeCoordinator(
          *  手机已退出并自动停 HUD/退进程，必须保证 Lab 存活期间下行足够密（漏 3 次才误判）。 */
         private const val DOWNLINK_PING_INTERVAL_MS = 5_000L
 
+        /**
+         * 「SDK client not ready」升级阈值（tick 数，12 × 5s = 60s，M3）：
+         * 重连早期的 NPE 是预期内瞬态（降 D + 计数、不进 LogCollector），
+         * 但连续这么久仍未恢复 = 链路真的坏了 —— 打一条 W + 上报 LogCollector 一次，
+         * 让长期断链不再静默。
+         */
+        private const val SDK_NOT_READY_ESCALATE_TICKS = 12L
+
         /** 远程踢活眼镜推送服务的最小间隔（秒断风暴下防止反复重启眼镜监听） */
         private const val PUSH_RESTART_THROTTLE_MS = 60_000L
         /** 「WiFi 恢复自动切换」踢断防抖窗（眼镜网络震荡连续上报时不形成踢断风暴） */
@@ -845,17 +853,26 @@ internal class AsrBridgeCoordinator(
         pingJob = appScope.launch(Dispatchers.IO) {
             Log.i(TAG, "downlink ping job started (every ${DOWNLINK_PING_INTERVAL_MS}ms)")
             var tick = 0L
+            // 首拨失败聚合：重连后底层 SDK client 尚未就绪时 sendCustomCmd 会抛 NPE，
+            // 5s 后下一轮自然恢复（无需人工干预）。这类**预期内瞬态**不当故障上报：
+            // 不写 LogCollector（否则堆栈污染 AI 的 read_recent_logs 上下文），日志也降为 D。
+            var sdkNotReadyCount = 0L
             while (isActive) {
                 try {
                     val link = linkProvider()
                     // 只要求 link 存在：cxrlConnected 在建链早期/重连后会短暂滞后为 false，
                     // 用它做门禁会让 ping 长时间一条都不发 → 眼镜端 IdleExitGuard 误判手机退出。
-                    // 未连通时 sendCustomCmd 返回非 0，但无副作用，下一轮（5s）自然补上。
+                    // 未连通时 sendCustomCmd 返回非 0 或抛 NPE，但无副作用，下一轮（5s）自然补上。
                     if (link != null) {
                         // 按条加锁与下行主链路（KeyDown/open/ASR/TTS）串行，避免插入指令序列中间
                         val caps = Caps().also { it.write("ping") }
                         val r = synchronized(cmdLock) { link.sendCustomCmd(AiChannel.TOPIC_PING, caps) }
                         tick++
+                        if (sdkNotReadyCount > 0) {
+                            // 恢复首发：报一次聚合，便于事后统计「重连首拨失败」频率
+                            Log.i(TAG, "downlink ping recovered after $sdkNotReadyCount not-ready tick(s)")
+                            sdkNotReadyCount = 0
+                        }
                         if (r == 0) {
                             // ⚠️ r==0 只代表**本地发送调用成功**，不代表眼镜端收到 —— 2026-09-24 实测：
                             // 眼镜端 cxr-service 分发路由 stale 时，手机这侧照样每分钟"sent"成功，
@@ -867,6 +884,22 @@ internal class AsrBridgeCoordinator(
                             Log.w(TAG, "downlink ping sendCustomCmd(${AiChannel.TOPIC_PING}) -> $r")
                         }
                     }
+                } catch (e: NullPointerException) {
+                    // SDK 内部（ExternalAppClient.sendCustomCmd）在重连早期的 NPE：
+                    // link 对象已注入但底层 client 尚未绑定。预期内瞬态，下一轮自愈——
+                    // 降级为 D + 计数，不进 LogCollector（避免堆栈污染 AI 日志上下文）。
+                    // 超过阈值仍未恢复 = 不是瞬态 → 升级上报一次（只一次，靠 == 判断），
+                    // 连续长期断链不再静默（M3）。
+                    sdkNotReadyCount++
+                    if (sdkNotReadyCount == SDK_NOT_READY_ESCALATE_TICKS) {
+                        val waitedSec = sdkNotReadyCount * DOWNLINK_PING_INTERVAL_MS / 1000L
+                        Log.w(
+                            TAG,
+                            "downlink ping: SDK client not ready for ${waitedSec}s — link likely broken",
+                        )
+                        LogCollector.w(TAG, "下行 ping 持续 ${waitedSec}s SDK client not ready，链路可能已断")
+                    }
+                    Log.d(TAG, "downlink ping: SDK client not ready (n=$sdkNotReadyCount), retry in ${DOWNLINK_PING_INTERVAL_MS}ms")
                 } catch (e: Exception) {
                     Log.w(TAG, "downlink ping error", e)
                     LogCollector.w(TAG, "下行存活 ping 失败", e)

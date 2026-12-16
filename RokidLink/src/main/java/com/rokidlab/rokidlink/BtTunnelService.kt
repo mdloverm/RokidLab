@@ -45,6 +45,18 @@ class BtTunnelService : Service() {
         /** 健康看门狗巡检间隔 */
         private const val WATCHDOG_INTERVAL_MS = 30_000L
 
+        /**
+         * adbd 端口启用是否正在进行（全局单飞标志）。
+         * [BtTunnelServer] 据此对 5555 的冷启 ECONNREFUSED 做有界等待重试；
+         * [checkHealth] 据此避免与进行中的启用并发再来一轮。
+         */
+        @Volatile
+        var adbEnabling: Boolean = false
+            private set
+
+        /** 串行化 [ensureAdbTcp] 的「检查-占位」临界区 */
+        private val adbEnableLock = Any()
+
         fun start(context: Context) {
             val intent = Intent(context, BtTunnelService::class.java)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -56,6 +68,109 @@ class BtTunnelService : Service() {
 
         fun stop(context: Context) {
             context.stopService(Intent(context, BtTunnelService::class.java))
+        }
+
+        /**
+         * 统一入口：确保眼镜本地 adbd 在 [ADB_PORT] 监听（幂等、全局单飞）。
+         *
+         * 为什么不能无条件 `ctl.restart adbd`（历史行为，2026-12 修复）：
+         *   1) adbd 已在监听时重启它 = 每次 App 进程启动都把正在服务的 adbd 杀掉，制造
+         *      1~6s 的 `127.0.0.1:5555 ECONNREFUSED` 窗口（实机日志：隧道 10.79 就绪 →
+         *      10.66/11.11 两次 ctl.restart → 手机端 12.24、14.71 连续 EConnRefused → 16.36 才通）；
+         *   2) MainActivity 与 BtTunnelService 此前各起一个线程各重启一次，adbd 被连杀两次，
+         *      空窗进一步拉长且会打断手机端已在用的 ADB 连接。
+         * 现在：已监听直接返回；启用中不重复进入；MainActivity 只轮询等结果更新 UI。
+         */
+        fun ensureAdbTcp(context: Context) {
+            val app = context.applicationContext
+            synchronized(adbEnableLock) {
+                if (adbEnabling) return
+                if (isAdbTcpListening()) {
+                    Log.i(TAG, "ADB TCP already listening on $ADB_PORT, skip adbd restart")
+                    return
+                }
+                adbEnabling = true
+            }
+            try {
+                Thread({ enableAdbTcp(app) }, "enable-adb-tcp").apply {
+                    // 不随 Service onDestroy 中断：中断 sleep 曾直接把进程打成 FATAL EXCEPTION:
+                    // enable-adb-tcp（BtTunnelService.kt:306），且让 adbd 就绪是系统级一次性动作，
+                    // 服务销毁无需打断 —— 最长约 15s 自然结束。
+                    isDaemon = true
+                    start()
+                }
+            } catch (e: Exception) {
+                adbEnabling = false
+                Log.e(TAG, "failed to start enable-adb-tcp thread", e)
+            }
+        }
+
+        /** 启用 ADB TCP：setprop 端口 + 重启 adbd + 逐秒探测，最多 3 轮 */
+        private fun enableAdbTcp(app: Context) {
+            try {
+                Log.i(TAG, app.getString(R.string.log_try_enable_adb_tcp))
+                try {
+                    Runtime.getRuntime().exec(arrayOf("setprop", "service.adb.tcp.port", ADB_PORT.toString()))
+                    Thread.sleep(300)
+                } catch (e: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    Log.i(TAG, app.getString(R.string.log_interrupted))
+                    return
+                } catch (e: Exception) {
+                    Log.e(TAG, "setprop failed", e)
+                }
+
+                for (attempt in 1..3) {
+                    // 每轮重启前再看一眼：可能已被其他路径（或上一轮迟到的 adbd）拉起
+                    if (isAdbTcpListening()) {
+                        Log.i(TAG, "ADB TCP already listening on $ADB_PORT, skip restart")
+                        return
+                    }
+                    Log.i(TAG, app.getString(R.string.log_try_attempt, attempt))
+                    tryExec("setprop", "ctl.restart", "adbd")
+
+                    for (wait in 1..4) {
+                        try {
+                            Thread.sleep(1000)
+                        } catch (e: InterruptedException) {
+                            Thread.currentThread().interrupt()
+                            Log.i(TAG, app.getString(R.string.log_interrupted))
+                            return
+                        }
+                        if (isAdbTcpListening()) {
+                            Log.i(TAG, app.getString(R.string.log_adb_tcp_enabled, attempt, wait))
+                            return
+                        }
+                    }
+                }
+                Log.w(TAG, app.getString(R.string.log_retry_failed))
+            } finally {
+                adbEnabling = false
+            }
+        }
+
+        /** 探测 adbd 是否在 [ADB_PORT] 监听（只探本地回环，不依赖 WiFi） */
+        private fun isAdbTcpListening(): Boolean {
+            var socket: Socket? = null
+            return try {
+                socket = Socket()
+                socket.connect(InetSocketAddress("127.0.0.1", ADB_PORT), 500)
+                socket.close()
+                true
+            } catch (e: Exception) {
+                try { socket?.close() } catch (_: Exception) {}
+                false
+            }
+        }
+
+        private fun tryExec(vararg cmd: String) {
+            try {
+                val p = Runtime.getRuntime().exec(cmd)
+                p.waitFor(2, java.util.concurrent.TimeUnit.SECONDS)
+                p.destroy()
+            } catch (e: Exception) {
+                Log.d(TAG, "command failed: ${cmd.joinToString(" ")}")
+            }
         }
     }
 
@@ -70,9 +185,6 @@ class BtTunnelService : Service() {
      *    曾因「唯一启动点 + 空比较写错」导致服务端从未创建、全量静默回落 CXR。
      * 会话令牌由手机端经 CXR ll_discover 引导（任务 #3 接线）。
      */
-
-    /** ADB 启用线程引用，onDestroy 时中断避免线程泄漏 */
-    private var enableAdbThread: Thread? = null
 
     private val mainHandler = Handler(Looper.getMainLooper())
 
@@ -116,7 +228,8 @@ class BtTunnelService : Service() {
         }
         startTunnel()
         // 独立于 Activity 启用 ADB TCP，确保纯蓝牙模式下 adbd 监听 5555
-        enableAdbTcp()
+        // （全局单飞 + 已监听则跳过，不再无条件重启 adbd）
+        ensureAdbTcp(this)
         // LabLink 服务端（旁路新建，不动既有通道；见 lablink-protocol-design.md）
         LabLinkBootstrap.ensureStarted("service-onCreate")
         // 镜腿折叠/展开上报：经 LabLink 专用蓝牙隧道走，不依赖 SDK 佩戴回调 / WiFi。
@@ -189,6 +302,13 @@ class BtTunnelService : Service() {
             if (LabLinkServer.active?.isListening != true) {
                 Log.w(TAG, "LabLink not listening, rebuilding")
                 LabLinkBootstrap.ensureStarted("watchdog")
+            }
+            // ADB TCP 健康：adbd 被系统重置后 5555 不再监听时自动补拉。
+            // （旧注释一直写着会巡检 ADB TCP，但代码里此前只有隧道与 LabLink 两项。）
+            // 正常已监听时只花一次本地回环 connect；启用中由 adbEnabling 挡住不重复进入。
+            if (!adbEnabling && !isAdbTcpListening()) {
+                Log.w(TAG, "ADB TCP not listening on $ADB_PORT, re-enabling")
+                ensureAdbTcp(this)
             }
         } catch (e: Exception) {
             Log.w(TAG, "checkHealth error: ${e.message}")
@@ -264,65 +384,13 @@ class BtTunnelService : Service() {
     // 本类只保留 onCreate、onStartCommand、30s 巡检、onDestroy 四个调用点。
     // 不再持有实例字段 —— 服务实例重建时字段会被重置，与进程级 active 容易产生状态分歧。
 
-    private fun isAdbTcpListening(): Boolean {
-        var socket: Socket? = null
-        return try {
-            socket = Socket()
-            socket.connect(InetSocketAddress("127.0.0.1", ADB_PORT), 500)
-            socket.close()
-            true
-        } catch (e: Exception) {
-            try { socket?.close() } catch (_: Exception) {}
-            false
-        }
-    }
-
-    private fun tryExec(vararg cmd: String) {
-        try {
-            val p = Runtime.getRuntime().exec(cmd)
-            p.waitFor(2, java.util.concurrent.TimeUnit.SECONDS)
-            p.destroy()
-        } catch (e: Exception) {
-            Log.d(TAG, "command failed: ${cmd.joinToString(" ")}")
-        }
-    }
-
-    /** 在后台线程启用 ADB TCP：setprop 端口 + 重启 adbd + 轮询检测 */
-    private fun enableAdbTcp() {
-        enableAdbThread = Thread {
-            Log.i(TAG, getString(R.string.log_try_enable_adb_tcp))
-            try {
-                Runtime.getRuntime().exec(arrayOf("setprop", "service.adb.tcp.port", ADB_PORT.toString()))
-                Thread.sleep(300)
-            } catch (e: Exception) {
-                Log.e(TAG, "setprop failed", e)
-            }
-
-            for (attempt in 1..3) {
-                Log.i(TAG, getString(R.string.log_try_attempt, attempt))
-                tryExec("setprop", "ctl.restart", "adbd")
-
-                for (wait in 1..4) {
-                    Thread.sleep(1000)
-                    if (isAdbTcpListening()) {
-                        Log.i(TAG, getString(R.string.log_adb_tcp_enabled, attempt, wait))
-                        return@Thread
-                    }
-                }
-            }
-            Log.w(TAG, getString(R.string.log_retry_failed))
-        }.apply {
-            name = "enable-adb-tcp"
-            start()
-        }
-    }
-
     override fun onDestroy() {
         mainHandler.removeCallbacks(tunnelRetryRunnable)
         mainHandler.removeCallbacks(watchdogRunnable)
         runCatching { unregisterReceiver(bluetoothStateReceiver) }
-        enableAdbThread?.interrupt()
-        enableAdbThread = null
+        // 不再中断 enable-adb-tcp 线程：interrupt 会抛未捕获 InterruptedException 把进程打成
+        // FATAL EXCEPTION（实机 17:27:02 崩溃栈即 BtTunnelService.kt:306），而让 adbd 就绪是
+        // 系统级一次性动作，服务销毁无需打断 —— 线程 daemon 且最长 ~15s 自然结束。
         tunnelServer?.stop()
         tunnelServer = null
         AsrPushServer.stop()

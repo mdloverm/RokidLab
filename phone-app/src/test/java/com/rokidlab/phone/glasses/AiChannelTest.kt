@@ -143,6 +143,48 @@ class AiChannelTest {
     }
 
     @Test
+    fun `tts_play isFinal：最终回复省略第4字段、过程话带 false`() {
+        val finalEnc = AiChannel.encodeTtsPlay("最终回复")
+        assertEquals(listOf(AiChannel.CMD_TTS_PLAY, "1", "最终回复"), finalEnc)
+        assertEquals(true, AiChannel.decodeTtsPlayFinal(finalEnc))
+
+        val interimEnc = AiChannel.encodeTtsPlay("资料查完了", isFinal = false)
+        assertEquals(listOf(AiChannel.CMD_TTS_PLAY, "1", "资料查完了", "false"), interimEnc)
+        assertEquals("资料查完了", AiChannel.decodeTtsPlay(interimEnc))
+        assertEquals(false, AiChannel.decodeTtsPlayFinal(interimEnc))
+
+        // 缺省兼容
+        assertEquals(true, AiChannel.decodeTtsPlayFinal(listOf(AiChannel.CMD_TTS_PLAY, "1", "文本")))
+        assertEquals(true, AiChannel.decodeTtsPlayFinal(emptyList()))
+    }
+
+    @Test
+    fun `tts_play seq 第5字段：isFinal 占位、序号可解、旧载荷返回 null`() {
+        val finalSeq = AiChannel.encodeTtsPlay("最终回复", isFinal = true, seq = 7)
+        assertEquals(listOf(AiChannel.CMD_TTS_PLAY, "1", "最终回复", "true", "7"), finalSeq)
+        assertEquals("最终回复", AiChannel.decodeTtsPlay(finalSeq))
+        assertEquals(true, AiChannel.decodeTtsPlayFinal(finalSeq))
+        assertEquals(7, AiChannel.decodeTtsPlaySeq(finalSeq))
+
+        val interimSeq = AiChannel.encodeTtsPlay("资料查完了", isFinal = false, seq = 8)
+        assertEquals(listOf(AiChannel.CMD_TTS_PLAY, "1", "资料查完了", "false", "8"), interimSeq)
+        assertEquals(false, AiChannel.decodeTtsPlayFinal(interimSeq))
+        assertEquals(8, AiChannel.decodeTtsPlaySeq(interimSeq))
+
+        // 旧载荷（无第 5 字段）→ null，调用方回退旧的文本+时间窗去重
+        assertNull(AiChannel.decodeTtsPlaySeq(AiChannel.encodeTtsPlay("旧载荷")))
+        assertNull(AiChannel.decodeTtsPlaySeq(listOf(AiChannel.CMD_TTS_PLAY, "1", "文本", "false")))
+        assertNull(AiChannel.decodeTtsPlaySeq(emptyList()))
+    }
+
+    @Test
+    fun `nextTtsPlaySeq 单调递增`() {
+        val a = AiChannel.nextTtsPlaySeq()
+        val b = AiChannel.nextTtsPlaySeq()
+        assertTrue(b > a)
+    }
+
+    @Test
     fun `tts_play v0 历史载荷按旧偏移兼容解析`() {
         // v0：[cmd, text]，无版本字段
         assertEquals("历史文本", AiChannel.decodeTtsPlay(listOf(AiChannel.CMD_TTS_PLAY, "历史文本")))

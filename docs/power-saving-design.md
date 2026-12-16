@@ -737,3 +737,27 @@ HeadUpController.fire(action=assistant)
 - ✅ 装机核验：已装 `base.apk` 字节数与构建产物逐字节一致（眼镜 13867327 / 手机 125998784）
 - ⬜ 待用户复测：抬头 → 是否真的打开 AI 助手对话界面（而非桌面）
 - ⬜ 待用户复测：校准一次后再校准，零点是否稳定（不应再出现 27.9/32.7 这种漂移）
+
+---
+
+## 十一、IMU lease 改造（2026-12-15）
+
+**背景**：审查发现 IMU 单例流被 8 个入口各自直发 `imu_ctrl` 操控，probe 用「数据新鲜」当
+「有常驻消费者」的代理指标，交互手势期间会被误停（H1）；keepAlive 时手机失联没有兜底（M2）。
+方案与落地细节见 `docs/imu-stream-lease-refactor-plan.md`。
+
+**手机端（P1~P4）**：
+- 新增 `ImuStreamLease` 仲裁器：显式租约（owner + kind + TTL），`reconcile()` 是唯一发帧点，
+  期望态不变时零发送；8 个入口全部收敛，`sendImuControl` 全项目只剩 lease 的 sender 一处出口。
+- 分级 TTL：确认 40s / 选择题 125s / 头动查询 10s / 头动订阅 60s；常驻开关 = RESIDENT 租约无期限。
+- probe 删除主动 stop 权（H1 根因），改为仅在 `imuLease.hasActive()` 且流陈旧时 `reconcile(force=true)`。
+- keepAlive 不再由各入口各自算布尔快照：由 RESIDENT 租约自动派生（消除降级漂移源）。
+
+**眼镜端（P5）**：
+- `HeadImuService` 新增 keepAlive 看门狗：每 5s 检查 `IdleExitGuard.phoneSilentMs()`，
+  连续 20s 无手机存活信号 → stop 并清 keepAlive（手机强杀/半开会话时不再 5Hz 空转）。
+- 复用既有判活信号（推送在线 / 下行 ping），不新增心跳；`IdleExitGuard` 只加了只读查询接口。
+
+**验证**：手机端全量单测 3113 绿（含 lease 19 用例）；`checkProtocolSynced` 绿。
+待真机验证：① 三开关全关下确认手势跨 probe 轮仍响应（H1）；② 常驻开息屏 5Hz 持续无死窗；
+③ 手机强杀后眼镜 20s 内停流。

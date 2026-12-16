@@ -209,6 +209,7 @@ internal object DshSidePanelImporter {
                 is ExtractResult.Fail -> return@runCatching SidePanelSectionStore.ImportResult.Fail(r.reason)
             }
             val sectionId = "dsh-side-" + "$pkgName@${extract.version}".hashCode().toUInt().toString(16).take(10)
+
             // 落盘 web 客户端（2026-11-21 升级：client 是自包含 bundle，可在 Lab 侧栏的
             // WebView 宿主里真实运行；原来只做指纹扫描后丢弃）。多个 client.js 时取路径最浅的
             // （顶层 client.js 优先于 lib/client.js——npm 包入口语义）。超限不存 → 降级信息卡。
@@ -248,6 +249,16 @@ internal object DshSidePanelImporter {
                 capabilities = extract.capabilities,
             )
             if (SidePanelSectionStore.save(ctx, section)) {
+                // 2026-12-15 修复：更新时清理同 packageName 的旧版本
+                // sectionId 由 pkg@ver 的 hash 生成，不同版本有不同 id，直接 save 会叠加。
+                // 保存成功后再按 source 前缀（pkgName@）匹配并 remove 旧版本，保存失败不丢旧版。
+                val sourcePrefix = "${extract.packageName}@"
+                val oldOnes = SidePanelSectionStore.list(ctx)
+                    .filter { it.source != null && it.source.startsWith(sourcePrefix) && it.id != sectionId }
+                if (oldOnes.isNotEmpty()) {
+                    Log.i(TAG, "cleaning ${oldOnes.size} old version(s) of ${extract.packageName}")
+                    oldOnes.forEach { SidePanelSectionStore.remove(ctx, it.id) }
+                }
                 SidePanelSectionStore.ImportResult.Ok(section)
             } else {
                 SidePanelSectionStore.ImportResult.Fail("save failed")

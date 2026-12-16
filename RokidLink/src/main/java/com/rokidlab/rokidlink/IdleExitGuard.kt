@@ -24,6 +24,17 @@ import java.lang.ref.WeakReference
  *
  * 连续 [IDLE_EXIT_MS] 两个信号都没有，判定手机已退出。
  *
+ * ## 第三个退出条件：镜腿折叠（2026-12-15）
+ * 上述双信号都是「手机是否还在」，但真机实测（2026-12-15）：**合镜腿后两个信号都还在**
+ * ——手机 keepLabLink/keepCxrLink 设计 + 5s ping 保活不受理佩戴门禁，把 IdleExitGuard
+ * 永远喂活，合腿后 RokidLink 仍单核 ~43%（lablink/tunnel 泵线程持续工作）。
+ * 根治判据改为物理事实：**合腿 = 用户摘下眼镜 = 无论手机是否在线都退出**。
+ * 由 [WearStatusReporter] 轮询 P-sensor 属性（`vendor.rkd.glasses.is_spread`），
+ * 连续多次读到折叠后回调 [onGlassesFolded]（含防抖，避免 P-sensor 抖动误杀）。
+ * 展开恢复走既有机制：手机端 `ensureRokidLinkRunning()` 经 CXR openapp 自动拉起
+ * （冷启动 1~3s，实测 ~2s），手机感知展开的 wearCallback/device info 来自系统
+ * cxrservice，不依赖本进程存活。
+ *
  * 为什么不能只看 ping：真机实测（2026-11-26）CXR 链路刚重建的窗口里 ping 发不出去
  * （手机侧连续 `downlink ping error`），只看 ping 会在开 Lab 后误判手机离线。
  * 为什么不能看"任意下行"：冷启动时 `app_start`/`hello` 先到、ping 后到，会把眼镜端
@@ -156,6 +167,34 @@ object IdleExitGuard {
     fun onPushDisconnected() {
         pushConnected = false
         lastAliveElapsedMs = SystemClock.elapsedRealtime()
+    }
+
+    /**
+     * 距最近一次手机存活信号（推送长连接在线 或 最近一次手机下行）的毫秒数。
+     * 返回 `-1` 表示**从未**收到过存活信号（冷启动建链期，调用方不应按失联判定）。
+     * 供 [HeadImuService] 的 keepAlive 看门狗复用同一判活信号，不另起信号源。
+     */
+    fun phoneSilentMs(): Long {
+        if (pushConnected) return 0L
+        if (!everAlive) return -1L
+        return (SystemClock.elapsedRealtime() - lastAliveElapsedMs).coerceAtLeast(0L)
+    }
+
+    /**
+     * 镜腿折叠（[WearStatusReporter] 连续确认 `is_spread=0` 后回调）。
+     *
+     * 物理事实优先于链路信号：合腿 = 用户摘下眼镜，无论手机是否在线（ping 仍在喂、
+     * 推送 socket 仍由手机持有）都立即走 [shutdown] 退出省电。不受 [armed]/
+     * everAlive 计时约束——那两条是「手机失联」的判据，与「用户离场」是两回事。
+     * 展开后的拉起由手机端 ensureRokidLinkRunning 负责，与本类无关。
+     */
+    fun onGlassesFolded() {
+        val ctx = contextRef?.get()
+        if (ctx == null) {
+            Log.w(TAG, "folded exit skipped: no context (service already gone)")
+            return
+        }
+        shutdown(ctx, "glasses folded (temple closed)")
     }
 
     private fun shutdown(context: Context, reason: String) {

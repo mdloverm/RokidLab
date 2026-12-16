@@ -309,11 +309,8 @@ internal object MotionToolProvider : ToolProvider {
                     return "订阅失败：眼镜尚未连接。请先在 AIUI 应用管理里连上眼镜再调本工具；" +
                         "拿不到数据时不要编造姿态数值或动作结论。"
                 }
-                val session = runCatching { app.cxrL }.getOrNull()
-                    ?: return "订阅失败：眼镜会话未就绪。请稍后重试；不要编造姿态数值。"
-                // imu_start 幂等：已有规则流在跑时重复下发无副作用
-                runCatching { session.deviceControl.sendImuControl(true) }
-                    .onFailure { Log.w(TAG, "head stream imu_start failed: ${it.message}") }
+                // lease 改造 P3：上游流控制收进 HeadMotionStream.start（内部 acquire 租约）。
+                // 会话已在本分支校验就绪，start 内部经 global.liveSession() 拿同一会话的 imuLease。
                 HeadMotionStream.start(owner, args.optInt("rateHz", HeadMotionStream.DEFAULT_RATE_HZ))
             }
             "stop" -> {
@@ -341,9 +338,24 @@ internal object MotionToolProvider : ToolProvider {
         val session = runCatching { app.cxrL }.getOrNull() ?: return
         val rulesArmed = MotionRuleEngine.rules().isNotEmpty()
         val shakeArmed = HeadUpConfig.loadShakeSleep(context).enabled
-        val armed = rulesArmed || shakeArmed
-        runCatching { session.deviceControl.sendImuControl(armed) }
-            .onFailure { Log.w(TAG, "imu ctrl sync (rulesArmed=$rulesArmed shakeArmed=$shakeArmed) failed: ${it.message}") }
+        // 抬头唤醒也是常驻消费者（2026-12-15）：此前 armed 漏了它，仅开抬头显时触发一次
+        // sync（如切摇头息屏）会误发 imu_stop 把抬头显的数据源掐掉。
+        val headUpArmed = HeadUpConfig.load(context).enabled
+
+        // lease 改造 P2：三个常驻判据交给仲裁器登记 RESIDENT 租约，不再直发 imu_ctrl。
+        // 由 reconcile 统一决策 —— 重复 sync 幂等吸收、keepAlive 取「任意常驻在租」，
+        // 并发切换开关不再有布尔快照漂移。交互租约（P3）若在租，本处 release 不会误停流。
+        val lease = session.imuLease
+        runCatching {
+            lease.syncResident(rulesArmed, shakeArmed, headUpArmed)
+        }.onFailure {
+            Log.w(
+                TAG,
+                "imu lease sync failed (rules=$rulesArmed shake=$shakeArmed headUp=$headUpArmed): ${it.message}",
+            )
+        }
+        Log.d(TAG, "imu lease sync: rules=$rulesArmed shake=$shakeArmed headUp=$headUpArmed -> ${lease.snapshot()}")
+
         // 摇头息屏开启时：确保检测器随 IMU 一起启动（2026-11）。检测器 tick 自包含幂等，
         // 即便此刻会话/IMU 尚未就绪也只会空转，待就绪后自动生效 —— 不依赖会话就绪回调的时序。
         if (shakeArmed) {
@@ -449,14 +461,24 @@ internal object MotionToolProvider : ToolProvider {
         }
         val session = runCatching { app.cxrL }.getOrNull()
             ?: return "当前没有连接到眼镜，读不到头部动作数据。请如实告诉用户「需要先连接眼镜」。"
-        runCatching { session.deviceControl.sendImuControl(true) }
-            .onFailure { Log.w(TAG, "imu_start resend failed", it) }
-        val deadline = System.currentTimeMillis() + REARM_WAIT_MS
-        while (System.currentTimeMillis() < deadline) {
-            if (MotionBuffer.newestAgeMs() <= STALE_MS) return null
-            Thread.sleep(250)
+        // lease 改造 P3：查询懒重启改为 acquire query 租约（触发 reconcile 发 start）。
+        // 查询是同步短操作，拿首批数据即在 finally 归还；无常驻租约时秒停，比旧的 30s 宽限更省电。
+        val acquired = runCatching { session.imuLease.acquireQuery() }
+            .onFailure { Log.w(TAG, "query lease acquire failed", it) }
+            .isSuccess
+        try {
+            val deadline = System.currentTimeMillis() + REARM_WAIT_MS
+            while (System.currentTimeMillis() < deadline) {
+                if (MotionBuffer.newestAgeMs() <= STALE_MS) return null
+                Thread.sleep(250)
+            }
+            return "眼镜头部动作数据不可用（眼镜可能不在线或眼镜端版本过旧）。请如实告知用户，不要编造数据。"
+        } finally {
+            if (acquired) {
+                runCatching { session.imuLease.releaseQuery() }
+                    .onFailure { Log.w(TAG, "query lease release failed", it) }
+            }
         }
-        return "眼镜头部动作数据不可用（眼镜可能不在线或眼镜端版本过旧）。请如实告知用户，不要编造数据。"
     }
 
     /**

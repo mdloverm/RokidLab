@@ -29,6 +29,101 @@
 	// 插件往页面挂 position:fixed 的宠物 div 自绘 + 自处理点击/拖拽，宿主只需提供
 	// 透明全屏画布 + 触摸矩形上报（Android 侧按矩形决定事件给插件还是穿透到聊天页）。
 	var OVERLAY_MODE = /(^|[?&])mode=overlay(&|$)/.test(location.search);
+	// 配置模式（2026-12-15）：?mode=config 时只渲染插件的设置/配置槽（settings.*），
+	// 供侧栏「点插件 → 配置页」使用（对齐 dsh 每个插件都有配置页面）。
+	var CONFIG_MODE = /(^|[?&])mode=config(&|$)/.test(location.search);
+	// 配置页宿主态（2026-12-15 重设计）：配置页跟随 Lab 当前主题——Kotlin 侧注入
+	// 完整 --dsw-* 令牌（含内置冰蓝/丝绒）并在 theme/change 里给出 colorScheme；
+	// 这里据此切 body[data-ds-dark-theme]（插件 CSS 的深/浅分支）与 color-scheme，
+	// 不再无条件按 dsh 深色控制台渲染。
+	if (CONFIG_MODE) {
+		try {
+			document.documentElement.classList.add("dsh-config-mode");
+		} catch (e) { /*lab*/ }
+		try {
+			var applyConfigScheme = function (scheme) {
+				var dark = scheme === "dark";
+				try { document.documentElement.style.colorScheme = dark ? "dark" : "light"; } catch (e0) { /*lab*/ }
+				if (!document.body) return;
+				if (dark) document.body.setAttribute("data-ds-dark-theme", "");
+				else document.body.removeAttribute("data-ds-dark-theme");
+			};
+			applyConfigScheme("light");
+			document.addEventListener("theme/change", function (ev) {
+				try {
+					applyConfigScheme(ev && ev.detail && ev.detail.colorScheme);
+				} catch (e1) { /*lab*/ }
+			});
+		} catch (e) { /*lab*/ }
+		// 配置页问号说明（2026-12-16）：手机 WebView 没有 hover，插件的 tip-layer 只在
+		// pointerover 显示、pointerdown 就隐藏，点问号永远看不到气泡。这里在捕获阶段补一条
+		// click 兜底：只认问号元素 `.dsh-pet-cfg__q`（其余 `[data-tip]` 挂在保存按钮/头像格上，
+		// 不能拦），点中时复用同 class（.pet-cfg-tip，插件 CSS 已定义外观）的气泡，按触发元素
+		// 矩形摆位并夹回视口；点空白/滚动/4 秒后收起；阻止冒泡避免折叠卡标题被一起打开。
+		try {
+			var tapTipEl = null;
+			var tapTipTimer = 0;
+			var findTipTrigger = function (node) {
+				var t = node;
+				while (t && t !== document) {
+					try {
+						if (t.getAttribute && t.getAttribute("data-tip") &&
+							t.classList && t.classList.contains("dsh-pet-cfg__q")) return t;
+					} catch (e2) { /*lab*/ }
+					t = t.parentNode;
+				}
+				return null;
+			};
+			var hideTapTip = function () {
+				if (tapTipTimer) { clearTimeout(tapTipTimer); tapTipTimer = 0; }
+				try { if (tapTipEl) tapTipEl.classList.remove("is-on"); } catch (e3) { /*lab*/ }
+			};
+			var showTapTip = function (trigger) {
+				var text = "";
+				try { text = trigger.getAttribute("data-tip") || ""; } catch (e4) { /*lab*/ }
+				if (!text) return;
+				if (!tapTipEl || tapTipEl.parentNode !== document.body) {
+					var exist = document.querySelector(".pet-cfg-tip");
+					if (exist) {
+						tapTipEl = exist;
+					} else {
+						tapTipEl = document.createElement("div");
+						tapTipEl.setAttribute("class", "pet-cfg-tip");
+						tapTipEl.setAttribute("role", "tooltip");
+						document.body.appendChild(tapTipEl);
+					}
+				}
+				tapTipEl.textContent = text;
+				tapTipEl.classList.remove("is-on");
+				// 先归零量真实宽高，再按触发元素矩形摆位（优先下方，放不下翻到上方，再夹回视口）
+				tapTipEl.style.left = "0px";
+				tapTipEl.style.top = "0px";
+				var w = tapTipEl.offsetWidth, h = tapTipEl.offsetHeight;
+				var vw = window.innerWidth || document.documentElement.clientWidth || 360;
+				var vh = window.innerHeight || document.documentElement.clientHeight || 640;
+				var r = trigger.getBoundingClientRect();
+				var x = r.left + r.width / 2 - w / 2;
+				var y = r.bottom + 8;
+				if (y + h > vh - 8) y = r.top - h - 8;
+				if (y < 8) y = 8;
+				if (x + w > vw - 8) x = vw - w - 8;
+				if (x < 8) x = 8;
+				tapTipEl.style.left = x + "px";
+				tapTipEl.style.top = y + "px";
+				tapTipEl.classList.add("is-on");
+				if (tapTipTimer) clearTimeout(tapTipTimer);
+				tapTipTimer = setTimeout(hideTapTip, 4000);
+			};
+			document.addEventListener("click", function (ev) {
+				var trigger = findTipTrigger(ev.target);
+				if (!trigger) { hideTapTip(); return; }
+				try { ev.preventDefault(); ev.stopPropagation(); } catch (e5) { /*lab*/ }
+				showTapTip(trigger);
+			}, true);
+			document.addEventListener("pointerdown", hideTapTip, true);
+			document.addEventListener("scroll", hideTapTip, true);
+		} catch (e) { /*lab*/ }
+	}
 	// B2（2026-11-24）：seat 模式——?seat=<槽名> 时只渲染槽名精确命中的注册条目。
 	// 这是 Compose seat 桥的渲染半边：Compose 侧按占位信息把 WebView 挂进具名 seat
 	// （conversation.input.dock 等），本页只画那一个洞的内容，其余槽不渲染。
@@ -406,11 +501,15 @@
 	var LANG = "zh";
 	var FALLBACK_TEXT = "This plugin registered no renderable panel.";
 	var BACK_LABEL = "Back";
+	var CONFIG_EMPTY_TEXT = "This plugin has no configurable settings.";
 	try {
 		if (bridge) {
 			if (String(bridge.lang() || "").indexOf("en") === 0) LANG = "en";
 			FALLBACK_TEXT = String(bridge.pluginFallbackText() || FALLBACK_TEXT);
 			BACK_LABEL = String(bridge.pluginBackLabel() || BACK_LABEL);
+			if (typeof bridge.pluginConfigEmptyText === "function") {
+				CONFIG_EMPTY_TEXT = String(bridge.pluginConfigEmptyText() || CONFIG_EMPTY_TEXT);
+			}
 		}
 	} catch (e) { /* bridge 缺席时用英文兜底 */ }
 
@@ -519,13 +618,16 @@
 							notifyScope();
 						}, 0);
 					}
-					return Promise.resolve();
+					// 2026-12-16 真机修复：官方 ConfigForm.set 契约解析为 boolean（成功 true）。
+					// 返回 undefined 会让 dsh-theme-eva 等插件判定写入失败并把内存态回滚——
+					// 真机上「开关点了没反应 / 皮肤选项弹回原值」（prefs 其实已落盘）根因在此。
+					return Promise.resolve(true);
 				},
 				unset: function (field) {
 					delete readSettings(ns)[field];
 					try { if (bridge) bridge.unsetSetting(ns, String(field)); } catch (e) { }
 					notifyScope();
-					return Promise.resolve();
+					return Promise.resolve(true);
 				}
 			};
 		}
@@ -694,7 +796,15 @@
 		// - getSnapshot()：稳定空快照（useSyncExternalStore 要求引用稳定）；
 		// - subscribe()：返回退订函数；
 		// - 数组方法：guide().map(...) 这类列表消费不炸。
-		var snapshot = { byId: {}, items: [], list: [], length: 0, status: "ready", writable: false };
+		// 2026-12-15 真机修正：dsh-pet 配置页对 shortcuts.catalog 调
+		// getSnapshot().find(...)（期望数组），纯对象快照会抛 find is not a function。
+		// 用空数组兼作快照：数组方法齐全，byId/items/list/status 挂在数组上保持兼容。
+		var snapshot = [];
+		snapshot.byId = {};
+		snapshot.items = snapshot;
+		snapshot.list = snapshot;
+		snapshot.status = "ready";
+		snapshot.writable = false;
 		fn.getSnapshot = function () { return snapshot; };
 		fn.subscribe = function (cb) { return function () { }; };
 		["map", "filter", "forEach", "find", "findIndex", "some", "every", "reduce", "slice", "concat"]
@@ -731,21 +841,54 @@
 			hostError("theme." + where, new Error(String(msg)));
 			throw new Error(String(msg));
 		}
+		// 配置模式（2026-12-16 真机修复）：theme 服务沙箱化。dsh-theme-eva 这类主题 client
+		// 在 apply/mount 时会 register 自己的 token 主题并 setTheme 预览——若转发到 Kotlin
+		// 全局 registry，打开配置页就会改整个 App 的主题令牌（且页面销毁不回收，下次再 register
+		// 撞 "already registered" 死循环刷屏）。配置页只需要页面内自洽：登记本地主题表、
+		// getTheme 合并本地偏好，让插件自己的自愈/预览逻辑跑通，不写全局。
+		var localThemes = {}; // CONFIG_MODE：页面内虚拟主题 id
+		var localPref = null;
 		return {
 			getTheme: function () {
 				if (!hasBridge()) return undefined;
 				try {
 					var raw = bridge.themeGet();
-					return raw ? JSON.parse(String(raw)) : undefined;
+					var snap = raw ? JSON.parse(String(raw)) : undefined;
+					if (CONFIG_MODE && snap) {
+						var ids = Object.prototype.toString.call(snap.themes) === "[object Array]" ? snap.themes.slice() : [];
+						for (var lid in localThemes) {
+							if (localThemes.hasOwnProperty(lid) && ids.indexOf(lid) < 0) ids.push(lid);
+						}
+						snap.themes = ids;
+						if (localPref !== null) snap.preference = localPref;
+					}
+					return snap;
 				} catch (e) { /*lab*/ return undefined; }
 			},
 			setTheme: function (id) {
+				if (CONFIG_MODE) {
+					// 页面内切换预览主题（不写全局 registry）；未知 id 仍按官方语义抛错
+					var sid = String(id);
+					if (sid !== "system" && !localThemes[sid]) fail("setTheme", "theme \"" + sid + "\" is not registered");
+					localPref = sid;
+					return;
+				}
 				if (!hasBridge()) fail("setTheme", "theme service unavailable");
 				var err = null;
 				try { err = bridge.themeSet(String(id)); } catch (e) { err = (e && e.message) || String(e); }
 				if (err) fail("setTheme", err);
 			},
 			register: function (definition) {
+				if (CONFIG_MODE) {
+					var defId = String((definition && definition.id) || "");
+					if (!defId) fail("register", "theme id is required");
+					if (defId === "system") fail("register", "\"system\" is a preference, not a registrable theme id");
+					localThemes[defId] = true;
+					return function () {
+						delete localThemes[defId];
+						if (localPref === defId) localPref = null;
+					};
+				}
 				if (!hasBridge()) fail("register", "theme service unavailable");
 				var handle = null, err = null;
 				try {
@@ -758,6 +901,11 @@
 				return function () { try { bridge.themeDispose(handle); } catch (e) { /*lab*/ } };
 			},
 			overrideTokens: function (source, tokens) {
+				// 配置页只负责编辑设置（2026-12-15）：主题 client 在 apply/mount 时无条件
+				// 调 overrideTokens 注册全局层；配置 WebView 里放行会把 token 写进 Kotlin
+				// 全局 registry（打开配置页就改了整个 App 配色，且页面销毁不会 dispose）。
+				// 这里返回空 disposer，保持官方返回契约但不产生全局副作用。
+				if (CONFIG_MODE) return function () { };
 				if (!hasBridge()) fail("overrideTokens", "theme service unavailable");
 				var handle = null, err = null;
 				try {
@@ -1476,13 +1624,19 @@
 				registerCleanup("provide:" + String(name), handle);
 				return handle;
 			},
-			/** 取宿主/其它插件服务：插件发布 > Lab AI 真门面 > stub。 */
+			/** 取宿主/其它插件服务：插件发布 > 内核真服务 > Lab AI 真门面 > stub。 */
 			get: function (name) {
 				var n = String(name);
 				if (providedServices[n] !== undefined) {
 					consumedServiceNames[n] = true;
 					notifyServices();
 					return providedServices[n];
+				}
+				var kernelService = resolveKernelService(n);
+				if (kernelService !== undefined) {
+					consumedServiceNames[n] = true;
+					notifyServices();
+					return kernelService;
 				}
 				var ai = labAiServices.resolveName(n);
 				if (ai !== undefined) return ai;
@@ -1497,15 +1651,64 @@
 							notifyServices();
 							return providedServices[k];
 						}
+						// 2026-12-15 真机修正：dsh-theme-endfield 等主题 client 通过
+						// ctx.get('slots'|'theme'|'locale'|'configForms') 取服务。旧实现只解析
+						// provided + AI 门面，其余落到通用 stub——slots.inject 被 stub 吃掉，
+						// settings.section 永远注册不上（主题配置页空态/文字变函数），
+						// theme.overrideTokens 也被 stub 吞掉。这里把内核真服务接进解析链。
+						var kernelService = resolveKernelService(k);
+						if (kernelService !== undefined) {
+							consumedServiceNames[k] = true;
+							notifyServices();
+							return kernelService;
+						}
 						var aiService = labAiServices.resolveName(k);
 						if (aiService !== undefined) return aiService;
 						return serviceStubFor(k);
 					}
 				};
+				// 2026-12-16 真机修复：cordis 的 ctx.inject(deps, cb) 回调参数按服务名**直接挂属性**
+				// （dsh-theme-eva 写 `i.slots.inject(...)`）。旧实现只给 injected.get()，直接属性
+				// 读取 undefined ⇒ 回调抛 "Cannot read properties of undefined (reading 'inject')"，
+				// 后续槽位注册整段丢失。这里按声明的依赖名建 getter，与 get() 同一解析链。
+				(function () {
+					var deps = [];
+					if (Object.prototype.toString.call(names) === "[object Array]") deps = names;
+					else if (names && typeof names === "object") deps = Object.keys(names);
+					else if (typeof names === "string") deps = [names];
+					for (var di = 0; di < deps.length; di++) {
+						(function (key) {
+							if (key in injected) return;
+							try {
+								Object.defineProperty(injected, key, {
+									enumerable: true,
+									configurable: true,
+									get: function () { return injected.get(key); }
+								});
+							} catch (e3) { /*lab*/ }
+						})(String(deps[di]));
+					}
+				})();
 				try { return cb ? cb(injected) : undefined; } catch (e) { hostError("ctx.inject", e); }
 			},
 			openUrl: function (url) { try { if (bridge) bridge.openUrl(String(url)); } catch (e) { } }
 		};
+		// 内核真服务解析表（2026-12-15）：ctx.get/ctx.inject 优先命中这里的真服务，
+		// 与直接属性（ctx.slots/ctx.theme/ctx.locale…）同一份实现；slots/configForms
+		// 取 base 上的包装版，经 get 拿到的注册句柄同样自动入注销表。
+		function resolveKernelService(name) {
+			switch (String(name)) {
+				case "slots": return base.slots;
+				case "locale": return base.locale;
+				case "projection": return base.projection;
+				case "settingsScope": return base.settingsScope;
+				case "theme": return base.theme;
+				case "configForms": return base.configForms;
+				case "commands": return base.commands;
+				case "tools": return base.tools;
+				default: return undefined;
+			}
+		}
 		// 宿主内部用：卸载/重载时回收本实例全部资源（LIFO），返回执行条数
 		base.__dshDispose = function () { return disposeAll(); };
 		base.__dshPendingDisposers = function () { return disposers.length; };
@@ -1677,6 +1880,65 @@
 				}));
 			}
 			return REACT.createElement(REACT.Fragment, null, seatChildren);
+		}
+
+		// 配置模式（2026-12-15，对齐 dsh 插件配置页）：只渲染插件自己注册的配置页。
+		// dsh 的插件配置页 = `settings.section` 条目（dsh-client-ui-settings-general 的
+		// SettingsSectionView 用 renderSlot('settings.section', { close }, { only: id }) 渲染，
+		// 标题/内容完全由插件自己拥有：label 来自注册，外壳不造文案）；Plugins 页的包详情
+		// 页把同一个 view 直接内嵌（PluginManagerPage.tsx:760/901）。按 order 排序。
+		// 没有 settings.section 时回落旧协议 settings.* 卡片（老版桌宠 settings.plugin.item），
+		// 再没有则显示本地化空态（bridge 传入 CONFIG_EMPTY_TEXT）。
+		if (CONFIG_MODE) {
+			function configSlotEntries() {
+				var sections = registry.filter(function (r) {
+					return slotName(r).toLowerCase() === "settings.section";
+				});
+				if (sections.length > 0) {
+					return sections.slice().sort(function (a, b) {
+						return ((a.def && a.def.order) || 0) - ((b.def && b.def.order) || 0);
+					});
+				}
+				var legacy = registry.filter(function (r) {
+					var n = slotName(r).toLowerCase();
+					return n.indexOf("settings.") === 0 && n !== "settings.section.icon";
+				});
+				if (legacy.length > 0) return legacy;
+				return registry.filter(function (r) {
+					var n = slotName(r).toLowerCase();
+					return n.indexOf("config-") === 0 || n.indexOf("config.") === 0;
+				});
+			}
+			var closeConfig = function () {
+				try {
+					if (bridge && typeof bridge.pluginConfigClose === "function") bridge.pluginConfigClose();
+				} catch (e2) { /* bridge 缺席时静默 */ }
+			};
+			var configSlots = configSlotEntries();
+			var cfgChildren = configSlots.map(function (r, i) {
+				var isSection = slotName(r).toLowerCase() === "settings.section";
+				// settings.section 契约只传 { close }（SettingsSectionView.tsx:13）
+				var props = isSection ? Object.assign(propsFor(r), { close: closeConfig }) : propsFor(r);
+				return jsx(ErrorBoundary, {
+					key: "cfg-" + i + "-" + ((r.def && r.def.id) || slotName(r)),
+					slotName: slotName(r),
+					children: jsx(r.Component, props)
+				});
+			});
+			var cfb = document.getElementById("fallback");
+			if (cfgChildren.length === 0) {
+				if (cfb && window.__dshConfigFallbackShown !== true) {
+					cfb.textContent = window.__dshLastError ? (window.__dshLastError + "\n\n" + CONFIG_EMPTY_TEXT) : CONFIG_EMPTY_TEXT;
+					cfb.style.display = "block";
+					window.__dshConfigFallbackShown = true;
+				}
+			} else if (cfb) {
+				cfb.style.display = "none";
+				window.__dshConfigFallbackShown = false;
+			}
+			return cfgChildren.length > 0
+				? jsx("div", { className: "dsh-cards dsh-config", children: cfgChildren })
+				: REACT.createElement(REACT.Fragment, null, cfgChildren);
 		}
 
 		// overlay 模式：只渲染画布类槽（宠物插件把宠物画在这些槽里）+
@@ -2011,16 +2273,40 @@
 					}
 				}
 				if (!rectRevealed && union && mediaSeen > 0 && mediaReady === 0) union = null;
+				// 位置记忆锚点（2026-12-16）：上报宠物**本体**中心的归一化坐标 rx/ry（0~1，
+				// 与插件 /position 指令同一口径：中心 / 视口 CSS 尺寸）。优先取 `.dsh-pet-root`
+				// （dsh-pet 的根节点；气泡/右键菜单是兄弟节点或 portal，不会把中心带偏）；
+				// 找不到根节点时退回交互矩形并集中心。Android 侧按它持久化并在重载后回放。
+				var anchor = null;
+				if (union) {
+					try {
+						var roots = document.querySelectorAll(".dsh-pet-root");
+						for (var ri = 0; ri < roots.length; ri++) {
+							var rr = roots[ri].getBoundingClientRect();
+							if (rr.width < 12 || rr.height < 12) continue;
+							var rs = window.getComputedStyle(roots[ri]);
+							if (rs.display === "none" || rs.visibility === "hidden" || parseFloat(rs.opacity || "1") === 0) continue;
+							anchor = { x: (rr.left + rr.width / 2) / vp.w, y: (rr.top + rr.height / 2) / vp.h };
+							break;
+						}
+					} catch (e3) { /* 锚点取不到 → 退回并集中心 */ }
+					if (!anchor) anchor = { x: (union.x + union.w / 2) / vp.w, y: (union.y + union.h / 2) / vp.h };
+				}
 				var json = union ? JSON.stringify({
 					x: Math.round(union.x * (window.devicePixelRatio || 1)),
 					y: Math.round(union.y * (window.devicePixelRatio || 1)),
 					w: Math.round(union.w * (window.devicePixelRatio || 1)),
-					h: Math.round(union.h * (window.devicePixelRatio || 1))
+					h: Math.round(union.h * (window.devicePixelRatio || 1)),
+					rx: Math.round(anchor.x * 10000) / 10000,
+					ry: Math.round(anchor.y * 10000) / 10000
 				}) : "";
 				if (json) rectRevealed = true;
 				if (json !== lastRectJson) { lastRectJson = json; try { bridge.setPetRect(json); } catch (e2) { } }
 			} catch (e) { /* 上报失败静默：Android 侧保留旧矩形 */ }
 		}
+		// 宿主不写插件的 left/top：dsh-pet 自己用 rAF 驱动拖拽/走位/飞行并在内部做边界约束
+		// （clampReachableBox / throwBounds / planMove）。宿主若在 pointerup 或扫描时直接改
+		// left/top，会和插件的 rAF 逐帧写入互抢，且会把 right/bottom 定位的根节点拉偏。
 		if (typeof document.addEventListener === "function") {
 			document.addEventListener("pointerdown", function () { pointerActive = true; lastPointerAt = Date.now(); }, true);
 			document.addEventListener("pointermove", function () { if (pointerActive) lastPointerAt = Date.now(); }, true);
@@ -2074,6 +2360,8 @@
 		return {
 			// B2：seat 模式诊断——当前过滤槽名与上报的插件 id
 			seatMode: SEAT_NAME,
+			// 配置模式诊断（2026-12-15）：?mode=config 时为 true
+			configMode: CONFIG_MODE,
 			pluginId: activePluginId,
 			registry: registry.map(function (r) { return slotName(r); }),
 			// 已注册但**不进 overlay 画布**的槽（设置页/侧栏/命令家族）：诊断用，

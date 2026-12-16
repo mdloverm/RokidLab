@@ -48,15 +48,24 @@ class DeviceControlService(private val session: com.rokidlab.phone.glasses.CxrLH
     /**
      * 发送文本到眼镜端本地 TTS 语音播报（tts_play 下行通道）。
      * 供定时任务 / AI 工具到点时语音提醒使用（App 退后台后链路仍可用）。
+     *
+     * @param isFinal 本条是否为「一轮对话的最终回复」。默认 false —— 本入口的所有调用点
+     *   （定时提醒 / 节点播报 "资料查完了" / 收尾开场白 / AskUser 提示）都是过程话或独立播报，
+     *   播完**不做**对话收尾（续听/息屏）。否则每段过程话都会触发官方 startNewTalk，
+     *   一轮任务里 itemId 一路自增、最终被官方超时 Exit —— 用户看到"对话被关掉"。
+     *   真正的最终回复走 [AiGlassesDelivery] 的 tts_play，那里传 true。
      * @return 发送结果码（0=成功，非 0=失败）
      */
-    fun sendTtsToGlass(text: String): Int {
+    fun sendTtsToGlass(text: String, isFinal: Boolean = false): Int {
         if (text.isBlank()) return -1
         val link = session.cxrLink ?: return -2
+        // 序号让眼镜端精确识别同帧双投递；重试复用同一序号（若首拨其实已送达，
+        // 重试会被眼镜端按 seq 丢弃，避免同句播两遍）。
+        val seq = AiChannel.nextTtsPlaySeq()
         return try {
             fun send(): Int? {
                 val caps = Caps()
-                AiChannel.encodeTtsPlay(text).forEach { caps.write(it) }
+                AiChannel.encodeTtsPlay(text, isFinal, seq).forEach { caps.write(it) }
                 val r = link.sendCustomCmd(AiChannel.TOPIC_TTS_PLAY, caps)
                 if (r == 0) {
                     // 口型数据面：定时提醒/工具语音也让数字人嘴动（眼镜端 TTS，文本伪包络）
@@ -414,14 +423,16 @@ class DeviceControlService(private val session: com.rokidlab.phone.glasses.CxrLH
      * 失败仅返回错误码，**不走全链路重建** —— IMU 开流不值得付出 3~5s 的链路重建代价
      * （重建期间 ASR 推送 + ADB 隧道均不可用）；调用方（工具查询侧）可稍后重试。
      *
+     * @param screenOffKeepAlive true = 眼镜端息屏期间保持 5Hz 采样不自动停
+     *   （常驻消费者：抬头显/摇头息屏/头动规则；probe re-arm 专用）；false = 既有自动停流行为
      * @return 0=成功；-2=链路未就绪；-3/其他=SDK 发送失败
      */
-    fun sendImuControl(start: Boolean): Int {
+    fun sendImuControl(start: Boolean, screenOffKeepAlive: Boolean = false): Int {
         val link = session.cxrLink ?: return -2
         if (!session.glassesReady) return -2
         return try {
             val caps = Caps()
-            AiChannel.encodeImuControl(start).forEach { caps.write(it) }
+            AiChannel.encodeImuControl(start, screenOffKeepAlive).forEach { caps.write(it) }
             // 与 sendKeyQuizConfig 同一发送路径：自定义 topic 名不在 SDK 黑名单内，公网 API 直发
             val r = synchronized(session.aiCmdLock) { link.sendCustomCmd(AiChannel.TOPIC_IMU_CTRL, caps) } ?: -3
             Log.i(TAG, "sendImuControl(start=$start) -> $r")

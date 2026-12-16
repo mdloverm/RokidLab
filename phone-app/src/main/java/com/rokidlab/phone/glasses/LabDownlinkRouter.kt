@@ -3,6 +3,7 @@ package com.rokidlab.phone.glasses
 import android.util.Log
 import com.rokidlab.protocol.Channels
 import com.rokidlab.protocol.DownlinkMessage
+import com.rokidlab.protocol.TopicRateCounter
 import java.util.concurrent.atomic.AtomicLong
 
 /**
@@ -125,6 +126,25 @@ object LabDownlinkRouter {
 
     private val lastProgressAtMs = AtomicLong(0)
     private val lastProgressFrames = AtomicLong(0)
+
+    // ── 全量下行速率计数（2026-12-15 耗电诊断，docs 见 protocol/TopicRateCounter.kt）──
+    // 埋点在 rawSendCustomCmd（全部下行唯一咽喉，CXR 与 LabLink 双路径都过）：
+    // 回答「息屏态 ~200 帧/秒到底是谁发的」。注意与 routed* 系列的口径区别：
+    // routedFrames 只统计「成功改道 LabLink」的帧，本计数统计「手机发出的全部下行」。
+    private val outboundRate = TopicRateCounter(
+        log = { Log.i(TAG, "downlink outbound rate: $it") },
+    )
+
+    /**
+     * 记一条下行发送（按 topic）。rawSendCustomCmd 每次调用必经此——改道与否都算，
+     * 「息屏却高速率」的 topic 即为后续门禁（HUD 暂停/ping 拉长）的对象。
+     */
+    fun noteOutbound(topic: String) {
+        outboundRate.note(topic)
+    }
+
+    /** 累计下行总量读口（诊断快照用） */
+    fun outboundGrandTotal(): Long = outboundRate.grandTotal()
 
     fun bind(client: LabLinkClient) {
         boundClient = client

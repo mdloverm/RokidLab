@@ -63,6 +63,9 @@ internal object HeadMotionStream {
             val effective = subs.values.maxOf { it.rateHz }
             Triple(effective, subs.size, thread != null)
         }
+        // lease 改造 P3：订阅与上游流租约二者合一 —— 订阅即 acquire，
+        // 流存活与否由 lease.reconcile 统一决策（keepAlive 从 RESIDENT 租约算）。
+        GlassToolConfirmChannel.global.liveSession()?.imuLease?.acquireHeadMotion(o)
         val (effective, count, running) = info
         if (!running) {
             return "订阅失败：帧流线程未能启动。请如实告知用户，不要编造姿态数据。"
@@ -72,7 +75,7 @@ internal object HeadMotionStream {
             "否则 60 秒租约到期会自动停。数据来自眼镜端 20Hz（息屏 5Hz）上行的 MotionBuffer。"
     }
 
-    /** 由 `control_head_motion(action=stop)` 调用。上游流是否保留由调用方按规则态决定。 */
+    /** 由 `control_head_motion(action=stop)` 调用。上游流是否保留由 lease 按剩余租约决定。 */
     fun stop(owner: String): String {
         val o = owner.trim().ifBlank { "page" }
         val left = synchronized(lock) {
@@ -80,6 +83,9 @@ internal object HeadMotionStream {
             if (subs.isEmpty()) stopTickerLocked()
             subs.size
         }
+        // lease 改造 P3：退订即 release。若还有常驻/其它交互租约，reconcile 自动保流；
+        // 否则最后一次 release 发 stop。无需调用方再按规则态补发 imu_ctrl。
+        GlassToolConfirmChannel.global.liveSession()?.imuLease?.releaseHeadMotion(o)
         return if (left > 0) {
             "已退订 $o，仍有 $left 个订阅者在跑，帧流继续。"
         } else {
@@ -132,18 +138,32 @@ internal object HeadMotionStream {
     private fun tick() {
         val now = System.currentTimeMillis()
         var rate = 0
+        val expired = mutableListOf<String>()
+        var empty = false
         synchronized(lock) {
             // 租约过期清理：页面崩溃/忘记 stop 时最多跑 60 秒
             val it = subs.entries.iterator()
             while (it.hasNext()) {
-                if (it.next().value.deadline < now) it.remove()
+                val e = it.next()
+                if (e.value.deadline < now) {
+                    expired += e.key
+                    it.remove()
+                }
             }
             if (subs.isEmpty()) {
                 stopTickerLocked()
-                return
+                empty = true
+            } else {
+                rate = subs.values.maxOf { it.rateHz }
             }
-            rate = subs.values.maxOf { it.rateHz }
         }
+        // lease 改造 P3：subs 过期与 lease 租约同步回收，避免两套 60s TTL 各走各的时钟
+        // （subs 用 wall clock、lease 用 elapsedRealtime）导致流被多开一段时间。
+        if (expired.isNotEmpty()) {
+            val lease = GlassToolConfirmChannel.global.liveSession()?.imuLease
+            expired.forEach { lease?.releaseHeadMotion(it) }
+        }
+        if (empty) return
         val period = (1000L / rate).coerceAtLeast(20L)
         if (now - lastFlushAt < period) return
         lastFlushAt = now

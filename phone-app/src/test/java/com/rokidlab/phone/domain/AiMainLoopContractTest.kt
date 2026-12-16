@@ -256,7 +256,9 @@ class AiMainLoopContractTest {
          * Step 2b 基线调整：`isSuperseded` 31→36、`pauseHitRef` 3→8、`readOnlyTools` 57→62。
          * Step 2c 基线调整：`isSuperseded` 36→41、`visionRejectedRef` 5→10、`pauseHitRef` 8→13
          * （依赖接线各 +5：deps 字段声明 + 别名 + 两处实参）；`onResult?.invoke` 30→31、
-         * `sendCustomCmd` 105→106（原下行 catch 复制成 AI 泳道 + 方法内同款两份，含注释）。
+         * `sendCustomCmd` 105→106（原下行 catch 复制成 AI 泳道 + 方法内同款两份，含注释；
+         * 2026-12-15 再调 106→108，见 MARK_COUNTS 处注释：AsrBridgeCoordinator NPE 降级
+         * 新增两条说明注释）。
          * 正文逐字审计（2a 820 行、2b 1585 行、2c 418 行 + 8 行共享变量）零差异。
          * 其余 7 个标记保持原值。
          * 2026-12-07 基线调整：`[NEED_TOOLS]` 54→55（intent route 子集命中不再强制 PTC 的
@@ -276,7 +278,11 @@ class AiMainLoopContractTest {
             "onTrace?.invoke" to 42,
             "onResult?.invoke" to 31,
             "agentTurn?.finish" to 8,
-            "sendCustomCmd" to 106,
+            // 2026-12-15 基线调整：`sendCustomCmd` 106→108。AsrBridgeCoordinator 下行 ping
+            // NPE 降级修复新增两条说明注释，各含一次 `sendCustomCmd` 字面（首拨失败聚合 +
+            // ExternalAppClient.sendCustomCmd 抛 NPE 的根因注释）；纯注释增量，无调用/语义变化。
+            // 逐文件对比 HEAD：仅 AsrBridgeCoordinator 10→12，其余全同；非拆分裁切。
+            "sendCustomCmd" to 108,
             "visionRejectedRef" to 14,
             "pauseHitRef" to 13,
             "heartbeatStop" to 4,

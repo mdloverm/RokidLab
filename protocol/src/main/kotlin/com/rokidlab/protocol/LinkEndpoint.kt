@@ -30,6 +30,8 @@ class LinkEndpoint(
      * 用来区分「PING 根本没发出去」与「发出去了对端没收到」。
      */
     private val onKeepaliveWarning: ((String) -> Unit)? = null,
+    /** 帧速率诊断出口（透传给 MuxSession；null=关闭。见 MuxSession.frameLog） */
+    private val onFrameRateLog: ((String) -> Unit)? = null,
 ) {
 
     interface Listener : MuxSession.Listener {
@@ -123,7 +125,14 @@ class LinkEndpoint(
         }
         postAuthAction?.invoke()
         lastActivityAt.set(System.currentTimeMillis())
-        val mux = MuxSession(input, output, isClient, listener) { lastActivityAt.set(System.currentTimeMillis()) }
+        val mux = MuxSession(
+            input,
+            output,
+            isClient,
+            listener,
+            activityHook = { lastActivityAt.set(System.currentTimeMillis()) },
+            frameLog = onFrameRateLog,
+        )
         session = mux
         mux.start()
         setState(State.ACTIVE)

@@ -187,11 +187,12 @@ internal object PhoneToolConfirmChannel : ApprovalGate.ConfirmResolver {
     ): ApprovalGate.ConfirmOutcome {
         val ctx = appContext ?: return ApprovalGate.ConfirmOutcome.NOT_ANSWERED
         if (!isAvailable()) return ApprovalGate.ConfirmOutcome.NOT_ANSWERED
+        val id = "pc-${System.currentTimeMillis()}-${seq.incrementAndGet()}"
         // 2026-12-11：手机通道确认也要戴眼镜点头应答 ⇒ 发确认前必须保活 IMU 数据流+规则引擎，
         // 否则眼镜过程卡写着「点头允许/摇头取消」而手势引擎因流陈旧空转，点头全无反应。
+        // lease 改造 P3：改为按 id 租约保活（并发确认互不干扰），finally 对称归还。
         // 无在线眼镜时内部自行空转，本机模式零影响。
-        com.rokidlab.phone.glasses.MotionRuleEngine.ensureGestureAlive()
-        val id = "pc-${System.currentTimeMillis()}-${seq.incrementAndGet()}"
+        com.rokidlab.phone.glasses.MotionRuleEngine.ensureGestureAlive(id)
         val waiter = Waiter()
         pending[id] = waiter
         val wait = minOf(maxWaitMs, CONFIRM_TIMEOUT_MS)
@@ -231,6 +232,8 @@ internal object PhoneToolConfirmChannel : ApprovalGate.ConfirmResolver {
             ApprovalGate.ConfirmOutcome.NOT_ANSWERED
         } finally {
             pending.remove(id)
+            // lease 改造 P3：归还本次确认的手势租约（应答/超时/叫停/中断全覆盖）。
+            com.rokidlab.phone.glasses.MotionRuleEngine.releaseGestureLease(id)
             // 与眼镜通道 confirmOutcome 的 finally 对齐：审批结算（应答/超时/叫停/中断）
             // 即作废 armed 戳，否则残留旧戳会按"早于它的时间戳"过滤掉此后所有新手势，
             // 表现为"叫停一次之后眼镜点头永久失效"。

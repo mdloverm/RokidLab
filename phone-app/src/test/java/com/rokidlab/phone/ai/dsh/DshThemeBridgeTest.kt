@@ -97,6 +97,22 @@ class DshThemeBridgeTest {
     }
 
     @Test
+    fun `register same owner re-register replaces previous registration`() {
+        // 2026-12-16：WebView 重建/换肤时旧页面没跑 JS cleanup，同 owner 重注册同 id
+        // 不应抛 already registered（否则 dsh-theme-eva 自愈死循环刷屏）。
+        val first = DshThemeBridge.register("p", defJson("eva-02", token = "#111"), reg).getOrThrow()
+        val second = DshThemeBridge.register("p", defJson("eva-02", token = "#222"), reg).getOrThrow()
+        assertTrue(first != second)
+        assertEquals(1, DshThemeBridge.pendingCount())
+        DshThemeBridge.setTheme("eva-02", reg)
+        val tokens = JSONObject(DshThemeBridge.getThemeJson(reg)).getJSONObject("tokens")
+        assertEquals("#222", tokens.getString("--dsw-alias-bg-base"))
+        // 旧句柄已回收：dispose 返回 false，不误拆新注册
+        assertEquals(false, DshThemeBridge.dispose(first))
+        assertEquals(1, DshThemeBridge.pendingCount())
+    }
+
+    @Test
     fun `register rejects malformed definition`() {
         // 缺 id
         assertTrue(DshThemeBridge.register("p", """{"colorScheme":"dark"}""", reg).isFailure)

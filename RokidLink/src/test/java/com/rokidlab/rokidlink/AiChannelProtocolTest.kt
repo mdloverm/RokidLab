@@ -25,6 +25,53 @@ class AiChannelProtocolTest {
     }
 
     @Test
+    fun `tts_play isFinal 第4字段：最终回复省略、过程话带 false`() {
+        // 最终回复（默认/显式 true）：仍 3 字段，完全兼容旧载荷
+        val finalEnc = AiChannel.encodeTtsPlay("最终回复")
+        assertEquals(listOf(AiChannel.CMD_TTS_PLAY, "1", "最终回复"), finalEnc)
+        assertEquals(true, AiChannel.decodeTtsPlayFinal(finalEnc))
+        assertEquals(listOf(AiChannel.CMD_TTS_PLAY, "1", "最终回复"),
+            AiChannel.encodeTtsPlay("最终回复", isFinal = true))
+
+        // 过程话：4 字段带 "false"，文本解析不受影响，isFinal=false
+        val interimEnc = AiChannel.encodeTtsPlay("资料查完了", isFinal = false)
+        assertEquals(listOf(AiChannel.CMD_TTS_PLAY, "1", "资料查完了", "false"), interimEnc)
+        assertEquals("资料查完了", AiChannel.decodeTtsPlay(interimEnc))
+        assertEquals(false, AiChannel.decodeTtsPlayFinal(interimEnc))
+    }
+
+    @Test
+    fun `decodeTtsPlayFinal 缺省与非法值一律按 true（兼容旧端）`() {
+        // 旧载荷 2/3 字段、缺字段、非布尔 → 最终回复，保持原收尾行为
+        assertEquals(true, AiChannel.decodeTtsPlayFinal(listOf(AiChannel.CMD_TTS_PLAY, "历史文本")))
+        assertEquals(true, AiChannel.decodeTtsPlayFinal(listOf(AiChannel.CMD_TTS_PLAY, "1", "文本")))
+        assertEquals(true, AiChannel.decodeTtsPlayFinal(emptyList()))
+        assertEquals(true, AiChannel.decodeTtsPlayFinal(listOf(AiChannel.CMD_TTS_PLAY, "1", "文本", "garbage")))
+        // 仅显式 "false" 才是过程话
+        assertEquals(false, AiChannel.decodeTtsPlayFinal(listOf(AiChannel.CMD_TTS_PLAY, "1", "文本", "false")))
+    }
+
+    @Test
+    fun `tts_play seq 第5字段：isFinal 占位、序号可解、旧载荷返回 null`() {
+        // 最终回复 + seq：5 字段（第 4 字段占位 "true"，否则 seq 会错位）
+        val finalSeq = AiChannel.encodeTtsPlay("最终回复", isFinal = true, seq = 7)
+        assertEquals(listOf(AiChannel.CMD_TTS_PLAY, "1", "最终回复", "true", "7"), finalSeq)
+        assertEquals("最终回复", AiChannel.decodeTtsPlay(finalSeq))
+        assertEquals(true, AiChannel.decodeTtsPlayFinal(finalSeq))
+        assertEquals(7, AiChannel.decodeTtsPlaySeq(finalSeq))
+
+        // 过程话 + seq
+        val interimSeq = AiChannel.encodeTtsPlay("资料查完了", isFinal = false, seq = 8)
+        assertEquals(listOf(AiChannel.CMD_TTS_PLAY, "1", "资料查完了", "false", "8"), interimSeq)
+        assertEquals(false, AiChannel.decodeTtsPlayFinal(interimSeq))
+        assertEquals(8, AiChannel.decodeTtsPlaySeq(interimSeq))
+
+        // 旧载荷（无第 5 字段）→ null，走旧去重回退
+        assertNull(AiChannel.decodeTtsPlaySeq(AiChannel.encodeTtsPlay("旧载荷")))
+        assertNull(AiChannel.decodeTtsPlaySeq(emptyList()))
+    }
+
+    @Test
     fun `v0 tts_play 历史文本与纯数字歧义兼容`() {
         // v0：[cmd, text]，无版本字段
         assertEquals("历史文本", AiChannel.decodeTtsPlay(listOf(AiChannel.CMD_TTS_PLAY, "历史文本")))
@@ -190,5 +237,32 @@ class AiChannelProtocolTest {
         assertEquals("auto_awesome", ProcessTimelineController.stepIconId(null, "THINKING")) // 星芒（原 psychology）
         assertEquals("build", ProcessTimelineController.stepIconId(null, "TOOL"))            // 扳手兜底
         assertEquals("check_circle", ProcessTimelineController.stepIconId(null, "SUMMARY"))  // 对勾圆（原 flag）
+    }
+
+    @Test
+    fun `imu_ctrl 第3字段 keepAlive 编解码与旧版兼容`() {
+        // 新手机端：显式带第 3 字段
+        assertEquals(
+            listOf(AiChannel.CMD_IMU_START, "1", "1"),
+            AiChannel.encodeImuControl(true, screenOffKeepAlive = true),
+        )
+        assertEquals(
+            listOf(AiChannel.CMD_IMU_START, "1", "0"),
+            AiChannel.encodeImuControl(true, screenOffKeepAlive = false),
+        )
+        // 默认不带保活（交互按需拉流）
+        assertEquals(
+            listOf(AiChannel.CMD_IMU_STOP, "1", "0"),
+            AiChannel.encodeImuControl(false),
+        )
+        // 解码：keepAlive 只认第 3 字段
+        assertTrue(AiChannel.decodeImuControlKeepAlive(listOf(AiChannel.CMD_IMU_START, "1", "1")))
+        assertFalse(AiChannel.decodeImuControlKeepAlive(listOf(AiChannel.CMD_IMU_START, "1", "0")))
+        // 旧手机端只发 2 字段 → 按 false 处理（行为与历史版本一致）
+        assertFalse(AiChannel.decodeImuControlKeepAlive(listOf(AiChannel.CMD_IMU_START, "1")))
+        assertFalse(AiChannel.decodeImuControlKeepAlive(emptyList()))
+        // start/stop 解析不受第 3 字段影响
+        assertEquals(true, AiChannel.decodeImuControl(listOf(AiChannel.CMD_IMU_START, "1", "1")))
+        assertEquals(false, AiChannel.decodeImuControl(listOf(AiChannel.CMD_IMU_STOP, "1", "1")))
     }
 }

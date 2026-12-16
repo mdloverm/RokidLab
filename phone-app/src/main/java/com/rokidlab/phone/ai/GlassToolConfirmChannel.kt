@@ -178,11 +178,13 @@ internal class GlassToolConfirmChannel : ApprovalGate.ConfirmResolver {
             Log.w(TAG, "confirm request rejected: link not ready")
             return ApprovalGate.ConfirmOutcome.NOT_ANSWERED
         }
-        ensureApprovalGestureAlive(s)
+        val id = "tc-${System.currentTimeMillis()}-${seq.incrementAndGet()}"
+        // lease 改造 P3：按 id 租约保活（与手机通道同 owner 前缀、靠 id 隔离并发确认），
+        // finally 对称归还。无在线眼镜时内部自行空转，本机模式零影响。
+        ensureApprovalGestureAlive(s, id)
         // P0 显示调度：确认是最高优先级模态层，登场即抢占屏幕（收起图片/HUD）。
         // token 必须在 finally 原样归还——代际错配的迟到 release 会被 gate 忽略。
         val gateToken = GlassesDisplayGate.acquire(GlassesDisplayGate.Layer.CONFIRM)
-        val id = "tc-${System.currentTimeMillis()}-${seq.incrementAndGet()}"
         val waiter = ConfirmWaiter()
         pending[id] = waiter
         val wait = minOf(maxWaitMs, CONFIRM_TIMEOUT_MS)
@@ -214,6 +216,8 @@ internal class GlassToolConfirmChannel : ApprovalGate.ConfirmResolver {
             ApprovalGate.ConfirmOutcome.ABORTED
         } finally {
             pending.remove(id)
+            // lease 改造 P3：归还本次确认的手势租约（与手机通道对称，回执/超时/叫停/中断全覆盖）
+            MotionRuleEngine.releaseGestureLease(id)
             // P0：归还显示占用（幂等 + token 校验，回执/超时/叫停/中断全覆盖）
             GlassesDisplayGate.release(GlassesDisplayGate.Layer.CONFIRM, gateToken)
             // ★ 2026-10-17 二轮审计补：审批结算（应答/超时/叫停）即清 armed 戳。
@@ -232,16 +236,15 @@ internal class GlassToolConfirmChannel : ApprovalGate.ConfirmResolver {
      * 发确认请求前兜底拉起：init/start 幂等；IMU 缓冲陈旧 >15s 才补发 imu_start
      * （眼镜端对重复 start 幂等，与 probe 兜底同判据）。失败只记日志不阻塞确认本身。
      */
-    private fun ensureApprovalGestureAlive(s: CxrLHiRokidSession) {
+    private fun ensureApprovalGestureAlive(s: CxrLHiRokidSession, leaseOwnerId: String) {
         runCatching {
             MotionRuleEngine.init(s.appContext)
             MotionRuleEngine.start()
-            val staleMs = System.currentTimeMillis() - (MotionBuffer.latest()?.t ?: 0L)
-            if (staleMs > 15_000L) {
-                val r = s.deviceControl.sendImuControl(true)
-                Log.i(TAG, "approval gesture re-arm: imu stale ${staleMs}ms -> imu_start $r")
-            }
-        }.onFailure { Log.w(TAG, "approval gesture re-arm failed", it) }
+            // lease 改造 P3：无条件 acquire 交互租约，替代旧的「stale>15s 才发 imu_start」。
+            // 与手机通道共用 owner 前缀、靠 id 隔离；keepAlive 由 reconcile 从 RESIDENT 租约算。
+            val d = s.imuLease.acquireConfirm(leaseOwnerId)
+            Log.i(TAG, "approval gesture lease acquire id=$leaseOwnerId -> ${d.reason} ${s.imuLease.snapshot()}")
+        }.onFailure { Log.w(TAG, "approval gesture lease acquire failed", it) }
     }
 
     /** 眼镜端确认结果回执（由 Session 全局指令监听回调，binder 线程安全）。 */

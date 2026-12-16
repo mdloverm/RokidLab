@@ -9,6 +9,8 @@ import android.view.ViewGroup
 import android.webkit.JavascriptInterface
 import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebChromeClient
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.compose.runtime.Composable
@@ -56,6 +58,250 @@ private fun readCapped(src: java.io.InputStream, max: Int): ByteArray {
         out.write(buf, 0, n)
     }
     return out.toByteArray()
+}
+
+/**
+ * dsh 回环 HTTP 原生代理（2026-12-13，2026-12-15 抽公共）：把插件/主题配置页的
+ * `/dsh-pet-N/config|models|pic|thumb|font` 等请求从 WebView fetch 改由本进程直连回环，
+ * 绕开 standalone 0.4.x 的 `Origin: null` 门禁（详见 [PetOverlayBridge.dshFetch] KDoc）。
+ *
+ * 安全边界：只允许 127.0.0.1 / localhost；只放行 GET/POST/HEAD；不跟随重定向。
+ * 覆盖层与配置页（[com.rokidlab.phone.store.DshHostBridge]）共用同一实现。
+ */
+internal object DshLoopbackFetch {
+    private const val TAG = "DshLoopbackFetch"
+
+    fun fetch(url: String, method: String, body: String, token: String? = null): String {
+        return runCatching {
+            val u = java.net.URL(url)
+            val host = u.host ?: ""
+            if (host != "127.0.0.1" && host != "localhost") {
+                return "{\"ok\":false,\"error\":\"host not allowed\"}"
+            }
+            val verb = method.ifBlank { "GET" }.uppercase()
+            // P2-E：回环代理只服务于插件的只读/轻量提交，不放行任意 method。
+            // 2026-12-15：dsh-pet 配置页保存走 PUT /config，补进白名单。
+            if (verb !in setOf("GET", "POST", "PUT", "HEAD")) {
+                return "{\"ok\":false,\"error\":\"method not allowed\"}"
+            }
+            val conn = u.openConnection() as java.net.HttpURLConnection
+            conn.requestMethod = verb
+            conn.connectTimeout = 5_000
+            conn.readTimeout = readTimeoutMs(u)
+            conn.useCaches = false
+            // P2-E：不允许跟随重定向——否则插件可用回环 URL 跳到任意内网/外网地址，
+            // 绕过上面的 host 白名单（SSRF）。3xx 原样回给页面，不当成成功响应解析。
+            conn.instanceFollowRedirects = false
+            // 刻意不设置 Origin / Sec-Fetch-* —— 正是它们触发了 0.4.x 的 403
+            // 写请求（PUT 配置 / POST|DELETE 菜单项）带宿主启动时下发的令牌；GET/HEAD
+            // 走 publicRead 不需要令牌（不落盘读文件）。
+            if (!token.isNullOrBlank()) {
+                conn.setRequestProperty("x-dsh-pet-token", token)
+            }
+            if (body.isNotEmpty() && conn.requestMethod != "GET") {
+                conn.doOutput = true
+                conn.setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
+            }
+            val status = conn.responseCode
+            val bytes = runCatching {
+                (if (status in 200..299) conn.inputStream else conn.errorStream)
+                    ?.use { readCapped(it, MAX_DSH_FETCH_BYTES) }
+            }.getOrNull() ?: ByteArray(0)
+            val ct = conn.contentType ?: "application/octet-stream"
+            if (status !in 200..299) {
+                Log.w(TAG, "dshFetch $status $url")
+            }
+            "{\"ok\":true,\"status\":$status,\"contentType\":${DshPluginHostLogic.jsQuote(ct)}," +
+                "\"bodyBase64\":\"${android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP)}\"}"
+        }.getOrElse { t ->
+            Log.w(TAG, "dshFetch failed: $url → ${t.message}")
+            "{\"ok\":false,\"error\":${DshPluginHostLogic.jsQuote(t.message ?: "fetch failed")}}"
+        }
+    }
+
+    /**
+     * 读超时：插件 `/state?since=&timeout=1000` 是长轮询（服务器挂起到状态变化或
+     * timeout 才返回），旧的固定 8s 会在超时场景直接掐断且白刷失败日志；带 timeout
+     * 参数的请求按 `timeout + 5s` 放宽（上限 65s），其余保持 15s。
+     */
+    private fun readTimeoutMs(url: java.net.URL): Int {
+        val q = url.query ?: return 15_000
+        val t = Regex("(?:^|&)timeout=(\\d+)").find(q)?.groupValues?.get(1)?.toIntOrNull()
+            ?: return 15_000
+        return (t + 5_000).coerceIn(5_000, 65_000)
+    }
+}
+
+/**
+ * 桌宠位置记忆（2026-12-16）：dsh-pet 0.4.14 的拖拽位置 `customPos` 只是 React 内存态
+ * （源码实证：不写 localStorage、不落盘），覆盖层 WebView 一旦重建（切页销毁 ChatModule /
+ * 退出 App 重进 / 宿主端口变化整页重载）就回到宿主 config 的 position 角落。
+ *
+ * Lab 侧按皮肤（skinId）持久化宠物本体中心的归一化坐标（0~1，与插件 /position 指令同一口径），
+ * 加载后经插件自己的 `POST /dsh-pet-7340/position?pet=` 指令（mode=instant）回放，
+ * 让插件把 customPos 恢复成上次位置——不改插件、不碰它的配置文件。
+ * 只有用户真正点/拖过宠物（touch down 命中）后才写盘，避免加载初期的默认角落把旧位置冲掉。
+ */
+internal object DshPetPosStore {
+
+    private const val PREFS = "dsh_pet_overlay_pos"
+
+    fun load(ctx: Context, key: String): Pair<Float, Float>? = runCatching {
+        val p = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        if (!p.contains("${key}_rx") || !p.contains("${key}_ry")) return@runCatching null
+        val rx = p.getFloat("${key}_rx", Float.NaN)
+        val ry = p.getFloat("${key}_ry", Float.NaN)
+        if (!rx.isFinite() || !ry.isFinite() || rx !in 0f..1f || ry !in 0f..1f) null else rx to ry
+    }.getOrNull()
+
+    fun save(ctx: Context, key: String, rx: Float, ry: Float) {
+        if (!rx.isFinite() || !ry.isFinite()) return
+        runCatching {
+            ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+                .putFloat("${key}_rx", rx.coerceIn(0f, 1f))
+                .putFloat("${key}_ry", ry.coerceIn(0f, 1f))
+                .apply()
+        }
+    }
+}
+
+/**
+ * 从宿主 `GET /dsh-pet-N/config` 的代理响应（`{ok,status,bodyBase64}`）解析手机覆盖层
+ * 要定位的那只宠物 id：优先 display 为 web/both 的第一只（覆盖层只渲染它们），
+ * 其次任意有 id 的宠物。纯函数便于单测。
+ */
+internal fun resolveOverlayPetId(cfgResponse: String): String? = runCatching {
+    val outer = JSONObject(cfgResponse)
+    if (!outer.optBoolean("ok")) return@runCatching null
+    // java.util.Base64（minSdk 29）：纯 JVM 可用，单测无需 Android 桩
+    val bytes = java.util.Base64.getDecoder().decode(outer.optString("bodyBase64"))
+    val cfg = JSONObject(String(bytes, Charsets.UTF_8))
+    var fallback: String? = null
+    val entries = cfg.keys()
+    while (entries.hasNext()) {
+        val entry = cfg.optJSONObject(entries.next()) ?: continue
+        val pets = entry.optJSONArray("pets") ?: continue
+        for (i in 0 until pets.length()) {
+            val p = pets.optJSONObject(i) ?: continue
+            val id = p.optString("id").trim().takeIf { it.isNotEmpty() } ?: continue
+            if (fallback == null) fallback = id
+            val display = p.optString("display", "both")
+            if (display == "web" || display == "both") return@runCatching id
+        }
+    }
+    fallback
+}.getOrNull()
+
+/**
+ * `/state` 轮询 URL → 插件路由前缀（如 `/dsh-pet-7340`）；非 state 请求返回 null。
+ * 用于在首拍基线建立后向同一路由前缀下发 `/position` 位置指令（2026-12-16）。
+ */
+internal fun stateRoutePrefix(url: String): String? {
+    val path = runCatching { java.net.URI(url).path }.getOrNull() ?: return null
+    if (!path.endsWith("/state")) return null
+    val prefix = path.removeSuffix("/state")
+    return prefix.takeIf { it.isNotEmpty() && it.startsWith("/") }
+}
+
+/**
+ * 把 WebView 在 `file://` 页面上的根相对子资源请求（`file:///dsh-pet-7340/logo?v=1`）
+ * 规整成回环代理可直接转发的「路径+查询串」（`/dsh-pet-7340/logo?v=1`）。
+ *
+ * 为什么需要（2026-12-16 真机）：dsh-pet 的头像 `<img src="/dsh-pet-7340/logo?...">`、
+ * 气泡 `@font-face url("/dsh-pet-7340/font/…")`、点击音效 `new Audio("/dsh-pet-7340/sound/…")`、
+ * 表情图 `/pic/…` 都是元素/CSS 直接加载的**原生子资源**，不走 `window.fetch` 垫片；
+ * WebView 会按 `file:///dsh-pet-7340/...` 去读本地文件必然失败 → 头像/字体/音效全看不到。
+ * 由 `shouldInterceptRequest` 拦截后经 [DshLoopbackFetch] 向宿主端取回。
+ *
+ * 只认插件自己的 `/dsh-<名>-<数字>/...` 路由（与 host.js 的 fetch 垫片同一前缀判定），
+ * 宿主页 `/android_asset/...` 与其它路径一律返回 null 不拦截。纯函数便于单测。
+ */
+internal fun dshLoopbackAssetPath(url: String): String? = runCatching {
+    val u = java.net.URI(url)
+    if (!u.scheme.equals("file", ignoreCase = true)) return@runCatching null
+    val path = u.rawPath ?: return@runCatching null
+    if (!Regex("^/dsh-[^/]+-[0-9]+(/.*)?$").matches(path)) return@runCatching null
+    val q = u.rawQuery
+    if (q.isNullOrEmpty()) path else "$path?$q"
+}.getOrNull()
+
+/** 回环代理转发的静态资源（状态码 / content-type / 原始字节）。 */
+internal data class DshLoopbackAsset(val status: Int, val contentType: String, val bytes: ByteArray)
+
+/**
+ * 解析 [DshLoopbackFetch.fetch] 的外层 JSON（`{ok,status,contentType,bodyBase64}`）。
+ * 外层 `ok:false`（网络/白名单失败）返回 null；HTTP 非 2xx 仍返回真实状态码与错误体，
+ * 交给 WebView 按响应处理（图片 404 与页面加载失败语义一致）。
+ */
+internal fun parseLoopbackAsset(responseJson: String): DshLoopbackAsset? = runCatching {
+    val o = JSONObject(responseJson)
+    if (!o.optBoolean("ok")) return@runCatching null
+    val status = o.optInt("status", 0).takeIf { it in 100..599 } ?: return@runCatching null
+    val ct = o.optString("contentType").ifBlank { "application/octet-stream" }
+    val b64 = o.optString("bodyBase64")
+    val bytes = if (b64.isEmpty()) ByteArray(0) else java.util.Base64.getDecoder().decode(b64)
+    DshLoopbackAsset(status, ct, bytes)
+}.getOrNull()
+
+/**
+ * 回环代理响应是否**业务成功**：外层 `{ok:true,status:200}` 只说明 HTTP 通了；
+ * 插件路由的业务失败（`failResult`）同样是 HTTP 200 + `{ok:false,reason,message}`。
+ * 因此必须解码 `bodyBase64` 再看内层 JSON：内层带 `ok:false` 判失败；
+ * 内层不是 JSON（例如配置合并结果里有顶层 `ok` 以外的形状）按成功处理；
+ * 解码失败/空体按失败（避免把 404 页面误报成「位置已恢复」）。纯函数便于单测。
+ */
+internal fun loopbackBusinessOk(responseJson: String): Boolean = runCatching {
+    val outer = JSONObject(responseJson)
+    if (!outer.optBoolean("ok") || outer.optInt("status", 0) != 200) return@runCatching false
+    val b64 = outer.optString("bodyBase64")
+    if (b64.isEmpty()) return@runCatching false
+    val text = String(java.util.Base64.getDecoder().decode(b64), Charsets.UTF_8)
+    val inner = runCatching { JSONObject(text) }.getOrNull() ?: return@runCatching true
+    !(inner.has("ok") && !inner.optBoolean("ok"))
+}.getOrDefault(false)
+
+/** 诊断用：把回环代理响应的内层业务体截出来（位置恢复失败时打日志，不刷整段 base64）。 */
+internal fun loopbackInnerPreview(responseJson: String, max: Int = 240): String = runCatching {
+    val outer = JSONObject(responseJson)
+    if (!outer.optBoolean("ok")) return@runCatching responseJson.take(max)
+    val b64 = outer.optString("bodyBase64")
+    val text = if (b64.isEmpty()) "" else String(java.util.Base64.getDecoder().decode(b64), Charsets.UTF_8)
+    "status=${outer.optInt("status", 0)} body=${text.take(max)}"
+}.getOrDefault(responseJson.take(max))
+
+/**
+ * 这次回环请求是不是「桌宠配置写操作」：`PUT/POST /dsh-<名>-<数字>/(config|pet-config|pet-avatar)`。
+ * 保存成功后 Lab 侧要通知覆盖层重载（插件宿主自己不会重建 WebView 里的宠物列表）。
+ * 纯函数便于单测。
+ */
+internal fun isPetConfigMutation(url: String, method: String): Boolean {
+    val verb = method.ifBlank { "GET" }.uppercase()
+    if (verb != "PUT" && verb != "POST") return false
+    val path = runCatching { java.net.URI(url).rawPath }.getOrNull() ?: return false
+    return Regex("^/dsh-[^/]+-[0-9]+/(config|pet-config|pet-avatar)$").matches(path)
+}
+
+/**
+ * 经回环代理取一个 `/dsh-*` 静态资源并包成 WebView 可直接消费的响应
+ * （配置页与覆盖层的 `shouldInterceptRequest` 共用）。端口/解析失败返回 null（让 WebView 自行失败）。
+ */
+internal fun fetchLoopbackAsset(port: Int, pathAndQuery: String): WebResourceResponse? {
+    val raw = DshLoopbackFetch.fetch("http://127.0.0.1:$port$pathAndQuery", "GET", "", null)
+    val asset = parseLoopbackAsset(raw) ?: return null
+    val mime = asset.contentType.substringBefore(';').trim().ifBlank { "application/octet-stream" }
+    val charset = Regex("charset=([^;\\s]+)", RegexOption.IGNORE_CASE)
+        .find(asset.contentType)?.groupValues?.getOrNull(1)?.trim('"')?.takeIf { it.isNotEmpty() }
+        ?: if (mime.startsWith("text/") || mime.contains("javascript") || mime.contains("json")) "utf-8" else null
+    val status = asset.status.coerceIn(100, 599)
+    return WebResourceResponse(
+        mime,
+        charset,
+        status,
+        if (status in 200..299) "OK" else "Not Found",
+        emptyMap(),
+        java.io.ByteArrayInputStream(asset.bytes),
+    )
 }
 
 /** 覆盖层首帧淡入时长（ms）：够短不拖沓，够长遮住一帧抖动。 */
@@ -161,6 +407,21 @@ object DshPetOverlayState {
     var proxyPort by mutableStateOf<Int?>(null)
 
     /**
+     * 覆盖层重载信号（2026-12-16）：配置页保存成功（[isPetConfigMutation]）后 +1，
+     * [DshPetOverlay] 把它拼进 reloadKey 触发覆盖层整页重载，重新拉 `/config` ——
+     * 否则正在运行的那只宠物仍是启动时那份配置，要退出 Lab 重进才生效。
+     */
+    var reloadNonce by mutableStateOf(0)
+        private set
+
+    /** 请求覆盖层按最新宿主配置重载（任意线程可调；状态改写切主线程）。 */
+    fun requestReload() {
+        android.os.Handler(android.os.Looper.getMainLooper()).post {
+            reloadNonce += 1
+        }
+    }
+
+    /**
      * 当前活跃插件声明的能力（阶段 D，2026-11-24）：与 [clientPath] 同源装载
      * （同一个 section 的 [SidePanelSection.capabilities]），供 seat 沙箱策略使用。
      *
@@ -253,6 +514,27 @@ private class PetOverlayFrame(context: Context) : ViewGroup(context) {
     private var pageReady = false
     private var hasInjected = false
     private var pendingInject: Pair<String, Int?>? = null
+    /** 当前宿主端端口（供回环代理取访问令牌；写请求需要）。 */
+    @Volatile
+    internal var hostProxyPort: Int? = null
+    /** 位置记忆键（当前皮肤 id）；null = 不记忆（也无从恢复）。 */
+    @Volatile
+    private var skinKey: String? = null
+    /** 本次装载时读到的上次位置（null = 没有 / 无需恢复）。 */
+    @Volatile
+    private var pendingRestore: Pair<Float, Float>? = null
+    /** 是否已向宿主下发过位置指令（每次 loadClient 重置，只发一次）。 */
+    @Volatile
+    private var restoreAttempted = false
+    /** 是否已见过首拍 /state（首拍是插件基线，之前写入的位置指令会被基线吞掉）。 */
+    @Volatile
+    private var statePollSeen = false
+    /** 用户本次装载后是否真正碰过宠物（只有碰过才允许写盘，防默认角落覆盖旧位置）。 */
+    @Volatile
+    private var posSaveArmed = false
+    private val posLock = Any()
+    private var lastSavedRx = Float.NaN
+    private var lastSavedRy = Float.NaN
     /** 最近一次成功 post 给 Compose 状态的 overlayHasContent 值（避免每次矩形抖动都 post 主线程）。 */
     @Volatile
     internal var reportedHasContent = false
@@ -290,6 +572,18 @@ private class PetOverlayFrame(context: Context) : ViewGroup(context) {
                 Log.e(TAG, "overlay render process gone")
                 release()
                 return true
+            }
+
+            /**
+             * 2026-12-16：宠物样式里的原生子资源（`<img>`/`<video>`/`<audio>`/CSS `url()`/字体）
+             * 不走 host.js 的 fetch 垫片，file:// 相对路径必然 404；这里转回环代理取回。
+             * 只拦 `/dsh-*` 路由，宿主页/其它本地文件不碰。
+             */
+            override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
+                if (released) return null
+                val path = dshLoopbackAssetPath(request.url.toString()) ?: return null
+                val port = hostProxyPort ?: DshPetOverlayState.proxyPort ?: return null
+                return fetchLoopbackAsset(port, path)
             }
         }
         webView.loadUrl(overlayHostUrl(null))
@@ -332,6 +626,12 @@ private class PetOverlayFrame(context: Context) : ViewGroup(context) {
         DshPetOverlayState.proxyPort = null
         // 覆盖层摘除即注销（强引用防泄漏）；注册进 DshThemePush 时已折到主线程
         runCatching { DshThemePush.unregister(webView) }
+        // 覆盖层 WebView 销毁时 JS cleanup 跑不到：按 owner 兜底回收主题句柄（防 registry 泄漏）
+        runCatching {
+            DshSlotLedger.pluginIdOf(DSH_SURFACE_OVERLAY)?.let {
+                com.rokidlab.phone.ai.dsh.DshThemeBridge.disposeOwner(it)
+            }
+        }
         // B2：槽位台账整面摘除（shell.overlay 占位随覆盖层消失）
         runCatching { DshSurfaceLifecycle.clear(DSH_SURFACE_OVERLAY) }
         runCatching { DshCommandDispatch.unregister(DSH_SURFACE_OVERLAY, webView) }
@@ -390,8 +690,18 @@ private class PetOverlayFrame(context: Context) : ViewGroup(context) {
     }
 
     /** 注入插件 client（宿主页就绪后 evaluateJavascript，与 DshPluginPanel 同款）。 */
-    fun loadClient(clientJs: String, proxyPort: Int?) {
+    fun loadClient(clientJs: String, proxyPort: Int?, skinId: String? = null) {
         if (released) return
+        hostProxyPort = proxyPort
+        synchronized(posLock) {
+            skinKey = skinId
+            pendingRestore = skinId?.let { DshPetPosStore.load(context, it) }
+            restoreAttempted = false
+            statePollSeen = false
+            posSaveArmed = false
+            lastSavedRx = Float.NaN
+            lastSavedRy = Float.NaN
+        }
         // 每次（重新）装载都从不可见起步：换肤 / 端口变化会重新装载，同样有首帧空白
         webView.alpha = 0f
         petRect = null
@@ -470,7 +780,90 @@ private class PetOverlayFrame(context: Context) : ViewGroup(context) {
         val inRect = rect != null && rect.contains(ev.x.toInt(), ev.y.toInt())
         val decision = decidePetTouch(ev.actionMasked, touchingPet, inRect)
         touchingPet = decision.locked
+        // 用户真正点到/拖动宠物：从此刻起允许把位置写盘（加载初期不写，防默认角落覆盖旧位置）
+        if (ev.actionMasked == ACT_DOWN && decision.locked) posSaveArmed = true
         return if (decision.toWebView) webView.dispatchTouchEvent(ev) else false
+    }
+
+    /**
+     * 宠物本体中心上报（归一化 0~1，host.js 在 .dsh-pet-root 上取的中心）。
+     * 只有用户碰过宠物（[posSaveArmed]）才落盘，避免加载初期/随机走动的默认位置冲掉旧记忆。
+     */
+    internal fun onPetCenter(rx: Float, ry: Float) {
+        if (released || !rx.isFinite() || !ry.isFinite()) return
+        if (rx < 0f || rx > 1f || ry < 0f || ry > 1f) return
+        synchronized(posLock) {
+            if (!posSaveArmed) return
+            val key = skinKey ?: return
+            if (kotlin.math.abs(rx - lastSavedRx) < 0.002f && kotlin.math.abs(ry - lastSavedRy) < 0.002f) return
+            lastSavedRx = rx
+            lastSavedRy = ry
+            DshPetPosStore.save(context, key, rx, ry)
+        }
+    }
+
+    /**
+     * 插件首拍 `/state` 已返回（基线建立完成）：此时才可安全下发位置指令——
+     * 更早写入会被插件首拉当基线吞掉。只在本次装载还没发过、且用户尚未碰宠物时发一次。
+     */
+    internal fun onFirstStateServed(routePrefix: String) {
+        if (released) return
+        var target: Pair<Float, Float>? = null
+        synchronized(posLock) {
+            if (statePollSeen) return
+            statePollSeen = true
+            if (restoreAttempted || posSaveArmed) return
+            val t = pendingRestore ?: return
+            restoreAttempted = true
+            target = t
+        }
+        val pos = target ?: return
+        bridgeIo.execute {
+            runCatching {
+                Thread.sleep(80)
+                restorePosition(routePrefix, pos.first, pos.second)
+            }.onFailure { Log.w(TAG, "位置恢复异常：${it.message}") }
+        }
+    }
+
+    /**
+     * 经插件自己的指令接口恢复位置：
+     * `POST {prefix}/position?pet=<id>&surface=any` body `{x,y,mode:"instant"}`。
+     *
+     * 2026-12-16 真机修正：dsh-pet 0.4.14 的 `/position` 先过 `surfaceBlocked`，`?surface=`
+     * 必填（缺省直接业务失败 `bad-request: surface 必填：web / desktop / both / any`）。
+     * 旧请求没带 → 永远失败，所以切页/重进都回默认位置。`surface=any` 对任意 display
+     * （web/desktop/both/none）都放行，最稳。另外业务失败也是 HTTP 200，必须用
+     * [loopbackBusinessOk] 解码内层 body 才能正确判定成功，不再误打「位置已恢复」。
+     * 需要宿主令牌（非 GET 写请求）；失败只记日志，不影响宠物显示。
+     */
+    private fun restorePosition(routePrefix: String, rx: Float, ry: Float) {
+        if (released) return
+        val port = hostProxyPort ?: return
+        val base = "http://127.0.0.1:$port$routePrefix"
+        val token = DshPetHostRuntime.tokenByPort(context, port)
+        if (token == null) {
+            Log.w(TAG, "位置恢复跳过：拿不到宿主令牌（port=$port）")
+            return
+        }
+        val cfgRaw = DshLoopbackFetch.fetch("$base/config", "GET", "", null)
+        val petId = resolveOverlayPetId(cfgRaw)
+        if (petId == null) {
+            Log.w(TAG, "位置恢复跳过：配置里找不到可显示宠物（${cfgRaw.take(160)}）")
+            return
+        }
+        val body = JSONObject()
+            .put("x", rx.toDouble())
+            .put("y", ry.toDouble())
+            .put("mode", "instant")
+            .toString()
+        val url = "$base/position?pet=" + java.net.URLEncoder.encode(petId, "UTF-8") + "&surface=any"
+        val res = DshLoopbackFetch.fetch(url, "POST", body, token)
+        if (loopbackBusinessOk(res)) {
+            Log.i(TAG, "位置已恢复：pet=$petId rx=$rx ry=$ry")
+        } else {
+            Log.w(TAG, "位置恢复失败：pet=$petId → ${loopbackInnerPreview(res)}")
+        }
     }
 }
 
@@ -490,6 +883,15 @@ private class PetOverlayBridge(private val frame: PetOverlayFrame) {
         // 非空但解析失败：丢弃这一拍，不把状态改成空（避免闪烁）
         if (json.isNotEmpty() && rect == null) return
         frame.petRect = rect
+        // 位置记忆（2026-12-16）：host.js 同时上报宠物本体中心归一化坐标 rx/ry
+        if (rect != null) {
+            runCatching {
+                val o = JSONObject(json)
+                val rx = o.optDouble("rx", Double.NaN)
+                val ry = o.optDouble("ry", Double.NaN)
+                if (rx.isFinite() && ry.isFinite()) frame.onPetCenter(rx.toFloat(), ry.toFloat())
+            }
+        }
         val wantContent = rect != null
         // 状态没变（例如拖拽/动画导致矩形频繁抖动）：只更新 petRect（触摸命中用），
         // 不再每拍 post 主线程写 Compose 状态——这是操作期卡顿的 Kotlin 侧来源之一。
@@ -621,8 +1023,16 @@ private class PetOverlayBridge(private val frame: PetOverlayFrame) {
      * @param url 完整地址（host.js 用 proxyBase + 插件相对路径拼好）
      * @return `{"ok":true,"status":N,"contentType":"…","bodyBase64":"…"}` 或 `{"ok":false,"error":"…"}`
      */
+    /** 写请求带宿主令牌（GET/HEAD 走 publicRead，不读文件）；令牌按端口匹配防旧会话残留。 */
+    private fun loopbackToken(method: String): String? {
+        val port = frame.hostProxyPort ?: return null
+        if (method.uppercase() in setOf("GET", "HEAD")) return null
+        return DshPetHostRuntime.tokenByPort(frame.context, port)
+    }
+
     @JavascriptInterface
-    fun dshFetch(url: String, method: String, body: String): String = doDshFetch(url, method, body)
+    fun dshFetch(url: String, method: String, body: String): String =
+        DshLoopbackFetch.fetch(url, method, body, loopbackToken(method))
 
     /**
      * 异步版原生代理（2026-12-14 真机「操作非常卡」修复）：后台线程执行 HTTP，
@@ -635,68 +1045,22 @@ private class PetOverlayBridge(private val frame: PetOverlayFrame) {
     @JavascriptInterface
     fun dshFetchAsync(url: String, method: String, body: String, reqId: String) {
         if (frame.released) return
+        val token = loopbackToken(method)
+        val statePrefix = if (method.equals("GET", ignoreCase = true)) stateRoutePrefix(url) else null
         frame.bridgeIo.execute {
-            val json = runCatching { doDshFetch(url, method, body) }.getOrElse { t ->
+            val json = runCatching { DshLoopbackFetch.fetch(url, method, body, token) }.getOrElse { t ->
                 "{\"ok\":false,\"error\":${DshPluginHostLogic.jsQuote(t.message ?: "fetch failed")}}"
             }
             frame.deliverBridgeResult(reqId, json)
+            // 首拍 /state 已回给页面（插件基线就此建立）→ 触发一次位置恢复下发
+            if (statePrefix != null) {
+                val ok = runCatching {
+                    val o = JSONObject(json)
+                    o.optBoolean("ok") && o.optInt("status", 0) == 200
+                }.getOrDefault(false)
+                if (ok) frame.onFirstStateServed(statePrefix)
+            }
         }
-    }
-
-    /** 同步执行回环 HTTP（同步桥/异步桥共用实现；安全边界见 [dshFetch] KDoc）。 */
-    private fun doDshFetch(url: String, method: String, body: String): String {
-        return runCatching {
-            val u = java.net.URL(url)
-            val host = u.host ?: ""
-            if (host != "127.0.0.1" && host != "localhost") {
-                return "{\"ok\":false,\"error\":\"host not allowed\"}"
-            }
-            val verb = method.ifBlank { "GET" }.uppercase()
-            // P2-E：回环代理只服务于插件的只读/轻量提交，不放行任意 method。
-            if (verb !in setOf("GET", "POST", "HEAD")) {
-                return "{\"ok\":false,\"error\":\"method not allowed\"}"
-            }
-            val conn = u.openConnection() as java.net.HttpURLConnection
-            conn.requestMethod = verb
-            conn.connectTimeout = 5_000
-            conn.readTimeout = readTimeoutMs(u)
-            conn.useCaches = false
-            // P2-E：不允许跟随重定向——否则插件可用回环 URL 跳到任意内网/外网地址，
-            // 绕过上面的 host 白名单（SSRF）。3xx 原样回给页面，不当成成功响应解析。
-            conn.instanceFollowRedirects = false
-            // 刻意不设置 Origin / Sec-Fetch-* —— 正是它们触发了 0.4.x 的 403
-            if (body.isNotEmpty() && conn.requestMethod != "GET") {
-                conn.doOutput = true
-                conn.setRequestProperty("Content-Type", "application/json; charset=utf-8")
-                conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
-            }
-            val status = conn.responseCode
-            val bytes = runCatching {
-                (if (status in 200..299) conn.inputStream else conn.errorStream)
-                    ?.use { readCapped(it, MAX_DSH_FETCH_BYTES) }
-            }.getOrNull() ?: ByteArray(0)
-            val ct = conn.contentType ?: "application/octet-stream"
-            if (status !in 200..299) {
-                Log.w(TAG, "dshFetch $status $url")
-            }
-            "{\"ok\":true,\"status\":$status,\"contentType\":${DshPluginHostLogic.jsQuote(ct)}," +
-                "\"bodyBase64\":\"${android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP)}\"}"
-        }.getOrElse { t ->
-            Log.w(TAG, "dshFetch failed: $url → ${t.message}")
-            "{\"ok\":false,\"error\":${DshPluginHostLogic.jsQuote(t.message ?: "fetch failed")}}"
-        }
-    }
-
-    /**
-     * 读超时：插件 `/state?since=&timeout=1000` 是长轮询（服务器挂起到状态变化或
-     * timeout 才返回），旧的固定 8s 会在超时场景直接掐断且白刷失败日志；带 timeout
-     * 参数的请求按 `timeout + 5s` 放宽（上限 65s），其余保持 15s。
-     */
-    private fun readTimeoutMs(url: java.net.URL): Int {
-        val q = url.query ?: return 15_000
-        val t = Regex("(?:^|&)timeout=(\\d+)").find(q)?.groupValues?.get(1)?.toIntOrNull()
-            ?: return 15_000
-        return (t + 5_000).coerceIn(5_000, 65_000)
     }
 
     // ── dsh ctx 三个 AI 座位（2026-11-25，阶段 C，与面板桥同名同签名）──
@@ -846,7 +1210,10 @@ internal fun DshPetOverlay(modifier: Modifier = Modifier) {
     // 画面，3 秒后带端口重载才恢复正常。那 3 秒的加载画面就是用户反馈的"闪一个花背景"。
     // 等端口再装载：WebView 保持空白 + alpha=0，用户只看到原生 ChatPet 兜底，无闪烁。
     // 无皮肤（侧栏插件）不需要宿主端，照旧直接加载。
-    val reloadKey = overlayReloadKey(clientPath, hostProxyPort)
+    // 配置页保存成功后 reloadNonce +1（2026-12-16）：拼进 reloadKey 触发整页重载，
+    // 让正在显示的宠物立刻按新配置（大小/物理/显示模式/开关…）重建，不必退出 Lab 重进。
+    val configReloadNonce = DshPetOverlayState.reloadNonce
+    val reloadKey = overlayReloadKey(clientPath, hostProxyPort) + "|r$configReloadNonce"
     val canLoad = clientJs != null && (skinId == null || hostProxyPort != null)
     // key(clientPath)：换皮肤时销毁旧帧（停掉旧 WebView 的定时器/请求）并重建预载宿主页，
     // 避免旧插件的 React 根与轮询残留，同时让「动态→动态」切换期间原生桌宠平滑接管。
@@ -859,7 +1226,7 @@ internal fun DshPetOverlay(modifier: Modifier = Modifier) {
                 val js = clientJs
                 if (canLoad && js != null && frame.tag != reloadKey) {
                     frame.tag = reloadKey
-                    frame.loadClient(js, hostProxyPort)
+                    frame.loadClient(js, hostProxyPort, skinId)
                 }
             },
         )

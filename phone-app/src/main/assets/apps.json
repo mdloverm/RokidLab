@@ -1,20 +1,18 @@
 {
     "schemaVersion":  1,
-    "generatedAt":  "2026-12-14T00:00:00.000Z",
-    "brewVersion":  "6.2",
-    "brewVersionCode":  48,
+    "generatedAt":  "2026-12-16T00:00:00.000Z",
+    "brewVersion":  "6.3",
+    "brewVersionCode":  49,
     "brewIconUrl":  "",
-    "brewApkUrl":  "https://gitee.com/dlover1314/RokidLab/releases/download/v6.2/RokidLab-v6.2-release.apk",
-    "brewReleaseUrl":  "https://gitee.com/dlover1314/RokidLab/releases/tag/v6.2",
-    "brewNotes":  "多角色派活 + 主循环门面拆解 + 结构化失败原因 + 内嵌眼镜端 6.2",
+    "brewApkUrl":  "https://gitee.com/dlover1314/RokidLab/releases/download/v6.3/RokidLab-v6.3-release.apk",
+    "brewReleaseUrl":  "https://gitee.com/dlover1314/RokidLab/releases/tag/v6.3",
+    "brewNotes":  "DSH 商店重构 + IMU 流租约 + WiFi 熔断器 + 蓝牙省电优化 + 内嵌眼镜端 6.3",
     "brewChanges":  [
-                        "多角色派活：分组挂专属模型（选择式，密钥走 KeyStore 不落盘）+ 人设即可派活，新增 dispatch_role_task / dispatch_write_role_task 两个独立工具",
-                        "派活收窄以目标角色分组为准，不继承发起会话；角色只换模型 / 人设 / 收窄，不放宽工具 / 轮数 / 副作用安全档",
-                        "工具失败原因结构化（10 类机读错误码），文案不变、向后兼容，过程面板与重试链路按原因分流",
-                        "投影容错：ProjectionRegistry 逐 key 隔离失败并接日志采集，单个投影异常不再拖垮整轮",
-                        "主循环门面拆解：轮首装配 / 主循环 / 眼镜下行段 / 配置解析物理拆出（逐字保真，行为零变更）",
-                        "DSH 导入错误码 DshImportErrors，替换 UI 侧按英文片段猜语义；新增应用级触感反馈并放行 WebView navigator.vibrate",
-                        "内嵌眼镜端更新为 6.2（需重装眼镜端生效）"
+                        "DSH 商店三件套重写：ChatSidePanel / DshPetOverlay / DshPluginPanel，主题 / 宠物 / 插件 UI 全面升级",
+                        "协议层增强：MuxSession / Frame / LinkEndpoint / TopicRateCounter，多路复用与限流能力补齐",
+                        "眼镜端新模块：ImuStreamLease（IMU 流租约管理）+ WifiRouteCircuitBreaker（WiFi 路由熔断器）",
+                        "蓝牙省电优化：IdleExitGuard / KeepAliveManager / BtTunnelService 改进，降低蓝牙持续占用功耗",
+                        "内嵌眼镜端更新为 6.3 release（需重装眼镜端生效）"
                     ],
     "apps":  [
                  {

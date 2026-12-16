@@ -1167,6 +1167,16 @@
     <string name="dsh_panel_back">Back to plugins</string>
     <string name="dsh_panel_loading">Loading plugin panel…</string>
     <string name="dsh_panel_fallback_empty">This plugin registered no renderable sidebar panel</string>
+    <string name="dsh_plugin_config">Plugin settings</string>
+    <string name="dsh_plugin_config_empty">This plugin has no configurable settings</string>
+    <string name="dsh_plugin_config_action">Configure</string>
+    <string name="dsh_theme_config_hint">Mapped in Lab: color palette, skin switch and enable toggle; other options only affect the theme\'s own page</string>
+    <string name="dsh_theme_config_hint_none">This theme\'s options are not mapped to Lab yet; they only affect the theme\'s own page</string>
+    <string name="dsh_pet_config_empty">This pet has no configurable settings</string>
+    <string name="dsh_pet_config_loading">Preparing pet settings…</string>
+    <string name="dsh_theme_config_caption">Theme settings</string>
+    <string name="dsh_pet_config_caption">Pet settings</string>
+    <string name="dsh_plugin_version_tag">Version %1$s</string>
     <string name="dsh_side_open_homepage">Open plugin homepage ↗</string>
     <string name="plugin_center_fail_not_found">Package not found on mirror or official registry (404); it may have been unpublished</string>
     <string name="plugin_center_fail_no_image">No usable static image in the package (Live2D/animated pets are not supported yet)</string>
@@ -2444,6 +2454,14 @@
     <!-- Developer Tools -->
     <string name="developer_title">Developer Tools</string>
     <string name="developer_subtitle">Submit apps to the RokidLab Store</string>
+    <!-- Developer mode · Bluetooth HCI packet log toggle (debug card, off by default) -->
+    <string name="devtools_hci_log_title">Bluetooth HCI Packet Log</string>
+    <string name="devtools_hci_log_desc">For troubleshooting: records every Bluetooth frame (btsnoop capture + per-packet logcat flood). Flooding the log buffer and extra battery drain; off by default, enable only while debugging Bluetooth issues.</string>
+    <string name="devtools_hci_log_state_on">On (tap to turn off)</string>
+    <string name="devtools_hci_log_state_off">Off (tap to start capture)</string>
+    <string name="devtools_hci_log_restart_hint">Saved. Restart Bluetooth (off/on) to take effect</string>
+    <string name="devtools_hci_log_need_grant">WRITE_SECURE_SETTINGS not granted; cannot toggle from here. Run first:\nadb shell pm grant %s android.permission.WRITE_SECURE_SETTINGS\nThen reopen this page.</string>
+    <string name="devtools_hci_log_open_dev">Open system developer options (toggle manually)</string>
     <string name="bug_report">Report an Issue</string>
     <string name="bug_report_desc">Submit to a Gitee Issue; logs and diagnostics attached automatically</string>
     <string name="bug_report_desc_title">Describe the issue</string>

@@ -44,7 +44,9 @@ private const val KEY_SHORT_ACT = "short_press_activity"
 private const val KEY_LONG_PKG = "long_press_pkg"
 private const val KEY_LONG_ACT = "long_press_activity"
 
-private val PRIMARY_COLOR = BrewMagenta
+// 2026-12-15：不能写成顶层 val（只在类加载时取一次 BrewMagenta，运行中切主题后不跟手）；
+// 用 getter 每次读 BrewThemeManager.currentColors，Composable 内读取还能触发重组。
+private val PRIMARY_COLOR: Color get() = BrewMagenta
 
 @Composable
 fun KeyButtonDialog(

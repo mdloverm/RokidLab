@@ -41,6 +41,7 @@ import androidx.compose.material.icons.automirrored.filled.KeyboardArrowLeft
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Extension
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.SmartToy
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material3.AlertDialog
@@ -61,8 +62,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.pointer.pointerInput
@@ -92,6 +99,7 @@ import com.rokidlab.phone.ai.AgentTaskStore
 import com.rokidlab.phone.ai.SkillRegistry
 import com.rokidlab.phone.adb.ui.TimerSchedule
 import com.rokidlab.phone.adb.ui.TimerTask
+import com.rokidlab.phone.ai.dsh.DshPetHostRuntime
 import com.rokidlab.phone.ai.dsh.DshPetSkinImporter
 import com.rokidlab.phone.ai.dsh.DshSeat
 import com.rokidlab.phone.ai.dsh.DshSlotLedger
@@ -117,6 +125,7 @@ import com.rokidlab.phone.design.BrewWarning
 import com.rokidlab.phone.design.BrewText
 import com.rokidlab.phone.design.BrewMuted
 import com.rokidlab.phone.design.BrewPanel
+import com.rokidlab.phone.design.BrewPurple
 import com.rokidlab.phone.design.BrewShapeStandard
 import com.rokidlab.phone.design.BrewTextBright
 import androidx.compose.animation.Crossfade
@@ -338,6 +347,11 @@ internal fun ChatSidePanel(
     var themes by remember { mutableStateOf<List<ThemeProfile>>(emptyList()) }
     // 正在运行的插件（非空 = 面板内容切到 WebView 宿主）
     var runningSection by remember { mutableStateOf<SidePanelSection?>(null) }
+    // 正在查看配置的插件（2026-12-15）：非空 = 面板内容切到插件配置页（settings.* 槽）
+    var configSection by remember { mutableStateOf<SidePanelSection?>(null) }
+    // 主题/桌宠配置页（2026-12-15）：非空 = 面板内容切到对应配置页（主题自带 client / 桌宠配置节）
+    var configTheme by remember { mutableStateOf<ThemeProfile?>(null) }
+    var configPet by remember { mutableStateOf<PetSkin?>(null) }
     val scope = rememberCoroutineScope()
     // 撤销式删除（dsh-Go 同款语义，2026-11-22）：点 × 先从列表隐藏 + 底部撤销条 4s 倒计时，
     // 超时才真正落盘删除；App 离开前台（ON_STOP）立即 commit。一次只挂起一个待删项。
@@ -394,11 +408,24 @@ internal fun ChatSidePanel(
             }
         } else {
             runningSection = null
+            configSection = null
+            configTheme = null
+            configPet = null
         }
     }
     if (!visible) return
-    // 系统返回键：插件面板运行中先退回区块列表（手机手势导航的等价交互）
-    BackHandler(enabled = runningSection != null) { runningSection = null }
+    // 系统返回键：插件面板运行/配置中先退回区块列表（手机手势导航的等价交互）
+    BackHandler(
+        enabled = runningSection != null || configSection != null ||
+            configTheme != null || configPet != null,
+    ) {
+        when {
+            runningSection != null -> runningSection = null
+            configSection != null -> configSection = null
+            configTheme != null -> configTheme = null
+            else -> configPet = null
+        }
+    }
     // 侧栏页签（2026-11-22 Tab 改版）：历史默认首页；数据变化后选中页签消失时吸附回退
     var tab by remember { mutableStateOf(SidePanelTabs.DEFAULT) }
     var showNewChatConfirm by remember { mutableStateOf(false) }
@@ -761,30 +788,47 @@ internal fun ChatSidePanel(
                     }
                 }
                 }
-                if (runningSection == null) {
-                    // 新对话（dsh 控制台侧栏顶部同位入口）：确认后开新会话，当前会话保留在记录里
+                if (runningSection == null && configSection == null &&
+                    configTheme == null && configPet == null) {
+                    // 新对话（2026-12-15 方案 A 模块台账）：虚线描边 + 居中青色字，
+                    // 与 Lab 的设置卡片 / 描边药丸同一套视觉语言（不再是实心 tint 条）。
+                    val newChatShape = RoundedCornerShape(10.dp)
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 16.dp, vertical = 4.dp)
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(BrewChat.copy(alpha = 0.14f))
+                            .padding(horizontal = 16.dp, vertical = 6.dp)
+                            .clip(newChatShape)
+                            .drawBehind {
+                                val stroke = 1.dp.toPx()
+                                drawRoundRect(
+                                    color = BrewChat.copy(alpha = 0.7f),
+                                    cornerRadius = CornerRadius(10.dp.toPx(), 10.dp.toPx()),
+                                    style = Stroke(
+                                        width = stroke,
+                                        pathEffect = PathEffect.dashPathEffect(
+                                            floatArrayOf(6.dp.toPx(), 4.dp.toPx()), 0f,
+                                        ),
+                                    ),
+                                )
+                            }
                             .clickable { showNewChatConfirm = true }
-                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                            .padding(vertical = 8.dp),
+                        horizontalArrangement = Arrangement.Center,
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Icon(
                             imageVector = Icons.Filled.Add,
                             contentDescription = null,
                             tint = BrewChat,
-                            modifier = Modifier.size(16.dp),
+                            modifier = Modifier.size(15.dp),
                         )
-                        Spacer(Modifier.width(8.dp))
+                        Spacer(Modifier.width(6.dp))
                         Text(
                             text = stringResource(R.string.side_action_new_chat),
                             color = BrewChat,
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.Medium,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                            letterSpacing = 0.5.sp,
                         )
                     }
                 }
@@ -793,27 +837,10 @@ internal fun ChatSidePanel(
                     // 加载落盘的 dsh 插件 client.js 真实渲染插件 UI（零改动运行）
                     val sec = runningSection!!
                     val clientPath = requireNotNull(sec.clientPath) { "runnable section missing clientPath" }
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable { runningSection = null }
-                            .padding(horizontal = 8.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Filled.KeyboardArrowLeft,
-                            contentDescription = stringResource(R.string.dsh_panel_back),
-                            tint = BrewInfo,
-                            modifier = Modifier.size(22.dp),
-                        )
-                        Spacer(Modifier.width(4.dp))
-                        Text(
-                            text = stringResource(R.string.dsh_panel_back),
-                            color = BrewInfo,
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.Medium,
-                        )
-                    }
+                    SideBackBar(
+                        text = stringResource(R.string.dsh_panel_back),
+                        onClick = { runningSection = null },
+                    )
                     DshPluginWebView(
                         clientPath = clientPath,
                         // 阶段 D：能力声明进沙箱策略（只有 network:egress 才放开出站）
@@ -822,6 +849,34 @@ internal fun ChatSidePanel(
                             .weight(1f)
                             .fillMaxWidth(),
                     )
+                } else if (configSection != null) {
+                    // 插件配置页（2026-12-15）：对齐 dsh 每个插件都有配置页面——
+                    // 点侧栏插件卡进入，WebView 配置模式只渲染插件注册的 settings.* 槽
+                    PluginConfigPage(
+                        section = configSection!!,
+                        onBack = { configSection = null },
+                    )
+                } else if (configTheme != null) {
+                    // 主题配置页（2026-12-15）：主题自带 client.js 的 settings.* 配置页 +
+                    // 可映射字段（配色变体/启用开关）实时写回 Lab。
+                    // 2026-12-16：同源多皮肤切换（unit）后 header 皮肤名/徽标实时跟随当前激活皮肤；
+                    // WebView 的 clientPath 仍钉在进入时那份（不重建页面，避免切皮肤闪断）。
+                    val entryTheme = configTheme!!
+                    val liveTheme = themes.firstOrNull {
+                        it.id == BrewThemeManager.activeCustomId && it.source == entryTheme.source
+                    } ?: entryTheme
+                    ThemeConfigPage(
+                        theme = liveTheme,
+                        clientPath = entryTheme.clientPath,
+                        onBack = { configTheme = null },
+                    )
+                } else if (configPet != null) {
+                    // 桌宠配置页（2026-12-15）：dsh-pet 等桌宠插件的 settings.section，
+                    // 经回环代理连到桌宠宿主读取/保存配置
+                    PetConfigPage(
+                        skin = configPet!!,
+                        onBack = { configPet = null },
+                    )
                 } else {
                     // 页签内容区（2026-11-22 Tab 改版 / 2026-11-23 三改）：五类内容各归各页；
                     // 2026-11-23 用户拍板：**空页签也要显示**（可发现性优先——用户得知道
@@ -829,37 +884,46 @@ internal fun ChatSidePanel(
                     val skills = entries.filter { it.title.isNotBlank() }
                     val visibleTabs = SidePanelTabs.ALL
                     val activeTab = SidePanelTabs.snap(tab, visibleTabs) ?: SidePanelTabs.DEFAULT
-                    // 页签行（2026-11-22 二改，对齐主流设计）：iOS/M3 分段控件——
-                    // 单个圆角轨道容器（BrewPanel）均分五段，选中段实心药丸（品牌色）+
-                    // 反白文字，未选中纯文字淡色。无边框无滚动，扫一眼就知道在哪一页。
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 12.dp, vertical = 4.dp)
-                            .clip(RoundedCornerShape(16.dp))
-                            .background(BrewPanel)
-                            .padding(3.dp),
-                    ) {
-                        visibleTabs.forEach { key ->
-                            val selected = key == activeTab
-                            Box(
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .clip(RoundedCornerShape(13.dp))
-                                    .background(if (selected) BrewChat else Color.Transparent)
-                                    .clickable { tab = key }
-                                    .padding(vertical = 8.dp),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                Text(
-                                    text = stringResource(SidePanelTabs.labelRes(key)),
-                                    color = if (selected) BrewBg else BrewMuted,
-                                    fontSize = 12.sp,
-                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                                    maxLines = 1,
-                                )
+                    // 页签行（2026-12-15 方案 A 模块台账）：去掉分段药丸轨道，改下划线页签——
+                    // 等宽字 + 选中加粗提亮 + 底部 2.5dp 青色短线 + 行底 1dp 分隔线，
+                    // 与 Lab 设置子页的 CAPTION/色条语言一致。
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        Row(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
+                            visibleTabs.forEach { key ->
+                                val selected = key == activeTab
+                                Column(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .clip(RoundedCornerShape(topStart = 6.dp, topEnd = 6.dp))
+                                        .clickable { tab = key }
+                                        .padding(top = 8.dp),
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                ) {
+                                    Text(
+                                        text = stringResource(SidePanelTabs.labelRes(key)),
+                                        color = if (selected) BrewTextBright else BrewMuted,
+                                        fontSize = 11.5.sp,
+                                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                        letterSpacing = 0.3.sp,
+                                        maxLines = 1,
+                                    )
+                                    Spacer(Modifier.height(7.dp))
+                                    Box(
+                                        modifier = Modifier
+                                            .width(22.dp)
+                                            .height(2.5.dp)
+                                            .clip(RoundedCornerShape(2.dp))
+                                            .background(if (selected) BrewChat else Color.Transparent),
+                                    )
+                                }
                             }
                         }
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(1.dp)
+                                .background(BrewBorder),
+                        )
                     }
                     val isEmptyTab = when (activeTab) {
                         SidePanelTabs.TAB_HISTORY -> sessions.isEmpty()
@@ -900,14 +964,10 @@ internal fun ChatSidePanel(
                                     // 新建对话后旧对话"消失"——用户反馈）。
                                     groupedSessions.forEach { sec ->
                                         item(key = "hist-g-${sec.id}") {
-                                            Text(
+                                            SideSectionLabel(
                                                 text = sec.title.ifEmpty {
                                                     stringResource(R.string.chat_groups_ungrouped)
                                                 },
-                                                color = BrewMuted,
-                                                fontSize = 11.sp,
-                                                fontWeight = FontWeight.SemiBold,
-                                                modifier = Modifier.padding(start = 4.dp, top = 6.dp),
                                             )
                                         }
                                         items(sec.sessions.size, key = { "hist-${sec.sessions[it].id}" }) { i ->
@@ -921,6 +981,9 @@ internal fun ChatSidePanel(
                                     }
                                 }
                                 SidePanelTabs.TAB_TASKS -> {
+                                    item(key = "tasks-head") {
+                                        SideSectionLabel(stringResource(R.string.chat_side_panel_section_tasks))
+                                    }
                                     // 任务页（对齐 dsh 控制台）：Agent 长任务 + 定时任务；
                                     // 任务卡是全局持久记录（跨会话跟踪），右上角 × 手动清除
                                     taskCard?.let { card ->
@@ -953,13 +1016,7 @@ internal fun ChatSidePanel(
                                     // 美化页签（2026-11-24 二改）：**上下分组**布局（壁纸组 / 桌宠组），
                                     // 组标题沿用历史页的分组小标题样式——用户明确不要并列分项页签。
                                     item(key = "group-wallpaper") {
-                                        Text(
-                                            text = stringResource(R.string.side_theme_sub_wallpaper),
-                                            color = BrewMuted,
-                                            fontSize = 11.sp,
-                                            fontWeight = FontWeight.SemiBold,
-                                            modifier = Modifier.padding(start = 4.dp, top = 6.dp),
-                                        )
+                                        SideSectionLabel(stringResource(R.string.side_theme_sub_wallpaper))
                                     }
                                     // 恢复默认背景（有激活壁纸才出）
                                     if (WallpaperStore.activeWallpaper != null) {
@@ -1001,12 +1058,9 @@ internal fun ChatSidePanel(
                                         }
                                     }
                                     item(key = "group-colors") {
-                                        Text(
+                                        SideSectionLabel(
                                             text = stringResource(R.string.side_theme_sub_theme),
-                                            color = BrewMuted,
-                                            fontSize = 11.sp,
-                                            fontWeight = FontWeight.SemiBold,
-                                            modifier = Modifier.padding(start = 4.dp, top = 12.dp),
+                                            modifier = Modifier.padding(top = 8.dp),
                                         )
                                     }
                                     // 默认主题行：点击退出第三方模式回内置冰蓝（一键兜底）
@@ -1025,7 +1079,13 @@ internal fun ChatSidePanel(
                                             },
                                         )
                                     }
-                                    if (themes.isEmpty()) {
+                                    // 多皮肤拆包合并显示（2026-12-16 用户反馈「主题有两个皮肤，既然加了
+                                    // 配置就不用分开显示」）：同一 source 只出一行（激活中的皮肤优先
+                                    // 作代表）。皮肤间切换统一走主题配置页的 unit 设置，不再占多行。
+                                    // 刻意不 remember：激活代表随 BrewThemeManager.activeCustomId 变化
+                                    // （unit 切换后回到本页要立即换代表），分组开销仅几次遍历。
+                                    val themeRows = ThemeStore.groupBySource(themes)
+                                    if (themeRows.isEmpty()) {
                                         item(key = "theme-empty") {
                                             Text(
                                                 text = stringResource(R.string.side_theme_empty_theme),
@@ -1035,8 +1095,8 @@ internal fun ChatSidePanel(
                                             )
                                         }
                                     } else {
-                                        items(themes.size, key = { "theme-${themes[it].id}" }) { i ->
-                                            val t = themes[i]
+                                        items(themeRows.size, key = { "theme-${themeRows[it].id}" }) { i ->
+                                            val t = themeRows[i]
                                             BeautifyRow(
                                                 thumb = {
                                                     // 主题行图标（2026-11-24 用户反馈）：优先 mark 徽章
@@ -1050,6 +1110,8 @@ internal fun ChatSidePanel(
                                                     // 一整套激活（2026-11-24 用户拍板）：配色 + 配套壁纸/立绘一起生效
                                                     ThemeStore.activateBundle(ctx, t)
                                                 },
+                                                onConfigure = (t.clientPath?.takeIf { File(it).isFile })
+                                                    ?.let { { configTheme = t } },
                                                 onDelete = {
                                                     // 联动删除：主题目录 + 配套壁纸/立绘（hidden 按 id、旧版散落按 source）一并清掉
                                                     scope.launch {
@@ -1065,12 +1127,9 @@ internal fun ChatSidePanel(
                                         }
                                     }
                                     item(key = "group-pet") {
-                                        Text(
+                                        SideSectionLabel(
                                             text = stringResource(R.string.side_theme_sub_pet),
-                                            color = BrewMuted,
-                                            fontSize = 11.sp,
-                                            fontWeight = FontWeight.SemiBold,
-                                            modifier = Modifier.padding(start = 4.dp, top = 12.dp),
+                                            modifier = Modifier.padding(top = 8.dp),
                                         )
                                     }
                                     // 插件桌宠开关（2026-11-22）：开启 = 全屏透明 WebView 跑
@@ -1121,6 +1180,8 @@ internal fun ChatSidePanel(
                                             source = skin.source,
                                             active = PetSkinStore.activeSkin?.id == skin.id,
                                             onPick = { PetSkinStore.setActive(ctx, skin.id) },
+                                            onConfigure = (skin.jsPath?.takeIf { File(it).isFile })
+                                                ?.let { { configPet = skin } },
                                             onDelete = {
                                                 DshPetSkinImporter.uninstall(ctx, skin.id)
                                                 scope.launch {
@@ -1133,6 +1194,9 @@ internal fun ChatSidePanel(
                                     }
                                 }
                                 SidePanelTabs.TAB_SKILLS -> {
+                                    item(key = "skills-head") {
+                                        SideSectionLabel(stringResource(R.string.chat_side_panel_section_skills))
+                                    }
                                     // 技能页（可点）：点一下 = 使用指引填进输入框
                                     items(skills.size, key = { "skill-${skills[it].title}" }) { i ->
                                         val s = skills[i]
@@ -1140,6 +1204,9 @@ internal fun ChatSidePanel(
                                     }
                                 }
                                 else -> {
+                                    item(key = "plugins-head") {
+                                        SideSectionLabel(stringResource(R.string.chat_side_panel_section_plugins))
+                                    }
                                     // 插件页：dsh 侧栏插件卡片（可运行的进 WebView 宿主）
                                     // 撤销式删除：pendingRemoval 里的先隐藏，倒计时结束才真删
                                     val visibleSections = sections.filter { it.id != pendingRemoval?.id }
@@ -1156,6 +1223,7 @@ internal fun ChatSidePanel(
                                                 pendingRemoval = sec
                                             },
                                             onRun = { runningSection = sec },
+                                            onConfigure = { configSection = sec },
                                         )
                                     }
                                 }
@@ -1246,45 +1314,47 @@ internal fun ChatSidePanel(
 }
 
 /**
- * dsh 插件卡（2026-11-23 版三化，对齐插件中心全宽卡的语言）：
- * 分类图标（🧩 + BrewInfo 色底）+ 标题 + 来源签 + 一行简介 + 操作行（运行 / 主页 / 删除）。
- * 旧版把 manifest/README 原文整段铺 3 行（多为英文），观感像英文说明书——
- * 现在只取首个非空行做简介，信息密度交给图标与操作行。
- * clientPath 非空（client.js 已落盘）时出「运行」药丸（进 WebView 宿主真实运行）。
+ * dsh 插件卡（2026-12-15 方案 A「模块台账」重设计）：
+ * 12dp 描边台账卡——34dp 着色图标盒 + 标题/来源 + 一行简介 + 右上 ×；
+ * 底部操作行左缩进对齐标题：描边药丸「配置」+ 实心药丸「运行插件面板」
+ * （clientPath 非空即 client.js 已落盘才出，进 WebView 宿主真实运行）。
+ * 卡片本体不整卡点击：配置与运行各走显式药丸入口（配置页内容归插件自己）。
  */
 @Composable
 private fun PluginCard(
     section: SidePanelSection,
     onRemove: () -> Unit,
     onRun: () -> Unit,
+    onConfigure: () -> Unit = {},
 ) {
     val ctx = LocalContext.current
+    val cardShape = RoundedCornerShape(12.dp)
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(BrewShapeStandard)
-            .background(BrewBg.copy(alpha = 0.45f))
-            .border(1.dp, BrewBorder, BrewShapeStandard)
-            .padding(horizontal = 12.dp, vertical = 10.dp),
+            .clip(cardShape)
+            .background(BrewBg)
+            .border(1.dp, BrewBorder, cardShape)
+            .padding(start = 10.dp, end = 10.dp, top = 10.dp, bottom = 9.dp),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Box(
                 modifier = Modifier
-                    .size(44.dp)
-                    .clip(RoundedCornerShape(11.dp))
-                    .background(BrewInfo.copy(alpha = 0.16f)),
+                    .size(34.dp)
+                    .clip(RoundedCornerShape(9.dp))
+                    .background(BrewInfo.copy(alpha = 0.14f)),
                 contentAlignment = Alignment.Center,
             ) {
-                Icon(Icons.Filled.Extension, contentDescription = null, tint = BrewInfo, modifier = Modifier.size(21.dp))
+                Icon(Icons.Filled.Extension, contentDescription = null, tint = BrewInfo, modifier = Modifier.size(17.dp))
             }
-            Spacer(Modifier.width(10.dp))
+            Spacer(Modifier.width(9.dp))
             Column(Modifier.weight(1f)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(
                         text = section.title,
                         color = BrewTextBright,
-                        fontSize = 13.5.sp,
-                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f, fill = false),
@@ -1293,7 +1363,9 @@ private fun PluginCard(
                         Text(
                             text = src,
                             color = BrewMuted,
-                            fontSize = 10.sp,
+                            fontSize = 9.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            letterSpacing = 0.5.sp,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.padding(start = 6.dp),
@@ -1307,48 +1379,82 @@ private fun PluginCard(
                         fontSize = 11.sp,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.padding(top = 2.dp),
+                        modifier = Modifier.padding(top = 1.dp),
                     )
                 }
             }
             if (section.installedAt > 0) {
-                Icon(
-                    imageVector = Icons.Filled.Close,
-                    contentDescription = stringResource(R.string.chat_side_panel_remove_section),
-                    tint = BrewMuted,
+                Box(
                     modifier = Modifier
-                        .size(24.dp)
+                        .size(22.dp)
                         .clip(RoundedCornerShape(6.dp))
-                        .clickable(onClick = onRemove)
-                        .padding(5.dp),
-                )
-            }
-        }
-        // 可运行入口（2026-11-21）：client.js 已落盘 → WebView 宿主内真实运行插件面板
-        section.clientPath?.let { path ->
-            if (File(path).isFile) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier
-                        .padding(top = 8.dp)
-                        .clip(RoundedCornerShape(999.dp))
-                        .background(BrewInfo.copy(alpha = 0.12f))
-                        .clickable(onClick = onRun)
-                        .padding(horizontal = 10.dp, vertical = 5.dp),
+                        .clickable(onClick = onRemove),
+                    contentAlignment = Alignment.Center,
                 ) {
                     Icon(
-                        imageVector = Icons.Filled.PlayArrow,
-                        contentDescription = null,
-                        tint = BrewInfo,
+                        imageVector = Icons.Filled.Close,
+                        contentDescription = stringResource(R.string.chat_side_panel_remove_section),
+                        tint = BrewMuted,
                         modifier = Modifier.size(14.dp),
                     )
-                    Spacer(Modifier.width(4.dp))
-                    Text(
-                        text = stringResource(R.string.dsh_panel_run),
-                        color = BrewInfo,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Medium,
-                    )
+                }
+            }
+        }
+        // 操作行：左缩进 43dp = 图标盒 34dp + 间距 9dp，与标题左缘对齐
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.padding(start = 43.dp, top = 9.dp),
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(999.dp))
+                    .border(1.dp, BrewInfo.copy(alpha = 0.55f), RoundedCornerShape(999.dp))
+                    .clickable(onClick = onConfigure)
+                    .padding(horizontal = 10.dp, vertical = 3.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.Settings,
+                    contentDescription = null,
+                    tint = BrewInfo,
+                    modifier = Modifier.size(12.dp),
+                )
+                Spacer(Modifier.width(4.dp))
+                Text(
+                    text = stringResource(R.string.dsh_plugin_config_action),
+                    color = BrewInfo,
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = 0.5.sp,
+                )
+            }
+            // 可运行入口（2026-11-21）：client.js 已落盘 → WebView 宿主内真实运行插件面板
+            section.clientPath?.let { path ->
+                if (File(path).isFile) {
+                    Spacer(Modifier.width(6.dp))
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(BrewInfo)
+                            .clickable(onClick = onRun)
+                            .padding(horizontal = 10.dp, vertical = 4.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.PlayArrow,
+                            contentDescription = null,
+                            tint = BrewBg,
+                            modifier = Modifier.size(12.dp),
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        Text(
+                            text = stringResource(R.string.dsh_panel_run),
+                            color = BrewBg,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                            letterSpacing = 0.5.sp,
+                        )
+                    }
                 }
             }
         }
@@ -1358,7 +1464,7 @@ private fun PluginCard(
                 color = BrewInfo,
                 fontSize = 11.sp,
                 modifier = Modifier
-                    .padding(top = 6.dp)
+                    .padding(start = 43.dp, top = 6.dp)
                     .clickable {
                         runCatching {
                             ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(hp)))
@@ -1369,22 +1475,315 @@ private fun PluginCard(
     }
 }
 
+/**
+ * 插件配置页（2026-12-15，对齐 dsh 的插件包详情/配置页）：
+ * dsh 的插件配置页 = 插件自己注册的 settings.section（label 与内容全归插件，
+ * SettingsSectionView 只传 { close }）；Plugins 页包详情页在「返回条 + 标题/版本签/
+ * 包名/描述」头部下内嵌该 view（PluginManagerPage.tsx）。
+ * Lab 侧栏适配：头部用本插件自己的标题/版本签/包名/简介；主体 WebView 配置模式
+ * （?mode=config）只渲染该插件的 settings.section（旧协议回落 settings.* 卡片），
+ * 未注册配置节时宿主显示本地化空态。未落盘 client.js 的信息卡插件只显示空态说明。
+ */
+@Composable
+private fun PluginConfigPage(section: SidePanelSection, onBack: () -> Unit) {
+    DshConfigPage(
+        title = section.title,
+        caption = stringResource(R.string.dsh_plugin_config),
+        accent = BrewInfo,
+        source = section.source,
+        brief = section.lines.firstOrNull { it.isNotBlank() },
+        clientPath = section.clientPath,
+        capabilities = section.capabilities,
+        emptyText = stringResource(R.string.dsh_plugin_config_empty),
+        onBack = onBack,
+    )
+}
+
+/**
+ * 主题配置页（2026-12-15 / 2026-12-16 补 unit）：主题自带 client.js 自己的 settings.* 配置页；
+ * 同时把 Lab 可承载的字段映射生效——`palette` 切配色变体（导入时静态提取的变体色板），
+ * `enabled` 当主题开关，`unit`（如 EVA 主题 01/02 皮肤）切到同源拆包的对应皮肤档案并整套激活。
+ * 其余字段（水印/玻璃/音频/cinematic 等）Lab 无对应承载面，如实忽略。
+ */
+@Composable
+private fun ThemeConfigPage(theme: ThemeProfile, clientPath: String?, onBack: () -> Unit) {
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
+    DshConfigPage(
+        title = theme.name,
+        caption = stringResource(R.string.dsh_theme_config_caption),
+        accent = BrewPurple,
+        source = theme.source,
+        brief = null,
+        clientPath = clientPath,
+        capabilities = theme.capabilities,
+        hint = stringResource(
+            if (theme.palettes.isNotEmpty()) R.string.dsh_theme_config_hint
+            else R.string.dsh_theme_config_hint_none,
+        ),
+        emptyText = stringResource(R.string.dsh_plugin_config_empty),
+        onSettingChanged = { _, field, valueJson ->
+            val value = parseConfigSettingValue(valueJson)
+            scope.launch {
+                withContext(Dispatchers.IO) {
+                    runCatching { ThemeStore.applyConfigField(ctx, theme.id, field, value) }
+                }
+            }
+        },
+        onBack = onBack,
+    )
+}
+
+/**
+ * 桌宠配置页（2026-12-15）：dsh-pet 等桌宠插件注册的 settings.section。
+ * 配置数据存在桌宠自己的宿主里 → 先确保宿主已启动拿端口，WebView 经回环代理读写。
+ */
+@Composable
+private fun PetConfigPage(skin: PetSkin, onBack: () -> Unit) {
+    val ctx = LocalContext.current
+    val appCtx = ctx.applicationContext
+    var proxyPort by remember(skin.id) { mutableStateOf<Int?>(DshPetHostRuntime.portOf(skin.id)) }
+    var hostChecked by remember(skin.id) { mutableStateOf(proxyPort != null) }
+    LaunchedEffect(skin.id) {
+        if (!hostChecked) {
+            proxyPort = withContext(Dispatchers.IO) {
+                runCatching { DshPetHostRuntime.ensureStarted(ctx, skin.id).getOrNull() }.getOrNull()
+            }
+            hostChecked = true
+        }
+    }
+    DisposableEffect(skin.id) {
+        onDispose {
+            // 配置页只为看配置临时拉起宿主：关闭时若该皮肤未在作为桌宠运行则停掉
+            if (PetSkinStore.activeSkin?.id != skin.id) {
+                runCatching { DshPetHostRuntime.stop(appCtx, skin.id) }
+            }
+        }
+    }
+    DshConfigPage(
+        title = skin.name,
+        caption = stringResource(R.string.dsh_pet_config_caption),
+        accent = BrewChat,
+        source = skin.source,
+        brief = null,
+        clientPath = skin.jsPath,
+        capabilities = skin.capabilities,
+        proxyPort = proxyPort,
+        waitingText = if (!hostChecked) stringResource(R.string.dsh_pet_config_loading) else null,
+        emptyText = stringResource(R.string.dsh_pet_config_empty),
+        onBack = onBack,
+    )
+}
+
+/**
+ * 侧栏分节标签（2026-12-15 方案 A「模块台账」）：大写 + 2.5sp 字间距的 10sp 粗体小标，
+ * 历史分组 / 任务 / 美化三分组 / 技能 / 插件各页共用同一体例。
+ */
+@Composable
+private fun SideSectionLabel(text: String, modifier: Modifier = Modifier) {
+    Text(
+        text = text.uppercase(),
+        color = BrewMuted,
+        fontSize = 10.sp,
+        fontWeight = FontWeight.ExtraBold,
+        letterSpacing = 2.5.sp,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
+        modifier = modifier.padding(start = 4.dp, top = 10.dp, bottom = 2.dp),
+    )
+}
+
+/** 侧栏子页返回条（2026-12-15 方案 A）：左箭头 + 青色等宽粗体文案，统一配置页/运行页返回。 */
+@Composable
+private fun SideBackBar(text: String, onClick: () -> Unit, tint: Color = BrewChat) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+            .padding(horizontal = 16.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(
+            imageVector = Icons.AutoMirrored.Filled.KeyboardArrowLeft,
+            contentDescription = text,
+            tint = tint,
+            modifier = Modifier.size(20.dp),
+        )
+        Spacer(Modifier.width(4.dp))
+        Text(
+            text = text,
+            color = tint,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.Bold,
+            letterSpacing = 0.3.sp,
+        )
+    }
+}
+
+/**
+ * 配置页公共骨架（插件 / 主题 / 桌宠共用；2026-12-15 方案 A「模块台账」重设计）：
+ * 返回条 + 迷你 ModuleHeader（大写 caption → 模块色大标题 → 3dp 色条 → 版本 chip/包名）
+ * + 简介/提示 + 配置内容（WebView 注入 Lab 当前色板令牌）。
+ */
+@Composable
+private fun DshConfigPage(
+    title: String,
+    caption: String,
+    accent: Color,
+    source: String?,
+    brief: String?,
+    clientPath: String?,
+    capabilities: List<String>,
+    emptyText: String,
+    onBack: () -> Unit,
+    hint: String? = null,
+    proxyPort: Int? = null,
+    waitingText: String? = null,
+    onSettingChanged: ((String, String, String?) -> Unit)? = null,
+) {
+    val at = source?.lastIndexOf('@') ?: -1
+    val pkgName = if (source != null) (if (at > 0) source.substring(0, at) else source) else null
+    val version = if (source != null && at > 0) source.substring(at + 1) else null
+    Column(modifier = Modifier.fillMaxSize()) {
+        SideBackBar(text = stringResource(R.string.dsh_panel_back), onClick = onBack)
+        Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
+            Text(
+                text = caption.uppercase(),
+                color = BrewMuted,
+                fontSize = 10.sp,
+                fontWeight = FontWeight.Bold,
+                letterSpacing = 2.5.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                text = title,
+                color = accent,
+                fontSize = 21.sp,
+                fontWeight = FontWeight.Black,
+                letterSpacing = 2.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.padding(top = 3.dp),
+            )
+            Box(
+                modifier = Modifier
+                    .padding(top = 7.dp)
+                    .width(36.dp)
+                    .height(3.dp)
+                    .clip(RoundedCornerShape(2.dp))
+                    .background(accent),
+            )
+            if (!version.isNullOrBlank() || !pkgName.isNullOrBlank()) {
+                Row(
+                    modifier = Modifier.padding(top = 7.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (!version.isNullOrBlank()) {
+                        Text(
+                            text = stringResource(R.string.dsh_plugin_version_tag, version),
+                            color = accent,
+                            fontSize = 9.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            letterSpacing = 0.5.sp,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(999.dp))
+                                .border(1.dp, accent.copy(alpha = 0.45f), RoundedCornerShape(999.dp))
+                                .padding(horizontal = 7.dp, vertical = 1.dp),
+                        )
+                        if (!pkgName.isNullOrBlank()) Spacer(Modifier.width(8.dp))
+                    }
+                    if (!pkgName.isNullOrBlank()) {
+                        Text(
+                            text = pkgName,
+                            color = BrewMuted,
+                            fontSize = 10.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+            }
+            brief?.let {
+                Text(
+                    text = it,
+                    color = BrewMuted,
+                    fontSize = 11.sp,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(top = 6.dp),
+                )
+            }
+            hint?.let {
+                Text(
+                    text = it,
+                    color = BrewMuted,
+                    fontSize = 10.5.sp,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(top = 4.dp),
+                )
+            }
+        }
+        Spacer(Modifier.height(8.dp))
+        when {
+            waitingText != null -> Text(
+                text = waitingText,
+                color = BrewMuted,
+                fontSize = 12.sp,
+                modifier = Modifier.padding(16.dp),
+            )
+            clientPath != null && File(clientPath).isFile -> DshPluginWebView(
+                clientPath = clientPath,
+                capabilities = capabilities,
+                configMode = true,
+                onCloseRequest = onBack,
+                proxyPort = proxyPort,
+                onSettingChanged = onSettingChanged,
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth(),
+            )
+            else -> Text(
+                text = emptyText,
+                color = BrewMuted,
+                fontSize = 12.sp,
+                modifier = Modifier.padding(16.dp),
+            )
+        }
+    }
+}
+
+/** 解出 settingsScope 写入的 JSON 字面值（字符串/布尔/数字统一成字符串；删除为 null）。 */
+private fun parseConfigSettingValue(json: String?): String? {
+    if (json == null) return null
+    return runCatching {
+        when (val v = JSONObject("{\"v\":$json}").opt("v")) {
+            null, JSONObject.NULL -> null
+            is String -> v
+            else -> v.toString()
+        }
+    }.getOrNull()
+}
+
+/** 技能行（2026-12-15 方案 A）：12dp 描边台账卡——标题 13sp 粗体 + 副文本 11sp，整卡可点。 */
 @Composable
 private fun SkillRow(entry: SideEntry, onClick: () -> Unit) {
+    val rowShape = RoundedCornerShape(12.dp)
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(BrewShapeStandard)
-            .background(BrewBg.copy(alpha = 0.45f))
-            .border(1.dp, BrewBorder, BrewShapeStandard)
+            .clip(rowShape)
+            .background(BrewBg)
+            .border(1.dp, BrewBorder, rowShape)
             .clickable(onClick = onClick)
             .padding(horizontal = 12.dp, vertical = 10.dp),
     ) {
         Text(
             text = entry.title,
             color = BrewTextBright,
-            fontSize = 14.sp,
-            fontWeight = FontWeight.Medium,
+            fontSize = 13.sp,
+            fontWeight = FontWeight.Bold,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )
@@ -1394,20 +1793,21 @@ private fun SkillRow(entry: SideEntry, onClick: () -> Unit) {
             fontSize = 11.sp,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.padding(top = 2.dp),
+            modifier = Modifier.padding(top = 1.dp),
         )
     }
 }
 
-/** 插件桌宠开关行（2026-11-22）：dsh 卡片风 + Switch；副文本显示当前运行的插件名。 */
+/** 插件桌宠开关行（2026-11-22；2026-12-15 改为方案 A 台账卡）：副文本显示当前运行的插件名。 */
 @Composable
 private fun PetOverlaySwitchRow(enabled: Boolean, pluginName: String?, onToggle: (Boolean) -> Unit) {
+    val rowShape = RoundedCornerShape(12.dp)
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(BrewShapeStandard)
-            .background(BrewBg.copy(alpha = 0.45f))
-            .border(1.dp, BrewBorder, BrewShapeStandard)
+            .clip(rowShape)
+            .background(BrewBg)
+            .border(1.dp, BrewBorder, rowShape)
             .clickable { onToggle(!enabled) }
             .padding(horizontal = 12.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -1417,13 +1817,13 @@ private fun PetOverlaySwitchRow(enabled: Boolean, pluginName: String?, onToggle:
                 text = stringResource(R.string.side_pet_overlay),
                 color = BrewTextBright,
                 fontSize = 13.sp,
-                fontWeight = FontWeight.Medium,
+                fontWeight = FontWeight.Bold,
             )
             Text(
                 text = pluginName?.let { stringResource(R.string.side_pet_overlay_hint, it) }
                     ?: stringResource(R.string.side_pet_overlay_none),
                 color = BrewMuted,
-                fontSize = 10.sp,
+                fontSize = 10.5.sp,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
@@ -1442,9 +1842,36 @@ private fun PetOverlaySwitchRow(enabled: Boolean, pluginName: String?, onToggle:
     }
 }
 
+/** 侧栏台账行方形图标按钮（2026-12-15 方案 A）：26dp / 圆角 8dp / 1dp 描边，配置与删除共用。 */
+@Composable
+internal fun SideIconActionButton(
+    icon: ImageVector,
+    contentDescription: String,
+    tint: Color,
+    borderColor: Color,
+    onClick: () -> Unit,
+) {
+    Box(
+        modifier = Modifier
+            .size(26.dp)
+            .clip(RoundedCornerShape(8.dp))
+            .border(1.dp, borderColor, RoundedCornerShape(8.dp))
+            .clickable(onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = contentDescription,
+            tint = tint,
+            modifier = Modifier.size(14.dp),
+        )
+    }
+}
+
 /**
- * 美化行通用容器（2026-11-24 三改）：与 WallpaperRow 同款视觉——56dp 缩略图 + 名称/来源
- * + 当前徽标 + 删除。壁纸/主题/桌宠三个分组的行与默认行共用，保证三组样式一致。
+ * 美化行通用容器（2026-12-15 方案 A「模块台账」重设计）：壁纸/主题/桌宠三组与默认行共用。
+ * 12dp 描边台账卡 + 激活态左侧 3dp BrewChat 竖条 + 44dp 缩略图 + 名称/ACTIVE 描边胶囊
+ * + 右侧方形图标按钮（⚙ 配置 / × 删除，替换旧版大字文本按钮）。
  */
 @Composable
 private fun BeautifyRow(
@@ -1454,32 +1881,41 @@ private fun BeautifyRow(
     active: Boolean,
     onPick: () -> Unit,
     onDelete: (() -> Unit)? = null,
+    /** 配置入口（主题/桌宠自带配置页）；null = 该项没有可打开配置页 */
+    onConfigure: (() -> Unit)? = null,
 ) {
+    val rowShape = RoundedCornerShape(12.dp)
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(12.dp))
-            .background(BrewPanel)
-            .border(1.dp, if (active) BrewChat else BrewBorder, RoundedCornerShape(12.dp))
+            .clip(rowShape)
+            .background(BrewBg)
+            .drawBehind {
+                if (active) {
+                    drawRect(color = BrewChat, size = Size(3.dp.toPx(), size.height))
+                }
+            }
+            .border(1.dp, if (active) BrewChat else BrewBorder, rowShape)
             .clickable(onClick = onPick)
-            .padding(10.dp),
+            .padding(start = 10.dp, end = 8.dp, top = 8.dp, bottom = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Box(
             modifier = Modifier
-                .size(56.dp)
+                .size(44.dp)
                 .clip(RoundedCornerShape(10.dp))
-                .background(BrewPanelHi),
+                .background(BrewPanelHi)
+                .border(1.dp, BrewBorder, RoundedCornerShape(10.dp)),
             contentAlignment = Alignment.Center,
         ) { thumb() }
-        Spacer(Modifier.width(10.dp))
+        Spacer(Modifier.width(9.dp))
         Column(Modifier.weight(1f)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
                     text = name,
                     color = BrewTextBright,
                     fontSize = 13.sp,
-                    fontWeight = FontWeight.Medium,
+                    fontWeight = FontWeight.Bold,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f, fill = false),
@@ -1487,10 +1923,16 @@ private fun BeautifyRow(
                 if (active) {
                     Spacer(Modifier.width(6.dp))
                     Text(
-                        stringResource(R.string.wallpaper_manage_active),
-                        color = BrewSuccess,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Bold,
+                        text = stringResource(R.string.wallpaper_manage_active).uppercase(),
+                        color = BrewChat,
+                        fontSize = 8.5.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        letterSpacing = 1.5.sp,
+                        maxLines = 1,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(999.dp))
+                            .border(1.dp, BrewChat.copy(alpha = 0.5f), RoundedCornerShape(999.dp))
+                            .padding(horizontal = 6.dp, vertical = 1.dp),
                     )
                 }
             }
@@ -1498,23 +1940,31 @@ private fun BeautifyRow(
                 Text(
                     text = source,
                     color = BrewMuted,
-                    fontSize = 11.sp,
+                    fontSize = 10.5.sp,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(top = 1.dp),
                 )
             }
         }
+        if (onConfigure != null) {
+            Spacer(Modifier.width(5.dp))
+            SideIconActionButton(
+                icon = Icons.Filled.Settings,
+                contentDescription = stringResource(R.string.dsh_plugin_config_action),
+                tint = BrewInfo,
+                borderColor = BrewInfo.copy(alpha = 0.45f),
+                onClick = onConfigure,
+            )
+        }
         if (onDelete != null) {
-            Spacer(Modifier.width(8.dp))
-            Text(
-                text = stringResource(R.string.wallpaper_manage_delete),
-                color = BrewCoral,
-                fontSize = 13.sp,
-                fontWeight = FontWeight.Bold,
-                modifier = Modifier
-                    .clip(RoundedCornerShape(8.dp))
-                    .clickable(onClick = onDelete)
-                    .padding(horizontal = 8.dp, vertical = 6.dp),
+            Spacer(Modifier.width(5.dp))
+            SideIconActionButton(
+                icon = Icons.Filled.Close,
+                contentDescription = stringResource(R.string.wallpaper_manage_delete),
+                tint = BrewCoral,
+                borderColor = BrewBorder,
+                onClick = onDelete,
             )
         }
     }

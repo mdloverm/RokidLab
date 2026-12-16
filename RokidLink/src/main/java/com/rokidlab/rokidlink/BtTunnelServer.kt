@@ -40,6 +40,12 @@ class BtTunnelServer {
         private const val IO_BUF = 8192
         /** 隧道握手（读目标端口）超时：半开连接只 connect 不握手时会永久阻塞单客户端串行 accept */
         private const val HANDSHAKE_TIMEOUT_MS = 10_000
+
+        /** 眼镜本地 adbd 端口：仅该端口在 adb 启用窗口内做建连等待重试 */
+        private const val ADBD_PORT = 5555
+        /** 5555 建连重试间隔与次数（最多 3×500ms=1.5s，明显小于手机端 3s 读超时） */
+        private const val ADBD_RETRY_INTERVAL_MS = 500L
+        private const val ADBD_RETRY_ATTEMPTS = 4
     }
 
     @Volatile
@@ -168,8 +174,7 @@ class BtTunnelServer {
             }
             Log.i(TAG, "Target port: $targetPort")
 
-            targetSocket = Socket()
-            targetSocket.connect(InetSocketAddress(TARGET_HOST, targetPort), 3000)
+            targetSocket = connectTarget(targetPort)
             Log.i(TAG, "Connected to local :$targetPort")
 
             val btOut = btSocket.outputStream
@@ -220,6 +225,37 @@ class BtTunnelServer {
             try { targetSocket?.close() } catch (_: Exception) {}
             Log.i(TAG, "Tunnel connection closed")
         }
+    }
+
+    /**
+     * 连接眼镜本地目标服务。
+     *
+     * 5555（adbd）在冷启窗口内可能尚未开始监听：隧道先于 [BtTunnelService.ensureAdbTcp]
+     * 就绪，手机端此时来连必然 ECONNREFUSED（历史日志噪音来源）。若 `adbEnabling` 置位，
+     * 说明 adbd 马上就会起来，做有界短等待重试把窗口吃掉；未在启用时立即失败，
+     * 不拖慢真实不可用场景。
+     */
+    private fun connectTarget(port: Int): Socket {
+        val attempts = if (port == ADBD_PORT) ADBD_RETRY_ATTEMPTS else 1
+        var lastError: IOException? = null
+        for (i in 0 until attempts) {
+            val socket = Socket()
+            try {
+                socket.connect(InetSocketAddress(TARGET_HOST, port), 3000)
+                return socket
+            } catch (e: IOException) {
+                runCatching { socket.close() } // catch-ok: 本次尝试失败，关闭失败无补救
+                lastError = e
+                if (i == attempts - 1 || !BtTunnelService.adbEnabling) break
+                try {
+                    Thread.sleep(ADBD_RETRY_INTERVAL_MS)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    break
+                }
+            }
+        }
+        throw lastError ?: IOException("connect to $TARGET_HOST:$port failed")
     }
 
     fun stop() {

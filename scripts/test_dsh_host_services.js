@@ -32,8 +32,8 @@ function assert(cond, msg) {
  * boot(withBridge)：起一个 host.js 实例。
  * withBridge=false 时 LabHost 没有 theme* 方法——用于验证「无桥 = 服务缺席，不伪造」。
  */
-function boot(withBridge, overrides) {
-    const calls = { slots: [], services: [], commands: [], options: [], themeSet: [], disposed: [] };
+function boot(withBridge, overrides, search) {
+    const calls = { slots: [], services: [], commands: [], options: [], themeSet: [], themeRegister: [], disposed: [] };
     const settings = {}; // ns → { field: value }
     const host = {
         lang: () => "zh",
@@ -58,6 +58,7 @@ function boot(withBridge, overrides) {
         });
         host.themeSet = (id) => { calls.themeSet.push(id); return id === "nope" ? "theme \"nope\" is not registered" : ""; };
         host.themeRegister = (json) => {
+            calls.themeRegister.push(json);
             const def = JSON.parse(json);
             if (!def.id) return JSON.stringify({ error: "theme id is required" });
             return JSON.stringify({ handle: "theme-1" });
@@ -94,7 +95,7 @@ function boot(withBridge, overrides) {
         },
         ReactDOM: { createRoot: () => ({ render: () => { } }), hydrateRoot: () => { } },
         document: { getElementById: () => ({ textContent: "", style: {} }) },
-        location: { search: "" },
+        location: { search: search || "" },
         console: { warn: () => { }, error: () => { }, log: () => { } },
         setTimeout: (fn) => { fn(); return 0; },
         clearTimeout: () => { },
@@ -446,6 +447,43 @@ function loadPlugin(win, id, apply) {
             "无桥时 call 明确失败: " + JSON.stringify(nbGot.call));
 
         console.log("ok 8 ctx.tools 工具桥（成功 / 空能力 / 无桥三态 + 参数容错）");
+    }
+    // ── 9. ConfigForm 写回执 + ctx.inject 直接属性 + 配置模式 theme 沙箱（2026-12-16）────
+    {
+        const { win } = boot(true);
+        let form = null, inj = null;
+        loadPlugin(win, "cfg-ack", (ctx) => {
+            form = ctx.configForms.get("theme-eva");
+            ctx.inject(["slots", "sessions"], (i) => { inj = i; });
+        });
+        assert((await form.set("unit", "01")) === true,
+            "settingsScope.set 必须 resolve true（dsh-theme-eva 据此判定写入成功，否则回滚开关）");
+        assert((await form.set("unit", "02")) === true, "再次 set 同样 resolve true");
+        assert((await form.unset("unit")) === true, "settingsScope.unset 必须 resolve true");
+        // EVA 的 e.inject 回调写 i.slots.inject(...)：只给 .get 会导致直接属性 undefined 抛错
+        assert(inj && typeof inj.slots.inject === "function",
+            "ctx.inject 声明的依赖名直接挂属性（i.slots.inject 可调）");
+        assert(inj.sessions !== undefined, "ctx.inject 未内置依赖返回 stub（不是 undefined）");
+        console.log("ok 9 ConfigForm 写回执=true + ctx.inject 直接属性");
+
+        // 配置模式：主题 client 的 register/setTheme 只作用于页面内虚拟表，不写全局 registry
+        const cfg = boot(true, null, "?mode=config");
+        const seen = {};
+        loadPlugin(cfg.win, "eva-cfg", (ctx) => {
+            const disposer = ctx.theme.register({ id: "eva-02", colorScheme: "dark", tokens: { "--a": "#111" } });
+            ctx.theme.setTheme("eva-02");
+            seen.pref = ctx.theme.getTheme().preference;
+            seen.themes = ctx.theme.getTheme().themes;
+            disposer();
+            seen.themesAfterDispose = ctx.theme.getTheme().themes;
+        });
+        assert(cfg.calls.themeRegister.length === 0, "配置模式 register 不写全局 registry");
+        assert(cfg.calls.themeSet.length === 0, "配置模式 setTheme 不写全局 registry");
+        assert(cfg.calls.disposed.length === 0, "配置模式 disposer 不触碰全局句柄");
+        assert(seen.pref === "eva-02", "配置模式 getTheme().preference 跟随页面内虚拟偏好: " + seen.pref);
+        assert(seen.themes.indexOf("eva-02") >= 0, "配置模式 getTheme().themes 合并本页注册的虚拟主题");
+        assert(seen.themesAfterDispose.indexOf("eva-02") < 0, "虚拟主题 disposer 撤掉后从 themes 消失");
+        console.log("ok 10 配置模式 theme 沙箱（不污染全局 registry）");
     }
     console.log("\nSERVICES SMOKE: ALL GREEN");
 })().catch((e) => {

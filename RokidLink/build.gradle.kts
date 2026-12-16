@@ -102,8 +102,8 @@ android {
         applicationId = "com.rokidlab.rokidlink"
         minSdk = 28
         targetSdk = 34
-        versionCode = 37
-        versionName = "6.2"
+        versionCode = 38
+        versionName = "6.3"
     }
 
     signingConfigs {

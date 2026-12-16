@@ -42,6 +42,10 @@ object MotionRuleEngine {
     /** 规则上限：头动场景高频规则没有意义，也防 AI 生成失控 */
     const val MAX_RULES = 5
 
+    // lease 改造 P4：hasResidentConsumer 已删除 —— keepAlive 判据的单一来源改为
+    // ImuStreamLease 的 RESIDENT 租约（由 MotionToolProvider.syncImuStreamWithRules 登记），
+    // 不再由各入口各自算布尔快照。三判据映射保留在 syncResident 中，语义等价且有单测锁住。
+
     private const val TICK_MS = 120L
     /** 同一规则触发冷却：一次往复动作在窗口滑动期间会被连续判中，靠冷却收敛成单次 */
     private const val COOLDOWN_MS = 3_000L
@@ -221,17 +225,29 @@ object MotionRuleEngine {
      * 幂等：init/start 可重复；只有缓冲陈旧 >15s 才补发 imu_start（眼镜端对重复 start 幂等）。
      * 无在线眼镜时 [GlassToolConfirmChannel.liveSession] 返回 null，直接空转（本机模式本就没有手势）。
      */
-    fun ensureGestureAlive() {
+    fun ensureGestureAlive(leaseOwnerId: String) {
         runCatching {
             val s = GlassToolConfirmChannel.global.liveSession() ?: return
             init(s.appContext)
             start()
-            val staleMs = System.currentTimeMillis() - (MotionBuffer.latest()?.t ?: 0L)
-            if (staleMs > 15_000L) {
-                val r = s.deviceControl.sendImuControl(true)
-                Log.i(TAG, "gesture re-arm: imu stale ${staleMs}ms -> imu_start $r")
-            }
-        }.onFailure { Log.w(TAG, "gesture re-arm failed", it) }
+            // lease 改造 P3：无条件 acquire 交互租约，替代旧的「stale>15s 才发 imu_start」。
+            // reconcile 幂等吸收重复 start（流本就活着时零发送），比「数据新鲜度」代理更可靠；
+            // keepAlive 由 reconcile 从 RESIDENT 租约自动算，不再由各入口传布尔快照。
+            val d = s.imuLease.acquireConfirm(leaseOwnerId)
+            Log.i(TAG, "gesture lease acquire id=$leaseOwnerId -> ${d.reason} ${s.imuLease.snapshot()}")
+        }.onFailure { Log.w(TAG, "gesture lease acquire failed", it) }
+    }
+
+    /**
+     * 审批结束（应答/超时/叫停/中断）归还手势租约。挂在两个确认通道的 finally，
+     * 覆盖所有出口；最后一次归还时 reconcile 才发 stop（若还有常驻租约则继续保流）。
+     */
+    fun releaseGestureLease(leaseOwnerId: String) {
+        runCatching {
+            val lease = GlassToolConfirmChannel.global.liveSession()?.imuLease ?: return
+            val d = lease.releaseConfirm(leaseOwnerId)
+            Log.i(TAG, "gesture lease release id=$leaseOwnerId -> ${d.reason} ${lease.snapshot()}")
+        }.onFailure { Log.w(TAG, "gesture lease release failed", it) }
     }
 
     /** 单条规则在当前采样序列上是否命中（internal 供单测直测判定分发） */

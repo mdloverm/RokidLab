@@ -94,6 +94,9 @@ internal class AiTakeoverCoordinator(
          * 均单条）。不去重则 [TtsPlaybackHelper.play] 起两遍 ⇒ 用户听到两遍回复语音。
          * 上游是官方 cxr-service，无法在发送侧修；在此按「同文本 + 窗口内」幂等丢弃。
          * 窗口取 1.5s：真实重复提问的轮次间隔（ASR→LLM→TTS 全链路）远大于此，不会误伤。
+         * ⚠️ 2026-12-15 起这只是**旧手机端（载荷无 seq）的兜底**：新手机端每条 tts_play
+         * 带单调 seq（第 5 字段），按 seq 精确去重 —— 避免「过程话与最终回复同文本且
+         * 相隔 <1.5s」时把最终回复误当重复帧丢弃（M1）。
          */
         private const val TTS_PLAY_DEDUPE_WINDOW_MS = 1_500L
         /**
@@ -125,11 +128,15 @@ internal class AiTakeoverCoordinator(
     @Volatile
     private var lastLabReply: String? = null
 
-    /** 上一条真正接受的 tts_play 文本与到达时刻（同帧双投递去重用，见 TTS_PLAY_DEDUPE_WINDOW_MS） */
+    /** 上一条真正接受的 tts_play 文本与到达时刻（旧手机端无 seq 载荷的兜底去重，见 TTS_PLAY_DEDUPE_WINDOW_MS） */
     @Volatile
     private var lastPlayText: String? = null
     @Volatile
     private var lastPlayAtMs = 0L
+
+    /** 上一条真正接受的 tts_play 序号（新手机端载荷第 5 字段的精确去重键） */
+    @Volatile
+    private var lastTtsPlaySeq: Int = Int.MIN_VALUE
 
     /** 待执行的「播完收尾」延时任务（自动续听 或 空闲退出息屏）；null = 当前没有排队中的任务 */
     @Volatile
@@ -493,31 +500,46 @@ internal class AiTakeoverCoordinator(
     /** 收到手机端文字消息后，调用眼镜本地 TTS 播放语音（AiChannel v1 编解码，兼容 v0） */
     fun handleTtsPlay(args: Caps) {
         try {
-            val text = AiChannel.decodeTtsPlay(capsToStrings(args)) ?: run {
+            val fields = capsToStrings(args)
+            val text = AiChannel.decodeTtsPlay(fields) ?: run {
                 Log.w(TAG, "handleTtsPlay: rejected invalid/unsupported payload (size=${args.size()})")
                 return
             }
-            // 🚨 同帧双投递去重（见 TTS_PLAY_DEDUPE_WINDOW_MS 注释）：
+            // 是否一轮对话的最终回复（2026-12-15）：false = 过程话/独立播报，播完不做收尾。
+            // 缺省 true 兼容旧端旧载荷。详见 AiChannel.decodeTtsPlayFinal 注释。
+            val isFinal = AiChannel.decodeTtsPlayFinal(fields)
+            val seq = AiChannel.decodeTtsPlaySeq(fields)
+            // 🚨 同帧双投递去重：新手机端带单调 seq（第 5 字段）→ 按 seq 精确去重
+            // （seq == 上一条已接受的即重复；不依赖文本，过程话与最终回复同文本也不会被误吞）。
+            // 旧手机端载荷无 seq → 回退「同文本 + 时间窗」兜底（见 TTS_PLAY_DEDUPE_WINDOW_MS）。
             // 必须在一切副作用（撤续听任务、TTS 硬闸、play）之前丢弃，否则第二帧会把
-            // 刚起的播报再起一遍。lastPlay* 只在真正接受播报时更新。
+            // 刚起的播报再起一遍。last* 只在真正接受播报时更新。
             val now = SystemClock.elapsedRealtime()
-            if (text.isNotBlank() && text == lastPlayText && now - lastPlayAtMs < TTS_PLAY_DEDUPE_WINDOW_MS) {
-                Log.w(TAG, "handleTtsPlay: duplicate frame dropped (${now - lastPlayAtMs}ms since identical text)")
+            val duplicate = if (seq != null) {
+                seq == lastTtsPlaySeq
+            } else {
+                text.isNotBlank() && text == lastPlayText && now - lastPlayAtMs < TTS_PLAY_DEDUPE_WINDOW_MS
+            }
+            if (duplicate) {
+                Log.w(TAG, "handleTtsPlay: duplicate frame dropped (seq=${seq ?: "-"}, ${now - lastPlayAtMs}ms since last accepted)")
                 return
             }
-            Log.i(TAG, "Received tts_play: ${text.take(40)}...")
+            Log.i(TAG, "Received tts_play (final=$isFinal, seq=${seq ?: "-"}): ${text.take(40)}...")
             if (text.isNotBlank()) {
                 lastPlayText = text
                 lastPlayAtMs = now
+                if (seq != null) lastTtsPlaySeq = seq
                 // 新一轮播报覆盖上一轮：先撤掉上一轮遗留的播完收尾任务
                 //（自动续听 / 空闲退出息屏；本轮播完会按当时开关状态重新调度）
-                cancelPendingPostReplyTask()
+                // 仅最终回复需要重置收尾；过程话播完本就不安排收尾，避免误撤最终回复的任务。
+                if (isFinal) cancelPendingPostReplyTask()
                 lastLabReply = text
                 // 环境音 TTS 硬闸：播报期间远场麦必拾到自己的声音，字幕帧一律丢弃
                 AmbientListenController.ttsPlaying = true
                 armTtsShieldReset(text.length)
                 // 播完回调 = 连续对话（多轮免唤醒）的触发点，见 [onLabReplyPlaybackFinished]
-                TtsPlaybackHelper.play(service, text) { onLabReplyPlaybackFinished() }
+                // isFinal=false 时回调内只复位硬闸、不做续听/息屏收尾。
+                TtsPlaybackHelper.play(service, text) { onLabReplyPlaybackFinished(isFinal) }
             }
         } catch (e: Exception) {
             Log.e(TAG, "handleTtsPlay error", e)
@@ -547,9 +569,10 @@ internal class AiTakeoverCoordinator(
      * 为什么还要延时 [CONTINUE_DIALOG_DELAY_MS]：停播瞬间扬声器仍有尾音，
      * 立刻开麦会被自己的尾音喂进一次误识别。
      */
-    private fun onLabReplyPlaybackFinished() {
+    private fun onLabReplyPlaybackFinished(isFinal: Boolean = true) {
         // TTS 硬闸解除延后一个尾音窗：停播瞬间扬声器仍有尾音，立即解锁会被
         // 远场字幕麦拾进一次误识别（与 CONTINUE_DIALOG_DELAY_MS 同理）。
+        // 过程话播完同样要解除硬闸（否则后续远场字幕一直被屏蔽）。
         core.mainHandler.postDelayed(
             { AmbientListenController.ttsPlaying = false },
             TTS_SHIELD_TAIL_MS,
@@ -558,9 +581,17 @@ internal class AiTakeoverCoordinator(
         // 官方 AIUI_SpeechLease 会占住语音租约，10s 无唤醒词即 round=closed 并连带
         // stopRecord(subtitle) 把远场拾音掐掉（2026-09-28 实证）。只上行「播完」标记，
         // 让手机端把静默自动停定时器对表到真实播完时刻（否则第一轮答完就被 10s 静默停误关）。
+        // 该对表对过程话也生效（避免最后一段过程话后 10s 静默停误关拾音）。
         if (AmbientListenController.sessionActive) {
             val ok = AsrPushServer.pushControl(LinkProtocol.MARKER_AMBIENT_TTS_DONE)
             Log.i(TAG, "ambient tts-done marker -> $ok (phone re-arms silence timer)")
+            return
+        }
+        // 🚨 核心门禁（2026-12-15）：只有「最终回复」播完才做对话收尾（续听/息屏）。
+        // 过程话（"资料查完了"/"这一步完成了"/开场白等）播完若也走收尾，每段都会触发
+        // 官方 startNewTalk → itemId 一路自增 → 最后一轮后官方超时 Exit（对话被关掉）。
+        if (!isFinal) {
+            Log.i(TAG, "post-reply skipped: interim TTS (not final reply)")
             return
         }
         if (!core.isCustomAiMode()) {

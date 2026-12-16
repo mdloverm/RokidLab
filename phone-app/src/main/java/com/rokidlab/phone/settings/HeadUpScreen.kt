@@ -89,6 +89,9 @@ internal fun HeadUpScreen(onBack: () -> Unit) {
         session.sendHeadUpConfig(next, command) { r ->
             if (okMsg != null) report(r, okMsg) else report(r, ctx.getString(R.string.headup_saved))
         }
+        // 抬头唤醒开关变化 → 立即重算 IMU 武装态与 keepAlive（不等探测周期；关闭时顺带停流回收）
+        runCatching { MotionToolProvider.syncImuStreamWithRules(ctx) }
+            .onFailure { Log.w("HeadUpScreen", "sync imu for headup failed: ${it.message}") }
     }
 
     /**

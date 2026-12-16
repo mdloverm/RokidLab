@@ -104,6 +104,18 @@ class LabLinkClient(
         /** WiFi 建链超时（LinkTiming.WIFI_CONNECT_MS 同值；独立常量便于按端调参） */
         private const val WIFI_CONNECT_TIMEOUT_MS = 2_000
 
+        /**
+         * WiFi 路由熔断（2026-12-15）：眼镜 IP 持久化残留 + 实际只走蓝牙时，
+         * 每次断链重连都先白等 WIFI_CONNECT_TIMEOUT_MS(2s) 才回落蓝牙 —— 真机
+         * 5 次 churn 白等 10s。连续 [WIFI_FAIL_TRIP] 次建连失败即熔断：冷却期内
+         * 直接走蓝牙隧道，跳过 WiFi 握手；冷却到期放一次探测试 WiFi，成功即恢复。
+         * 用「连续」失败计数（非累计），任一 WiFi 成功立即清零，避免偶发抖动永久降级。
+         * 冷却取 5min：真机 churn 间隔 37s~2min41s，足够覆盖连续 churn；且 client
+         * 实例随 App 重启重建（状态自然清零），冷启动仍会先试 WiFi（眼镜连 WiFi 时用得上）。
+         */
+        private const val WIFI_FAIL_TRIP = 2
+        private const val WIFI_COOLDOWN_MS = 300_000L
+
         private const val RECONNECT_BASE_MS = LinkTiming.RECONNECT_BACKOFF_MS
         private const val RECONNECT_MAX_MS = LinkTiming.RECONNECT_BACKOFF_MAX_MS
 
@@ -146,6 +158,13 @@ class LabLinkClient(
     private var conn: Socket? = null
 
     private var lastRouteDesc: String = ""
+
+    /** WiFi 路由熔断状态机（见 companion 常量注释；独立类便于单测） */
+    private val wifiBreaker = WifiRouteCircuitBreaker(
+        failTrip = WIFI_FAIL_TRIP,
+        cooldownMs = WIFI_COOLDOWN_MS,
+        clock = { System.currentTimeMillis() },
+    )
 
     /** 引导失败日志：同原因只打一条，避免 headless 下每轮退避都刷同一句 */
     private val provisionFailureLog = ProvisionFailureLogger(logFn)
@@ -331,19 +350,30 @@ class LabLinkClient(
         tokenFromOverride && authFailures.get() < MAX_DIRECT_AUTH_FAILURES
 
     private fun connectOne() {
-        // 1) WiFi 直连优先
+        // 1) WiFi 直连优先；熔断冷却期内跳过（冷却到期自动放一次探测）。
+        //    ⚠️ 探测失败会重新拉长冷却，成功立刻清零 —— 见 wifiBreaker。
         val wifiIp = runCatching { wifiIpProvider() }.getOrDefault("").trim()
-        if (wifiIp.isNotEmpty()) {
+        if (wifiIp.isNotEmpty() && wifiBreaker.shouldTryWifi()) {
             val s = Socket()
             try {
                 s.connect(InetSocketAddress(wifiIp, port), WIFI_CONNECT_TIMEOUT_MS)
                 authAndActivate(s, "WiFi($wifiIp:$port)")
+                // 走到这里说明 AUTH 全程成功（失败会抛异常，不会落入此句）
+                wifiBreaker.onSuccess()
                 return
             } catch (e: Exception) {
                 runCatching { s.close() }
                 if (!running.get()) throw e
-                logFn("WiFi $wifiIp:$port unavailable (${e.javaClass.simpleName}), fallback RFCOMM tunnel")
+                val justBroke = wifiBreaker.onFailure()
+                if (justBroke) {
+                    logFn("WiFi $wifiIp:$port circuit-broken, skip ${WIFI_COOLDOWN_MS / 1000}s, fallback RFCOMM")
+                } else {
+                    logFn("WiFi $wifiIp:$port unavailable (${e.javaClass.simpleName}), fallback RFCOMM tunnel")
+                }
             }
+        } else if (wifiIp.isNotEmpty()) {
+            // 冷却中的探测轮次日志留痕，便于对账「为什么没走 WiFi」
+            logFn("WiFi circuit cooling (${wifiBreaker.cooldownRemainingMs() / 1000}s left), use BT-tunnel")
         }
         // 2) 蓝牙隧道兜底：127.0.0.1:localPort → RFCOMM → 眼镜 127.0.0.1:7700
         val localPort = rfcommLocalPortProvider()
@@ -362,6 +392,7 @@ class LabLinkClient(
             isClient = true,
             listener = endpointListener,
             onKeepaliveWarning = { detail -> logFn("keepalive warning: $detail ${snapshot()}") },
+            onFrameRateLog = { detail -> logFn("frame rate: $detail") },
         )
         endpoint.start(
             socket.getInputStream(),

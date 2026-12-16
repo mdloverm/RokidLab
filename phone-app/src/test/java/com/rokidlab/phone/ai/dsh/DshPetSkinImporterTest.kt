@@ -484,6 +484,46 @@ class DshPetSkinImporterTest {
     }
 
     @Test
+    fun `host_静态素材收集头像字体音效表情并归一化到assets前缀`() {
+        val entries = listOf(
+            TarReader.Entry("package/assets/logo.png", ByteArray(100) { 1 }),
+            TarReader.Entry("package/assets/main-character.png", ByteArray(100) { 2 }),
+            TarReader.Entry("package/assets/sound/click-duck.wav", ByteArray(100) { 3 }),
+            TarReader.Entry("package/assets/fonts/上首软糖体.ttf", ByteArray(100) { 4 }),
+            TarReader.Entry("package/assets/pic/baifan/bowl-full.png", ByteArray(100) { 5 }),
+            TarReader.Entry("package/assets/memes/可爱.png", ByteArray(100) { 6 }),
+            // 不该入：依赖 / 隐藏目录 / 非白名单 / 非图片
+            TarReader.Entry("package/node_modules/x/assets/logo.png", ByteArray(100) { 7 }),
+            TarReader.Entry("package/.git/assets/logo.png", ByteArray(100) { 8 }),
+            TarReader.Entry("package/assets/webm/idle.webm", ByteArray(200) { 9 }),
+            TarReader.Entry("package/assets/sound/readme.txt", "x".toByteArray()),
+        )
+        val got = DshPetSkinImporter.pickHostAssets(entries)
+        assertEquals(
+            setOf(
+                "assets/logo.png",
+                "assets/main-character.png",
+                "assets/sound/click-duck.wav",
+                "assets/fonts/上首软糖体.ttf",
+                "assets/pic/baifan/bowl-full.png",
+                "assets/memes/可爱.png",
+            ),
+            got.keys,
+        )
+        assertEquals(1, got.getValue("assets/logo.png")[0].toInt())
+    }
+
+    @Test
+    fun `host_静态素材同路径取包根最浅且跳过超大文件`() {
+        val shallow = TarReader.Entry("package/assets/pic/a.png", ByteArray(100) { 1 })
+        val nested = TarReader.Entry("package/sub/assets/pic/a.png", ByteArray(100) { 2 })
+        val huge = TarReader.Entry("package/assets/fonts/big.ttf", ByteArray(9 * 1024 * 1024) { 3 })
+        val got = DshPetSkinImporter.pickHostAssets(listOf(nested, shallow, huge))
+        assertEquals(setOf("assets/pic/a.png"), got.keys)
+        assertEquals(1, got.getValue("assets/pic/a.png")[0].toInt())
+    }
+
+    @Test
     fun `host_必备清单恰为三项`() {
         assertEquals(
             listOf("lib/standalone.js", "package.json", "assets/config.jsonc"),
