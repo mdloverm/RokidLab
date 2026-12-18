@@ -224,6 +224,45 @@ internal class PhotoQuizFlow(
     }
 
     /**
+     * 拿**已经拍好**的照片直接进入「拍照问 AI」全流程（本机模式手机系统相机路径）：
+     * 跳过眼镜取图（[start] 的 takePhoto 段），其余识别（视觉/本地 OCR）→ 知识库检索 →
+     * AI 生成答案 → 落地与眼镜模式完全一致。
+     *
+     * 与 [start] 共用同一套让位/去重/inFlight 闸门，保证两条入口不会并发互串；被让位时
+     * 同样**不调用任何回调**，由调用方复位自己的「进行中」状态。
+     */
+    fun startWithImage(
+        jpeg: ByteArray,
+        onStage: (Int) -> Unit = stageCb,
+        onText: (String) -> Unit = textCb,
+        onReply: (String) -> Unit = replyCb,
+        onStageText: (String) -> Unit = stageTextCb,
+    ): Boolean {
+        if (jpeg.isEmpty()) return false
+        if (isAiBusy()) {
+            Log.i(TAG, "startWithImage: AI busy, skip photo ask")
+            return false
+        }
+        val nowMs = System.currentTimeMillis()
+        if (nowMs - lastStartMs < DEDUP_WINDOW_MS) {
+            Log.i(TAG, "startWithImage: dedup window (${nowMs - lastStartMs}ms since last start), skip")
+            return false
+        }
+        lastStartMs = nowMs
+        if (!inFlight.compareAndSet(false, true)) {
+            Log.i(TAG, "startWithImage: already in progress, skip")
+            return false
+        }
+        replyDelivered = false
+        val askStartMs = System.currentTimeMillis()
+        Log.i(TAG, "startWithImage: BEGIN, trigger=local photo ask, jpeg=${jpeg.size}B")
+        Thread {
+            handlePhoto(jpeg, askStartMs, onStage, onText, onReply, onStageText)
+        }.apply { name = "photo-quiz-local"; isDaemon = true }.start()
+        return true
+    }
+
+    /**
      * 拿到照片后的分岔：按 [imageInputDecisionProvider] 的结论决定走视觉还是走本地 OCR。
      *
      * 必须捕 Throwable：本线程是未捕获异常的终点（从 takePhoto 回调起的裸 Thread），

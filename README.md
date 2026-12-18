@@ -25,7 +25,7 @@ Rokid 眼镜配套手机应用。核心是一个 **AI Agent**（乐奇）：对�
 - **拍照问 AI**：眼镜拍照 → 本地 OCR（PP-OCRv4，首次需联网下载约 15MB 模型，之后离线可用）→ 知识库检索 → AI 生成答案并语音播报
 - **眼镜语音播报**：AI 回复经 CXR-L 通道发送到眼镜端朗读；支持云萌多音色 TTS
 
-### 工具系统（147 个工具 / 18 个域）
+### 工具系统（148 个工具 / 18 个域）
 
 Agent 通过工具与真实世界交互，覆盖 18 个域：info / knowledge / glasses / timer / goal / media / display / web / files / aiui / phone / research / vision / hearing / shell / mcp / browser / screen。
 
@@ -110,7 +110,7 @@ Agent 通过工具与真实世界交互，覆盖 18 个域：info / knowledge / 
 
 - **语言**: Kotlin | **UI**: Jetpack Compose (Material 3)
 - **通信**: CXR-L SDK（手机↔眼镜）、ADB over TCP（自实现）、蓝牙 HID、RFCOMM 隧道 + WiFi 双线路
-- **AI**: OpenAI 兼容客户端、`ToolRegistry`（147 工具/18 域）、`ApprovalGate` 审批闸门、滚动摘要、长期记忆（SQLite + RRF 混合检索）、知识库 RAG（BM25 + 可选向量）、本地 OCR（PP-OCRv4 + ONNX）、proot Ubuntu 容器、MCP 客户端、子代理
+- **AI**: OpenAI 兼容客户端、`ToolRegistry`（148 工具/18 域）、`ApprovalGate` 审批闸门、滚动摘要、长期记忆（SQLite + RRF 混合检索）、知识库 RAG（BM25 + 可选向量）、本地 OCR（PP-OCRv4 + ONNX）、proot Ubuntu 容器、MCP 客户端、子代理
 - **投屏**: MediaProjection + Socket；屏幕镜像 scrcpy-server + MediaCodec
 - **本地化**: Android 原生资源（values/ + values-en/），构建期 zh↔en key 对齐门禁
 - **设计风格**: 双主题（丝绒炭黑 / 冰蓝冰川），模块色配色，详见 [UI-DESIGN.md](./UI-DESIGN.md)

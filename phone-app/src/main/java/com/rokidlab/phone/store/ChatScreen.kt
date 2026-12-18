@@ -846,9 +846,15 @@ internal fun ChatModule(app: LabApplication, revealState: RevealState) {
     }
     // 拍照：自己给一个可写 Uri（缺省 EXTRA_OUTPUT 时相机只回一张缩略图，发给模型等于没给）
     var cameraUri by remember { mutableStateOf<android.net.Uri?>(null) }
+    // 本机模式「拍照问 AI」专用：标记本次相机是为了问答而非附件；
+    // 拍到的照片解码后经 localPhotoForAsk 注入 PhotoQuizFlow（OCR → RAG → AI）。
+    var cameraForPhotoAsk by remember { mutableStateOf(false) }
+    var localPhotoForAsk by remember { mutableStateOf<ByteArray?>(null) }
     val cameraLauncher = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { ok ->
         val uri = cameraUri
         cameraUri = null
+        val forPhotoAsk = cameraForPhotoAsk
+        cameraForPhotoAsk = false
         if (!ok || uri == null) return@rememberLauncherForActivityResult
         readingAttach = true
         scope.launch {
@@ -858,6 +864,16 @@ internal fun ChatModule(app: LabApplication, revealState: RevealState) {
             readingAttach = false
             if (picked == null) {
                 Toast.makeText(ctx, ctx.getString(R.string.chat_attach_image_failed), Toast.LENGTH_SHORT).show()
+            } else if (forPhotoAsk) {
+                // 本机模式拍照问 AI：把系统相机拍到的压缩图喂给与眼镜拍照同一条问答链路
+                val jpeg = runCatching {
+                    android.util.Base64.decode(picked.base64Jpeg, android.util.Base64.DEFAULT)
+                }.getOrNull()
+                if (jpeg == null || jpeg.isEmpty()) {
+                    Toast.makeText(ctx, ctx.getString(R.string.chat_attach_image_failed), Toast.LENGTH_SHORT).show()
+                } else {
+                    localPhotoForAsk = jpeg
+                }
             } else {
                 pendingImage = picked
                 pendingImageThumb = withContext(Dispatchers.IO) {
@@ -874,13 +890,21 @@ internal fun ChatModule(app: LabApplication, revealState: RevealState) {
             }
         }
     }
-    fun launchCamera() {
+    fun launchCamera(forPhotoAsk: Boolean = false) {
         val uri = ChatAttachments.newCameraOutput(ctx) ?: run {
             Toast.makeText(ctx, ctx.getString(R.string.chat_attach_image_failed), Toast.LENGTH_SHORT).show()
             return
         }
+        cameraForPhotoAsk = forPhotoAsk
         cameraUri = uri
-        runCatching { cameraLauncher.launch(uri) }
+        // 走系统标准拍照契约（ACTION_IMAGE_CAPTURE）：由系统解析默认相机，
+        // 不写死任何品牌包名；无相机应用时 launch 抛异常，这里显式提示而不是静默失败。
+        runCatching { cameraLauncher.launch(uri) }.onFailure { e ->
+            Log.w(TAG, "launch system camera failed: ${e.javaClass.simpleName}: ${e.message}")
+            cameraUri = null
+            cameraForPhotoAsk = false
+            Toast.makeText(ctx, ctx.getString(R.string.chat_camera_unavailable), Toast.LENGTH_SHORT).show()
+        }
     }
     // 图片选择也走 OpenDocument（而不是 GetContent）：只有它支持**多 MIME 数组**，
     // 这样才能把可选范围收窄到"真能解码的格式"；GetContent 只吃单个 MIME 字符串，
@@ -1608,11 +1632,20 @@ internal fun ChatModule(app: LabApplication, revealState: RevealState) {
     }
 
     /**
-     * 拍照问 AI：眼镜拍照 → 本地 OCR 识别题目文字 → 知识库检索（RAG）→ AI 生成答案。
+     * 拍照问 AI：眼镜拍照（本机模式则调手机自己的系统相机）→ 本地 OCR 识别题目文字 →
+     * 知识库检索（RAG）→ AI 生成答案。
      * 复用会话层 startPhotoAsk 公共流程（手机按钮 / 镜腿按键共用入口）。
+     *
+     * @param localJpeg 本机模式经系统相机拍到并压缩好的 JPEG（非本机/首次点击传 null）
      */
-    fun askPhotoAi() {
+    fun askPhotoAi(localJpeg: ByteArray? = null) {
         if (photoAsking) return
+        if (localJpeg == null && localOnly) {
+            // 本机模式没有眼镜：改用手机自己的系统相机（ACTION_IMAGE_CAPTURE，系统按默认
+            // 相机解析、品牌无关）；拍完由 cameraLauncher 回调把 JPEG 回注本函数。
+            launchCamera(forPhotoAsk = true)
+            return
+        }
         val session = try {
             app.cxrL
         } catch (e: Exception) {
@@ -1624,38 +1657,48 @@ internal fun ChatModule(app: LabApplication, revealState: RevealState) {
             return
         }
         photoAsking = true
-        val started = session.startPhotoAsk(
-            onStage = { resId ->
-                // ★ 流程状态进「过程」面板（2026-10-10），不再是对话气泡 ——
-                //   它回答的是"App 正在做什么"，不该占对话流的位置。
-                val text = ctx.getString(resId)
-                val terminal = PhotoQuizFlow.isTerminalStage(resId)
-                if (terminal) {
-                    // 终态显式结清那颗转圈点，否则它会留到本轮收尾才消失。
-                    // ⚠️ 失败要画成 FAILED：绿勾会让用户以为照片处理好了（撒谎比不显示更糟）
-                    ChatStateHolder.finishStatusTrace(text, ok = false)
-                    photoAsking = false
-                } else {
-                    ChatStateHolder.updateStatusTrace(text)
-                }
-            },
-            onText = { text -> appendMsg(true, text) },
-            onReply = { reply ->
-                // ★ App 级落地（2026-10-17 修「过程走完但没回复」主根因）：
-                //   旧写法 scope.launch{ … } 把答案绑死在聊天页生命周期上 —— 切走
-                //   Tab 即取消，launch 静默永不执行；而过程卡由 App 级 trace sink
-                //   收尾，于是只剩过程、没有答案。finalizeTraceReply 内部 runOnMain
-                //   自行切主线程，不再需要（也不能再依赖）页面级 scope。
+        val onStageCb: (Int) -> Unit = { resId ->
+            // ★ 流程状态进「过程」面板（2026-10-10），不再是对话气泡 ——
+            //   它回答的是"App 正在做什么"，不该占对话流的位置。
+            val text = ctx.getString(resId)
+            val terminal = PhotoQuizFlow.isTerminalStage(resId)
+            if (terminal) {
+                // 终态显式结清那颗转圈点，否则它会留到本轮收尾才消失。
+                // ⚠️ 失败要画成 FAILED：绿勾会让用户以为照片处理好了（撒谎比不显示更糟）
+                ChatStateHolder.finishStatusTrace(text, ok = false)
                 photoAsking = false
-                ChatStateHolder.finalizeTraceReply(reply)
-            },
-            onStageText = { text -> ChatStateHolder.updateStatusTrace(text) },
-        )
+            } else {
+                ChatStateHolder.updateStatusTrace(text)
+            }
+        }
+        val onTextCb: (String) -> Unit = { text -> appendMsg(true, text) }
+        val onReplyCb: (String) -> Unit = { reply ->
+            // ★ App 级落地（2026-10-17 修「过程走完但没回复」主根因）：
+            //   旧写法 scope.launch{ … } 把答案绑死在聊天页生命周期上 —— 切走
+            //   Tab 即取消，launch 静默永不执行；而过程卡由 App 级 trace sink
+            //   收尾，于是只剩过程、没有答案。finalizeTraceReply 内部 runOnMain
+            //   自行切主线程，不再需要（也不能再依赖）页面级 scope。
+            photoAsking = false
+            ChatStateHolder.finalizeTraceReply(reply)
+        }
+        val onStageTextCb: (String) -> Unit = { text -> ChatStateHolder.updateStatusTrace(text) }
+        val started = if (localJpeg != null) {
+            session.startPhotoAskWithImage(localJpeg, onStageCb, onTextCb, onReplyCb, onStageTextCb)
+        } else {
+            session.startPhotoAsk(onStageCb, onTextCb, onReplyCb, onStageTextCb)
+        }
         // ★ 2026-10-17 审计修：start 被让位（AI 忙 / 已在答题中）时**不会调用任何回调**，
         //   photoAsking 必须自行复位 —— 改造前这里永真，按钮从此被
         //   `if (photoAsking) return` 静默吞掉（镜腿在别的 Tab 触发过答题后，
         //   聊天页按钮就点不动了，且 UI 上没有任何视觉态）。
         if (!started) photoAsking = false
+    }
+
+    // 本机模式拍照问 AI：系统相机返回的 JPEG 在此注入同一条问答链路。
+    LaunchedEffect(localPhotoForAsk) {
+        val jpeg = localPhotoForAsk ?: return@LaunchedEffect
+        localPhotoForAsk = null
+        askPhotoAi(jpeg)
     }
 
     // 注册「拍照问 AI」默认 UI 回调：镜腿按键触发的 startPhotoAsk（无显式回调）

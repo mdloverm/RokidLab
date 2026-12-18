@@ -280,6 +280,18 @@ internal class PhotoQuizService(private val session: CxrLHiRokidSession) {
         onStageText: (String) -> Unit = {},
     ) = photoQuiz.start(onStage, onText, onReply, onStageText)
 
+    /**
+     * 本机模式「拍照问 AI」：拿手机系统相机已拍好的 JPEG 直接进入同一问答链路
+     * （跳过眼镜取图，识别/检索/AI 与眼镜模式共用；编排见 PhotoQuizFlow.startWithImage）。
+     */
+    fun startPhotoAskWithImage(
+        jpeg: ByteArray,
+        onStage: (Int) -> Unit,
+        onText: (String) -> Unit,
+        onReply: (String) -> Unit,
+        onStageText: (String) -> Unit = {},
+    ) = photoQuiz.startWithImage(jpeg, onStage, onText, onReply, onStageText)
+
     private fun requestPhotoFromLink(
         link: CXRLink,
         width: Int,

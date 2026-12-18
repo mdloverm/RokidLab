@@ -6,6 +6,7 @@ import android.util.Base64
 import android.util.Log
 import com.rokidlab.phone.R
 import com.rokidlab.phone.ai.LocalOcr
+import com.rokidlab.phone.ai.PhoneCameraCapture
 import com.rokidlab.phone.ai.ScreenCaptureTools
 import com.rokidlab.phone.ai.ToolContentTrust
 import com.rokidlab.phone.ai.ToolRegistry
@@ -45,6 +46,9 @@ internal object VisionToolProvider : ToolProvider {
 
     /** 工具名：看一眼眼镜画面并把内容交给模型 */
     const val TOOL_LOOK = "look_at_view"
+
+    /** 工具名：本机模式（无眼镜）用手机自己的系统相机拍一张照给模型看 */
+    const val TOOL_PHONE_CAM = "take_phone_photo"
 
     /**
      * 本次调用拍到的图片（base64，不含 `data:` 前缀）。
@@ -88,7 +92,8 @@ internal object VisionToolProvider : ToolProvider {
      * glass_hud（2026-10-30 视觉闭环 P0）：HUD 场景渲染帧投递给模型自查——
      * agent 生成后不再是盲画（见 docs/hud-dsl-framework.md 决策 3）。
      */
-    internal val pendingImageTools: Set<String> = setOf(TOOL_LOOK, ScreenCaptureTools.TOOL_CAPTURE, "glass_hud")
+    internal val pendingImageTools: Set<String> =
+        setOf(TOOL_LOOK, TOOL_PHONE_CAM, ScreenCaptureTools.TOOL_CAPTURE, "glass_hud")
 
     /**
      * 视觉路径可用判定 —— 出图的**唯一**判据（[deliverImage] 与 [offerRenderFrame] 共用）：
@@ -196,7 +201,7 @@ internal object VisionToolProvider : ToolProvider {
         }
     }
 
-    override val toolNames = setOf(TOOL_LOOK)
+    override val toolNames = setOf(TOOL_LOOK, TOOL_PHONE_CAM)
 
     override fun tools(): List<ToolEntry> = listOf(
         ToolEntry(
@@ -242,15 +247,71 @@ internal object VisionToolProvider : ToolProvider {
                 ),
             ),
         ),
+
+        ToolEntry(
+            name = TOOL_PHONE_CAM,
+            group = ToolRegistry.DOMAIN_VISION,
+            displayNameRes = R.string.ai_tool_take_phone_photo_name,
+            descriptionRes = R.string.ai_tool_take_phone_photo_desc,
+            category = ToolRegistry.ToolCategory.PHONE,
+            // 会物理拉起相机界面 => 不能进无人值守定时任务
+            risk = ToolRisk.LOCAL_SIDE_EFFECT,
+            sideEffect = false,
+            // 照片内容来自现实世界（可能被人故意写上注入话术），与眼镜画面同档
+            contentTrust = ToolContentTrust.UNTRUSTED_EXTERNAL,
+            // 用手机自己的相机，不依赖眼镜 ⇒ 本机模式下必须可用
+            requiresGlasses = false,
+            statusText = "正在打开手机相机…",
+            schema = toolSchema(
+                name = TOOL_PHONE_CAM,
+                description = "用**手机自己的系统相机**拍一张照片并把画面交给模型看。" +
+                    "当用户说「拍照」「拍张照」「用手机拍一下」「看看这个是什么」这类需要用手机摄像头看现实场景/实物的请求时调用；" +
+                    "尤其在「本机模式」（没有连接眼镜）下这是看现实世界的唯一能力，此时不要编造「没有相机权限」之类的理由。" +
+                    "底层通过系统标准拍照 intent（ACTION_IMAGE_CAPTURE）由系统自动解析默认相机应用，" +
+                    "不依赖任何品牌相机包名，各品牌手机都能用。用户取景/取消由系统相机 UI 完成；" +
+                    "用户取消时工具会如实返回取消，此时不要假装拍到了。" +
+                    "调用后画面会作为图片或识别出的文字交给你，据此回答；原图会落盘到共享目录，" +
+                    "用户要「把刚才拍的图显示出来/改图」时可用该路径调 show_image 或 ffmpeg。",
+                parameters = mapOf(
+                    "type" to "object",
+                    "properties" to mapOf(
+                        "question" to mapOf(
+                            "type" to "string",
+                            "description" to "可选：你想从照片里确认什么，用于记录本次意图",
+                        ),
+                    ),
+                    "required" to emptyList<String>(),
+                ),
+            ),
+        ),
     )
 
     override fun execute(context: Context, name: String, args: JSONObject): String {
+        if (name == TOOL_PHONE_CAM) {
+            return when (val outcome = PhoneCameraCapture.capture(context)) {
+                is PhoneCameraCapture.Outcome.Captured -> deliverImage(
+                    context = context,
+                    jpeg = outcome.jpeg,
+                    source = "手机拍到的照片",
+                    noTextHint = "换一个支持看图的模型，或在聊天设置里开启「图像理解」。**不要**编造照片里有什么。",
+                    filePrefix = "phone",
+                )
+                PhoneCameraCapture.Outcome.Cancelled ->
+                    "用户取消了拍照，没有拍到画面。请如实告诉用户已取消，不要编造照片内容。"
+                PhoneCameraCapture.Outcome.NoCamera ->
+                    "打不开手机相机：这台手机上找不到可用的系统相机应用。请如实告知用户。"
+                PhoneCameraCapture.Outcome.Busy ->
+                    "正在拍照中，请等用户拍完这一张再继续。"
+                is PhoneCameraCapture.Outcome.Failed ->
+                    "拍照失败：${outcome.reason}请如实告诉用户这次没拍到。"
+            }
+        }
         if (name != TOOL_LOOK) throw IllegalArgumentException("未知工具: $name")
         val app = context.applicationContext as? LabApplication
             ?: return "看不了：应用上下文不可用，请稍后重试"
         if (!app.hasCxrL()) {
             return "看不了：眼镜链路尚未初始化。请如实告诉用户现在看不到画面，" +
-                "需要先连接并配对眼镜才行；不要说成「没有相机权限」，也不要编造画面内容。"
+                "需要先连接并配对眼镜才行；不要说得像「没有相机权限」，也不要编造画面内容。"
         }
         val session = runCatching { app.cxrL }.getOrNull()
             ?: return "看不了：当前没有连接到眼镜。请告诉用户「需要先连接眼镜我才能看到画面」"

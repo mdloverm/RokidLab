@@ -1547,6 +1547,18 @@ class CxrLHiRokidSession(
     ) = photoQuizService.startPhotoAsk(onStage, onText, onReply, onStageText)
 
     /**
+     * 本机模式「拍照问 AI」：用手机系统相机已拍好的 JPEG 直接进入同一问答链路
+     * （跳过眼镜取图；编排见 PhotoQuizFlow.startWithImage）。
+     */
+    fun startPhotoAskWithImage(
+        jpeg: ByteArray,
+        onStage: (Int) -> Unit,
+        onText: (String) -> Unit,
+        onReply: (String) -> Unit,
+        onStageText: (String) -> Unit = {},
+    ) = photoQuizService.startPhotoAskWithImage(jpeg, onStage, onText, onReply, onStageText)
+
+    /**
      * 安全切回主线程执行 UI 回调：Activity 已销毁（保活后台运行）时直接跳过，
      * 避免在已销毁 Activity 上调用 runOnUiThread 导致崩溃，同时下行链路不受影响。
      */

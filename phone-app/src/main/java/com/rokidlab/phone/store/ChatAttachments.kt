@@ -88,6 +88,13 @@ internal object ChatAttachments {
         androidx.core.content.FileProvider.getUriForFile(ctx, "${ctx.packageName}.fileprovider", file)
     }.onFailure { Log.e(TAG, "newCameraOutput failed", it) }.getOrNull()
 
+    /** 删除 [newCameraOutput] 产生的缓存原图（只在压缩图已另存后调用；失败无害） */
+    fun cleanupCameraOutput(ctx: Context, uri: Uri) {
+        val name = uri.lastPathSegment ?: return
+        val dir = File(ctx.cacheDir, "chat_camera")
+        runCatching { File(dir, name).delete() }
+    }
+
     /** 送给模型的图片长边上限（够识别细节，又不会把上下文吃光） */
     private const val MAX_IMAGE_EDGE = 1280
 

@@ -75,6 +75,13 @@
         <intent>
             <action android:name="com.rokid.sprite.aiapp.externalapp.MEDIA_STREAM_SERVICE" />
         </intent>
+        <!-- 本机模式手机拍照：用系统标准拍照 intent 让系统解析默认相机（各品牌包名不同，不写死） -->
+        <intent>
+            <action android:name="android.media.action.IMAGE_CAPTURE" />
+        </intent>
+        <intent>
+            <action android:name="android.media.action.STILL_IMAGE_CAMERA" />
+        </intent>
     </queries>
 
     <application
@@ -155,6 +162,15 @@
             android:excludeFromRecents="true"
             android:launchMode="singleTop"
             android:noHistory="true"
+            android:theme="@style/Theme.RokidLabPhone.Transparent" />
+
+        <!-- 手机系统相机中转页（本机模式「拍照问 AI」/ take_phone_photo 工具）：
+             透明无界面，只负责向系统相机发 ACTION_IMAGE_CAPTURE 并回填结果。
+             ⚠️ 不能加 noHistory：切到相机后会被立刻销毁，拍照结果回不来。 -->
+        <activity
+            android:name=".ai.PhoneCameraActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
             android:theme="@style/Theme.RokidLabPhone.Transparent" />
 
         <!-- 工具确认页（手机端确认通道）：需要用户点头的工具（发短信/删文件/装包/第三方 MCP 工具）

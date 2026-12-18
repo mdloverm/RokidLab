@@ -315,6 +315,16 @@ internal object ToolIntentRouter {
             tools = setOf("adb_shell", "adb_push", "list_glasses_files", "download_glasses_file"),
             ignoreGlobalShape = true,
         ),
+        Rule(
+            "photo",
+            // 「拍照/拍张照」：「拍照」在 ALL 造物排除词里（防止「拍照搜题 app」这类任务被误路由），
+            // 但单说拍照是明确的高置信拍摄意图 ⇒ 命中本规则关键词时豁免全局任务形状。
+            // 本机模式取景走手机系统相机 take_phone_photo（look_at_view 因 requiresGlasses
+            // 会被本机模式整条摘除）；眼镜模式两者都在清单里由模型按场景选。
+            keywords = setOf("拍照", "拍张照", "拍一下照", "拍个照", "照一张", "用手机拍", "手机拍一张"),
+            tools = setOf("take_phone_photo", "look_at_view", "get_current_time"),
+            ignoreGlobalShape = true,
+        ),
     )
 
     /**
