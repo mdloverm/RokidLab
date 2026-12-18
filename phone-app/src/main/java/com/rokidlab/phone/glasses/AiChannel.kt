@@ -835,6 +835,14 @@ object AiChannel {
      * [hint] = 确认态操作提示（2026-12-11 尾部可选新增，仅 state=AWAITING_CONFIRM 有意义）：
      * 工具确认用缺省「[点头]允许 [摇头]取消」；ask_user 二选一必须带选项原文
      * （[AgentStep.hint]），空串 = 旧手机端/非选择题 → 眼镜端回退缺省提示。
+     *
+     * [lines] = 多行清单（2026-12-17 尾部可选新增，空串 = 沿用单行渲染）：
+     * 每行 `状态|标题`，行间用 `\n` 分隔，状态仅 `done`/`now`/`todo`：
+     *  - `done` → ✓ 已完成（眼镜端暗绿 + 删除线）
+     *  - `now`  → → 当前步（亮绿 + 加粗）
+     *  - `todo` → · 待办（0.72 暗绿）
+     * 当前用于任务计划清单（`AgentStep.Kind.PLAN`，`update_plan` 产出）；普通过程不传此字段。
+     * 标题里若含 `|` 只按**首个** `|` 切分（标题原文保留）。
      */
     data class ProcessStepFrame(
         val key: String,
@@ -844,15 +852,16 @@ object AiChannel {
         val kind: String = "",
         val icon: String = "",
         val hint: String = "",
+        val lines: String = "",
     )
 
     /**
-     * 编码 process_step：[cmd, version, key, label, detail, state, kind?, icon?, hint?]
+     * 编码 process_step：[cmd, version, key, label, detail, state, kind?, icon?, hint?, lines?]
      *
-     * ⚠️ [kind] / [icon] / [hint] 是**尾部可选字段**，故意不升 SCHEMA_VERSION：
-     *  - 位置 0–5 完全不变 ⇒ 已装的旧手机端/旧眼镜按原偏移解析照常工作（只是没图标/提示），
-     *    而升版会让旧端对**所有** cmd（含 ai_config）返回 null 丢弃 —— 爆炸半径远大于收益；
-     *  - 反向兼容：旧手机端下发 6/7/8 字段帧时尾部字段为 null → 兜底空串。
+     * ⚠️ [kind] / [icon] / [hint] / [lines] 是**尾部可选字段**，故意不升 SCHEMA_VERSION：
+     *  - 位置 0–5 完全不变 ⇒ 已装的旧手机端/旧眼镜按原偏移解析照常工作（只是没图标/提示/多行，
+     *    降级单行），而升版会让旧端对**所有** cmd（含 ai_config）返回 null 丢弃 —— 爆炸半径远大于收益；
+     *  - 反向兼容：旧手机端下发 6/7/8/9 字段帧时尾部字段为 null → 兜底空串。
      * 未来若要改位置 0–5 内的字段，才必须 +1。
      */
     fun encodeProcessStep(
@@ -863,8 +872,9 @@ object AiChannel {
         kind: String = "",
         icon: String = "",
         hint: String = "",
+        lines: String = "",
     ): List<String> =
-        listOf(CMD_PROCESS_STEP, SCHEMA_VERSION.toString(), key, label, detail, state, kind, icon, hint)
+        listOf(CMD_PROCESS_STEP, SCHEMA_VERSION.toString(), key, label, detail, state, kind, icon, hint, lines)
 
     /**
      * 解析 process_step 载荷。
@@ -882,6 +892,7 @@ object AiChannel {
             kind = fields.getOrNull(6)?.takeIf { it.isNotBlank() } ?: "",
             icon = fields.getOrNull(7)?.takeIf { it.isNotBlank() } ?: "",
             hint = fields.getOrNull(8)?.takeIf { it.isNotBlank() } ?: "",
+            lines = fields.getOrNull(9).orEmpty(),
         )
     }
 

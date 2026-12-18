@@ -29,17 +29,25 @@ object AskUser {
     data class Option(val label: String, val hint: String)
 
     /**
+     * 一个分类（2026-12-17 眼镜镜腿「分类选择」）。
+     * 分类模式下用户左右滑切类、前后滑类内移、单击打钩、全部钩完点头一次提交。
+     */
+    data class Category(val label: String, val options: List<Option>)
+
+    /**
      * 一个待回答的问题。
      *
      * @param options 候选项（可为空 = 纯自由输入的开放问题，此时 [allowFreeText] 必须为 true）
      * @param multiSelect true = 多选
      * @param allowFreeText true = 允许用户不选候选项、自己输入
+     * @param categories 分类清单（非空 = 分类选择题，此时 [options] 忽略）；手机端选项卡与眼镜镜腿切类共用
      */
     data class Question(
         val text: String,
         val options: List<Option>,
         val multiSelect: Boolean,
         val allowFreeText: Boolean,
+        val categories: List<Category> = emptyList(),
     )
 
     // ⚠️ schema 是无参纯常量，`by lazy` 缓存 —— 与 [AgentPlan.SCHEMA] 同一理由
@@ -55,8 +63,11 @@ object AskUser {
                 "需要用户做选择/拍板时调用：把问题与候选项做成选项卡弹给用户（手机上点选），" +
                     "阻塞等待用户选择后把结果返回给你。适用于：方案取舍、需求有歧义、执行方向不确定、" +
                     "update_plan 列出计划后请用户确认等。一次只问一个问题；候选项 2~6 个，" +
-                    "每项一句话（可附一句说明）。纯信息性追问（「然后呢？」）或你自己能定的细节" +
-                    "不要用本工具，直接在回复里问或直接做。",
+                    "每项一句话（可附一句说明）。多类各挑几项时用 categories 传分类清单" +
+                    "（眼镜可左右滑切类）；让用户挑多个时用 multi_select=true。" +
+                    "★ 当用户明确要在多个方案/选项中拍板（如「给我几个方案选」「A 还是 B」「你列几个我挑」），" +
+                    "必须用本工具弹选项卡，不要在文字回复里列 A/B/C 让用户打字选——那样选项卡就白做了。" +
+                    "只有纯信息性追问（「然后呢？」）才直接在回复里问。",
             )
             put("parameters", JSONObject().apply {
                 put("type", "object")
@@ -88,6 +99,34 @@ object AskUser {
                             put("required", JSONArray(listOf("label")))
                         })
                     })
+                    put(
+                        "categories",
+                        JSONObject().apply {
+                            put("type", "array")
+                            put("description", "分类选择题：按类给出候选项（如「餐饮」「住宿」两类各若干）。" +
+                                "给出本参数时 options 忽略；眼镜端可左右滑切类、单击打钩、点头一次提交。" +
+                                "每类 2~6 项、最多 6 类。")
+                            put("items", JSONObject().apply {
+                                put("type", "object")
+                                put("properties", JSONObject().apply {
+                                    put("label", JSONObject().put("type", "string")
+                                        .put("description", "类别标题，如「餐饮」"))
+                                    put("options", JSONObject().apply {
+                                        put("type", "array")
+                                        put("description", "该类下的候选项")
+                                        put("items", JSONObject().apply {
+                                            put("type", "object")
+                                            put("properties", JSONObject().apply {
+                                                put("label", JSONObject().put("type", "string"))
+                                            })
+                                            put("required", JSONArray(listOf("label")))
+                                        })
+                                    })
+                                })
+                                put("required", JSONArray(listOf("label", "options")))
+                            })
+                        },
+                    )
                     put(
                         "multi_select",
                         JSONObject().put("type", "boolean")
@@ -127,13 +166,33 @@ object AskUser {
         if (opts.size > MAX_OPTIONS) {
             while (opts.size > MAX_OPTIONS) opts.removeAt(opts.size - 1)
         }
+        // 分类选择题（2026-12-17）：categories 非空时优先，options 忽略。
+        val cats = mutableListOf<Category>()
+        args.optJSONArray("categories")?.let { arr ->
+            for (i in 0 until minOf(arr.length(), 6)) {
+                val c = arr.optJSONObject(i) ?: continue
+                val label = c.optString("label").trim()
+                if (label.isEmpty()) continue
+                val copts = mutableListOf<Option>()
+                c.optJSONArray("options")?.let { oa ->
+                    for (j in 0 until minOf(oa.length(), 6)) {
+                        val o = oa.optJSONObject(j) ?: continue
+                        val l = o.optString("label").trim()
+                        if (l.isEmpty()) continue
+                        copts.add(Option(l, o.optString("hint").trim()))
+                    }
+                }
+                if (copts.isNotEmpty()) cats.add(Category(label, copts))
+            }
+        }
         val freeOk = args.optBoolean("allow_free_text", true)
-        if (opts.isEmpty() && !freeOk) return null
+        if (opts.isEmpty() && cats.isEmpty() && !freeOk) return null
         return Question(
             text = text,
             options = opts,
             multiSelect = args.optBoolean("multi_select", false),
             allowFreeText = freeOk,
+            categories = cats,
         )
     }
 

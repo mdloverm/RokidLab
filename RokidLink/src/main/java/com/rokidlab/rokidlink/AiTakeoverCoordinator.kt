@@ -157,6 +157,14 @@ internal class AiTakeoverCoordinator(
             val cmd = args.at(0).getString() ?: return
             when (cmd) {
                 "ASR_Result" -> {
+                    // ★ 2026-12-17：手机在最终回复前补发的 ASR_Result/ASR_End（caps[2] = Lab 标记）
+                    // 只为让官方 AIModeManager 重建 activeTtsItemId（长任务期间官方可能提前
+                    // startNewTalk 重置对话框）。它不是用户新语音，绝不能写进 pendingAiText
+                    // 或触发本地打断/重开——那会再次 startNewTalk 把刚恢复的 TTS item 清掉。
+                    if (isLabReArmFrame(args)) {
+                        Log.d(TAG, "AI ASR_Result re-arm (Lab mark) ignored")
+                        return
+                    }
                     // 下行过滤：Lab 回复下行序列中的 ASR_Result 不做拦截逻辑（避免自反馈），
                     // 但必须**本机重放**给官方界面 —— 手机下行的 Ai 只到我们，官方收不到（见 relayAiToOfficial）
                     if (System.currentTimeMillis() < core.downlinkUntilMs) {
@@ -174,6 +182,11 @@ internal class AiTakeoverCoordinator(
                     }
                 }
                 "ASR_End" -> {
+                    // 同上：带 Lab 标记的补发 ASR_End 只给官方重建 TTS item，不能当新语音接管。
+                    if (isLabReArmFrame(args)) {
+                        Log.d(TAG, "AI ASR_End re-arm (Lab mark) ignored")
+                        return
+                    }
                     // 下行过滤：Lab 回复下行序列中的 ASR_End 不做拦截逻辑，但本机重放给官方界面
                     if (System.currentTimeMillis() < core.downlinkUntilMs) {
                         relayAiToOfficial("ASR_End")
@@ -482,6 +495,17 @@ internal class AiTakeoverCoordinator(
      * 官方 AssistServer 收不到；而眼镜本机 `sendAi()` 能进官方链路（v3.0 已验证）。
      * 所以要显示在官方界面的内容，都必须由我们本机再发一次。
      */
+    /**
+     * 手机在最终回复前补发的 ASR_Result/ASR_End 是否带 Lab 标记（2026-12-17）。
+     *
+     * 与 [LinkProtocol.AI_REPLY_MARK] 同源判据（见 TTS_Result 分支的 fromLab）：
+     * 这类帧只用于让官方 AIModeManager 重建 activeTtsItemId，不是用户语音。
+     */
+    private fun isLabReArmFrame(args: Caps): Boolean = runCatching {
+        args.size() > 2 && args.at(2)
+            ?.takeIf { it.type() == Caps.Value.TYPE_STRING }?.getString() == LinkProtocol.AI_REPLY_MARK
+    }.getOrDefault(false)
+
     private fun relayAiToOfficial(cmd: String, vararg values: String): Int {
         val r = core.sendAi(cmd, *values)
         Log.i(TAG, "relay($cmd) -> $r${values.firstOrNull()?.let { " (${it.take(24)})" } ?: ""}")

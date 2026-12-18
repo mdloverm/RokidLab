@@ -63,7 +63,8 @@ class DshToolScopeTest {
     @Test
     fun `unknown capability grants nothing`() {
         assertTrue(DshToolScope.allowedTools(listOf("made:up")).isEmpty())
-        // tools:register / mcp-server 是"机制存在但未接线"，不该凭它拿到任何工具
+        // tools:register 是反方向（插件向 agent 注册工具，走 DshHostToolRegistry），不换 Lab 工具；
+        // mcp-server 走 McpStdioBridge 自带的 server，也不从本白名单换工具
         assertTrue(DshToolScope.allowedTools(listOf("tools:register")).isEmpty())
         assertTrue(DshToolScope.allowedTools(listOf("mcp-server")).isEmpty())
     }

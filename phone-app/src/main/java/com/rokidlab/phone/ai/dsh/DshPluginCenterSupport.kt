@@ -1,5 +1,7 @@
 package com.rokidlab.phone.ai.dsh
 
+import java.util.concurrent.ConcurrentHashMap
+
 /**
  * 插件中心的纯逻辑支撑（2026-11-22，借鉴 dsh-Go 插件市场的五条落地项里不碰 UI 的部分）：
  *
@@ -78,6 +80,8 @@ internal object DshPluginCenterSupport {
      * 匹配一个索引插件是否已装（纯函数，JVM 可单测）。
      * [mcpVersionById]：id → 已装版本（读解包目录 package.json，读不到为 null）。
      * [pkgSources]：桌宠皮肤/侧栏区块落盘的 source 集合（`pkg@ver`）。
+     * [hostVersions]：宿主插件台账（[DshHostPluginStore]）里 `pkgName → 已装版本`；
+     * 省略即不查宿主通道（既有调用方语义不变）。
      */
     fun installedState(
         pkgName: String,
@@ -85,6 +89,7 @@ internal object DshPluginCenterSupport {
         mcpIds: Set<String>,
         mcpVersionById: Map<String, String?>,
         pkgSources: Set<String>,
+        hostVersions: Map<String, String?> = emptyMap(),
     ): InstalledState? {
         val mcpId = McpTarballInstaller.serverId(pkgName)
         // 命中通道即「已装」：MCP 版本可能读不到（package.json 缺失）——已装但无更新提示
@@ -93,6 +98,7 @@ internal object DshPluginCenterSupport {
         val installed = when {
             mcpId in mcpIds -> mcpVersionById[mcpId] ?: ""
             pkgInstalled != null -> pkgInstalled
+            hostVersions.containsKey(pkgName) -> hostVersions[pkgName] ?: ""
             else -> return null
         }
         val update = installed.isNotBlank() &&
@@ -253,7 +259,13 @@ internal object DshPluginCenterSupport {
 
     // ══════════ ① 分类 chips ══════════
 
-    /** 分类筛选 chip：[key] 是索引里的原始 category 值，[title] 是本地化显示名。 */
+    /**
+     * 分类筛选 chip：[key] 是索引里的原始 category 值，[title] 是本地化显示名。
+     *
+     * @deprecated 2026-12-18：官方 16 类已被「Lab 七通道」取代（见 [channelChips]）。
+     * 保留本函数是因为**官方分类仍是有效的副信息**——卡片 meta 行仍展示它，
+     * 用户能知道插件在 dsh 生态里属于哪类业务。
+     */
     data class CategoryChip(val key: String, val title: String, val count: Int)
 
     /**
@@ -273,6 +285,57 @@ internal object DshPluginCenterSupport {
         return count.entries
             .map { CategoryChip(it.key, titles[it.key] ?: it.key, it.value) }
             .sortedWith(compareByDescending<CategoryChip> { it.count }.thenBy { it.title })
+    }
+
+    // ══════════ ①' 通道分类 chips（2026-12-18 分类改版）══════════
+
+    /**
+     * 一个插件的通道归属 + 判定依据。
+     *
+     * [basis] 是关键：MANIFEST = 读到了插件自己 `package.json` 里的**作者声明字段**
+     * （`dsh.client.inject` / `dsh.bundle.patch` / `exports['./client']`…），
+     * INDEX = 只能按索引元数据推断（**线索**，不是结论）。
+     */
+    data class ChannelAssignment(val target: PluginClassifier.Target, val basis: Basis)
+
+    /**
+     * 一条 Lab 安装通道的分类 chip。
+     *
+     * [count] = 该通道下的插件数（**当前已知**）。
+     * [exact] = 该通道下的条目**是否全部**由清单核验（BASIS=MANIFEST）。
+     * false ⇒ 计数里有靠索引线索猜出来的部分，或还有插件没核验完 ⇒ 只是下限。
+     *
+     * 补全口径（2026-12-18）：npm 源走 registry、git 源走 jsDelivr 镜像
+     * （见 [DshPluginMetaCache.jsdelivrUrl]），两条都拿真清单；但补全是渐进的，
+     * 且少量 git 仓库本身 404，所以补全完成前计数一直带 `~` 下限标记。
+     */
+    data class ChannelChip(
+        val target: PluginClassifier.Target,
+        val count: Int,
+        val exact: Boolean,
+    )
+
+    /** 从支持判定结果里提取通道归属（只保留七条通道里的，且只保留可装的）。 */
+    fun channelAssignments(supports: List<Support>): List<ChannelAssignment> =
+        supports
+            .filter { it.supported && DshChannelSupport.isChannel(it.route.target) }
+            .map { ChannelAssignment(it.route.target, it.basis) }
+
+    /**
+     * 聚合成通道 chip。
+     *
+     * 顺序固定（[DshChannelSupport.ORDER] 的语义序），**不按条数排**——条数会随清单补全
+     * 一路增长，动态排序会让用户点着点着 chip 就搬了家。
+     */
+    fun channelChips(assignments: List<ChannelAssignment>): List<ChannelChip> {
+        val byTarget = HashMap<PluginClassifier.Target, MutableList<ChannelAssignment>>()
+        for (a in assignments) {
+            byTarget.getOrPut(a.target) { ArrayList() }.add(a)
+        }
+        return DshChannelSupport.ORDER.mapNotNull { target ->
+            val list = byTarget[target] ?: return@mapNotNull null
+            ChannelChip(target, list.size, list.all { it.basis == Basis.MANIFEST })
+        }
     }
 
     // ══════════ ⑦ 运行时诊断快照（C，2026-11-24） ══════════
@@ -301,12 +364,16 @@ internal object DshPluginCenterSupport {
             .sortedBy { it.name },
         hostedServiceCount = services.count { it.hosted },
         stubServiceCount = services.count { it.stubConsumers.isNotEmpty() },
+        unsupportedServiceCount = services.count { it.unsupportedConsumers.isNotEmpty() },
         commandCount = commands.size,
     )
 
     /**
      * 诊断结论。[stubServiceCount] 是**可信度关键指标**：>0 说明有插件在消费 Lab 没有真实现
      * 的服务（走的是防崩垫片），这类插件的行为不可当作已验证（A0 证据纪律）。
+     * [unsupportedServiceCount]（P1，2026-12-16）是**明确拒绝面**：插件调了 Lab 体系里
+     * 根本不存在的服务（`uiWorkspace` / `workspaces`），调用会 reject——不是「未验证」，
+     * 是「知道且明确不给」，诊断上单独计一列，不再混进 stub。
      */
     data class RuntimeDiagnostics(
         val surfaceCount: Int,
@@ -314,16 +381,18 @@ internal object DshPluginCenterSupport {
         val hostedServiceCount: Int,
         val stubServiceCount: Int,
         val commandCount: Int,
+        val unsupportedServiceCount: Int = 0,
     ) {
         /** 一句话摘要（日志/详情页用）。 */
         val summary: String
             get() = "surfaces=$surfaceCount seats=${occupiedSeats.size} " +
-                "hosted=$hostedServiceCount stub=$stubServiceCount cmds=$commandCount"
+                "hosted=$hostedServiceCount stub=$stubServiceCount refused=$unsupportedServiceCount " +
+                "cmds=$commandCount"
 
         /** 是否有任何运行时活动（全零 = 当前没有插件在跑东西，UI 显示"无活动"）。 */
         val idle: Boolean
             get() = surfaceCount == 0 && hostedServiceCount == 0 &&
-                stubServiceCount == 0 && commandCount == 0
+                stubServiceCount == 0 && unsupportedServiceCount == 0 && commandCount == 0
     }
 
     // ══════════ ⑧ 能力声明（阶段 D，2026-11-24） ══════════
@@ -338,5 +407,80 @@ internal object DshPluginCenterSupport {
     fun capabilitySummary(packageJson: String?): DshCapabilities.Summary? {
         if (packageJson == null) return null
         return DshCapabilities.summarize(DshCapabilities.parseFromPackageJson(packageJson))
+    }
+
+    // ══════════ ⑨ 支持判定（P0 L0 清单翻译，2026-12-16） ══════════
+
+    /**
+     * 能落到 Lab 受管通道的七个目标（MCP / 技能 / 桌宠皮肤 / 侧栏面板 / 壁纸 / 主题 / 宿主插件）。
+     * 过滤列表、卡片安装钮、详情页安装钮、精选榜单**共用这一个集合**——
+     * 不允许再在 UI 里各列一份 `target == … || target == …`，那正是漏改的来源。
+     * （宿主插件 = 2026-12-17 第 2 步 B：由内置翻译器在 proot 里运行，见 DshHostTarballInstaller）
+     */
+    private val INSTALLABLE_TARGETS = setOf(
+        PluginClassifier.Target.MCP,
+        PluginClassifier.Target.SKILL,
+        PluginClassifier.Target.PET_SKIN,
+        PluginClassifier.Target.SIDEBAR,
+        PluginClassifier.Target.WALLPAPER,
+        PluginClassifier.Target.THEME,
+        PluginClassifier.Target.HOST,
+    )
+
+    fun isInstallableTarget(t: PluginClassifier.Target): Boolean = t in INSTALLABLE_TARGETS
+
+    /** 判定依据：清单字段（结构化）还是索引线索（猜测）。展示在详情页，让结论有根。 */
+    enum class Basis { MANIFEST, INDEX }
+
+    /**
+     * 一个插件在 Lab 里「能不能装/用」的判定结果。
+     * [supported] = 有真实安装出口（七通道之一）；[route] 同时给出目标与理由供 UI 展示。
+     */
+    data class Support(
+        val supported: Boolean,
+        val route: PluginClassifier.Route,
+        val basis: Basis,
+    )
+
+    /**
+     * 清单事实解析缓存：列表过滤在 `metaTick` 每次推进时会对全量索引重算一遍
+     * （补全进度每 50 条推一次 → 1.5 万条索引会重算几十轮），逐条重新 JSONObject 解析
+     * 太贵。按「同一份 packageJson 实例」（identity + 长度）缓存，Meta 更新换新实例时自然失效。
+     */
+    private val factsMemo = ConcurrentHashMap<String, Pair<Int, DshManifest.Facts>>()
+
+    /** 取（并缓存）插件的清单事实；无清单 / 非法 JSON → null（= 无清单，不是无信号）。 */
+    fun factsOf(pluginName: String, packageJson: String?): DshManifest.Facts? {
+        if (packageJson == null) return null
+        val key = (System.identityHashCode(packageJson) shl 8) xor packageJson.length
+        factsMemo[pluginName]?.let { if (it.first == key) return it.second }
+        val facts = DshManifest.parse(packageJson) ?: return null
+        if (factsMemo.size > 8192) factsMemo.clear()
+        factsMemo[pluginName] = key to facts
+        return facts
+    }
+
+    /**
+     * 插件中心「支持判定」的**唯一入口**。
+     *
+     * - 有清单（npm 源已补全 `Meta.packageJson`）→ 走 [PluginClassifier.fromManifestWithFacts]：
+     *   只读结构化字段（keywords / dsh.client / bin / dependencies / files），不猜名；
+     * - 没清单（git 源或还没补全）→ 退回 [PluginClassifier.fromIndex] 的索引线索。
+     *
+     * 不支持的插件在插件中心**不展示**（2026-12-16 用户拍板）；这里只负责判定，不做展示策略。
+     */
+    fun supportOf(plugin: DshPluginIndex.Plugin, meta: DshPluginMetaCache.Meta?): Support {
+        val pkg = meta?.packageJson
+        if (pkg != null) {
+            val facts = factsOf(plugin.name, pkg)
+            if (facts != null) {
+                val r = PluginClassifier.fromManifestWithFacts(
+                    plugin, facts, descriptionHint = meta.description,
+                )
+                return Support(isInstallableTarget(r.target), r, Basis.MANIFEST)
+            }
+        }
+        val r = PluginClassifier.fromIndex(plugin, meta?.description)
+        return Support(isInstallableTarget(r.target), r, Basis.INDEX)
     }
 }

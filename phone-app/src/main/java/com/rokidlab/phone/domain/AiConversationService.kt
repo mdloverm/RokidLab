@@ -822,6 +822,8 @@ class AiConversationService(internal val session: com.rokidlab.phone.glasses.Cxr
 
         // 抢占新一代际：让正在执行/排队的旧 Agent 任务让路（用户打断）
         val myGen = bumpAiGen()
+        // 新回合开始：若有等待中的计划批准确认，中性撤销（否则 CONFIRM 显示闸门会压住本轮过程帧）
+        com.rokidlab.phone.ai.PlanModeGlassesBridge.onNewTurnStarting()
         // 同步回传代际（拍照答题据此判断"回退 OCR 前我是否还是最新请求"）
         onGeneration?.invoke(myGen)
 
@@ -1030,6 +1032,14 @@ class AiConversationService(internal val session: com.rokidlab.phone.glasses.Cxr
         ctx?.groupDisabledSkills
             ?: com.rokidlab.phone.store.ChatStateHolder.currentGroupDisabledSkills()
 
+    /**
+     * 本轮是否处于计划模式（只读期，2026-12-16 v12）：装配侧（工具面/提示词段）与
+     * 执行侧（`PlanModeGuard`）共用这一位。headless 轮按上下文显式值（默认 false），
+     * UI 泳道（null 上下文）回退当前会话的 `planMode`。
+     */
+    internal fun turnPlanMode(ctx: com.rokidlab.phone.ai.session.AgentTurnContext?): Boolean =
+        ctx?.planMode ?: com.rokidlab.phone.store.ChatStateHolder.currentSessionPlanMode()
+
     private fun drainInbox(sid: String? = null) {
         // ★ 4a-2：sid 缺省 = UI 泳道照旧读全局单例（排水的是"当前会话"的队）；
         //   headless 轮收尾时显式传本轮上下文的 sessionId（它排的队就是这个键）
@@ -1108,6 +1118,45 @@ class AiConversationService(internal val session: com.rokidlab.phone.glasses.Cxr
             Log.i(TAG, "dispatchGlassesAsrText: same text as chat input ${now - recent.at}ms ago, skip as echo")
             return
         }
+        // 计划模式语音指令（2026-12-17 眼镜完整联动）：精确短语拦截，不进对话链路。
+        // ⚠️ ASR 常带语气词/标点（真机原话「嗯，开启计划模式。」），旧实现只 trim 尾部标点，
+        // 整句等值匹配必然落空、反而被发给 AI；统一走 normalizeGlassesVoiceCommand。
+        val t = normalizeGlassesVoiceCommand(text)
+        if (t != text.trim()) Log.i(TAG, "plan voice command normalized: \"$text\" -> \"$t\"")
+        if (t == "开启计划模式" || t == "进入计划模式") {
+            com.rokidlab.phone.store.ChatStateHolder.setSessionPlanMode(com.rokidlab.phone.store.ChatStateHolder.currentSessionId, true)
+            // 文字帧 + 终态播报成对发（见 replyOnGlasses）：眼镜显示正文、播完自动重开拾音
+            com.rokidlab.phone.ai.PlanModeGlassesBridge.replyOnGlasses(
+                session, "已进入计划模式，直接说出你的任务，我只做只读调研并给出计划",
+            )
+            return
+        }
+        if (t == "退出计划模式") {
+            if (com.rokidlab.phone.store.ChatStateHolder.currentSessionPlanMode()) {
+                com.rokidlab.phone.store.ChatStateHolder.setSessionPlanMode(com.rokidlab.phone.store.ChatStateHolder.currentSessionId, false)
+                com.rokidlab.phone.ai.PlanModeGlassesBridge.replyOnGlasses(session, "已退出计划模式")
+            } else {
+                com.rokidlab.phone.ai.PlanModeGlassesBridge.replyOnGlasses(session, "当前不在计划模式")
+            }
+            return
+        }
+        if (t == "批准执行" || t == "执行计划") {
+            if (!com.rokidlab.phone.store.ChatStateHolder.currentSessionPlanMode()) {
+                com.rokidlab.phone.ai.PlanModeGlassesBridge.replyOnGlasses(session, "当前不在计划模式")
+                return
+            }
+            // 过程卡上的待批准确认（点头/按键）走同一结果分支；未在等待时直接批准
+            com.rokidlab.phone.ai.PlanModeGlassesBridge.onVoiceApprove(session)
+            return
+        }
+        if (t == "放弃计划" || t == "放弃执行") {
+            if (!com.rokidlab.phone.store.ChatStateHolder.currentSessionPlanMode()) {
+                com.rokidlab.phone.ai.PlanModeGlassesBridge.replyOnGlasses(session, "当前不在计划模式")
+                return
+            }
+            com.rokidlab.phone.ai.PlanModeGlassesBridge.onVoiceDiscard(session)
+            return
+        }
         // 环境音链路 TTS 回声防护（防自激）：AI 回复经眼镜扬声器播报时会被远场麦重新拾到，
         // 若不丢弃会形成「AI 听到自己的回答 → 再回答」死循环。判定：本句在回复播报窗内到达
         // 且内容与最近回复重合（ASR 可能只听到回复中一段，故做互相包含判定）。
@@ -1116,6 +1165,17 @@ class AiConversationService(internal val session: com.rokidlab.phone.glasses.Cxr
             val lastReply = lastAiReply
             if (lastReply != null && now - lastReply.at < AMBIENT_REPLY_ECHO_MS && isReplyEcho(text, lastReply.text)) {
                 Log.i(TAG, "dispatchGlassesAsrText: ambient text matches recent AI reply, skip as TTS echo")
+                return
+            }
+        }
+        // 决策期自由文本作答（2026-12-17）：有 ask_user/选择题挂起时，说出的话回填原题
+        // （复用 Answer.freeText），不新开对话轮 —— 否则会双题并发、原题一直挂着。
+        // 优先级：计划语音指令 > 环境音回声防护 > 本项 > 普通对话。
+        if (com.rokidlab.phone.ai.AskUserChannel.hasPendingForVoice()) {
+            val answered = com.rokidlab.phone.ai.AskUserChannel.answerFreeText(text)
+            if (answered) {
+                Log.i(TAG, "dispatchGlassesAsrText: routed to pending decision as freeText")
+                session.sendTtsToGlass("已记下你的回答，继续处理")
                 return
             }
         }
@@ -1540,6 +1600,13 @@ class AiConversationService(internal val session: com.rokidlab.phone.glasses.Cxr
          * 子集装配的省 token 逻辑对它无意义。
          */
         val ptcToolNames: Set<String> = emptySet(),
+
+        /**
+         * **本轮是否处于计划模式**（只读期，2026-12-16 v12）：轮首冻结（与装配侧同一份
+         * `prepared.planMode` 取值），整轮不变。执行侧据此在 `ApprovalGate.preExecute`
+         * 结算 `planMode` 给 `PlanModeGuard` —— 装配侧不下发 ≠ 调不动，执行侧必须同源。
+         */
+        val planMode: Boolean = false,
     )
 
     /**
@@ -1655,15 +1722,22 @@ private fun executeToolInTurn(
         //   给出最接近的真实工具名（编辑距离 ≤2）当"你可能想调的是"，一步纠正。
         val knownToolNames = ToolRegistry.toolList.map { it.name }.toSet() + ctx.pseudoToolNames
         if (tc.name !in knownToolNames) {
-            val suggestion = knownToolNames
-                .map { it to com.rokidlab.phone.ai.AiToolParamRepair.editDistance(tc.name, it) }
-                .filter { it.second <= 2 }
-                .minByOrNull { it.second }
-                ?.first
-            return "工具 ${tc.name} 不存在（名字拼错或已下线）。" +
-                (suggestion?.let { "你可能想调的是 \"$it\"，参数结构以它的 Schema 为准。" }
-                    ?: "请核对系统提示里的工具清单后重试。") +
-                "若清单里确实没有所需能力，直接告知用户，不要编造工具名。"
+            // 计划模式（v12）：被装配侧收窄掉的**伪工具**（manage_memory / install_skill /
+            // delete_skill / run_code）不在本轮 pseudoToolNames 里，但它们是真存在的工具被
+            // 模式拦了 —— 放行到审批闸门拿 PLAN_MODE 的精确出路，别回「工具不存在」的误导教学
+            val planModeBlockedPseudo = ctx.planMode &&
+                com.rokidlab.phone.ai.approval.ApprovalGate.isKnownTool(tc.name)
+            if (!planModeBlockedPseudo) {
+                val suggestion = knownToolNames
+                    .map { it to com.rokidlab.phone.ai.AiToolParamRepair.editDistance(tc.name, it) }
+                    .filter { it.second <= 2 }
+                    .minByOrNull { it.second }
+                    ?.first
+                return "工具 ${tc.name} 不存在（名字拼错或已下线）。" +
+                    (suggestion?.let { "你可能想调的是 \"$it\"，参数结构以它的 Schema 为准。" }
+                        ?: "请核对系统提示里的工具清单后重试。") +
+                    "若清单里确实没有所需能力，直接告知用户，不要编造工具名。"
+            }
         }
         if (argsObj == null) {
             return "工具 ${tc.name} 的参数不是合法 JSON（多半是内容太长被输出长度" +
@@ -1682,6 +1756,9 @@ private fun executeToolInTurn(
             // 无人值守（定时自主任务）：装配侧只下发了只读∪媒体白名单，
             // 这里让**执行侧**与之一致 —— 模型凭历史复述出 call_phone 也会被拦下
             unattended = ctx.readOnlyTools,
+            // 计划模式（只读期，v12）：装配侧只下发只读工具，执行侧同源收窄 ——
+            // 模型从历史里复述出副作用工具名也调不动（PlanModeGuard 单调拒绝）
+            planMode = ctx.planMode,
             // 读工具开关（MCP 第三方工具首次出现时被写成显式 false）
             context = session.appContext,
             // ★ 即将阻塞等用户确认时上报一条 AWAITING_CONFIRM（2026-10-06 审计修）。
@@ -1727,6 +1804,8 @@ private fun executeToolInTurn(
                     "该工具已被用户在设置里关闭：请改用其他工具完成，或告知用户到「设置 → 乐奇工具」里开启，不要重试本调用"
                 com.rokidlab.phone.ai.approval.DecisionOrigin.GROUP_SCOPE ->
                     "该工具在当前聊天分组被停用（每个分组是一套独立 agent，能力范围按分组配置）：请换用本分组内可用的方式完成，或告知用户可在会话列表进入该分组的设置放宽范围，不要重试本调用"
+                com.rokidlab.phone.ai.approval.DecisionOrigin.PLAN_MODE ->
+                    "当前处于计划模式（只读调研期）：只用只读工具调研并用 update_plan 给出计划，等用户点「批准执行」退出计划模式后再执行；不要重试本调用，也不要声称已完成"
                 else ->
                     "请换用其他合适的方式完成任务，或如实告知用户"
             }
@@ -1816,8 +1895,13 @@ private fun executeToolInTurn(
                     com.rokidlab.phone.ai.ptc.PtcRunCode.RUN_CODE_NAME ->
                         runPtcProgram(tc, ctx)
                     com.rokidlab.phone.ai.LongTermMemoryManager.TOOL_NAME ->
+                        // 作用域按本轮会话归属解析（分组作用域：组内写入归本组、只能看见
+                        // 本组 + 账户记忆；未分组 = 账户级）。与注入侧 scopeForSession 同源。
                         com.rokidlab.phone.ai.LongTermMemoryManager.execute(
                             session.appContext, tc.arguments,
+                            com.rokidlab.phone.ai.LongTermMemoryManager.scopeForSession(
+                                turnSid(ctx.turnContext),
+                            ),
                         )
                     com.rokidlab.phone.ai.SkillRegistry.TOOL_NAME ->
                         com.rokidlab.phone.ai.SkillRegistry.execute(
@@ -1895,10 +1979,12 @@ private fun executeToolInTurn(
             // ⚠️ 文案由 LessonText 生成：**不含任何工具输出/异常消息**。
             // 异常 message 对 http_request 这类工具可能整段来自对端响应体（攻击者可控），
             // 而教训库每轮注入且尾句是指令性的「按它来」⇒ 写进去就是一条持久指令。
-            com.rokidlab.phone.ai.LongTermMemoryManager.addLessonOnce(
+            //
+            // 2026-12-17 收紧：不再单次失败就永久记一条教训（网络抖动/临时拒绝授权也会污染
+            // 记忆库并被每轮注入）。recordToolFailure 先累计同一工具失败次数，达到阈值才写。
+            com.rokidlab.phone.ai.LongTermMemoryManager.recordToolFailure(
                 session.appContext,
-                dedupKey = tc.name,
-                content = com.rokidlab.phone.ai.LessonText.toolFailed(tc.name),
+                tc.name,
             )
         }
         // 反思引导（Agent 缺口 #4）：瞬时重试耗尽仍失败，不能只回干巴巴的错误串 ——
@@ -2021,6 +2107,13 @@ private fun executeToolInTurn(
                     presentation = subPresentation,
                 ),
             )
+            // ★ 2026-12-17 修：PTC 嵌套调用 update_plan 时，旧实现只回文本 + runSub 子步，
+            // 绕过顶层 runToolInTurn 的 PLAN 发射点 ⇒ 眼镜没有多行清单、AgentTaskStore 没有任务单。
+            // 与顶层直调共用唯一出口 emitPlanUpdate（顶层在 AiMainLoopRunner，本处覆盖 guest 内调用），
+            // 两条路径互斥，不会重复发射。
+            if (name == com.rokidlab.phone.ai.AgentPlan.TOOL_NAME && !AgentStep.isFailureResult(out)) {
+                emitPlanUpdate(session.appContext, argsJson, ctx.userText, ctx.onTrace, turnSid(ctx.turnContext))
+            }
             // spill（仅日志副本）：超限时事件记预览+存档引用，guest 仍拿全文。
             // 刻意不做 skipTruncate 白名单（外层直调豁免 load_skill/read_code_file 是因为
             // 模型要基于全文继续工作；嵌套结果模型根本不读，存档纪律对它没有豁免理由）。
@@ -2195,6 +2288,7 @@ private fun executeToolInTurn(
             if (!localLight) {
                 com.rokidlab.phone.ai.AgentTaskStore.markStatus(
                     session.appContext,
+                    turnSid(execCtx.turnContext),
                     com.rokidlab.phone.ai.AgentTaskStore.STATUS_INTERRUPTED,
                     "收尾阶段被新消息打断（可续做）",
                     userText = text,
@@ -2250,6 +2344,7 @@ private fun executeToolInTurn(
                 if (!localLight) {
                     com.rokidlab.phone.ai.AgentTaskStore.markStatus(
                         session.appContext,
+                        turnSid(execCtx.turnContext),
                         com.rokidlab.phone.ai.AgentTaskStore.STATUS_INTERRUPTED,
                         "收尾阶段被新消息打断（可续做）",
                         userText = text,
@@ -2681,6 +2776,9 @@ private fun executeToolInTurn(
             // 本轮思考全文（跨工具步骤累计；与每步的 reasoningBuf 不是一回事）：
             // 收尾时落到 AssistantMessage.reasoning，供下一轮按模型能力回灌。
             val turnReasoning = StringBuilder()
+            // 本轮会话 id（任务检查点按会话隔离：跨会话互不注入、互不可清）。
+            // 与 agentTurn 同级提到 try 之外：catch 里的收尾（handleGenerationException）也要按会话记。
+            val taskSid = turnSid(turnContext)
             try {
                 val prepared = prepareAgentTurn(
                     AgentTurnPrepareDeps(
@@ -2786,7 +2884,7 @@ private fun executeToolInTurn(
                     route.capabilities.contextWindow,
                 )
                 val taskSpentBase =
-                    com.rokidlab.phone.ai.AgentTaskStore.taskTokenSpent(session.appContext)
+                    com.rokidlab.phone.ai.AgentTaskStore.taskTokenSpent(session.appContext, taskSid)
                 if (taskTokenCap > 0) {
                     Log.i(TAG, "task-level token cap = $taskTokenCap (baseline=$taskSpentBase)")
                 }
@@ -2961,7 +3059,7 @@ private fun executeToolInTurn(
                 //   无任务槽位/已完成/过期的调用在 chargeTokens 内部跳过（闲聊不计入）。
                 if (tokenBudget.total > 0) {
                     com.rokidlab.phone.ai.AgentTaskStore.chargeTokens(
-                        session.appContext, tokenBudget.total,
+                        session.appContext, taskSid, tokenBudget.total,
                     )
                 }
                 // 工具轮预算用尽或某轮空返回，仍无最终回复：必须先带 tools 再请求一次强制生成总结。
@@ -3054,6 +3152,7 @@ private fun executeToolInTurn(
                         } else {
                             com.rokidlab.phone.ai.AgentTaskStore.budgetStopNote(
                                 session.appContext,
+                                taskSid,
                                 tokenExhausted = tokenExhausted || taskTokenExhausted,
                             )
                         }
@@ -3078,6 +3177,7 @@ private fun executeToolInTurn(
                     localLight = localLight,
                     turnReasoning = turnReasoning,
                     tGenStart = tGenStart,
+                    sessionId = taskSid,
                 )
             } catch (e: Exception) {
                 // catch 收尾仪式（抢占/失败/图被拒三分支）：已外提为成员
@@ -3094,6 +3194,7 @@ private fun executeToolInTurn(
                         onTrace = onTrace,
                         visionRejectedRef = visionRejectedRef,
                         replyRef = replyRef,
+                        sessionId = taskSid,
                     )
                 ) {
                     return@launchAiGeneration
@@ -3162,6 +3263,7 @@ private fun executeToolInTurn(
         localLight: Boolean,
         turnReasoning: StringBuilder,
         tGenStart: Long,
+        sessionId: String,
     ) {
         // 粘滞位落账：本轮用过工具（含收尾阶段的 save_code_file）→ 下一轮闲聊快路避让
         lastTurnHadToolCalls = turnUsedTools || codeGenUsed
@@ -3187,6 +3289,7 @@ private fun executeToolInTurn(
         if (!localLight) {
             com.rokidlab.phone.ai.AgentTaskStore.settleAfterTurn(
                 session.appContext,
+                sessionId,
                 reason = if (budgetExhausted) "工具轮次预算用尽（可续做）" else null,
             )
         }
@@ -3220,6 +3323,7 @@ private fun executeToolInTurn(
         onTrace: ((com.rokidlab.phone.ai.AgentStep) -> Unit)?,
         visionRejectedRef: java.util.concurrent.atomic.AtomicBoolean,
         replyRef: java.util.concurrent.atomic.AtomicReference<String>,
+        sessionId: String,
     ): Boolean {
         // 用户打断（代际被抢占）或链路已被替换导致的终止（chatTurnStream 被取消 / 轮间 return
         // 前的异常）：静默退出，不覆盖 replyRef（保持空），也避免误播"服务不可用"
@@ -3238,6 +3342,7 @@ private fun executeToolInTurn(
             if (!localLightMode) {
                 com.rokidlab.phone.ai.AgentTaskStore.markStatus(
                     session.appContext,
+                    sessionId,
                     com.rokidlab.phone.ai.AgentTaskStore.STATUS_INTERRUPTED,
                     "被新消息打断（可续做）",
                     userText = text,
@@ -3384,6 +3489,14 @@ private fun executeToolInTurn(
 
     /** 注册眼镜端语音对话的 UI 回调（乐奇聊天界面进入时调用）：
      *  onText：眼镜上识别出的用户提问；onReply：Lab 生成并下发到眼镜的回复 */
+    /**
+     * 计划批准（PlanModeGlassesBridge）等系统路径把一条用户话显进聊天窗（同眼镜语音提问的显示路径）。
+     * 仅显示，不发起 AI 回合 —— 发起由调用方走 sendAiTextMessage。
+     */
+    fun pushGlassesUserText(text: String) {
+        session.safeRunOnUiThread { glassesAiTextCb(text) }
+    }
+
     fun setGlassesAiUiCallbacks(
         onText: (String) -> Unit,
         onReply: (String) -> Unit,
@@ -3430,4 +3543,61 @@ private fun executeToolInTurn(
     /** 参数字节数的可读形式（`680 B` / `3.2 KB`），与 AgentStep 的 content 大小同刻度 */
     private fun argSizeText(n: Int): String =
         if (n < 1024) "$n B" else String.format(java.util.Locale.ROOT, "%.1f KB", n / 1024.0)
+}
+
+/**
+ * `update_plan` 的 PLAN 过程帧 + 任务单落盘 —— 顶层直调与 PTC guest 嵌套派发的唯一出口
+ * （2026-12-17）：此前只有顶层路径（[AiMainLoopRunner] 的 `runToolInTurn` 收尾）会调用，
+ * PTC 轮模型在 `run_code` 程序内 `await tools.update_plan(...)` 时只回文本，用户既看不到
+ * 多行清单、任务计划也不会落盘。两处调用路径互斥，共用此函数杜绝口径漂移。
+ */
+/** 语音指令两端/common 前导噪声字符（全/半角标点 + 空格 + 全角空格） */
+private val VOICE_COMMAND_PUNCT = charArrayOf(
+    ' ', '\u3000', '，', ',', '。', '.', '！', '!', '？', '?', '；', ';', '：', ':', '、', '～', '~',
+)
+
+/**
+ * 眼镜 ASR 计划语音指令归一化（2026-12-17 真机修）。
+ *
+ * 只做**前导语气词 + 两端标点/空白**的剥离，随后仍走精确短语等值匹配：
+ *  - 「嗯，开启计划模式。」→「开启计划模式」（真机原话，旧实现静默失败）；
+ *  - 「不要开启计划模式」→ 不变 ⇒ 绝不误命中开启分支（否定语义不在剥离表内）；
+ *  - 指令正文中的字一个不动（"退出计划模式" 开头的"退"不在语气词表）。
+ *
+ * 纯函数，便于 JVM 单测；不在这里做模糊/包含匹配，避免"听起来像"就误切模式。
+ */
+internal fun normalizeGlassesVoiceCommand(raw: String): String {
+    val leadingFillers = listOf(
+        "嗯嗯", "嗯", "呃", "啊", "哦", "噢", "诶", "哎", "唉",
+        "那个", "这个", "然后", "好吧", "好的", "好", "行",
+        "麻烦帮我", "请帮我", "帮我", "麻烦", "请",
+        "现在", "立刻", "马上", "我要", "我想",
+    )
+    var s = raw.trim().trimStart(*VOICE_COMMAND_PUNCT)
+    var stripped = true
+    while (stripped && s.isNotEmpty()) {
+        stripped = false
+        for (filler in leadingFillers) {
+            if (s.startsWith(filler) && s.length > filler.length) {
+                s = s.removePrefix(filler).trimStart(*VOICE_COMMAND_PUNCT)
+                stripped = true
+                break
+            }
+        }
+    }
+    return s.trimEnd(*VOICE_COMMAND_PUNCT)
+}
+
+internal fun emitPlanUpdate(
+    context: android.content.Context,
+    arguments: String,
+    goal: String,
+    onTrace: ((AgentStep) -> Unit)?,
+    sessionId: String,
+) {
+    val planSteps = com.rokidlab.phone.ai.AgentPlan.parseSteps(arguments) ?: return
+    onTrace?.invoke(AgentStep.plan(planSteps, context.getString(R.string.trace_plan_hidden_steps)))
+    com.rokidlab.phone.ai.AgentTaskStore.recordPlan(
+        context, sessionId, goal = goal, arguments = arguments,
+    )
 }

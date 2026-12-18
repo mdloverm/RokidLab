@@ -33,10 +33,10 @@ internal object DshServiceBus {
         val pluginId: String,
         /** 服务名（官方命名空间形态：`dsh-client-*` / `remote.settings` / 插件自名） */
         val name: String,
-        /** provided（本插件发布）/ consumed（本插件取用）/ stub（取用到的是宿主垫片） */
+        /** provided（本插件发布）/ consumed（本插件取用）/ stub（防崩垫片）/ unsupported（Lab 明确拒绝） */
         val kind: Kind,
     ) {
-        enum class Kind { PROVIDED, CONSUMED, STUB }
+        enum class Kind { PROVIDED, CONSUMED, STUB, UNSUPPORTED }
     }
 
     /** 统一视图一行：同名服务可能同时来自 JS 与 Kotlin。 */
@@ -50,6 +50,12 @@ internal object DshServiceBus {
         val jsConsumers: List<String>,
         /** JS 侧只是 stub 的消费者（证据级别 UNVERIFIED） */
         val stubConsumers: List<String>,
+        /**
+         * JS 侧**明确拒绝**它的消费者（P1，2026-12-16）：Lab 知道这个服务、但体系里
+         * 没有承载物（`uiWorkspace` / `workspaces`），成员调用会 reject 而不是假装成功。
+         * 与 [stubConsumers] 的区别：stub 是「不知道、先兜住」，这里是「知道且明确不给」。
+         */
+        val unsupportedConsumers: List<String> = emptyList(),
     ) {
         /** 该服务在 Lab 里的真实状态：hosted = Kotlin 原生服务（有实现或可覆盖）。 */
         val hosted: Boolean get() = kotlinOwner != null
@@ -60,7 +66,8 @@ internal object DshServiceBus {
 
     /**
      * 解析 JS 上报：`{"pluginId":"eva","provided":["theme"],"consumed":["sessions"],
-     * "stubs":["module:x"]}`。坏 JSON / 缺 pluginId → null（整条拒绝）。
+     * "stubs":["module:x"],"unsupported":["uiWorkspace"]}`。坏 JSON / 缺 pluginId → null（整条拒绝）。
+     * `unsupported` 缺省（旧版 host.js 不发）时按空处理，不报错。
      */
     fun parseReport(json: String): Pair<String, List<Declaration>>? {
         val o = try {
@@ -81,6 +88,7 @@ internal object DshServiceBus {
         collect("provided", Declaration.Kind.PROVIDED)
         collect("consumed", Declaration.Kind.CONSUMED)
         collect("stubs", Declaration.Kind.STUB)
+        collect("unsupported", Declaration.Kind.UNSUPPORTED)
         return pluginId to out
     }
 
@@ -114,6 +122,7 @@ internal object DshServiceBus {
                         Declaration.Kind.PROVIDED -> r.providers += d.pluginId
                         Declaration.Kind.CONSUMED -> r.consumers += d.pluginId
                         Declaration.Kind.STUB -> r.stubConsumers += d.pluginId
+                        Declaration.Kind.UNSUPPORTED -> r.unsupportedConsumers += d.pluginId
                     }
                 }
             }
@@ -125,6 +134,7 @@ internal object DshServiceBus {
                 jsProviders = r.providers.distinct(),
                 jsConsumers = r.consumers.distinct(),
                 stubConsumers = r.stubConsumers.distinct(),
+                unsupportedConsumers = r.unsupportedConsumers.distinct(),
             )
         }.sortedBy { it.name }
     }
@@ -141,6 +151,7 @@ internal object DshServiceBus {
                 append(",\"jsProviders\":[").append(r.jsProviders.joinToString(",") { JSONObject.quote(it) }).append(']')
                 append(",\"jsConsumers\":[").append(r.jsConsumers.joinToString(",") { JSONObject.quote(it) }).append(']')
                 append(",\"stubConsumers\":[").append(r.stubConsumers.joinToString(",") { JSONObject.quote(it) }).append(']')
+                append(",\"unsupportedConsumers\":[").append(r.unsupportedConsumers.joinToString(",") { JSONObject.quote(it) }).append(']')
                 append('}')
             }
         }
@@ -153,6 +164,7 @@ internal object DshServiceBus {
         val providers = ArrayList<String>()
         val consumers = ArrayList<String>()
         val stubConsumers = ArrayList<String>()
+        val unsupportedConsumers = ArrayList<String>()
     }
 }
 

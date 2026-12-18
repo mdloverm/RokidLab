@@ -39,6 +39,10 @@ object ApprovedToolMemory {
     /** 未绑定 prefs 时的内存后备（仅单测使用） */
     private val memory = mutableSetOf<String>()
 
+    /** 绑定的 prefs 句柄（撤销/清空时要整集合写回；add 由 backing.add 自落盘） */
+    @Volatile
+    private var prefsRef: android.content.SharedPreferences? = null
+
     private val names: MutableSet<String> get() = backing ?: memory
 
     /** 该工具是否已被用户「总是允许」 */
@@ -47,6 +51,33 @@ object ApprovedToolMemory {
     /** 记录一次「总是允许」（幂等；绑定过 prefs 时同步落盘） */
     fun add(toolName: String) {
         names.add(toolName)
+    }
+
+    /**
+     * 当前「总是允许」的全部工具（保持授权顺序）。
+     *
+     * 2026-12-17：给设置页提供**可查可撤**的入口 —— 之前只能授权、看不见、撤不掉，
+     * 用户点过一次「总是允许」就再也找不回来，只能清应用数据。对标 Codex 的 allowlist。
+     */
+    fun list(): List<String> = names.toList()
+
+    /** 撤销某个工具的「总是允许」；撤销成功立即写回 prefs（重启后依然撤销） */
+    fun remove(toolName: String): Boolean {
+        val removed = names.remove(toolName)
+        if (removed) persist()
+        return removed
+    }
+
+    /** 撤销全部「总是允许」 */
+    fun clear() {
+        if (names.isEmpty()) return
+        names.clear()
+        persist()
+    }
+
+    /** 把当前集合整份写回 prefs（只用于移除类操作；新增由 [bindPrefs] 的活集合覆写落盘） */
+    private fun persist() {
+        runCatching { prefsRef?.edit()?.putStringSet(KEY_TOOLS, names.toSet())?.apply() }
     }
 
     /**
@@ -67,6 +98,7 @@ object ApprovedToolMemory {
      */
     fun bindPrefs(prefs: android.content.SharedPreferences) {
         val stored = prefs.getStringSet(KEY_TOOLS, emptySet()) ?: emptySet()
+        prefsRef = prefs
         backing = object : LinkedHashSet<String>(stored) {
             override fun add(element: String): Boolean {
                 val added = super.add(element)
@@ -82,6 +114,7 @@ object ApprovedToolMemory {
     /** 仅测试用：清空并解除绑定 */
     internal fun resetForTest() {
         backing = null
+        prefsRef = null
         memory.clear()
     }
 }

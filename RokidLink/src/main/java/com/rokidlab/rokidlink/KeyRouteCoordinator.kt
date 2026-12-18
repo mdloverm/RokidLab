@@ -80,13 +80,20 @@ internal class KeyRouteCoordinator(
                     }
                     "com.android.action.ACTION_SPRITE_BUTTON_UP",
                     "com.android.action.ACTION_SPRITE_BUTTON_CLICK" -> {
-                        Log.i(TAG, "Key in confirm window -> ALLOW")
-                        toolConfirm.respond(true)
+                        if (toolConfirm.decisionPending && toolConfirm.isToggleMode) {
+                            // 2026-12-17 统一口径：多选/分类态单击=打钩（不结束题目），上报手机端
+                            Log.i(TAG, "Key in decision window -> TOGGLE")
+                            toolConfirm.reportInput("toggle", "")
+                        } else {
+                            Log.i(TAG, "Key in confirm window -> ALLOW / COMMIT")
+                            // choice_list 单击 = 提交当前高亮（点头等价，兼容只用按键的用户）
+                            toolConfirm.respond(true)
+                        }
                         return
                     }
                     "com.android.action.ACTION_SPRITE_BUTTON_DOUBLE_CLICK",
                     "com.android.action.ACTION_SPRITE_BUTTON_LONG_PRESS" -> {
-                        Log.i(TAG, "Key in confirm window -> DENY")
+                        Log.i(TAG, "Key in confirm window -> DENY / ABANDON")
                         KeyButtonService.downTimeMs = 0L
                         toolConfirm.respond(false)
                         return
@@ -143,6 +150,23 @@ internal class KeyRouteCoordinator(
                         chartViewer.previous()
                         return
                     }
+                }
+            }
+
+            // 2026-12-17 四类决策：决策窗口期间滑动 = 选择（上报手机端），不注入 AIUI 页面。
+            // 前后滑 = move（类内移高亮），左右滑 = category（切类）。
+            if (toolConfirm.decisionPending && !System.currentTimeMillis().let { it < toolConfirm.suppressKeyUntilMs }) {
+                val decisionSwipe = when (action) {
+                    "com.android.action.ACTION_SWIPE_FORWARD" -> "move" to "+1"
+                    "com.android.action.ACTION_SWIPE_BACK" -> "move" to "-1"
+                    "com.android.action.ACTION_SWIPE_LEFT" -> "category" to "-1"
+                    "com.android.action.ACTION_SWIPE_RIGHT" -> "category" to "+1"
+                    else -> null
+                }
+                if (decisionSwipe != null) {
+                    abortBroadcast()
+                    toolConfirm.reportInput(decisionSwipe.first, decisionSwipe.second)
+                    return
                 }
             }
 

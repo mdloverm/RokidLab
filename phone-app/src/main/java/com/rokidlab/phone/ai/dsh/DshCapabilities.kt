@@ -156,14 +156,18 @@ object DshCapabilities {
             gate = null,
             bridge = "McpStdioBridge（容器 python 桥 → McpRegistry 动态 provider）",
         ),
-        // 注册工具给 agent：MCP 动态 provider 是现成机制（setDynamicProviders），
-        // 第三方代码真能把工具塞进 ToolRegistry。但"插件 client.js 的闭包"无法被内省，
-        // 因此走这条要么带 MCP server、要么经宿主代注册 —— 后者未接线。
+        // 注册工具给 agent：宿主半已接线（2026-12-17 第 2 步 A/B 口径修正）。
+        // 插件走 Cordis 服务模块 `ctx.tools.register` → 容器内翻译器（host-translator.mjs）
+        // → DshHostToolRegistry.publish → ToolRegistry 动态 provider（DshHostToolProvider，
+        // DOMAIN_DSH）。工具默认关、调用过 ToolEnabledGuard + RiskApprovalGuard（EXTERNAL
+        // 一律 Ask/问不到拒）；提示词段走尾消息 `<plugin_prompts>`。DOMAIN_DSH 不对 AIUI
+        // 页面开放（PageScope.ALLOWED_DOMAINS），只在对话 / 计划 / 眼镜路径可用。
+        // 未接线的只剩 client 半（WebView 插件 `client.js` 的闭包无法内省，只能走宿主半）。
         Verdict(
             capability = "tools:register",
-            grant = Grant.GATED,
+            grant = Grant.WIRED,
             gate = "RiskApprovalGuard",
-            bridge = "McpRegistry.setDynamicProviders（已支持动态注册；dsh client 侧未接线）",
+            bridge = "宿主半 ctx.tools.register → DshHostToolRegistry → ToolRegistry 动态 provider（DshHostToolProvider；client 半未接线）",
         ),
 
         // ── 只能观察 / 只有替身 ──────────────────────────────

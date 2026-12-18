@@ -41,7 +41,12 @@ object PtcRunCode {
         "run_code 是你唯一能直接调用的工具——直接调用其他任何工具都会失败。" +
             "所有工具请在 run_code 程序内以 `await tools.<名字>(参数)` 调用（声明见下方工具清单），" +
             "程序的 console 输出会作为 run_code 的结果回给你（return 的值不会回——" +
-            "想给模型的结论必须 console.log 出来）。"
+            "想给模型的结论必须 console.log 出来）。" +
+            "多步任务的**第一步**（在其它任何 run_code 之前）必须先调用 " +
+            "`await tools.update_plan({steps:[{title:'步骤',status:'pending'},...]})` " +
+            "建立 2~6 步计划，并在每步完成/核实后更新状态；只要需要两个以上动作或工具配合" +
+            "（例如「查天气再写诗配图」「生成代码并运行验证」「先查资料再操作设备」）就算多步任务，" +
+            "不要跳过计划直接开干——计划会实时显示到眼镜过程卡并落任务单。单次查询/闲聊不用建计划。"
 
     /** run_code 的工具 Schema（模型直调面；装配侧 PTC 轮只下发这一条） */
     fun schema(): JSONObject = JSONObject().apply {

@@ -144,12 +144,25 @@ class AskUserActivity : AppCompatActivity() {
                 if (o.hint.isNotEmpty()) obj.put("hint", o.hint)
                 opts.put(obj)
             }
-            return org.json.JSONObject()
+            val root = org.json.JSONObject()
                 .put("question", q.text)
                 .put("options", opts)
                 .put("multi_select", q.multiSelect)
                 .put("allow_free_text", q.allowFreeText)
-                .toString()
+            if (q.categories.isNotEmpty()) {
+                val cats = org.json.JSONArray()
+                q.categories.forEach { c ->
+                    val cOpts = org.json.JSONArray()
+                    c.options.forEach { o ->
+                        val obj = org.json.JSONObject().put("label", o.label)
+                        if (o.hint.isNotEmpty()) obj.put("hint", o.hint)
+                        cOpts.put(obj)
+                    }
+                    cats.put(org.json.JSONObject().put("label", c.label).put("options", cOpts))
+                }
+                root.put("categories", cats)
+            }
+            return root.toString()
         }
     }
 
@@ -291,6 +304,16 @@ private fun AskUserSheet(
         var singlePicked by remember { mutableStateOf(-1) }
         var freeText by remember { mutableStateOf("") }
 
+        // 分类题（2026-12-17）：categories 非空时按类渲染，选项铺平成 flatOptions 供 index 回查。
+        // 分类语义 = 每类可勾多项 → 强制走多选（与眼镜端"单击打钩、点头一次提交"一致）。
+        val isCategory = question.categories.isNotEmpty()
+        val flatOptions: List<AskUser.Option> = if (isCategory) {
+            question.categories.flatMap { it.options }
+        } else {
+            question.options
+        }
+        val effectivelyMulti = question.multiSelect || isCategory
+
         // 遮罩：与 BottomSheetDefaults.ScrimColor 同值（黑 32%）。
         // 窗口级 dim 已在主题里关掉（避免双重变暗），这层是唯一的暗化。
         // 刻意不加 clickable：不可点遮罩关闭（必须显式作答或跳过）。
@@ -342,23 +365,47 @@ private fun AskUserSheet(
                     Spacer(Modifier.height(6.dp))
                     Text(text = question.text, color = BrewText, fontSize = 13.sp, lineHeight = 18.sp)
 
-                    if (question.options.isNotEmpty()) {
+                    if (flatOptions.isNotEmpty()) {
                         Spacer(Modifier.height(10.dp))
-                        question.options.forEachIndexed { i, o ->
-                            val picked = if (question.multiSelect) multiPicked.contains(i) else singlePicked == i
-                            OptionRow(
-                                label = o.label,
-                                hint = o.hint,
-                                multi = question.multiSelect,
-                                picked = picked,
-                                onToggle = {
-                                    if (question.multiSelect) {
-                                        if (multiPicked.contains(i)) multiPicked.remove(i) else multiPicked.add(i)
-                                    } else {
-                                        singlePicked = i
-                                    }
-                                },
-                            )
+                        if (isCategory) {
+                            // 分类题：每类一个标题 + 类内选项（index 用铺平后的全局下标）
+                            var flat = 0
+                            question.categories.forEach { cat ->
+                                Text(
+                                    text = "▸ ${cat.label}",
+                                    color = BrewSuccess,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Medium,
+                                )
+                                cat.options.forEach { o ->
+                                    val i = flat++
+                                    val picked = multiPicked.contains(i)
+                                    OptionRow(
+                                        label = o.label, hint = o.hint, multi = true, picked = picked,
+                                        onToggle = {
+                                            if (multiPicked.contains(i)) multiPicked.remove(i) else multiPicked.add(i)
+                                        },
+                                    )
+                                }
+                                Spacer(Modifier.height(4.dp))
+                            }
+                        } else {
+                            question.options.forEachIndexed { i, o ->
+                                val picked = if (question.multiSelect) multiPicked.contains(i) else singlePicked == i
+                                OptionRow(
+                                    label = o.label,
+                                    hint = o.hint,
+                                    multi = question.multiSelect,
+                                    picked = picked,
+                                    onToggle = {
+                                        if (question.multiSelect) {
+                                            if (multiPicked.contains(i)) multiPicked.remove(i) else multiPicked.add(i)
+                                        } else {
+                                            singlePicked = i
+                                        }
+                                    },
+                                )
+                            }
                         }
                     }
 
@@ -414,8 +461,8 @@ private fun AskUserSheet(
                         onClick = {
                             val free = freeText.trim()
                             val selected = when {
-                                question.multiSelect -> multiPicked.sorted().map { question.options[it].label }
-                                singlePicked >= 0 -> listOf(question.options[singlePicked].label)
+                                effectivelyMulti -> multiPicked.sorted().mapNotNull { flatOptions.getOrNull(it)?.label }
+                                singlePicked >= 0 -> listOf(flatOptions[singlePicked].label)
                                 else -> emptyList()
                             }
                             when {

@@ -185,14 +185,38 @@ object LinkProtocol {
      */
     const val TOPIC_TOOL_CONFIRM = "rokidlab_tool_confirm"
     /**
-     * 确认模式：absent/"" = 二值放行；"choice" = 选择题（点头=A、摇头=B）。
+     * 确认模式：absent/"" = 二值放行；"choice" = 二值选择题（历史口径：点头=A、摇头=B）。
+     *
+     * 2026-12-17 决策交互统一范式（尾部追加，旧端读不到 mode 扩展 → 退化成二值放行，零改动兼容）：
+     * - "choice_list"：3~6 项单选，前后滑移高亮、点头提交当前项；
+     * - "multi"：多选项，前后滑移高亮、单击打钩/取消、点头提交整组；
+     * - "category"：分类选择，左右滑切类、前后滑类内移、单击打钩、点头一次提交。
+     *
+     * ★ 统一口径（最高优先级，所有模式恒定）：滑动=选择、单击=打钩、点头=最终确认、
+     *   摇头=放弃整题、说话=自由文本作答。历史 "choice" 仍按老口径（点头=A/摇头=B）
+     *   以兼容现网；新下发的选择题一律用 choice_list/multi/category 走统一口径。
      * 双端同源常量（改动请双改，逐字一致）。
      */
     const val CONFIRM_MODE_CHOICE = "choice"
-    /** 确认结果上行（眼镜端 → 手机端）：caps = [requestId, "yes"/"no"] */
+    const val CONFIRM_MODE_CHOICE_LIST = "choice_list"
+    const val CONFIRM_MODE_MULTI = "multi"
+    const val CONFIRM_MODE_CATEGORY = "category"
+    /** 确认结果上行（眼镜端 → 手机端）：caps = [requestId, "yes"/"no"/"timeout"] */
     const val TOPIC_TOOL_CONFIRM_RESULT = "rokidlab_tool_confirm_result"
     /** 确认窗口关闭下行（手机端 → 眼镜端）：点头/摇头手势在手机端应答后，通知眼镜端清掉悬浮窗。caps = [requestId] */
     const val TOPIC_TOOL_CONFIRM_CLOSE = "rokidlab_tool_confirm_close"
+
+    /**
+     * 决策输入上行（眼镜端 → 手机端，2026-12-17 四类决策统一范式）：
+     * 状态真相源在手机端 AskUserChannel（它持有 pending waiter + 选项原文），
+     * 眼镜端只负责采集触摸板输入并上报，由手机端更新高亮/勾选态后回投决策面板帧。
+     * caps = [requestId, action, value]：
+     * - action="move"，value="+1"/"-1"（前后滑=类内移高亮）；
+     * - action="category"，value="+1"/"-1"（左右滑=切类）；
+     * - action="toggle"，value=空（单击=打钩/取消当前项）；
+     * 点头=提交 / 摇头=放弃仍走手机端 IMU（[TOPIC_TOOL_CONFIRM_RESULT] 的 yes/no）。
+     */
+    const val TOPIC_DECISION_INPUT = "rokidlab_decision_input"
 
     // ── 协议版本与能力握手（插播 B · LinkProtocol v2）──
     /** 当前协议版本。手机端据此判断眼镜端能力，不再靠 try-and-catch 探测。 */

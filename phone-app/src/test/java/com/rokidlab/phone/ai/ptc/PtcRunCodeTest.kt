@@ -114,6 +114,11 @@ class PtcRunCodeTest {
         assertTrue("点名唯一具名工具", text.contains("run_code"))
         assertTrue("其他直调失败", text.contains("唯一能直接调用") && text.contains("失败"))
         assertTrue("程序内到达 + tools.* 调用形", text.contains("await tools.") && text.contains("程序内"))
+        assertTrue("多步任务必须显式 update_plan（2026-12-17 任务单丢失修）", text.contains("tools.update_plan"))
+        // 2026-12-17 真机「写诗配图」没建任务单：提示词把「多步」的判据写死 + 要求第一步先建计划，
+        // 不再靠模型自己理解「多步」（旧文案只说「多步任务先调用」，模型一次 run_code 做完就跳过）
+        assertTrue("多步判据要显式（≥2 个动作/工具配合）", text.contains("两个以上动作") && text.contains("工具配合"))
+        assertTrue("必须是第一步", text.contains("第一步") && text.contains("不要跳过计划"))
     }
 
     @Test

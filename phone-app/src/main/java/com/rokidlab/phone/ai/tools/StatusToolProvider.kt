@@ -265,7 +265,7 @@ internal object StatusToolProvider : ToolProvider {
             "get_agent_status" -> getAgentStatus(context)
             "read_recent_logs" -> readRecentLogs(args)
             "clear_agent_task" -> {
-                AgentTaskStore.clear(context)
+                AgentTaskStore.clear(context, AgentSessionManager.currentSessionId())
                 "好的，已放弃未完成的任务记录。需要重新开始时告诉我要做什么就行"
             }
             "search_past_conversations" -> searchPastConversations(context, args)
@@ -381,10 +381,15 @@ internal object StatusToolProvider : ToolProvider {
         // 3) 知识与记忆
         val kbDocs = runCatching { KnowledgeBase.docCount(context) }.getOrDefault(0)
         sb.append("\n· 知识库：$kbDocs 篇文档")
-        sb.append("；长期记忆：${runCatching { LongTermMemoryManager.count(context) }.getOrDefault(0)} 条")
-        // 教训单独报一条：模型据此知道"我在这台设备上已经攒了经验"，遇到工具报错时更倾向于
-        // 先查教训/换策略而不是原样重试（也是这套机制"看得见"的唯一入口）。
-        sb.append("（其中经验教训 ${runCatching { LongTermMemoryManager.lessonCount(context) }.getOrDefault(0)} 条）")
+        // 2026-12-17：事实与教训分开报（口径与设置页「事实与偏好 N 条 · 经验教训 M 条」一致，
+        // 不再出现"总数 N 条（其中教训 M 条）"这种要心算的写法）。
+        val longTermFacts = runCatching {
+            LongTermMemoryManager.entries(context, LongTermMemoryManager.KIND_FACT).size
+        }.getOrDefault(0)
+        val longTermLessons = runCatching {
+            LongTermMemoryManager.entries(context, LongTermMemoryManager.KIND_LESSON).size
+        }.getOrDefault(0)
+        sb.append("；长期记忆：事实与偏好 $longTermFacts 条、经验教训 $longTermLessons 条")
         sb.append("；会话记忆：${if (AgentSessionManager.isEnabled(context)) "开启" else "关闭"}")
 
         // 4) 技能
@@ -419,7 +424,9 @@ internal object StatusToolProvider : ToolProvider {
 
         // 8) 未完成的长任务（流程级 checkpoint）：让模型知道"上次做到哪了"，
         //    用户问「上次那个做完了吗」时能如实回答，也能据此接着做
-        val pendingTask = runCatching { AgentTaskStore.summary(context) }.getOrNull()
+        val pendingTask = runCatching {
+            AgentTaskStore.summary(context, AgentSessionManager.currentSessionId())
+        }.getOrNull()
         if (!pendingTask.isNullOrBlank()) {
             sb.append("\n· 有未完成的任务（用户说「继续」即可接着做）：\n").append(pendingTask)
         }

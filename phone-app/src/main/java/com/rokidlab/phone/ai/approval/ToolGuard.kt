@@ -56,6 +56,15 @@ internal data class ToolCallContext(
      */
     val groupDisabled: Boolean? = null,
     /**
+     * 当前调用是否发生在**计划模式**（只读期，2026-12-16 v12）：true = 仅 [ToolRisk.READ_ONLY]
+     * 档工具放行，其余由 [PlanModeGuard] 单调拒绝。
+     *
+     * 与 [enabled] / [groupDisabled] 同一条"调用方算好带进来"的纪律：由
+     * [ApprovalGate.preExecute] 的 `planMode` 参数结算（对话执行侧取本轮冻结值）。
+     * 默认 false = 不在计划模式（不表态）。
+     */
+    val planMode: Boolean = false,
+    /**
      * dsh 插件声明的能力（`dsh.capabilities`）：**只对 [ToolSource.DSH_PLUGIN] 有意义**。
      *
      * null = 不是插件调用（或不表态）；空集 = 插件没声明任何能力 ⇒ 一个工具都不给。

@@ -19,10 +19,11 @@ class DshPluginCenterSupportTest {
         repoUrl: String? = "https://github.com/someone/test-pkg",
         category: String? = null,
         sortValues: Map<String, Double?> = emptyMap(),
+        description: String? = null,
     ): DshPluginIndex.Plugin = DshPluginIndex.Plugin(
         name = name,
         title = null,
-        description = null,
+        description = description?.let { DshPluginIndex.LocalizedText(it, mapOf("en" to it)) },
         icon = null,
         author = author,
         homepage = null,
@@ -163,6 +164,23 @@ class DshPluginCenterSupportTest {
         assertNull(
             DshPluginCenterSupport.installedState("test-pkg", "1.0.0", emptySet(), emptyMap(), setOf("other@1.0.0")),
         )
+    }
+
+    @Test
+    fun `installed state via host plugin ledger with update hint`() {
+        val st = DshPluginCenterSupport.installedState(
+            "dsh-tool-image-gen", "2.0.0", emptySet(), emptyMap(), emptySet(),
+            hostVersions = mapOf("dsh-tool-image-gen" to "1.0.0"),
+        )
+        assertEquals("1.0.0", st?.version)
+        assertEquals(true, st?.updateAvailable)
+        // 已装但版本读不到：仍算已装，无更新提示
+        val noVer = DshPluginCenterSupport.installedState(
+            "dsh-tool-image-gen", "2.0.0", emptySet(), emptyMap(), emptySet(),
+            hostVersions = mapOf("dsh-tool-image-gen" to null),
+        )
+        assertEquals(null, noVer?.version)
+        assertEquals(false, noVer?.updateAvailable)
     }
 
     // ══════════ ③ 精选榜单 ══════════
@@ -316,6 +334,7 @@ class DshPluginCenterSupportTest {
             DshServiceBus.UnifiedRow("compaction.policy", "eva", listOf("eva"), emptyList(), emptyList()),
             DshServiceBus.UnifiedRow("sessions", null, emptyList(), listOf("eva"), emptyList()),
             DshServiceBus.UnifiedRow("module:x", null, emptyList(), emptyList(), listOf("eva")),
+            DshServiceBus.UnifiedRow("uiWorkspace", null, emptyList(), emptyList(), emptyList(), listOf("eva")),
         )
         val commands = listOf(
             DshCommandLedger.Command("sync", "Sync", "", "eva", "panel"),
@@ -330,8 +349,10 @@ class DshPluginCenterSupportTest {
         assertTrue(d.occupiedSeats.contains(DshSeat.SHELL_OVERLAY))
         assertEquals(1, d.hostedServiceCount)
         assertEquals("有 stub 消费者的服务数（可信度指标）", 1, d.stubServiceCount)
+        assertEquals("P1：明确拒绝的服务单独计数，不混进 stub", 1, d.unsupportedServiceCount)
         assertEquals(1, d.commandCount)
         assertTrue(d.summary.contains("stub=1"))
+        assertTrue(d.summary.contains("refused=1"))
     }
 
     @Test
@@ -341,6 +362,7 @@ class DshPluginCenterSupportTest {
         assertTrue(d.occupiedSeats.isEmpty())
         assertEquals(0, d.hostedServiceCount)
         assertEquals(0, d.stubServiceCount)
+        assertEquals(0, d.unsupportedServiceCount)
         assertEquals(0, d.commandCount)
     }
 
@@ -368,6 +390,163 @@ class DshPluginCenterSupportTest {
         val outside = src.removeRange(start, end)
         assertFalse("闸门之外不得直接 confirm= 旁路", outside.contains("confirm = plugin to route"))
         assertTrue("三个 onInstall 必须共用 requestInstall", src.contains("requestInstall(plugin, route)"))
+    }
+
+    // ══════════ ⑨ 支持判定（P0 L0 清单翻译，2026-12-16） ══════════
+
+    private fun meta(pkg: String?, desc: String? = null) =
+        DshPluginMetaCache.Meta(description = desc, packageJson = pkg)
+
+    @Test
+    fun `有清单时按清单字段判定 side bar 插件支持`() {
+        val p = plugin(name = "dsh-better-sidebar")
+        val s = DshPluginCenterSupport.supportOf(
+            p,
+            meta(
+                """{"name":"dsh-better-sidebar","main":"lib/index.js",
+                    "exports":{".":"./lib/index.js","./client":"./lib/client.js"},
+                    "dsh":{"bundle":{"patch":"./cordis.patch.yml"},
+                           "client":{"inject":["@deepseek-ai/dsh-client-ui-sidebar-right"],"platform":"web"}}}""",
+            ),
+        )
+        assertTrue(s.supported)
+        assertEquals(DshPluginCenterSupport.Basis.MANIFEST, s.basis)
+        assertEquals(PluginClassifier.Target.SIDEBAR, s.route.target)
+    }
+
+    @Test
+    fun `有清单但只是通用客户端插件 不支持`() {
+        val s = DshPluginCenterSupport.supportOf(
+            plugin(name = "dsh-cost-meter"),
+            meta(
+                """{"name":"dsh-cost-meter","description":"cost meter for sessions","keywords":["cost","usage"],
+                    "main":"lib/bootstrap.js",
+                    "exports":{".":"./lib/bootstrap.js","./client":"./lib/client.js"},
+                    "dsh":{"bundle":{"patch":"./cordis.patch.yml"},"client":{"platform":"web"}}}""",
+            ),
+        )
+        assertFalse(s.supported)
+        assertEquals(DshPluginCenterSupport.Basis.MANIFEST, s.basis)
+        assertTrue(s.route.reason.contains("未命中"))
+    }
+
+    @Test
+    fun `清单优先于索引线索 索引像主题包但清单是通用插件`() {
+        // 索引描述里带 wallpaper 词会诱导 fromIndex 判成 WALLPAPER；
+        // 有清单时以清单为准——清单没声明壁纸信号就判不支持，不猜
+        val p = plugin(name = "dsh-quick-switch", description = "switch dark theme and wallpaper quickly")
+        // 先确认「如果没清单」确实会被索引线索判成可装（否则本用例证明不了清单优先）
+        val byIndex = DshPluginCenterSupport.supportOf(p, meta(null, "switch dark theme and wallpaper quickly"))
+        assertTrue(byIndex.supported)
+        assertEquals(PluginClassifier.Target.WALLPAPER, byIndex.route.target)
+
+        val s = DshPluginCenterSupport.supportOf(
+            p,
+            meta(
+                """{"name":"dsh-quick-switch","description":"quick switch for harness views",
+                    "main":"lib/index.js",
+                    "dsh":{"bundle":{"patch":"./cordis.patch.yml"},"client":{"platform":"web"}},
+                    "exports":{".":"./lib/index.js","./client":"./lib/client.js"}}""",
+                "switch dark theme and wallpaper quickly",
+            ),
+        )
+        // 清单没有 theme/wallpaper 信号 → 不支持（索引描述与 hint 都不作数）
+        assertFalse(s.supported)
+        assertEquals(DshPluginCenterSupport.Basis.MANIFEST, s.basis)
+        assertEquals(PluginClassifier.Target.UNKNOWN, s.route.target)
+    }
+
+    @Test
+    fun `清单仅宿主半且有 bundle patch 时走宿主通道并支持安装`() {
+        val s = DshPluginCenterSupport.supportOf(
+            plugin(name = "dsh-tool-image-gen"),
+            meta(
+                """{"name":"dsh-tool-image-gen","main":"lib/index.js",
+                    "exports":{".":{"types":"./lib/types/index.d.ts","default":"./lib/index.js"}},
+                    "dsh":{"bundle":{"patch":"./cordis.patch.yml"}}}""",
+            ),
+        )
+        assertTrue("宿主通道属于可装通道之一", s.supported)
+        assertEquals(DshPluginCenterSupport.Basis.MANIFEST, s.basis)
+        assertEquals(PluginClassifier.Target.HOST, s.route.target)
+        assertEquals(DshPluginCenterSupport.isInstallableTarget(PluginClassifier.Target.HOST), s.supported)
+    }
+
+    @Test
+    fun `宿主通道加入可装目标 但未知与仅桌面仍不可装`() {
+        assertTrue(DshPluginCenterSupport.isInstallableTarget(PluginClassifier.Target.HOST))
+        assertFalse(DshPluginCenterSupport.isInstallableTarget(PluginClassifier.Target.UNKNOWN))
+        assertFalse(DshPluginCenterSupport.isInstallableTarget(PluginClassifier.Target.DESKTOP_ONLY))
+        assertFalse(DshPluginCenterSupport.isInstallableTarget(PluginClassifier.Target.GUARD_MAPPING))
+    }
+
+    @Test
+    fun `没有清单时退回索引线索`() {
+        val sidebar = DshPluginCenterSupport.supportOf(plugin(name = "dsh-sidebar"), null)
+        assertTrue(sidebar.supported)
+        assertEquals(DshPluginCenterSupport.Basis.INDEX, sidebar.basis)
+
+        val unknown = DshPluginCenterSupport.supportOf(plugin(name = "dsh-plugin-foo"), null)
+        assertFalse(unknown.supported)
+        assertEquals(DshPluginCenterSupport.Basis.INDEX, unknown.basis)
+    }
+
+    @Test
+    fun `非法清单 JSON 退回索引线索而不是当成无信号`() {
+        val s = DshPluginCenterSupport.supportOf(plugin(name = "dsh-sidebar"), meta("{not json"))
+        assertTrue(s.supported)
+        assertEquals(DshPluginCenterSupport.Basis.INDEX, s.basis)
+    }
+
+    @Test
+    fun `清单事实按实例缓存 同串复用 新串重解析`() {
+        val pkg = """{"name":"x","keywords":["wallpaper"]}"""
+        val a = DshPluginCenterSupport.factsOf("x", pkg)
+        val b = DshPluginCenterSupport.factsOf("x", pkg)
+        assertTrue(a != null)
+        assertTrue("同一实例应命中缓存", a === b)
+        val c = DshPluginCenterSupport.factsOf("x", String(pkg.toCharArray()))
+        assertEquals(a, c)
+    }
+
+    @Test
+    fun `七通道判据只有一份 且列表过滤走 supportOf`() {
+        // 单测守三条不变式：七条通道集合只定义一次；页面里不再有「显示全部」开关；
+        // 列表过滤与详情页都用 supportOf（不再各自列 target 白名单）。
+        val root = findSourceSet()
+        val supportSrc = File(root, "java/com/rokidlab/phone/ai/dsh/DshPluginCenterSupport.kt")
+            .readText(Charsets.UTF_8)
+        assertEquals(
+            "INSTALLABLE_TARGETS 只应在 support 里定义一次",
+            1,
+            Regex("INSTALLABLE_TARGETS\\s*=").findAll(supportSrc).count(),
+        )
+        val page = File(root, "java/com/rokidlab/phone/store/PluginCenterPage.kt").readText(Charsets.UTF_8)
+        assertFalse("「显示全部」开关必须已撤下", page.contains("showUninstallable"))
+        // 2026-12-18 分类改版：列表过滤不再逐条调 supportOf，而是查**通道归属表**
+        // （channelByName）——那张表本身就是用 supportOf 逐条算出来的（同一判定入口）。
+        assertTrue("通道归属表必须由 supportOf 产出", page.contains("supportOf(p)"))
+        assertTrue("列表过滤必须走通道归属表", page.contains("channelByName"))
+        assertFalse(
+            "不允许再在页面里手写七通道目标白名单",
+            page.contains("PluginClassifier.Target.META") ||
+                (Regex("route\\.target == PluginClassifier\\.Target\\.MCP").containsMatchIn(page)),
+        )
+    }
+
+    @Test
+    fun `一级分类维度是 Lab 通道而不是 dsh 官方十六类`() {
+        // 2026-12-18 分类改版的守卫：官方 16 类（knowledge/office/…）回答的是
+        // 「属于哪类业务」，对「能装到 Lab 哪儿」零信息量，已降级为卡片 meta 行副标签。
+        // 一级分类必须走七通道。
+        val root = findSourceSet()
+        val page = File(root, "java/com/rokidlab/phone/store/PluginCenterPage.kt").readText(Charsets.UTF_8)
+        assertTrue("一级分类状态必须是通道类型", page.contains("selectedChannel"))
+        assertFalse("一级分类不得再按官方 category 过滤", page.contains("selectedCategory"))
+        assertTrue("通道 chips 组件必须存在", page.contains("ChannelChipRow"))
+        assertFalse("旧分类 chips 组件不得再被使用", page.contains("CategoryChipRow"))
+        // 官方分类信息不丢：仍作为卡片 meta 行的副标签
+        assertTrue("官方 16 类应降级为卡片副标签", page.contains("DshCategorySupport.labelRes"))
     }
 
     private fun findSourceSet(): File {

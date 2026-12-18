@@ -85,7 +85,14 @@ object ProactiveRecall {
     fun recallBlock(context: Context, sceneHint: String, nowMs: Long = System.currentTimeMillis()): String? {
         if (!LongTermMemoryManager.isEnabled(context)) return null
         val now = Instant.ofEpochMilli(nowMs).atZone(ZoneId.systemDefault())
-        val recalled = LongTermMemoryManager.memoriesContext(context, recallQuery(sceneHint, now))
+        // 记忆作用域按**当前活跃会话**归属解析（分组作用域）：主动轮是在当前会话里
+        // 接话，看到本组 + 账户记忆即可，不该把其他分组的记忆联想进来。
+        val scope = LongTermMemoryManager.scopeForSession(
+            com.rokidlab.phone.store.ChatStateHolder.currentSessionId,
+        )
+        val recalled = LongTermMemoryManager.memoriesContext(
+            context, recallQuery(sceneHint, now), scope = scope,
+        )
         return recallBlock(recalled)
     }
 }

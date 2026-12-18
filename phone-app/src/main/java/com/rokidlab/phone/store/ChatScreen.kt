@@ -79,6 +79,7 @@ import androidx.compose.material.icons.filled.Send
 import androidx.compose.material.icons.filled.Lightbulb
 import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Notifications
+import androidx.compose.material.icons.outlined.Checklist
 import androidx.compose.material.icons.outlined.Extension
 import androidx.compose.material.icons.automirrored.outlined.MenuBook
 import androidx.compose.material.icons.outlined.Psychology
@@ -138,6 +139,7 @@ import androidx.core.content.ContextCompat
 import com.rokidlab.phone.R
 import com.rokidlab.phone.ai.AgentSessionManager
 import com.rokidlab.phone.ai.AgentStep
+import com.rokidlab.phone.ai.AgentTaskStore
 import com.rokidlab.phone.ai.StepRetryRunner
 import com.rokidlab.phone.ai.ContextUsage
 import com.rokidlab.phone.ai.KbDocInfo
@@ -155,6 +157,7 @@ import com.rokidlab.phone.app.LabApplication
 import com.rokidlab.phone.util.decodeSampledBitmap
 import androidx.compose.material.icons.outlined.Summarize
 import androidx.compose.material.icons.outlined.Terminal
+import androidx.compose.material.icons.outlined.VisibilityOff
 import com.rokidlab.phone.design.BrewBg
 import com.rokidlab.phone.design.BrewBorder
 import com.rokidlab.phone.design.BrewChat
@@ -369,6 +372,8 @@ internal data class TurnStamp(val turn: Int, val usage: MsgUsage, val partial: B
 private data class SlashCommand(
     val label: String,
     val icon: ImageVector,
+    /** 过滤用的别名（用户打 `/plan` 等 ASCII 名也能搜到中文标签的命令） */
+    val aliases: List<String> = emptyList(),
     val exec: () -> Unit,
 )
 
@@ -414,6 +419,8 @@ internal fun ChatModule(app: LabApplication, revealState: RevealState) {
     // 输入草稿按会话分桶（2026-11-22 对标 ChatGPT/Cursor）：进入页面先取当前会话的草稿，
     // 切会话 / 退后台 / 退页的写盘接线在下方 LaunchedEffect + DisposableEffect
     var input by remember { mutableStateOf(ChatStateHolder.loadDraft(ChatStateHolder.currentSessionId)) }
+    // 快捷指令图标（chip 行）打开 slash 菜单的打点：递增 = 请求展开（见 ChatInputField）
+    var slashOpenTick by remember { mutableStateOf(0) }
     var sending by remember { mutableStateOf(false) }
     // ★ 2026-12-04：点停止只是**提出**取消请求（cancel_requested），在途工具可能还要
     //   跑完当前调用。此前点按即 sending=false，界面假装已停，而过程卡还在转 ——
@@ -1426,6 +1433,45 @@ internal fun ChatModule(app: LabApplication, revealState: RevealState) {
             showBusySendMenu = true
             return
         }
+        // ── 计划模式（v12）：/plan 是「开关 + 可选任务」的指令，不再灌固定提示词 ──
+        //  · 裸 /plan（或点菜单里的计划模式项）：只切换当前会话的只读期模式位，不发消息；
+        //    用户接着直接打自己的任务即可。旧版灌一段空泛提示词发出去，空会话里模型
+        //    只能回「没说清楚要做什么」。
+        //  · /plan <任务>：开启计划模式并把 <任务> 本身发出去（带空格时 slashActive 为
+        //    false，菜单已收起，不会和补全互相干扰）。
+        //  ⚠️ 放在「/」快捷指令精确匹配之前：/plan 不在本地化标签表之外另开一套，两处共用
+        //    R.string.chat_slash_cmd_plan。
+        val planLabel = ctx.getString(R.string.chat_slash_cmd_plan)
+        val planToggle = text == "/plan" || text == planLabel
+        val planWithTask = text.startsWith("/plan ")
+        if (planToggle || planWithTask) {
+            val task = if (planWithTask) text.removePrefix("/plan ").trim() else ""
+            val curSid = ChatStateHolder.currentSessionId
+            val sid = if (curSid.isNotBlank() && ChatStateHolder.sessions.any { it.id == curSid }) {
+                curSid
+            } else {
+                ChatStateHolder.newSession()
+            }
+            if (task.isEmpty()) {
+                val on = !ChatStateHolder.sessionPlanMode(sid)
+                ChatStateHolder.setSessionPlanMode(sid, on)
+                input = ""
+                hapticTick()
+                Toast.makeText(
+                    ctx,
+                    ctx.getString(
+                        if (on) R.string.chat_plan_mode_on_toast else R.string.chat_plan_mode_exited_toast,
+                    ),
+                    Toast.LENGTH_SHORT,
+                ).show()
+                return
+            }
+            ChatStateHolder.setSessionPlanMode(sid, true)
+            input = task
+            hapticTick()
+            Toast.makeText(ctx, ctx.getString(R.string.chat_plan_mode_on_toast), Toast.LENGTH_SHORT).show()
+            return send()
+        }
         // ── 「/」快捷指令：输入**精确等于**指令名时直接执行（底部菜单点选的同义路径）──
         // 只认精确匹配：用户真要发以 / 开头的普通消息（如「/usr/bin 是什么」）不会被误拦。
         // ⚠️ 放在 programMode 分流**之后**：程序模式下输入归运行中的程序，斜杠指令不抢。
@@ -1441,16 +1487,23 @@ internal fun ChatModule(app: LabApplication, revealState: RevealState) {
             }
             ctx.getString(R.string.chat_slash_cmd_clear) -> {
                 input = ""
-                if (ChatStateHolder.messages.isNotEmpty()) showClearConfirm = true
+                if (ChatStateHolder.hasClearableContent()) showClearConfirm = true
                 else Toast.makeText(ctx, ctx.getString(R.string.chat_slash_clear_empty), Toast.LENGTH_SHORT).show()
+                return
+            }
+            ctx.getString(R.string.chat_slash_cmd_temp) -> {
+                input = ""
+                val on = ChatStateHolder.toggleCurrentSessionNoMemory()
+                hapticTick()
+                Toast.makeText(
+                    ctx,
+                    ctx.getString(if (on) R.string.chat_temp_on_toast else R.string.chat_temp_off_toast),
+                    Toast.LENGTH_SHORT,
+                ).show()
                 return
             }
             ctx.getString(R.string.chat_slash_cmd_summary) -> {
                 input = ctx.getString(R.string.chat_slash_summary_prompt)
-                return send()
-            }
-            ctx.getString(R.string.chat_slash_cmd_plan) -> {
-                input = ctx.getString(R.string.chat_slash_plan_prompt)
                 return send()
             }
         }
@@ -1701,7 +1754,7 @@ internal fun ChatModule(app: LabApplication, revealState: RevealState) {
                 app.setChatLocalOnlyEnabled(!localOnly)
             },
             onClearChat = {
-                if (ChatStateHolder.messages.isNotEmpty()) showClearConfirm = true
+                if (ChatStateHolder.hasClearableContent()) showClearConfirm = true
             },
             onToggleAmbient = {
                 // 环境音持续录入：状态源是协调器 uiActive（snapshot state），
@@ -2192,9 +2245,49 @@ internal fun ChatModule(app: LabApplication, revealState: RevealState) {
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 PlanChip(step = latestPlanStep, onClick = { planSheetOpen = true })
+                // 临时对话标记（本会话不记忆）：常驻小字，点一下退出临时对话
+                if (ChatStateHolder.currentSessionNoMemory()) {
+                    Text(
+                        text = stringResource(R.string.chat_temp_chip),
+                        color = BrewMuted,
+                        fontSize = 11.sp,
+                        modifier = Modifier
+                            .padding(start = 6.dp)
+                            .clip(RoundedCornerShape(6.dp))
+                            .clickable {
+                                ChatStateHolder.setSessionNoMemory(ChatStateHolder.currentSessionId, false)
+                                Toast.makeText(
+                                    ctx,
+                                    ctx.getString(R.string.chat_temp_off_toast),
+                                    Toast.LENGTH_SHORT,
+                                ).show()
+                            }
+                            .padding(horizontal = 6.dp, vertical = 4.dp),
+                    )
+                }
                 contextUsage?.takeIf { it.enabled }?.let { usage ->
                     ContextChip(usage = usage, onClick = { showContextInfo = true })
                 }
+                // 快捷指令入口（2026-12-17 用户要求）：不用每次手打 "/" —— 点一下把输入框
+                // 填成 "/"，slash 菜单即自动展开（onInputChange 包装对恰为 "/" 的输入会
+                // 复位 slashDismissed），并拉起键盘。样式与 ContextChip 同族。
+                // ⚠️ 图标用 Terminal（命令提示符）而不是 Bolt：Bolt（闪电）已归「主动性」
+                // 面板（AI 智能语义），两者同为闪电会让用户分不清（2026-12-17 用户反馈）。
+                Icon(
+                    imageVector = Icons.Outlined.Terminal,
+                    contentDescription = stringResource(R.string.chat_slash_shortcut),
+                    tint = BrewMuted,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .clickable {
+                            hapticTick()
+                            input = "/"
+                            slashOpenTick++
+                            runCatching { inputFocus.requestFocus() }
+                        }
+                        .padding(horizontal = 6.dp, vertical = 5.dp)
+                        .size(16.dp),
+                )
             }
             androidx.compose.animation.AnimatedVisibility(
                 visible = !pinnedToBottom && messages.isNotEmpty(),
@@ -2496,6 +2589,58 @@ internal fun ChatModule(app: LabApplication, revealState: RevealState) {
             }
         }
 
+        // 计划模式横幅（v12）：会话处于只读期时显示；计划落盘后改提示「计划已生成」。
+        // 放在输入区上方（与暂停横幅同列），不挤 ChatHeader（369dp 窄屏已满）。
+        // 旧任务残留卡（进入计划模式前就存在且未完成）→「继续 / 放弃」，不误报计划就绪。
+        PlanModeBanner(
+            onApprove = {
+                val sid = ChatStateHolder.currentSessionId
+                ChatStateHolder.setSessionPlanMode(sid, false)
+                hapticTick()
+                if (sending) {
+                    // 本轮还在只读期里跑（轮首已冻结 planMode）：本轮照旧只读，
+                    // 退出位对下一轮生效 —— 不打断在途轮，也不往队列里塞东西。
+                    Toast.makeText(
+                        ctx,
+                        ctx.getString(R.string.chat_plan_mode_approve_after_turn),
+                        Toast.LENGTH_SHORT,
+                    ).show()
+                } else {
+                    val prompt = ctx.getString(R.string.chat_plan_mode_approve_prompt)
+                    val tb = AgentSessionManager.currentTurn()
+                    appendMsg(true, prompt, turn = tb + 1)
+                    dispatchAi(prompt, tb)
+                }
+            },
+            onExit = {
+                ChatStateHolder.setSessionPlanMode(ChatStateHolder.currentSessionId, false)
+                hapticTick()
+                Toast.makeText(ctx, ctx.getString(R.string.chat_plan_mode_exited_toast), Toast.LENGTH_SHORT).show()
+            },
+            // 继续上一任务：退出计划模式（恢复写权限）并把原目标重发 —— 与暂停横幅
+            // 「恢复 = 重发原文」同一恢复语义，续做轮会接上残留计划卡的剩余步骤。
+            onContinue = { goal ->
+                ChatStateHolder.setSessionPlanMode(ChatStateHolder.currentSessionId, false)
+                hapticTick()
+                if (sending) {
+                    Toast.makeText(
+                        ctx,
+                        ctx.getString(R.string.chat_plan_mode_approve_after_turn),
+                        Toast.LENGTH_SHORT,
+                    ).show()
+                } else {
+                    val tb = AgentSessionManager.currentTurn()
+                    appendMsg(true, goal, turn = tb + 1)
+                    dispatchAi(goal, tb)
+                }
+            },
+            onDiscard = {
+                AgentTaskStore.clear(ctx.applicationContext, ChatStateHolder.currentSessionId)
+                hapticTick()
+                Toast.makeText(ctx, ctx.getString(R.string.chat_plan_mode_stale_discarded), Toast.LENGTH_SHORT).show()
+            },
+        )
+
         // 暂停横幅（2026-11-22）：上一轮在轮边界被长按停止键挂起 —— 半截正文已落盘，
         // 恢复 = 重发该轮原文（dispatchAi 原路重派）。BrewWarning 橙（需注意但非错误，
         // 与定时/警示同族）。
@@ -2615,6 +2760,9 @@ internal fun ChatModule(app: LabApplication, revealState: RevealState) {
                 inputFocus = inputFocus,
                 programMode = programMode,
                 programLabel = latestRun?.label,
+                // 快捷指令图标（chip 行）打开菜单用的打点：父级直接把 input 填成 "/"
+                // 不经过 TextField.onValueChange，slashDismissed 不会自己复位 —— 靠它推开菜单
+                slashOpenTick = slashOpenTick,
             )
             ChatInputDockSeat() // B2：输入区 dock seat——空座=原 Spacer(8.dp)，见 DshSeatHost
             // 下层工具行：左＝供应商图标（已配置则画该品牌图标，未配置默认云图标）+ 思考深度（默认自动）
@@ -3014,13 +3162,10 @@ internal fun ChatModule(app: LabApplication, revealState: RevealState) {
         ConfirmClearChatDialog(
             onConfirm = {
                 // ★ 审计修 2026-10-26：clear() 现返回是否真清空；被生成门禁拦下时
-                //   不得连带 clearAgentHistory（否则绕过 H1 竞态保护），并给用户可见提示
-                if (ChatStateHolder.clear()) {
-                    try {
-                        app.cxrL.clearAgentHistory()
-                    } catch (_: Exception) {
-                    }
-                } else {
+                //   不得连带清会话记忆（否则绕过 H1 竞态保护），并给用户可见提示
+                // ★ 2026-12-17：清空对话的统一收口已下沉到 ChatStateHolder.clear() ——
+                //   消息 + AI 上下文记忆 + 该会话任务检查点 + 计划模式一并清，不再由 UI 补刀。
+                if (!ChatStateHolder.clear()) {
                     Toast.makeText(ctx, ctx.getString(R.string.chat_clear_blocked_generating), Toast.LENGTH_SHORT).show()
                 }
                 showClearConfirm = false
@@ -3267,6 +3412,110 @@ private fun WelcomeSuggestion(
 }
 
 /**
+ * 计划模式横幅（v12）：只读调研期的常驻提示 + 出口按钮。
+ *
+ * - 可见性直接读 [ChatStateHolder.currentSessionPlanMode]（会话索引是 SnapshotStateList，
+ *   模式位一变即重组）；
+ * - **三态**（2026-12-17，按任务卡状态区分，不再"进入就清卡"）：
+ *   1. `ready`  — 本模式内 `update_plan` 新落盘的计划（任务卡 updatedAt ≥ 进入时刻）⇒
+ *      「计划已生成」+ 批准执行 / 退出；
+ *   2. `stale`  — 进入计划模式**之前**就存在的未完成任务卡（updatedAt < 进入时刻）⇒
+ *      「上次任务未完成」+ 继续（退出计划模式并重发原目标）/ 放弃（清卡）。
+ *      没有这个区分，刚切模式一句话没说就会误显「计划已生成」（读到的其实是上一任务的卡）；
+ *   3. `else`   — 调研中普通横幅 + 退出。
+ * - 文件读不进组合期每帧做：`remember` 以消息条数 + 最后一条 trace 条数为键，
+ *   新一轮回复落地才重算（够用且不会在主线程反复读盘）。
+ */
+@Composable
+private fun PlanModeBanner(
+    onApprove: () -> Unit,
+    onExit: () -> Unit,
+    onContinue: (String) -> Unit,
+    onDiscard: () -> Unit,
+) {
+    val ctx = LocalContext.current
+    val inPlan = ChatStateHolder.currentSessionPlanMode()
+    if (!inPlan) return
+    val since = ChatStateHolder.currentSessionPlanModeSince()
+    val msgCount = ChatStateHolder.messages.size
+    val lastTraceSize = ChatStateHolder.messages.lastOrNull()?.trace?.size ?: 0
+    // 本地「放弃」打点：放弃后消息数不变，需要本地键立即回到普通横幅
+    var staleCleared by remember { mutableStateOf(false) }
+    val card = remember(inPlan, msgCount, lastTraceSize, staleCleared) {
+        if (staleCleared) {
+            null
+        } else {
+            runCatching { AgentTaskStore.readCard(ctx.applicationContext, ChatStateHolder.currentSessionId) }.getOrNull()
+        }
+    }
+    val planReady = card != null && card.steps.isNotEmpty() && since > 0 && card.updatedAt >= since
+    val staleTask = !planReady && card != null && card.steps.isNotEmpty() && since > 0
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp, vertical = 4.dp)
+            .clip(BrewShapeLarge)
+            .background(BrewInfo.copy(alpha = 0.12f))
+            .border(1.dp, BrewInfo.copy(alpha = 0.5f), BrewShapeLarge)
+            .padding(start = 12.dp, end = 4.dp, top = 2.dp, bottom = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = when {
+                planReady -> stringResource(R.string.chat_plan_mode_ready)
+                staleTask -> stringResource(
+                    R.string.chat_plan_mode_stale_banner,
+                    card.goal.take(24),
+                )
+                else -> stringResource(R.string.chat_plan_mode_banner)
+            },
+            color = BrewInfo,
+            fontSize = 13.sp,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        if (planReady) {
+            // 计划还没出来时不显示「批准执行」（没有可批准的计划，点了只会让模型困惑）；
+            // 计划落盘后才出现，与文案「计划已生成 · 点「批准执行」开始动手」一致。
+            TextButton(onClick = onApprove) {
+                Text(
+                    text = stringResource(R.string.chat_plan_mode_approve),
+                    color = BrewInfo,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            }
+        }
+        if (staleTask) {
+            TextButton(onClick = { onContinue(card.goal) }) {
+                Text(
+                    text = stringResource(R.string.chat_plan_mode_stale_continue),
+                    color = BrewInfo,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            }
+            TextButton(onClick = {
+                staleCleared = true
+                onDiscard()
+            }) {
+                Text(
+                    text = stringResource(R.string.chat_plan_mode_stale_discard),
+                    color = BrewMuted,
+                )
+            }
+        }
+        if (!staleTask) {
+            TextButton(onClick = onExit) {
+                Text(
+                    text = stringResource(R.string.chat_plan_mode_exit),
+                    color = BrewMuted,
+                )
+            }
+        }
+    }
+}
+
+/**
  * 底部输入框 + @知识库 / /指令 两个下拉菜单（2026-11-21 自 ChatModule 拆出）。
  * ChatModule 方法体在 ART 校验器寄存器上限边缘（copy-cat1 VerifyError，装机实测），
  * 输入区整段（BasicTextField + 两菜单 ≈240 行）必须独立成 Composable。
@@ -3282,6 +3531,8 @@ private fun ChatInputField(
     inputFocus: FocusRequester,
     programMode: Boolean,
     programLabel: String?,
+    /** >0 且递增 = 快捷指令图标请求展开 slash 菜单（复位手动关闭态；见调用处注释） */
+    slashOpenTick: Int = 0,
 ) {
     val ctx = LocalContext.current
     var atDismissed by remember { mutableStateOf(false) }
@@ -3304,6 +3555,10 @@ private fun ChatInputField(
     // ⚠️ 与 @ 菜单互斥：输入同时以 / 开头又以 @ 结尾（"/foo@"）时只显示 / 菜单
     //    （两个 popup 同时展开会重叠，见下方 @ 菜单的 expanded 条件）。
     var slashDismissed by remember { mutableStateOf(false) }
+    // 快捷指令图标打开菜单：父级填 "/" 不走 onValueChange，这里补复位（tick 递增即请求展开）
+    LaunchedEffect(slashOpenTick) {
+        if (slashOpenTick > 0) slashDismissed = false
+    }
     // C3（第十一批）：popupSelect 的待选项（非空 = 弹选择器）。值是「命令 + 插件给的选项」。
     var pluginCmdOptions by remember {
         mutableStateOf<Pair<DshCommandLedger.Command, List<DshCommandDispatch.CommandOption>>?>(null)
@@ -3441,28 +3696,68 @@ private fun ChatInputField(
                     slashDismissed = false
                 },
                 SlashCommand(stringResource(R.string.chat_slash_cmd_clear), Icons.Filled.Clear) {
-                    if (ChatStateHolder.messages.isNotEmpty()) onClearRequest()
+                    if (ChatStateHolder.hasClearableContent()) onClearRequest()
                     else Toast.makeText(ctx, ctx.getString(R.string.chat_slash_clear_empty), Toast.LENGTH_SHORT).show()
                     onInputChange("")
                     slashDismissed = false
+                },
+                SlashCommand(
+                    label = stringResource(R.string.chat_slash_cmd_temp),
+                    icon = Icons.Outlined.VisibilityOff,
+                    aliases = listOf("temp"),
+                ) {
+                    // 临时对话（不记忆本会话）：与 /temp 同义
+                    val on = ChatStateHolder.toggleCurrentSessionNoMemory()
+                    onInputChange("")
+                    slashDismissed = false
+                    Toast.makeText(
+                        ctx,
+                        ctx.getString(if (on) R.string.chat_temp_on_toast else R.string.chat_temp_off_toast),
+                        Toast.LENGTH_SHORT,
+                    ).show()
                 },
                 SlashCommand(stringResource(R.string.chat_slash_cmd_summary), Icons.Outlined.Summarize) {
                     onInputChange(ctx.getString(R.string.chat_slash_summary_prompt))
                     onSend()
                     slashDismissed = false
                 },
-                SlashCommand(stringResource(R.string.chat_slash_cmd_plan), Icons.AutoMirrored.Outlined.MenuBook) {
-                    onInputChange(ctx.getString(R.string.chat_slash_plan_prompt))
-                    onSend()
+                SlashCommand(
+                    label = stringResource(R.string.chat_slash_cmd_plan),
+                    // 清单图标（与输入栏上方的计划入口 PlanChip、过程里的 PLAN 步骤同款）：
+                    // 原来用 MenuBook 与「知识库」按钮撞车（2026-12-17 用户反馈）。
+                    icon = Icons.Outlined.Checklist,
+                    aliases = listOf("plan"),
+                ) {
+                    // 计划模式（v12）：菜单项 = 切换当前会话只读期模式位（与手打 /plan 同义）。
+                    // 不再自动发送固定提示词 —— 清空输入框，由用户直接说自己的任务。
+                    val sid = ChatStateHolder.currentSessionId
+                    val targetSid = if (sid.isNotBlank() && ChatStateHolder.sessions.any { it.id == sid }) {
+                        sid
+                    } else {
+                        ChatStateHolder.newSession()
+                    }
+                    val on = !ChatStateHolder.sessionPlanMode(targetSid)
+                    ChatStateHolder.setSessionPlanMode(targetSid, on)
+                    onInputChange("")
                     slashDismissed = false
+                    Toast.makeText(
+                        ctx,
+                        ctx.getString(
+                            if (on) R.string.chat_plan_mode_on_toast else R.string.chat_plan_mode_exited_toast,
+                        ),
+                        Toast.LENGTH_SHORT,
+                    ).show()
                 },
             )
 
-            // 输入 "/xxx" 时按名字/描述过滤（没打完也能缩小范围）；裸 "/" 列全部
+            // 输入 "/xxx" 时按名字/描述/别名过滤（没打完也能缩小范围）；裸 "/" 列全部
             val visibleCommands = if (slashQuery.isBlank()) {
                 slashCommands
             } else {
-                slashCommands.filter { it.label.contains(slashQuery) }
+                slashCommands.filter { cmd ->
+                    cmd.label.contains(slashQuery) ||
+                        cmd.aliases.any { it.contains(slashQuery, ignoreCase = true) }
+                }
             }
             val visibleSkills = if (slashQuery.isBlank()) {
                 slashSkills

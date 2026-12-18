@@ -39,8 +39,16 @@ internal object PageScope {
      *
      * 为什么不用 `DENY_TOOLS` 表达危险：`RULES.md §AIUI` 把那张表钉在「技术故障类」，
      * 并要求"不做逐工具安全判断"（安全边界归 `isEnabled` 总开关）。
+     *
+     * ## 2026-12-17 第 2 步 B 拍板：`DOMAIN_DSH`（宿主插件工具）**整域不对页面开放**
+     * `dsh__*` 是第三方宿主插件经 `ctx.tools.register` 注册进来的动态工具，语义上属于
+     * 「AI 对话里模型用的扩展」，而 AIUI 页面是第三方制品、没有需要跨插件调度的场景：
+     * 给它一个能弹审批确认的入口只有成本没有收益（而且页面调用同样是“看不见的过程”）。
+     * 因此本集合改为 `DOMAIN_ALL - DOMAIN_DSH`（唯一产地仍是这里：`ToolGateway.listAllowed`
+     * 的能力发现与 `PageScopeGuard` 的准入共用同一份）。对话 / 计划 / 眼镜路径不受影响，
+     * 宿主插件工具照常走 `DshHostToolProvider` → 对话装配 → 审批。
      */
-    val ALLOWED_DOMAINS: Set<String> = ToolRegistry.DOMAIN_ALL
+    val ALLOWED_DOMAINS: Set<String> = ToolRegistry.DOMAIN_ALL - ToolRegistry.DOMAIN_DSH
 
     /**
      * 例外：不开放给页面的工具。

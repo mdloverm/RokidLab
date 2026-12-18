@@ -48,6 +48,14 @@ internal object PluginClassifier {
          * 与 [DESKTOP_ONLY] 的区别：价值在色板数据本身，不在 Cordis UI。
          */
         THEME,
+        /**
+         * 宿主半插件型（2026-12-17，P2 第 2 步 B）：清单声明 cordis 挂载层（`dsh.bundle.patch`）
+         * 且无 client 入口 —— 交 Lab 内置翻译器在 proot 里运行（见 DshHostTranslatorRuntime）：
+         * `ctx.tools.register` 的工具接进 ToolRegistry（默认关、调用仍过审批），
+         * `ctx.systemPrompt.section` 走尾消息注入；未翻译的 `inject` 服务会让该行被跳过。
+         * 与 [DESKTOP_ONLY] 的区别：它不需要桌面 UI 宿主，Lab 的翻译器就是它的宿主。
+         */
+        HOST,
         /** hook/策略型 → 人工映射成 ToolGuard，不自动执行 Cordis 代码 */
         GUARD_MAPPING,
         /** 桌面 UI / 皮肤 / 面板 → 明确标「仅桌面端」，不接 */
@@ -180,6 +188,126 @@ internal object PluginClassifier {
         return Route(Target.UNKNOWN, Confidence.LOW, "索引无类型字段，无法从元数据判断插件能力", hint)
     }
 
+    // ═══════════════════ L0 清单翻译（2026-12-16） ═══════════════════
+
+    /**
+     * 用 [DshManifest] 读出的**结构化字段**定性（不扫原文）。
+     *
+     * 与 [fromIndex] 的分工：索引没有类型字段，只能按名字/描述猜；清单里有作者亲手写的
+     * `keywords` / `dsh.client.inject` / `bin` / `dependencies` / `files`，是**声明的证据**。
+     * 所以这里只读字段，不再做「索引描述里出现 theme 就算主题包」这类子串扫描——那正是分类
+     * 「像编的」的来源（实测描述写 "supports dark theme and light theme" 的插件会被误判成主题包）。
+     * 文本短语只用于**清单自己写的 description**（作者声明）；索引描述一律不参与。
+     *
+     * 判定顺序沿用既有优先级：桌宠 → 侧栏 → 壁纸 → 主题 → MCP → 技能 → 未命中。
+     * 两处刻意收紧：
+     * - **MCP** 只认 `bin` 带 mcp / 包名以 `-mcp` 结尾或含 `mcp-server` / 依赖
+     *   `@modelcontextprotocol/` 系包——`keywords` 里有 "mcp" 不算（`dsh-skill-mcp-market`
+     *   这类「MCP 市场」插件就是这样误报的）。
+     * - **SKILL** 只认清单里随包声明了 `SKILL.md`（`files` / `exports`）——`keywords: ["skills"]`
+     *   是技能管理器的常见写法，不是技能包。
+     */
+    fun fromFacts(
+        plugin: DshPluginIndex.Plugin,
+        facts: DshManifest.Facts,
+    ): Route {
+        val hint = plugin.versions.firstOrNull()?.let { sourceHintOf(it.source, plugin.name) }
+        val nameLower = plugin.name.lowercase()
+        val tokens = nameLower.split('-', '_', '.', '/', '@').filter { it.isNotBlank() }
+        val kws = facts.keywords.map { it.lowercase() }
+        val kwTokens = kws.flatMap { k -> k.split('-', '_', '.', ' ').filter { it.isNotBlank() } }
+        // 只看**清单自己写的** description（作者声明）；索引描述是聚合站文案（「supports dark theme」），
+        // 拿它当证据就回到「按描述猜」的老路——有清单时索引线索一律不作数。
+        val desc = facts.description.orEmpty().lowercase()
+
+        fun anyKw(vararg words: String): Boolean =
+            kws.any { it in words } || kwTokens.any { it in words }
+
+        val mcpBin = facts.binNames.firstOrNull { it.contains("mcp", ignoreCase = true) }
+        val mcpDeclared = nameLower.endsWith("-mcp") ||
+            nameLower.contains("mcp-server") || nameLower.contains("mcp_server") ||
+            mcpBin != null || facts.usesMcpSdk
+
+        // ① 桌宠（先于一切：desktop-pet 同时含 desktop 词，价值在素材不在 Cordis UI）
+        if (tokens.any { it == "pet" || it == "pets" || it == "mascot" } ||
+            anyKw("desktop-pet", "pet", "pets", "mascot", "virtual-pet", "桌宠", "电子宠物") ||
+            containsAny(desc, PET_PHRASES)
+        ) {
+            return Route(
+                Target.PET_SKIN, Confidence.MEDIUM,
+                "清单声明桌宠（包名 token / keywords 命中）：提取包内素材作为 Lab 桌宠皮肤（形象可搬，动画帧为 Lab 原生）", hint,
+            )
+        }
+        // ② 侧栏：dsh.client.inject 依赖侧栏模块是最硬的证据（结构性依赖，不是命名习惯）
+        val injectSidebar = facts.clientInject.firstOrNull { it.contains("sidebar", ignoreCase = true) }
+        if (injectSidebar != null) {
+            return Route(
+                Target.SIDEBAR, Confidence.HIGH,
+                "清单 dsh.client.inject 依赖侧栏模块（$injectSidebar）：客户端半注册侧栏插槽，可在 Lab WebView 运行", hint,
+            )
+        }
+        if (tokens.any { it == "sidebar" || it == "sidepanel" } ||
+            anyKw("sidebar", "side-panel", "sidepanel", "侧栏", "侧边栏")
+        ) {
+            return Route(
+                Target.SIDEBAR, Confidence.MEDIUM,
+                "清单声明侧栏（包名 token / keywords 命中）：客户端半可在 Lab WebView 运行，宿主半不运行", hint,
+            )
+        }
+        // ③ 壁纸资产（声明 MCP 的除外——wallpaper 下载型 MCP 服务器比壁纸字样更具体）
+        if (!mcpDeclared && (tokens.any { it == "wallpaper" || it == "wallpapers" } ||
+                anyKw("wallpaper", "wallpapers", "壁纸")
+                || containsAny(desc, WALLPAPER_WORDS))
+        ) {
+            return Route(
+                Target.WALLPAPER, Confidence.MEDIUM,
+                "清单声明壁纸资产（包名 token / keywords / 描述命中）：提取包内图片为 Lab 聊天背景（提取时验证真壁纸）", hint,
+            )
+        }
+        // ④ 配色/主题
+        if (!mcpDeclared && (tokens.any { it == "theme" || it == "themes" || it == "skin" || it == "skins" } ||
+                anyKw("theme", "themes", "skin", "skins", "color-theme", "color-scheme", "主题", "皮肤", "配色")
+                || containsAny(desc, THEME_HINT_WORDS))
+        ) {
+            return Route(
+                Target.THEME, Confidence.MEDIUM,
+                "清单声明主题/皮肤（包名 token / keywords 命中）：提取 CSS 变量为 Lab 全局配色（提取时验证真配色）", hint,
+            )
+        }
+        // ⑤ MCP 服务端
+        if (mcpDeclared) {
+            val why = when {
+                facts.usesMcpSdk -> "清单依赖 @modelcontextprotocol/*"
+                mcpBin != null -> "清单 bin 声明 MCP 可执行入口（$mcpBin）"
+                else -> "包名声明 MCP 服务端（-mcp 结尾或含 mcp-server）"
+            }
+            return Route(Target.MCP, Confidence.MEDIUM, "$why；可在 McpServersPage 手动配置", hint)
+        }
+        // ⑥ 技能包：只认随包声明的 SKILL.md
+        if (facts.skillFileDeclared) {
+            return Route(Target.SKILL, Confidence.HIGH, "清单随包声明含 SKILL.md（files/exports）", hint)
+        }
+        // ⑦ 宿主半插件（2026-12-17 第 2 步 B）：声明 cordis 挂载层且无 client 入口 ⇒ Lab 内置
+        // 翻译器可运行宿主半（tools.register / systemPrompt.section，仍受审批与默认关约束）。
+        // ⚠️ 只认「无 client 入口」的纯宿主半：同时带 client 的通用插件客户端半跑不了，
+        // 装上也是半残（仍是 UNKNOWN，不给安装钮）；confidence 只给 MEDIUM——patch 内容
+        // 清单里看不到（npm /latest 只有 manifest），桌面宿主依赖要等 tarball 里 patch 文本
+        // 或翻译器 apply 结果才见分晓（安装后 /state 的 failed/skipped 行如实呈现）。
+        if (!facts.hasClientEntry && facts.bundlePatch) {
+            return Route(
+                Target.HOST, Confidence.MEDIUM,
+                "仅宿主半（清单声明 dsh.bundle.patch 且无 client 入口）：由 Lab 内置翻译器运行（工具注册 / 提示词段；未翻译的 inject 服务会跳过）",
+                hint,
+            )
+        }
+        val reason = if (facts.hasClientEntry) {
+            "清单未命中任何 Lab 通道信号（通用客户端插件；Lab 只支持 MCP/技能/侧栏/桌宠/壁纸/主题/宿主插件）"
+        } else {
+            "清单未命中任何 Lab 通道信号（无 client 入口，也未声明 dsh.bundle.patch 宿主挂载层）"
+        }
+        return Route(Target.UNKNOWN, Confidence.LOW, reason, hint)
+    }
+
     /**
      * 第二级：拿到包内文本后定性。
      * [packageJson] 是插件的 package.json 原文（含 `dsh.bundle` 声明）；
@@ -187,16 +315,33 @@ internal object PluginClassifier {
      * [clientText] 是包内 client.js 的原文（可为 null——只有下载过 tarball 的链路才有，
      * 侧栏插槽注册指纹只出现在 client.js 里）。
      *
-     * ⚠️ 这里也**不执行任何 JS**，只做关键词判定。真正的 MCP stdio 命令最终由用户在
+     * ⚠️ 这里也**不执行任何 JS**，只做关键词/字段判定。真正的 MCP stdio 命令最终由用户在
      * McpServersPage 里确认后填写——第三方插件的启动命令不能由猜测自动生成。
+     *
+     * 2026-12-16：`packageJson` 不再当原文 haystack 扫描，交 [DshManifest] → [fromFacts]；
+     * 只有 `patchText` / `clientText`（tarball 内文件）才继续做文本扫描——
+     * 前者是挂载声明，后者是插槽注册指纹，都在 tarball 里、清单里没有。
      */
     fun fromManifest(
         plugin: DshPluginIndex.Plugin,
         packageJson: String?,
         patchText: String?,
         clientText: String? = null,
+    ): Route = fromManifestWithFacts(
+        plugin,
+        packageJson?.let { DshManifest.parse(it) },
+        patchText,
+        clientText,
+    )
+
+    /** [fromManifest] 的结构化版本（[facts] 已解析好时免重复解析，UI 列表逐条判定走这条）。 */
+    internal fun fromManifestWithFacts(
+        plugin: DshPluginIndex.Plugin,
+        facts: DshManifest.Facts?,
+        patchText: String? = null,
+        clientText: String? = null,
+        descriptionHint: String? = null,
     ): Route {
-        val text = listOfNotNull(packageJson, patchText).joinToString("\n").lowercase()
         val hint = plugin.versions.firstOrNull()?.let { sourceHintOf(it.source, plugin.name) }
 
         // 侧栏插槽指纹必须先于桌面宿主硬否定：侧栏插件本身就经 ctx.slots 注册，
@@ -208,43 +353,50 @@ internal object PluginClassifier {
                 "client.js 注册侧栏插槽（sidebar.panellist / sidebarRightTabs 等）；可提取为 Lab 侧边栏信息卡", hint,
             )
         }
-        // 壁纸资产线索（2026-11-23）：必须先于桌面宿主硬否定——真壁纸主题包本身就是经
-        // ctx.slots 挂进 dsh 桌面的，先判桌面会把整个壁纸通道堵死。同时声明 MCP 的除外
-        // （wallpaper 下载型 MCP 服务器比壁纸字样更具体）。
-        if (containsAny(text, WALLPAPER_WORDS) && !containsAny(text, MCP_WORDS)) {
-            return Route(
-                Target.WALLPAPER, Confidence.MEDIUM,
-                "包内声明壁纸资产线索；提取为聊天背景（提取时验证真壁纸）", hint,
-            )
+        // patch 文本（cordis.patch.yml）：组合挂载声明，只扫 patch 本身。
+        if (patchText != null) {
+            val ptext = patchText.lowercase()
+            // 壁纸/主题必须先于桌面宿主硬否定——真壁纸主题包本身就是经 ctx.slots 挂进
+            // dsh 桌面的，先判桌面会把整条壁纸通道堵死。同时声明 MCP 的除外。
+            if (containsAny(ptext, WALLPAPER_WORDS) && !containsAny(ptext, MCP_WORDS)) {
+                return Route(
+                    Target.WALLPAPER, Confidence.MEDIUM,
+                    "patch 声明壁纸资产线索；提取为聊天背景（提取时验证真壁纸）", hint,
+                )
+            }
+            if (containsAny(ptext, THEME_WORDS) && !containsAny(ptext, MCP_WORDS)) {
+                return Route(
+                    Target.THEME, Confidence.MEDIUM,
+                    "patch 声明主题/皮肤线索；可提取 CSS 变量为 Lab 全局配色（提取时验证真配色）", hint,
+                )
+            }
+            // 桌面宿主服务：命中即为硬否定，不因为同时出现 mcp 而放行。
+            if (containsAny(ptext, DESKTOP_SERVICE_WORDS)) {
+                return Route(Target.DESKTOP_ONLY, Confidence.HIGH, "patch 声明依赖桌面宿主服务（ctx.slots/forgePanel 等）", hint)
+            }
+            // Cordis hook/策略型：命中 dsh-base 的守卫/拦截事件，不能直接照搬到 Lab。
+            if (containsAny(ptext, GUARD_WORDS)) {
+                return Route(Target.GUARD_MAPPING, Confidence.HIGH, "patch 挂载 tools/* 或 agent/* 守卫事件，需人工映射成 ToolGuard", hint)
+            }
+            if (containsAny(ptext, MCP_WORDS) || plugin.name.lowercase().endsWith("-mcp")) {
+                return Route(Target.MCP, Confidence.HIGH, "patch 声明 MCP 服务；可在 McpServersPage 手动配置", hint)
+            }
+            if (containsAny(ptext, SKILL_WORDS)) {
+                return Route(Target.SKILL, Confidence.HIGH, "patch 声明 SKILL.md 载体；可走 SkillFetcher 安装", hint)
+            }
         }
-        // 配色/主题线索（2026-11-24 配色通道）：必须先于桌面宿主硬否定——主题包本身就经
-        // ctx.slots 挂进 dsh 桌面的。真伪由导入器解包后定性（无可识别 CSS 变量会如实失败）。
-        if (containsAny(text, THEME_WORDS) && !containsAny(text, MCP_WORDS)) {
-            return Route(
-                Target.THEME, Confidence.MEDIUM,
-                "包内声明主题/皮肤线索；可提取 CSS 变量为 Lab 全局配色（提取时验证真配色）", hint,
-            )
-        }
-        // 桌面宿主服务：命中即为硬否定，不因为同时出现 mcp 而放行。
-        if (containsAny(text, DESKTOP_SERVICE_WORDS)) {
-            return Route(Target.DESKTOP_ONLY, Confidence.HIGH, "包内声明依赖桌面宿主服务（ctx.slots/forgePanel 等）", hint)
-        }
-        // Cordis hook/策略型：命中 dsh-base 的守卫/拦截事件，不能直接照搬到 Lab。
-        if (containsAny(text, GUARD_WORDS)) {
-            return Route(Target.GUARD_MAPPING, Confidence.HIGH, "包内挂载 tools/* 或 agent/* 守卫事件，需人工映射成 ToolGuard", hint)
-        }
-        // MCP：patch 里挂了 mcp 服务或包名以 mcp 结尾。
-        if (containsAny(text, MCP_WORDS) || plugin.name.lowercase().endsWith("-mcp")) {
-            return Route(Target.MCP, Confidence.HIGH, "包内声明 MCP 服务；可在 McpServersPage 手动配置", hint)
-        }
-        // SKILL：明确含 SKILL.md 路径或 skill provider。
-        if (containsAny(text, SKILL_WORDS)) {
-            return Route(Target.SKILL, Confidence.HIGH, "包内含 SKILL.md；可走 SkillFetcher 安装", hint)
+        // 清单事实（结构化字段）
+        if (facts != null) {
+            val r = fromFacts(plugin, facts)
+            if (r.target != Target.UNKNOWN) return r
+            // 事实未命中：声明了 cordis 字段就是「纯宿主/通用客户端插件」的明确结论，不再猜；
+            // 完全不是 cordis 插件的普通 npm 包（无 dsh.*/无 client 入口）才退回索引线索。
+            if (facts.bundlePatch || facts.hasClientEntry) return r
         }
         // package.json 声明了 dsh.bundle 但仍无法定性 —— 退回索引判定，保留它原有的置信度。
         // ⚠️ 不要在这里写死 LOW：索引线索本来给的是 MEDIUM（如 mcp-server），
         // manifest 没提供新信息 ≠ 线索变弱了，覆盖它属于「把可用信息弄丢」。
-        return fromIndex(plugin).copy(
+        return fromIndex(plugin, descriptionHint).copy(
             reason = "包内无可识别的 MCP/SKILL/guard/桌面 挂载声明，沿用索引线索",
         )
     }

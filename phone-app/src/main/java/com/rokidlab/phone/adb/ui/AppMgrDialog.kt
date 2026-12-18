@@ -67,6 +67,9 @@ fun AppMgrDialog(
         // 提取进度（0f~1f）与进行中标志：从眼镜拉 APK 是秒级到分钟级的长操作，必须有可见反馈
         var extractProgress by remember { mutableStateOf(0f) }
         var extracting by remember { mutableStateOf(false) }
+        // 操作执行中标志：卸载/停用等经蓝牙 ADB 是秒级长操作，期间必须给出可见反馈并禁用按钮，
+        // 避免用户以为没点上而连点（会重复卸载/启动）
+        var actionBusy by remember { mutableStateOf(false) }
 
         val filtered = if (search.isBlank()) packages else packages.filter { it.contains(search, ignoreCase = true) }
         val isSelectedFrozen = selectedPkg.isNotEmpty() && (selectedPkg in disabledPkgs)
@@ -83,6 +86,9 @@ fun AppMgrDialog(
             kotlin.runCatching {
                 scope.launch {
                     loading = true; selectedPkg = ""
+                    // 必须先失效包名缓存：listPackages 有 60s TTL，直接刷新会拿到旧列表，
+                    // 表现为「卸载后点了刷新列表也不变」
+                    withContext(Dispatchers.IO) { c.invalidatePackageCache() }
                     try { packages = withContext(Dispatchers.IO) { c.listPackages(showSystem) } } catch (e: Throwable) { Log.w("AppMgr", "refreshAll listPackages FAILED: ${e.message}") }
                     try { disabledPkgs = withContext(Dispatchers.IO) { c.listDisabledPackages() } } catch (e: Throwable) { Log.w("AppMgr", "refreshAll listDisabled FAILED: ${e.message}") }
                     loading = false
@@ -91,31 +97,37 @@ fun AppMgrDialog(
         }
 
         fun doAction(action: suspend (String) -> String, pkg: String, shouldRefresh: Boolean = true) {
+            if (actionBusy) return
             kotlin.runCatching {
+                actionBusy = true
                 scope.launch(Dispatchers.IO) {
                     try {
                         val result = action(pkg)
                         withContext(Dispatchers.Main) {
                             statusMsg = result.lines().firstOrNull { it.isNotBlank() } ?: ctx.getString(R.string.done_label)
+                            actionBusy = false
                             if (shouldRefresh) refreshAll("after_action")
                         }
                     } catch (e: Throwable) {
-                        withContext(Dispatchers.Main) { statusMsg = "${ctx.getString(R.string.error_label)}: ${e.message}" }
+                        withContext(Dispatchers.Main) {
+                            statusMsg = "${ctx.getString(R.string.error_label)}: ${e.message}"
+                            actionBusy = false
+                        }
                     }
                 }
             }
         }
 
         @Composable
-        fun ActionButton(label: String, color: Color, onClick: () -> Unit) {
+        fun ActionButton(label: String, color: Color, enabled: Boolean = true, onClick: () -> Unit) {
             Box(
                 Modifier.height(36.dp).clip(BrewShapeSmall)
-                    .background(color.copy(alpha = 0.12f))
-                    .border(1.dp, color.copy(alpha = 0.6f), BrewShapeSmall)
-                    .clickable(onClick = onClick)
+                    .background(color.copy(alpha = if (enabled) 0.12f else 0.05f))
+                    .border(1.dp, color.copy(alpha = if (enabled) 0.6f else 0.2f), BrewShapeSmall)
+                    .clickable(enabled = enabled, onClick = onClick)
                     .padding(horizontal = 12.dp),
                 contentAlignment = Alignment.Center,
-            ) { Text(label, color = color, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, maxLines = 1) }
+            ) { Text(label, color = if (enabled) color else color.copy(alpha = 0.35f), fontSize = 12.sp, fontWeight = FontWeight.SemiBold, maxLines = 1) }
         }
 
         // ── 提取目录选择器（SAF）：让用户把 APK 存到自选的手机目录 ──
@@ -221,12 +233,12 @@ fun AppMgrDialog(
                         Text(selectedPkg, color = BrewCoral, fontSize = 13.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         Spacer(Modifier.height(6.dp))
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            ActionButton(ctx.getString(R.string.launch), BrewCoral) { doAction({ c.launchApp(it) }, selectedPkg) }
-                            ActionButton(ctx.getString(R.string.uninstall), BrewPurple) { doAction({ c.uninstallApp(it) }, selectedPkg) }
-                            ActionButton(if (isSelectedFrozen) ctx.getString(R.string.unfreeze) else ctx.getString(R.string.freeze), if (isSelectedFrozen) BrewTeal else BrewAmber) {
+                            ActionButton(ctx.getString(R.string.launch), BrewCoral, enabled = !actionBusy) { doAction({ c.launchApp(it) }, selectedPkg) }
+                            ActionButton(ctx.getString(R.string.uninstall), BrewPurple, enabled = !actionBusy) { doAction({ c.uninstallApp(it) }, selectedPkg) }
+                            ActionButton(if (isSelectedFrozen) ctx.getString(R.string.unfreeze) else ctx.getString(R.string.freeze), if (isSelectedFrozen) BrewTeal else BrewAmber, enabled = !actionBusy) {
                                 if (isSelectedFrozen) doAction({ c.enableApp(it) }, selectedPkg) else doAction({ c.disableApp(it) }, selectedPkg)
                             }
-                            ActionButton(ctx.getString(R.string.extract), BrewPink) {
+                            ActionButton(ctx.getString(R.string.extract), BrewPink, enabled = !actionBusy && !extracting) {
                                 extractPkg = selectedPkg
                                 dirPickerLauncher.launch(null)
                             }
@@ -239,6 +251,23 @@ fun AppMgrDialog(
 
             // ── 状态消息 ──
             if (statusMsg.isNotEmpty()) { Spacer(Modifier.height(4.dp)); Text("  $statusMsg", color = if (statusMsg.startsWith(ctx.getString(R.string.error_label))) BrewRed else BrewCoral, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis) }
+
+            // ── 操作执行中：蓝牙 ADB 往返是秒级长操作，必须有进行中反馈（否则看起来像点了没反应） ──
+            if (actionBusy) {
+                Spacer(Modifier.height(4.dp))
+                val spinTransition = rememberInfiniteTransition(label = "actionSpin")
+                val spinAngle by spinTransition.animateFloat(initialValue = 0f, targetValue = 360f, animationSpec = infiniteRepeatable(tween(900, easing = LinearEasing)), label = "actionAngle")
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(horizontal = 2.dp)) {
+                    Icon(
+                        Icons.Outlined.Refresh,
+                        contentDescription = null,
+                        tint = BrewCoral,
+                        modifier = Modifier.size(13.dp).graphicsLayer { rotationZ = spinAngle },
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text(ctx.getString(R.string.action_running), color = BrewCoral.copy(alpha = 0.8f), fontSize = 12.sp)
+                }
+            }
 
             // ── 提取进度：拉取期间显示百分比与进度条 ──
             if (extracting) {

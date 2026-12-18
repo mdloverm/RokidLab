@@ -86,4 +86,34 @@ class RememberedApprovalTest {
     fun `guard only speaks for conversation source`() {
         assertEquals(setOf(ToolSource.CONVERSATION), RememberedApprovalGuard().sources)
     }
+
+    // ── ApprovedToolMemory：可查可撤销（2026-12-17 收口） ──
+
+    @Test
+    fun `list exposes all remembered tools in insertion order`() {
+        ApprovedToolMemory.add("install_packages")
+        ApprovedToolMemory.add("send_sms")
+        assertEquals(listOf("install_packages", "send_sms"), ApprovedToolMemory.list())
+    }
+
+    @Test
+    fun `remove revokes a single tool and guard stops allowing it`() {
+        ApprovedToolMemory.add("install_packages")
+        assertTrue(ApprovedToolMemory.remove("install_packages"))
+        assertFalse(ApprovedToolMemory.contains("install_packages"))
+        // 撤销后 guard 不再放行（回落到"不插嘴"，交给后续确认环节）
+        assertNull(RememberedApprovalGuard().evaluate(ctx()))
+        // 再撤一次返回 false（幂等）
+        assertFalse(ApprovedToolMemory.remove("install_packages"))
+    }
+
+    @Test
+    fun `clear revokes everything`() {
+        ApprovedToolMemory.add("install_packages")
+        ApprovedToolMemory.add("send_sms")
+        ApprovedToolMemory.clear()
+        assertTrue(ApprovedToolMemory.list().isEmpty())
+        assertFalse(ApprovedToolMemory.contains("install_packages"))
+        assertFalse(ApprovedToolMemory.contains("send_sms"))
+    }
 }

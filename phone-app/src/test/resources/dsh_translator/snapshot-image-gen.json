@@ -1,0 +1,128 @@
+{
+  "ok": true,
+  "workDir": "/tmp/dsht-tool-image-gen",
+  "dshHome": "/tmp/dsht-tool-image-gen/.dsh-home",
+  "plugin": {
+    "name": "dsh-tool-image-gen",
+    "version": "0.1.0"
+  },
+  "rows": [
+    {
+      "id": "image-gen",
+      "name": "dsh-tool-image-gen",
+      "pluginName": "image-gen",
+      "status": "applied",
+      "error": null,
+      "inject": [
+        "tools",
+        "attachments"
+      ],
+      "missingInject": [],
+      "tools": [
+        "image_gen",
+        "image_upload"
+      ],
+      "sections": []
+    }
+  ],
+  "tools": [
+    {
+      "name": "image_gen",
+      "description": "Generate images through the ToAPIs GPT-Image-2 API (async: submit task, poll, download). Write the prompt first; prefer the gpt-image-2-style-library skill for production-quality prompts. Supports text-to-image and, with referenceImages (public URLs), image-to-image. Downloads results into the workspace generated/ directory and returns local paths plus remote URLs.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "prompt": {
+            "description": "The full image-generation prompt (use the style library to build it).",
+            "type": "string"
+          },
+          "size": {
+            "description": "Aspect ratio; defaults to the configured value.",
+            "type": "string",
+            "enum": [
+              "1:1",
+              "3:2",
+              "2:3",
+              "4:3",
+              "3:4",
+              "5:4",
+              "4:5",
+              "16:9",
+              "9:16",
+              "2:1",
+              "1:2",
+              "21:9",
+              "9:21"
+            ]
+          },
+          "resolution": {
+            "description": "Resolution tier 1k/2k/4k; defaults to the configured value.",
+            "type": "string",
+            "enum": [
+              "1k",
+              "2k",
+              "4k"
+            ]
+          },
+          "n": {
+            "description": "Number of images; defaults to 1.",
+            "type": "integer"
+          },
+          "referenceImages": {
+            "description": "Optional reference images for image-to-image generation: public URLs or local file paths (local files are uploaded automatically).",
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "required": [
+          "prompt"
+        ]
+      },
+      "plugin": "image-gen"
+    },
+    {
+      "name": "image_upload",
+      "description": "Upload a local image file to ToAPIs and return a public URL, usable as a reference image in image_gen (image-to-image / style transfer) or any image API. Accepts jpg/png/webp/gif up to 10MB.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "filePath": {
+            "description": "Absolute or relative path to the local image file.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "filePath"
+        ]
+      },
+      "plugin": "image-gen"
+    }
+  ],
+  "sections": [],
+  "promptText": "",
+  "servicesUsed": {
+    "tools.register": 2
+  },
+  "logs": [
+    {
+      "at": "2026-12-16T13:41:53.684Z",
+      "level": "info",
+      "plugin": "image-gen",
+      "message": "tools.register(image_gen) params=5"
+    },
+    {
+      "at": "2026-12-16T13:41:53.685Z",
+      "level": "info",
+      "plugin": "image-gen",
+      "message": "tools.register(image_upload) params=1"
+    },
+    {
+      "at": "2026-12-16T13:41:53.685Z",
+      "level": "info",
+      "plugin": "image-gen",
+      "message": "apply(ctx, config) returned"
+    }
+  ]
+}

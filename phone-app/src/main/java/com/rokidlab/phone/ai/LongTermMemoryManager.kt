@@ -101,8 +101,84 @@ object LongTermMemoryManager {
      * v3：memories 增加 embedding / embedding_model 列（语义向量检索）。
      * v4：memories 增加 importance / access_count / last_accessed 列（mem0 风格价值评分淘汰，
      * 见 [MemoryScoring]）——老数据全部落默认值（重要度 0.5 / 从未访问），语义正好。
+     * v5：memories 增加 source 列（记忆来源，管理页展示"为什么/从哪记住的"；
+     * 2026-12-17 记忆边界收口）——老数据落空串 → 展示为「较早记录」。
+     * v6：memories 增加 group_id 列（分组作用域，2026-12-17 对齐 Claude/ChatGPT Projects）：
+     * 空串 = 账户级（全局/未分组共享）；非空 = 该分组（项目）自己的记忆，组内所有会话共享、
+     * 其他分组看不到。老数据落空串（迁移前所有记忆本来就是全局的）——语义正好。
      */
-    internal const val DB_VERSION = 4
+    internal const val DB_VERSION = 6
+
+    /**
+     * 记忆的分组作用域：账户级（全局）的 group_id 值。
+     * 未分组会话写入的记忆、工具失败沉淀的教训、以及升级前的老数据都落在这里。
+     */
+    const val GROUP_GLOBAL = ""
+
+    /**
+     * 一次请求/一次工具调用的记忆作用域（对齐 Claude Projects 的「项目记忆 + 账户记忆」）。
+     *
+     * @property visibleGroups 可被注入/检索/列举的 group_id 集合：永远包含 [GROUP_GLOBAL]
+     *   （除非分组关了「使用账户记忆」），包含当前分组则意味着组内会话共享本组记忆。
+     * @property writeGroup 新记忆的默认归属（空串 = 账户级；未分组会话恒为空串）。
+     */
+    data class Scope(
+        val visibleGroups: Set<String>,
+        val writeGroup: String,
+    )
+
+    /** 账户级作用域（未分组会话 / 单测 / 兜底）：只看全局记忆、写全局 */
+    fun accountScope(): Scope = Scope(setOf(GROUP_GLOBAL), GROUP_GLOBAL)
+
+    /**
+     * 按分组 id 解析作用域：
+     *  - 未分组（空串）→ 只看账户记忆；
+     *  - 有分组 → 看「本组 + 账户」（分组关了「使用账户记忆」则只看本组），新记忆归本组。
+     */
+    fun scopeForGroup(groupId: String): Scope {
+        val gid = groupId.trim()
+        if (gid.isEmpty()) return accountScope()
+        val useAccount = runCatching {
+            com.rokidlab.phone.store.ChatStateHolder.groupUseAccountMemory(gid)
+        }.getOrDefault(true)
+        return Scope(
+            visibleGroups = if (useAccount) setOf(GROUP_GLOBAL, gid) else setOf(gid),
+            writeGroup = gid,
+        )
+    }
+
+    /** 按会话 id 解析作用域（取该会话所属分组；查不到按未分组兜底） */
+    fun scopeForSession(sessionId: String): Scope {
+        val gid = runCatching {
+            com.rokidlab.phone.store.ChatStateHolder.sessionGroupId(sessionId)
+        }.getOrDefault(GROUP_GLOBAL)
+        return scopeForGroup(gid)
+    }
+
+    /**
+     * 记忆来源（仅用于向用户解释"这条是怎么来的"，不参与检索）。
+     * 新增来源时同步 [AgentSectionPage]/[MemoryManageDialog] 的标签映射。
+     */
+    /** 用户自己手动写/改的（设置页添加等） */
+    const val SOURCE_USER = "user"
+    /** AI 在对话中调用 manage_memory 记住的 */
+    const val SOURCE_AI = "ai"
+    /** 工具反复失败后由框架自动沉淀的经验教训 */
+    const val SOURCE_TOOL_FAILURE = "tool_failure"
+    /** 加来源列之前的老数据（或迁移自旧版 SharedPreferences） */
+    const val SOURCE_UNKNOWN = ""
+
+    /**
+     * 同一个工具失败满多少次才自动写成教训（2026-12-17 收紧）。
+     *
+     * 之前是**单次失败**就永久落一条教训：一次偶发失败（网络抖动、用户临时拒绝授权）
+     * 会污染长期库并被后续每轮注入，越攒越多反而干扰模型。现在先计数，
+     * 同一工具累计失败到阈值才沉淀 —— 偶发失败不写，反复踩同一个坑才写。
+     */
+    internal const val LESSON_MIN_FAILURES = 2
+
+    /** 失败计数 prefs 键（JSON：{"toolName": count}；与开关共用 prefs 文件） */
+    private const val KEY_TOOL_FAILURES = "tool_failure_counts"
 
     /**
      * 写锁：AI 工具循环会并发执行多个 toolCalls（如 delete+create 同时到达），
@@ -158,7 +234,9 @@ object LongTermMemoryManager {
                     "access_count INTEGER NOT NULL DEFAULT 0," +
                     "last_accessed INTEGER," +
                     "embedding BLOB," +
-                    "embedding_model TEXT)",
+                    "embedding_model TEXT," +
+                    "source TEXT NOT NULL DEFAULT ''," +
+                    "group_id TEXT NOT NULL DEFAULT '')",
             )
         }
 
@@ -186,6 +264,17 @@ object LongTermMemoryManager {
                     .onFailure { Log.w(TAG, "add access_count column failed: ${it.message}") }
                 runCatching { db.execSQL("ALTER TABLE memories ADD COLUMN last_accessed INTEGER") }
                     .onFailure { Log.w(TAG, "add last_accessed column failed: ${it.message}") }
+            }
+            // v4 → v5：加 source（来源）。老数据落空串，UI 显示为「较早记录」。
+            if (oldVersion < 5) {
+                runCatching { db.execSQL("ALTER TABLE memories ADD COLUMN source TEXT NOT NULL DEFAULT ''") }
+                    .onFailure { Log.w(TAG, "add source column failed: ${it.message}") }
+            }
+            // v5 → v6：加 group_id（分组作用域）。老数据落空串 = 账户级全局，
+            // 与升级前「所有记忆都是全局」的行为完全一致，不丢不丢。
+            if (oldVersion < 6) {
+                runCatching { db.execSQL("ALTER TABLE memories ADD COLUMN group_id TEXT NOT NULL DEFAULT ''") }
+                    .onFailure { Log.w(TAG, "add group_id column failed: ${it.message}") }
             }
         }
     }
@@ -258,8 +347,148 @@ object LongTermMemoryManager {
             .map { (it.index + 1) to it.value.content }
     }
 
+    /**
+     * 供管理页展示的一条记忆（**带真实行 id**）。
+     *
+     * ★ 为什么不用 [factItems] 的"全局编号"做定位（2026-12-17 记忆边界收口）：
+     *   全局编号是"事实+教训混排的位置"，教训增删后编号会整体漂移 —— 用户界面上的
+     *   「3.」下一秒可能指向另一条；同一页面里按编号删还会**断号**（列表只剩事实，
+     *   编号却因教训占位而跳号）。管理页改为直接按 [id] 定位（[removeById]/[updateById]），
+     *   [index] 只用于展示（各自 kind 内从 1 连续编号，不跳号）。
+     *
+     * @property id 数据库主键（管理页 edit/delete 的唯一定位符，不随其他行增删漂移）
+     * @property kind [KIND_FACT] / [KIND_LESSON]
+     * @property index 展示用序号（在该 kind 内从 1 起连续）
+     * @property source 来源（[SOURCE_USER]/[SOURCE_AI]/[SOURCE_TOOL_FAILURE]/[SOURCE_UNKNOWN]）
+     * @property createdAt 写入/最后改述时间（毫秒）
+     * @property groupId 分组作用域（[GROUP_GLOBAL] 空串 = 账户级全局；非空 = 该分组自己的记忆）
+     */
+    data class MemoryEntry(
+        val id: Long,
+        val kind: String,
+        val index: Int,
+        val content: String,
+        val source: String,
+        val createdAt: Long,
+        val groupId: String = GROUP_GLOBAL,
+    )
+
+    /**
+     * 取某一 [kind] 的全部条目（id 升序；[MemoryEntry.index] 在该 kind 内从 1 连续编号）。
+     * 管理页用它列出"事实与偏好"和"经验教训"两个分组。
+     */
+    fun entries(context: Context, kind: String): List<MemoryEntry> {
+        val d = db(context)
+        pruneExpired(d)
+        val sql = "SELECT id, kind, content, source, created_at, group_id FROM memories WHERE kind = ? ORDER BY id ASC"
+        return try {
+            d.rawQuery(sql, arrayOf(kind)).use { c ->
+                val out = ArrayList<MemoryEntry>(c.count)
+                var seq = 0
+                while (c.moveToNext()) {
+                    out.add(
+                        MemoryEntry(
+                            id = c.getLong(0),
+                            kind = c.getString(1) ?: KIND_FACT,
+                            index = ++seq,
+                            content = c.getString(2),
+                            source = c.getString(3) ?: SOURCE_UNKNOWN,
+                            createdAt = c.getLong(4),
+                            groupId = c.getString(5) ?: GROUP_GLOBAL,
+                        ),
+                    )
+                }
+                out
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "entries read failed: ${e.message}")
+            emptyList()
+        }
+    }
+
+    /**
+     * 把某个分组名下的全部记忆迁移到另一个作用域（分组删除时调用：记忆不随配置被藏进
+     * 再也进不去的孤儿分组，改为归入账户级全局，数据不丢、也不至于变成不可见幽灵）。
+     */
+    fun migrateGroup(context: Context, fromGroup: String, toGroup: String = GROUP_GLOBAL) {
+        val from = fromGroup.trim()
+        if (from.isEmpty()) return
+        synchronized(lock) {
+            try {
+                db(context).execSQL(
+                    "UPDATE memories SET group_id = ? WHERE group_id = ?",
+                    arrayOf<Any?>(toGroup, from),
+                )
+                Log.i(TAG, "migrated memories of group $from to '$toGroup'")
+            } catch (e: Exception) {
+                Log.w(TAG, "migrateGroup failed: ${e.message}")
+            }
+        }
+    }
+
+    /** 按真实行 id 删除单条记忆（管理页用；不依赖全局编号，教训增删不会影响定位） */
+    fun removeById(context: Context, id: Long): Boolean = synchronized(lock) {
+        try {
+            db(context).delete("memories", "id=?", arrayOf(id.toString())) > 0
+        } catch (e: Exception) {
+            Log.w(TAG, "removeById failed: ${e.message}")
+            false
+        }
+    }
+
+    /**
+     * 按真实行 id 改一条记忆的正文（管理页用；语义同 [update]：刷新 created_at/last_accessed、
+     * 旧向量作废等懒回填）。内容为空 / 与另一条重复（UNIQUE）返回 false。
+     */
+    fun updateById(context: Context, id: Long, content: String): Boolean = synchronized(lock) {
+        val text = content.trim().take(MAX_ITEM_CHARS)
+        if (id <= 0 || text.isEmpty()) return@synchronized false
+        try {
+            val now = System.currentTimeMillis()
+            db(context).execSQL(
+                "UPDATE memories SET content = ?, created_at = ?, last_accessed = ?, " +
+                    "embedding = NULL, embedding_model = NULL WHERE id = ?",
+                arrayOf<Any?>(text, now, now, id),
+            )
+            true
+        } catch (e: Exception) {
+            Log.w(TAG, "updateById failed: ${e.message}")
+            false
+        }
+    }
+
     /** 记忆行（顺序 = id 升序，即 [items] 的顺序；type 用于按种类分流注入） */
     private class Row(val kind: String, val content: String)
+
+    /**
+     * 拼 group_id IN (...) 条件（[groups] 为 null = 不按分组过滤，供管理/全量读取）。
+     */
+    private fun groupClause(groups: Set<String>?): Pair<String, Array<String>> {
+        if (groups == null) return "" to emptyArray()
+        if (groups.isEmpty()) return " AND 0=1" to emptyArray()
+        val ph = groups.joinToString(",") { "?" }
+        return " AND group_id IN ($ph)" to groups.toTypedArray()
+    }
+
+    /** 按作用域取可见的记忆行（kind 过滤 + 分组过滤，仍按 id 升序） */
+    private fun rowsInScope(d: SQLiteDatabase, kind: String?, groups: Set<String>?): List<Row> {
+        val (gc, ga) = groupClause(groups)
+        val kindSql = if (kind == null) "" else "kind = ?"
+        val where = listOf(kindSql, gc.removePrefix(" AND ")).filter { it.isNotEmpty() }.joinToString(" AND ")
+        val args = (kind?.let { arrayOf(it) } ?: emptyArray()) + ga
+        val sql = "SELECT kind, content FROM memories" + (if (where.isEmpty()) "" else " WHERE $where") +
+            " ORDER BY id ASC"
+        return try {
+            d.rawQuery(sql, args.takeIf { it.isNotEmpty() }).use { c ->
+                ArrayList<Row>(c.count).also {
+                    while (c.moveToNext()) it.add(Row(c.getString(0) ?: KIND_FACT, c.getString(1)))
+                }
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "rowsInScope read failed: ${e.message}")
+            emptyList()
+        }
+    }
 
     /**
      * 检索用记忆行：在 [Row] 基础上多带主键与已存的语义向量。
@@ -281,14 +510,19 @@ object LongTermMemoryManager {
      * ⚠️ 与 [rows] 同一条铁律：**必须 id 升序、不过滤改变顺序** —— 全局顺序是注入编号
      * 与 `manage_memory(delete)` 定位的基准。
      */
-    private fun retrievalRows(d: SQLiteDatabase, kind: String? = null): List<RetrievalRow> {
-        val sql = if (kind == null) {
-            "SELECT id, kind, content, embedding, embedding_model FROM memories ORDER BY id ASC"
-        } else {
-            "SELECT id, kind, content, embedding, embedding_model FROM memories WHERE kind = ? ORDER BY id ASC"
-        }
+    private fun retrievalRows(
+        d: SQLiteDatabase,
+        kind: String? = null,
+        groups: Set<String>? = null,
+    ): List<RetrievalRow> {
+        val (gc, ga) = groupClause(groups)
+        val kindSql = if (kind == null) "" else "kind = ?"
+        val where = listOf(kindSql, gc.removePrefix(" AND ")).filter { it.isNotEmpty() }.joinToString(" AND ")
+        val args = (kind?.let { arrayOf(it) } ?: emptyArray()) + ga
+        val sql = "SELECT id, kind, content, embedding, embedding_model FROM memories" +
+            (if (where.isEmpty()) "" else " WHERE $where") + " ORDER BY id ASC"
         return try {
-            d.rawQuery(sql, kind?.let { arrayOf(it) }).use { c ->
+            d.rawQuery(sql, args.takeIf { it.isNotEmpty() }).use { c ->
                 ArrayList<RetrievalRow>(c.count).also { out ->
                     while (c.moveToNext()) {
                         out.add(
@@ -365,17 +599,25 @@ object LongTermMemoryManager {
      * @param importance AI 给出的重要度 1-10（mem0 的 LLM 评级，见 [MemoryScoring]）；
      *   落库前归一化为 0.1~1.0
      */
-    fun add(context: Context, content: String, kind: String, importance: Int): Int =
-        addOrMerge(context, content, kind, importance).total
+    fun add(
+        context: Context,
+        content: String,
+        kind: String,
+        importance: Int,
+        source: String = SOURCE_AI,
+        groupId: String = GROUP_GLOBAL,
+    ): Int = addOrMerge(context, content, kind, importance, source, groupId).total
 
     /**
      * 记一条**经验教训**（[KIND_LESSON]）：AI 在这台设备上踩过的坑、或验证有效的做法。
      *
      * 与用户事实走同一个库与同一套检索注入，只是分成两个注入窗口。
      */
-    fun addLesson(context: Context, content: String) {
+    fun addLesson(context: Context, content: String, source: String = SOURCE_AI) {
         if (content.isBlank()) return
-        add(context, content, KIND_LESSON)
+        // 教训统一落账户级（[GROUP_GLOBAL]）：它讲的是这台设备/工具的能力问题，跨分组复用
+        // 才有价值（Claude/ChatGPT 的项目记忆只管用户事实；工具经验不属于某个项目）。
+        add(context, content, KIND_LESSON, 5, source, GROUP_GLOBAL)
     }
 
     /**
@@ -392,7 +634,12 @@ object LongTermMemoryManager {
      * @param dedupKey 去重标记（按包含匹配；建议用工具名这类稳定标识）
      * @return 真的写入了返回 true；已存在同 key 教训（含刷新）或写入失败返回 false
      */
-    fun addLessonOnce(context: Context, dedupKey: String, content: String): Boolean {
+    fun addLessonOnce(
+        context: Context,
+        dedupKey: String,
+        content: String,
+        source: String = SOURCE_TOOL_FAILURE,
+    ): Boolean {
         val key = dedupKey.trim()
         if (key.isEmpty() || content.isBlank()) return false
         return synchronized(lock) {
@@ -416,10 +663,52 @@ object LongTermMemoryManager {
                 }
                 false
             } else {
-                add(context, content, KIND_LESSON)
+                add(context, content, KIND_LESSON, 5, source, GROUP_GLOBAL)
                 true
             }
         }
+    }
+
+    /**
+     * 工具失败后的教训自动沉淀入口（**带阈值**，2026-12-17 收紧）。
+     *
+     * 之前两处调用点都是「单次失败立刻 addLessonOnce」——偶发失败（网络抖动、用户临时
+     * 拒绝授权）也会永久落一条教训，之后每轮注入，噪音挤掉真正有用的经验。
+     * 现在改为：先给该工具累加失败计数，**累计达到 [LESSON_MIN_FAILURES] 才写教训**；
+     * 之后的失败仍由 [addLessonOnce] 去重并刷新保鲜时间，不会堆叠多条。
+     *
+     * @return 本次真的新写了一条教训返回 true
+     */
+    fun recordToolFailure(context: Context, toolName: String): Boolean {
+        val key = toolName.trim()
+        if (key.isEmpty()) return false
+        val count = synchronized(lock) { bumpToolFailureCount(context, key) }
+        if (count < LESSON_MIN_FAILURES) return false
+        return addLessonOnce(
+            context,
+            dedupKey = key,
+            content = LessonText.toolFailed(key),
+            source = SOURCE_TOOL_FAILURE,
+        )
+    }
+
+    /** 计一次工具失败并返回累计次数（prefs JSON；读写都在 [lock] 内） */
+    private fun bumpToolFailureCount(context: Context, toolName: String): Int {
+        val prefs = prefs(context)
+        val json = try {
+            JSONObject(prefs.getString(KEY_TOOL_FAILURES, "{}") ?: "{}")
+        } catch (_: Exception) {
+            JSONObject()
+        }
+        val next = json.optInt(toolName, 0) + 1
+        json.put(toolName, next)
+        prefs.edit().putString(KEY_TOOL_FAILURES, json.toString()).apply()
+        return next
+    }
+
+    /** 清空失败计数（长期记忆清空时调用：既然教训都清了，阈值计数也从头算） */
+    private fun resetToolFailureCounts(context: Context) {
+        runCatching { prefs(context).edit().remove(KEY_TOOL_FAILURES).apply() }
     }
 
     /** 转义 LIKE 通配符（`!` 为转义符，见 SQL 里的 `ESCAPE '!'`） */
@@ -492,18 +781,31 @@ object LongTermMemoryManager {
      * importance 取新旧较大值（重新确认过的事实不应降级）、access_count 保留
      * （这个事实被用过的热度属于事实本身，不随表述更新清零）。
      */
-    internal fun addOrMerge(context: Context, content: String, kind: String, importance: Int): AddResult =
+    internal fun addOrMerge(
+        context: Context,
+        content: String,
+        kind: String,
+        importance: Int,
+        source: String = SOURCE_AI,
+        groupId: String = GROUP_GLOBAL,
+    ): AddResult =
         synchronized(lock) {
             val text = content.trim().take(MAX_ITEM_CHARS)
             val d = db(context)
             val k = if (kind == KIND_LESSON) KIND_LESSON else KIND_FACT
+            // 教训恒为账户级；事实按传入分组（空串 = 账户级/全局）
+            val g = if (k == KIND_LESSON) GROUP_GLOBAL else groupId.trim()
             if (text.isEmpty()) return@synchronized AddResult(countRows(d), null)
             try {
-                // 写入前先在同 kind 内找「演进/翻转」的旧条：取词法分最高且过判据的那条
+                // 写入前先在同 kind、**同作用域**内找「演进/翻转」的旧条：取词法分最高且过判据的那条。
+                // ⚠️ 必须限定同 group_id：否则组内一句"我喜欢猫"会把全局那句改写掉（越权泄漏）。
                 var bestId = -1L
                 var bestFrom: String? = null
                 var best = 0.0
-                d.rawQuery("SELECT id, content FROM memories WHERE kind = ?", arrayOf(k)).use { c ->
+                d.rawQuery(
+                    "SELECT id, content FROM memories WHERE kind = ? AND group_id = ?",
+                    arrayOf(k, g),
+                ).use { c ->
                     while (c.moveToNext()) {
                         val old = c.getString(1)
                         val sim = lexicalSimilarity(text, old)
@@ -516,12 +818,13 @@ object LongTermMemoryManager {
                 }
                 if (bestFrom != null) {
                     d.execSQL(
-                        "UPDATE memories SET content = ?, created_at = ?, " +
+                        "UPDATE memories SET content = ?, created_at = ?, source = ?, " +
                             "importance = MAX(importance, ?), embedding = NULL, embedding_model = NULL " +
                             "WHERE id = ?",
                         arrayOf<Any?>(
                             text,
                             System.currentTimeMillis(),
+                            source,
                             importance.coerceIn(1, 10) / 10.0,
                             bestId,
                         ),
@@ -530,8 +833,9 @@ object LongTermMemoryManager {
                     return@synchronized AddResult(countRows(d), bestFrom)
                 }
                 d.execSQL(
-                    "INSERT OR IGNORE INTO memories(content, created_at, kind, importance) VALUES(?, ?, ?, ?)",
-                    arrayOf(text, System.currentTimeMillis(), k, importance.coerceIn(1, 10) / 10.0),
+                    "INSERT OR IGNORE INTO memories(content, created_at, kind, importance, source, group_id) " +
+                        "VALUES(?, ?, ?, ?, ?, ?)",
+                    arrayOf(text, System.currentTimeMillis(), k, importance.coerceIn(1, 10) / 10.0, source, g),
                 )
                 enforceCap(d)
                 AddResult(countRows(d), null)
@@ -542,18 +846,26 @@ object LongTermMemoryManager {
         }
 
     /**
-     * 删除记忆：入参可为记忆编号（1 起，对应 items() 顺序）或内容片段（包含匹配）。
+     * 删除记忆：入参可为记忆编号（1 起，按 id 升序的可见位置）或内容片段（包含匹配）。
+     *
+     * @param groups 仅在这些分组作用域里删除（[Scope.visibleGroups]）；null = 不过滤（管理/兼容老调用）。
+     *   编号偏移与 [memoriesContext] 的注入编号共用同一过滤条件，保证模型看到的「第 3 条」
+     *   和删掉的「第 3 条」是同一条。
      * @return 删除成功返回 true；未找到返回 false
      */
-    fun remove(context: Context, query: String): Boolean = synchronized(lock) {
+    fun remove(context: Context, query: String, groups: Set<String>? = null): Boolean = synchronized(lock) {
         val q = query.trim()
         if (q.isEmpty()) return@synchronized false
         val d = db(context)
         try {
+            val (gc, ga) = groupClause(groups)
+            val groupWhere = gc.removePrefix(" AND ")
             val idx = q.toIntOrNull()
             if (idx != null && idx >= 1) {
-                // 按编号：先按 id 升序取第 idx 条的主键再删
-                d.rawQuery("SELECT id FROM memories ORDER BY id ASC LIMIT 1 OFFSET ${idx - 1}", null).use { c ->
+                // 按编号：先按 id 升序在可见作用域里取第 idx 条的主键再删
+                val sql = "SELECT id FROM memories" + (if (groupWhere.isEmpty()) "" else " WHERE $groupWhere") +
+                    " ORDER BY id ASC LIMIT 1 OFFSET ${idx - 1}"
+                d.rawQuery(sql, ga.takeIf { it.isNotEmpty() }).use { c ->
                     if (c.moveToFirst()) {
                         d.delete("memories", "id=?", arrayOf(c.getLong(0).toString()))
                         return@synchronized true
@@ -563,7 +875,9 @@ object LongTermMemoryManager {
             }
             // 按内容片段：包含匹配（双向）。转义 LIKE 通配符，避免误删/漏删(B4)
             val escaped = escapeLike(q)
-            val removed = d.delete("memories", "content LIKE ? ESCAPE '!'", arrayOf("%$escaped%"))
+            val where = if (groupWhere.isEmpty()) "content LIKE ? ESCAPE '!'" else "content LIKE ? ESCAPE '!' AND $groupWhere"
+            val args = arrayOf("%$escaped%") + ga
+            val removed = d.delete("memories", where, args)
             if (removed == 0) {
                 // 兜底：q 是某条记忆的子串以外的方向（记忆含 q 全文）——忽略，
                 // 旧版双向 contains 语义在 SQL 层近似为 LIKE
@@ -584,8 +898,29 @@ object LongTermMemoryManager {
             } catch (e: Exception) {
                 Log.w(TAG, "clear failed: ${e.message}")
             }
+            resetToolFailureCounts(context)
         }
         Log.i(TAG, "cleared")
+    }
+
+    /** 只清空某一作用域可见的记忆（模型 manage_memory(clear) 用：不越权清掉别的分组） */
+    fun clearInScope(context: Context, groups: Set<String>, kind: String? = null) {
+        if (groups.isEmpty()) return
+        synchronized(lock) {
+            try {
+                val (gc, ga) = groupClause(groups)
+                val groupWhere = gc.removePrefix(" AND ")
+                val where = listOfNotNull(
+                    kind?.let { "kind = ?" },
+                    groupWhere.takeIf { it.isNotEmpty() },
+                ).joinToString(" AND ")
+                if (where.isEmpty()) return
+                val args = (kind?.let { arrayOf(it) } ?: emptyArray()) + ga
+                db(context).delete("memories", where, args)
+            } catch (e: Exception) {
+                Log.w(TAG, "clearInScope failed: ${e.message}")
+            }
+        }
     }
 
     /**
@@ -637,8 +972,14 @@ object LongTermMemoryManager {
      * 注入用文本（**用户事实**）：按 [query] 与记忆的相关性取 top-K 拼成带编号的列表。
      * query 为空时回退「最近 K 条」（按写入时间倒序）；无事实记忆返回 null。
      *
-     * 编号取该条在**全量列表** `items()` 里的位置（1 起），
-     * 因此 AI 用 `manage_memory(delete, content="3")` 删除时不会错位 —— 教训混在列表里也不影响。
+     * 编号取该条在**当前作用域可见列表**（[memoriesContext] 的过滤结果，含教训混排的位置）
+     * 里的位置（1 起）；`manage_memory(delete)` 传同一 scope 的过滤条件，
+     * 因此 AI 用 `manage_memory(delete, content="3")` 删除时不会错位。
+     *
+     * ★ 分组作用域（2026-12-17，对齐 Claude/ChatGPT Projects）：[scope] 的
+     *   visibleGroups 决定哪些记忆可见 —— 未分组只看账户级；分组内看「本组 + 账户」
+     *   （分组关了「使用账户记忆」则只看本组）。其他分组的记忆既不会被注入、
+     *   也不会出现在编号里。
      *
      * ⚠️ 输出经 [UntrustedContent.wrapInjected] 包成隔离段（2026-10-07 安全修复）。
      * 理由：条目内容**不一定**来自用户亲口陈述 —— `manage_memory` 允许模型写入，
@@ -652,11 +993,12 @@ object LongTermMemoryManager {
         // 那两类轮次要么不干活、要么只做意图盘点，12 条记忆（峰值 ~3.6k 字符）纯属陪跑。
         // 缺省保持原值，工具轮/正常轮行为不变。
         topK: Int = INJECT_TOP_K,
+        scope: Scope = accountScope(),
     ): String? {
         val d = db(context)
         pruneExpired(d)
-        val all = retrievalRows(d)
-        // 事实：带上全局位置作为编号
+        val all = retrievalRows(d, groups = scope.visibleGroups)
+        // 事实：带上可见作用域内的位置作为编号
         val facts = all.withIndex()
             .filter { it.value.kind == KIND_FACT }
             .map { it.index to it.value }
@@ -697,7 +1039,8 @@ object LongTermMemoryManager {
     ): String? {
         val d = db(context)
         pruneExpired(d)
-        val lessons = retrievalRows(d, KIND_LESSON).mapIndexed { i, r -> i to r }
+        // 教训统一是账户级（GROUP_GLOBAL），跨分组注入（工具经验不随项目隔离）
+        val lessons = retrievalRows(d, KIND_LESSON, groups = setOf(GROUP_GLOBAL)).mapIndexed { i, r -> i to r }
         val picked = pickRelevant(context, d, lessons, query, lessonTopK) ?: return null
         val body = buildString {
             append("以下是你过去在这台设备上踩过的坑或验证过的做法（跨会话积累）。做同类事情时先照它来，不要重复试错：\n")
@@ -1142,6 +1485,8 @@ object LongTermMemoryManager {
                         "如「我喜欢周杰伦」「我是学生」「我每天 9 点上班」「叫我小乐」，用户说「忘掉/删除…」时删除；" +
                         "②kind=lesson 记下**你自己**在这台设备上踩过的坑或试出来的有效做法（如「没装执行环境时 run_shell 会失败，要先让用户在设置里装」「某接口必须带 Content-Type 才能用」），" +
                         "下次遇到同类任务会先提示你，避免重复试错；同一坑只记一次。 " +
+                        "在某个分组（项目）里对话时，新记住的资料默认只归该分组、组内各对话共享；" +
+                        "属于用户本人的通用信息（称呼、身份、长期偏好）可传 scope=global 跨分组共享。 " +
                         "严禁记忆密码、账号、地址、支付等敏感信息。")
                 put("parameters", JSONObject().apply {
                     put("type", "object")
@@ -1149,7 +1494,12 @@ object LongTermMemoryManager {
                         put("action", JSONObject().apply {
                             put("type", "string")
                             put("enum", JSONArray(listOf("create", "delete", "list", "clear")))
-                            put("description", "操作类型：create=新增记忆；delete=删除（content 传编号如 1，或内容片段）；list=列出全部；clear=清空")
+                            put("description", "操作类型：create=新增记忆；delete=删除（content 传编号如 1，或内容片段）；list=列出当前作用域可见的记忆；clear=清空当前作用域可见的记忆")
+                        })
+                        put("scope", JSONObject().apply {
+                            put("type", "string")
+                            put("enum", JSONArray(listOf("group", "global")))
+                            put("description", "create 时的归属：group=当前分组（默认，组内共享、其他分组不可见）；global=账户级（所有对话共享，仅用于称呼/身份/长期偏好这类通用信息）")
                         })
                         put("kind", JSONObject().apply {
                             put("type", "string")
@@ -1173,38 +1523,54 @@ object LongTermMemoryManager {
         }
 
     /** 执行记忆工具，返回给 AI 的结果文本 */
-    fun execute(context: Context, arguments: String): String {
+    fun execute(context: Context, arguments: String, scope: Scope = accountScope()): String {
         val args = try {
             JSONObject(arguments)
         } catch (_: Exception) {
             return "工具参数解析失败，请传入合法 JSON"
         }
         val kind = if (args.optString("kind") == KIND_LESSON) KIND_LESSON else KIND_FACT
+        // 可见范围：事实按 scope、教训恒为账户级
+        val visible = if (kind == KIND_LESSON) setOf(GROUP_GLOBAL) else scope.visibleGroups
         return when (args.optString("action")) {
             "create" -> {
                 val content = args.optString("content").trim()
                 if (content.isEmpty()) return "create 需要提供 content 内容"
                 // 重要度 1-10（缺省 5）：落库前 coerce 兜底，模型传出界值不会污染评分
                 val importance = args.optInt("importance", 5).coerceIn(1, 10)
-                val r = addOrMerge(context, content, kind, importance)
+                // 归属：事实默认落当前分组（未分组 = 账户级）；scope=global 显式升为账户级。
+                // 教训恒为账户级（addOrMerge 内部再兜底一次）。
+                val wantGlobal = args.optString("scope").trim().equals("global", ignoreCase = true)
+                val groupId = when {
+                    kind == KIND_LESSON -> GROUP_GLOBAL
+                    wantGlobal -> GROUP_GLOBAL
+                    else -> scope.writeGroup
+                }
+                val r = addOrMerge(context, content, kind, importance, SOURCE_AI, groupId)
                 // 合并发生时要让模型知道：它可能需要向用户改口（"已更新"而不是"已记住"）
                 when {
                     kind == KIND_LESSON -> "已记下这条经验教训（共 ${r.total} 条记忆）"
                     r.mergedFrom != null -> "已更新相关的既有记忆（共 ${r.total} 条长期记忆）"
-                    else -> "已记住：$content（共 ${r.total} 条长期记忆）"
+                    groupId.isEmpty() -> "已记住：$content（账户级，所有对话共享；共 ${r.total} 条长期记忆）"
+                    else -> "已记住：$content（当前分组内共享；共 ${r.total} 条长期记忆）"
                 }
             }
 
             "delete" -> {
                 val q = args.optString("content").trim()
                 if (q.isEmpty()) return "delete 需要提供编号或内容片段"
-                if (remove(context, q)) "已删除相关长期记忆" else "没有找到可删除的记忆条目"
+                if (remove(context, q, visible)) "已删除相关长期记忆" else "没有找到可删除的记忆条目"
             }
 
             "list" -> {
-                // 两类分开列：教训不进编号序列（编号是事实的删除定位符，见 lessonsContext 的 KDoc）
-                val all = items(context)
-                val lessons = itemsOfKind(context, KIND_LESSON).toSet()
+                // 两类分开列：教训不进编号序列（编号是事实的删除定位符，见 lessonsContext 的 KDoc）。
+                // 编号与 memoriesContext 注入编号同一套过滤（visible 作用域内、按 id 升序的全量位置）。
+                val d = db(context)
+                pruneExpired(d)
+                val all = rowsInScope(d, null, visible).map { it.content }
+                // 教训恒为账户级、且注入不看分组作用域（见 lessonsContext）——列出时也恒列，
+                // 否则关了「使用账户记忆」的分组会看到「教训照常注入，却列不出来」的分裂
+                val lessons = rowsInScope(d, KIND_LESSON, setOf(GROUP_GLOBAL)).map { it.content }.toSet()
                 val facts = all.withIndex().filter { it.value !in lessons }
                 val sb = StringBuilder()
                 if (facts.isEmpty()) sb.append("暂无长期记忆")
@@ -1218,8 +1584,9 @@ object LongTermMemoryManager {
             }
 
             "clear" -> {
-                clear(context)
-                "已清空全部长期记忆"
+                // 只清当前可见作用域：分组内说"忘掉所有"不该把别的组和账户级也抹掉
+                clearInScope(context, visible, kind)
+                "已清空当前可见范围的长期记忆"
             }
 
             else -> "未知操作，可选：create / delete / list / clear"

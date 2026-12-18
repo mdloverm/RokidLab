@@ -386,4 +386,120 @@ class GoldenAgentEvalTest {
         assertEquals("存档全文逐字节一致", long, checkpoint.fullText)
         assertTrue("短输出原样返回", ToolOutputCheckpoint.prepare("ok", "dumpsys", seq = 2) == null)
     }
+
+    @Test
+    fun `C14 save_script 自主沉淀判据在位且严格挂自己的闸门`() {
+        // 2026-12-16：从「用户明说」升级为「模型自主判断 + 轻量确认」，锁三件事：
+        // ① 模型有判据自己判断何时值得沉淀（不再等用户开口）；
+        // ② 必须先问用户确认，不许静默写（脚本进 list_scripts 会被反复调用，存错污染大）；
+        // ③ 老防线不能破：save_script 未下发时整段引导都不出现（2026-10-06 事故）。
+        val full = service.buildSystemMessage().getString("content")
+        assertTrue("缺自主判据：同一串命令第二次重拼", full.contains("第二次要重拼"))
+        assertTrue("缺自主判据：多步 shell 流水线跑通", full.contains("多步 shell 流水线"))
+        assertTrue("缺轻量确认环节", full.contains("得到用户确认才存"))
+        assertTrue("缺禁止静默落盘约束", full.contains("不要静默落盘"))
+        assertTrue("原有纪律丢失：存之前仍须真的跑通", full.contains("先确认真的跑通"))
+
+        val slim = service.buildSystemMessage(
+            availableTools = setOf(ToolRegistry.TOOL_CODE_FILE),
+        ).getString("content")
+        assertFalse("save_script 未下发时不得点名工具", slim.contains("save_script"))
+        assertFalse("save_script 未下发时自主判据也不得出现", slim.contains("第二次要重拼"))
+
+        // 脚本三件套开关独立：只下发 save/run/list，delete_script 条款不得串出
+        val noDelete = service.buildSystemMessage(
+            availableTools = setOf("save_script", "run_script", "list_scripts"),
+        ).getString("content")
+        assertTrue("save_script 已下发时其条款应保留", noDelete.contains("save_script"))
+        assertFalse("delete_script 未下发时不得点名", noDelete.contains("delete_script"))
+    }
+
+    @Test
+    fun `C15 元认知总则双向在位且不挂工具闸门`() {
+        // 2026-12-16：对标 Claude Code 补两条通用总则（诚实报告双向 + 失败先诊断），锁四件事：
+        // ① 双向对称（禁虚报 + 禁"已验证还自降 partial/堆防御性免责"）；
+        // ② 自查只在心里过，不把自省过程讲进回复（守"过程归过程、结果归对话"）；
+        // ③ 通用总则不点名工具、不挂 has() ⇒ 极窄装配下仍在（与 C13 授权总则同纪律）；
+        // ④ 本地模式（else 分支）天然隔离，不出现。
+        val full = service.buildSystemMessage().getString("content")
+        assertTrue("缺诚实报告总则", full.contains("【如实报告，别虚报也别过度免责】"))
+        assertTrue("缺禁虚报半句", full.contains("没验证的就明说"))
+        assertTrue("缺禁把查到说成做到", full.contains("说成「做到了」"))
+        assertTrue("缺反向禁过度免责", full.contains("不要自降成「部分完成」"))
+        assertTrue("缺禁防御性尾巴", full.contains("防御性尾巴"))
+        assertTrue("自查过程不得讲进回复", full.contains("这份自查只在心里过"))
+
+        assertTrue("缺诊断后换招总则", full.contains("【失败先诊断，别盲目重试】"))
+        assertTrue("缺读错误/查假设步骤", full.contains("先读错误信息"))
+        assertTrue("缺检查假设", full.contains("检查自己的假设"))
+        assertTrue("缺聚焦修正", full.contains("聚焦修正"))
+        assertTrue("缺禁盲目重试", full.contains("原样重发"))
+        assertTrue("缺禁一次失败就放弃", full.contains("一次失败就换方向或放弃"))
+
+        val slim = service.buildSystemMessage(
+            availableTools = setOf(ToolRegistry.TOOL_CODE_FILE),
+        ).getString("content")
+        assertTrue("诚实报告总则不该挂工具闸门", slim.contains("【如实报告，别虚报也别过度免责】"))
+        assertTrue("诊断总则不该挂工具闸门", slim.contains("【失败先诊断，别盲目重试】"))
+
+        val local = service.buildSystemMessage(localMode = true).getString("content")
+        assertFalse("本地模式不得出现诚实报告总则", local.contains("【如实报告"))
+        assertFalse("本地模式不得出现诊断总则", local.contains("【失败先诊断"))
+    }
+
+    @Test
+    fun `C16 协作者意识在位且与授权条款边界清晰`() {
+        // 2026-12-16：对标 Claude Code "You're a collaborator, not just an executor"。
+        // Lab 此前只有授权型条款（别只出建议/不要每步请示/不要反复追问），缺"看到问题要
+        // 开口"的反向总则。锁四件事：① 纠偏判据在位（认知偏差 + 相邻隐患）；
+        // ② 边界清晰（不是遇事反问、需求清楚直接做）——防止和授权条款打架让模型困惑；
+        // ③ 原有授权条款没被覆盖/删除；④ 不点名工具 ⇒ 极窄装配仍在、本地模式不出现。
+        val full = service.buildSystemMessage().getString("content")
+        assertTrue("缺协作者意识总则", full.contains("【看出问题要讲，你是协作者不是执行机器】"))
+        assertTrue("缺认知偏差判据", full.contains("认知偏差"))
+        assertTrue("缺相邻隐患判据", full.contains("相邻的隐患"))
+        assertTrue("缺禁闷头按错误前提做完", full.contains("不要闷头按错误前提做完再交差"))
+        assertTrue("缺边界：不是遇事反问", full.contains("这不是让你遇事反问"))
+        assertTrue("授权条款被协作者意识覆盖：需求清楚就不该直接做", full.contains("需求清楚就直接做"))
+
+        // 三条授权型条款必须仍在（互补而非互斥；冲突会让模型不知道该不该开口）
+        assertTrue("行动授权总则被覆盖", full.contains("【把任务干完，别只出建议】"))
+        assertTrue("可逆放权条款被覆盖", full.contains("【可逆的放手做】"))
+        assertTrue("不要反复追问边界被覆盖", full.contains("用户已经说得足够清楚时不要反复追问"))
+
+        val slim = service.buildSystemMessage(
+            availableTools = setOf(ToolRegistry.TOOL_CODE_FILE),
+        ).getString("content")
+        assertTrue("协作者意识不该挂工具闸门", slim.contains("【看出问题要讲，你是协作者不是执行机器】"))
+
+        val local = service.buildSystemMessage(localMode = true).getString("content")
+        assertFalse("本地模式不得出现协作者意识", local.contains("【看出问题要讲"))
+    }
+
+    @Test
+    fun `C17 选择场景强制弹选项卡且 schema 逃逸口已收窄`() {
+        // 2026-12-16：用户实测反馈"需要选择时模型在文本里列 A/B/C 让用户打字选，选项卡白做"。
+        // 根因=授权条款压制 + schema description 留了"你自己能定的细节直接回复"逃逸口。
+        // 锁五件事：① 强制判据在位；② 禁文本列选项；③ 与授权条款边界划清且授权条款未被覆盖；
+        // ④ schema description 已收窄（强制弹卡在、逃逸口不在）；⑤ ask_user 未下发时不出现。
+        val full = service.buildSystemMessage().getString("content")
+        assertTrue("缺选择卡强制判据", full.contains("【要用户选就弹选项卡，别用文字列选项】"))
+        assertTrue("缺禁文本列 A/B/C", full.contains("不要在回复里写"))
+        assertTrue("缺边界说明：执行动作 vs 决策点", full.contains("决策点"))
+        // 三条授权条款必须仍在（边界划清 = 互补而非互斥）
+        assertTrue("可逆放权条款被覆盖", full.contains("【可逆的放手做】"))
+        assertTrue("不要反复追问边界被覆盖", full.contains("用户已经说得足够清楚时不要反复追问"))
+
+        val slim = service.buildSystemMessage(
+            availableTools = setOf(ToolRegistry.TOOL_CODE_FILE),
+        ).getString("content")
+        assertFalse("ask_user 未下发时不得出现强制判据", slim.contains("【要用户选就弹选项卡"))
+
+        // schema description：强制弹卡的措辞在，旧的"你自己能定的细节直接在回复里问"逃逸口不在
+        val desc = AskUser.schema().getJSONObject("function").getString("description")
+        assertTrue("schema 缺强制弹选项卡说明", desc.contains("必须用本工具弹选项卡"))
+        assertTrue("schema 缺禁文本列选项说明", desc.contains("不要在文字回复里列"))
+        assertFalse("schema 逃逸口未收窄：仍写着'你自己能定的细节'", desc.contains("你自己能定的细节"))
+        assertTrue("纯信息性追问的合理例外应保留", desc.contains("纯信息性追问"))
+    }
 }

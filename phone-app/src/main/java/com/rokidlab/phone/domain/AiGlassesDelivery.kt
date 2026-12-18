@@ -420,6 +420,37 @@ import com.rokidlab.phone.domain.AiConversationService.Companion.AI_HEARTBEAT_IN
                 }
                 glassDisplay = replaceEChartsBlocks(reply, note)
             }
+            // ★ 2026-12-17 修「长任务有声音没文字」：官方手机 aiapp 可能在 Lab 生成期
+            // 提前下发 TTS_AudioFinished，眼镜 AssistServer 的 AudioFinishedHandler →
+            // startNewTalk + insertNew 把当前 TTS item 重置为 listening 新泡
+            // （activeTtsItemId 丢失）。此后 Lab 的最终 TTS_Result 只到 AIModeManager
+            // ttsResult，不再 dispatchTTSToUI ⇒ 只有 tts_play 的声音、没有正文（真机 13:52 实证）。
+            // 下发前补一对 ASR_Result/ASR_End（与文字输入链路步骤 1/2 同款）：官方
+            // AsrEndHandler 会 asrEnd itemId=N activeTtsItemId=N，正是 dispatchTTSToUI 的前置条件。
+            // caps[2] 带 Lab 标记 —— 眼镜端 RokidLink 识别后不会把它当新一轮用户语音
+            // 走打断/本地重开（那会再次 startNewTalk 清掉 activeTtsItemId）。
+            // 仅近场语音链路需要：其它链路轮首已发过这一对，补发只会让用户文字重复一次。
+            if (localTakeover) {
+                val rearmAsrCaps = Caps()
+                rearmAsrCaps.write("ASR_Result")
+                rearmAsrCaps.write(text)
+                rearmAsrCaps.write(LinkProtocol.AI_REPLY_MARK)
+                synchronized(session.aiCmdLock) {
+                    if (!abortAiSendIfLinkInvalid(outLink!!, onResult)) return
+                    val r = outLink!!.sendCustomCmd(LinkProtocol.CXR_CHANNEL_AI, rearmAsrCaps)
+                    Log.i(TAG, "re-arm official TTS item: ASR_Result -> $r")
+                }
+                val rearmEndCaps = Caps()
+                rearmEndCaps.write("ASR_End")
+                rearmEndCaps.write(LinkProtocol.AI_REPLY_MARK)
+                synchronized(session.aiCmdLock) {
+                    if (!abortAiSendIfLinkInvalid(outLink!!, onResult)) return
+                    val r = outLink!!.sendCustomCmd(LinkProtocol.CXR_CHANNEL_AI, rearmEndCaps)
+                    Log.i(TAG, "re-arm official TTS item: ASR_End -> $r")
+                }
+                Thread.sleep(150)
+            }
+
             val ttsCaps = Caps()
             ttsCaps.write("TTS_Result")
             ttsCaps.write(glassDisplay)

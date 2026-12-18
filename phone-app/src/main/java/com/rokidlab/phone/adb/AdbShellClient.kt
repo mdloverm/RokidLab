@@ -288,10 +288,23 @@ class AdbShellClient(
         }
     }
 
-    // 包名缓存，避免每次打开设置都重新查询
+    // 包名缓存，避免每次打开设置都重新查询。
+    // 读写分布在 IO/主线程（失效与查询可能跨线程），用 @Volatile 保证可见性
+    @Volatile
     private var cachedPackages: List<String>? = null
+    @Volatile
     private var cachedPackagesTime: Long = 0L
     private val packageCacheTtlMs = 60_000L // 缓存 60 秒
+
+    /**
+     * 清空包名缓存。凡是会改变设备包状态的操作（卸载/停用/启用/安装）之后，
+     * 若不清理缓存，60s TTL 内的 `listPackages` 都会拿到旧列表 —— 表现为
+     * 「卸载后列表不刷新」。刷新按钮与操作后的自动刷新也必须走这里。
+     */
+    fun invalidatePackageCache() {
+        cachedPackages = null
+        cachedPackagesTime = 0L
+    }
 
     fun listPackages(includeSystem: Boolean = false): List<String> {
         // 使用缓存加速
@@ -340,6 +353,8 @@ class AdbShellClient(
     }
 
     fun uninstallApp(packageName: String): String {
+        // 卸载会改变包列表：先失效缓存，否则后续刷新在 60s TTL 内拿到旧列表
+        invalidatePackageCache()
         // Android 12+ system apps need --user 0
         val result = executeShellCommand("pm uninstall --user 0 $packageName 2>&1")
         if (result.contains("Exception") || result.contains("Error") || result.contains("Failure")) {
@@ -350,6 +365,8 @@ class AdbShellClient(
     }
 
     fun disableApp(packageName: String): String {
+        // 停用会改变包的禁用状态：先失效缓存，保证刷新拿到新状态
+        invalidatePackageCache()
         // try pm disable-user first (compatible with Android 12+ / glasses), fallback to pm disable
         val cmds = listOf(
             "pm disable-user --user 0 $packageName 2>&1",
@@ -366,6 +383,8 @@ class AdbShellClient(
     }
 
     fun enableApp(packageName: String): String {
+        // 启用会改变包的禁用状态：先失效缓存，保证刷新拿到新状态
+        invalidatePackageCache()
         val result = executeShellCommand("pm enable --user 0 $packageName 2>&1")
         Log.i(TAG, "enableApp cmd=[pm enable --user 0 $packageName] result_len=${result.length} result=${result.take(200)}")
         if (result.contains("Exception") || result.contains("Error")) {

@@ -334,7 +334,8 @@ internal object McpRegistry {
             st.tools.forEach { map[it.wireName] = st.config.id to it.originalName }
         }
         snapshot = Snapshot(states, map)
-        ToolRegistry.setDynamicProviders(listOf(McpToolProvider))
+        // 按来源键更新：只替换 MCP 自己的槽位，不覆盖 DSH 宿主插件等其它动态 provider
+        ToolRegistry.setDynamicProviders(ToolRegistry.DYNAMIC_SOURCE_MCP, listOf(McpToolProvider))
     }
 
     /**

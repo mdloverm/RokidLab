@@ -140,10 +140,10 @@ class AiChannelProtocolTest {
 
     @Test
     fun `process_step 携带 kind+icon 往返`() {
-        // 2026-12-11 起 encode 恒写 9 字段（尾部追加 hint 空串）；位置 0–7 与 v4.10 逐字一致
+        // 2026-12-17 起 encode 恒写 10 字段（尾部追加 hint/lines 空串）；位置 0–7 与 v4.10 逐字一致
         val encoded = AiChannel.encodeProcessStep("k1", "正在思考", "", "RUNNING", "THINKING", "auto_awesome")
         assertEquals(
-            listOf(AiChannel.CMD_PROCESS_STEP, "1", "k1", "正在思考", "", "RUNNING", "THINKING", "auto_awesome", ""),
+            listOf(AiChannel.CMD_PROCESS_STEP, "1", "k1", "正在思考", "", "RUNNING", "THINKING", "auto_awesome", "", ""),
             encoded,
         )
         val f = AiChannel.decodeProcessStep(encoded)!!
@@ -180,8 +180,8 @@ class AiChannelProtocolTest {
         val encoded = AiChannel.encodeProcessStep(
             "ask_1", "请你拍板", "问题", "AWAITING_CONFIRM", "TOOL", "", "[点头]采纳  [摇头]重写",
         )
-        // 位置 0–7 与 v4.10 逐字一致（尾部追加，不动既有偏移）⇒ 旧端按原偏移解析照常工作
-        assertEquals(listOf(AiChannel.CMD_PROCESS_STEP, "1", "ask_1", "请你拍板", "问题", "AWAITING_CONFIRM", "TOOL", "", "[点头]采纳  [摇头]重写"), encoded)
+        // 位置 0–8 与 v4.11 逐字一致（尾部追加 lines 空串，不动既有偏移）⇒ 旧端按原偏移解析照常工作
+        assertEquals(listOf(AiChannel.CMD_PROCESS_STEP, "1", "ask_1", "请你拍板", "问题", "AWAITING_CONFIRM", "TOOL", "", "[点头]采纳  [摇头]重写", ""), encoded)
         val f = AiChannel.decodeProcessStep(encoded)!!
         assertEquals("[点头]采纳  [摇头]重写", f.hint)
         // v4.10 手机端（8 字段，只有 icon）：hint 兜底空串 → 确认卡回退缺省提示
@@ -191,6 +191,61 @@ class AiChannelProtocolTest {
         assertEquals("", v410.hint)
         // 显式空白串同样归为空（回退缺省提示，不把空白上屏）
         assertEquals("", AiChannel.decodeProcessStep(AiChannel.encodeProcessStep("k", "l", "", "OK", "TOOL", "", "  "))!!.hint)
+    }
+
+    @Test
+    fun `process_step 携带 lines 多行清单尾部可选字段往返且旧帧兜底空串`() {
+        // 2026-12-17：任务计划清单（第 10 字段，尾部可选；空串 = 沿用单行渲染）
+        val lines = "done|只读调研\nnow|整理结论\ntodo|给出建议"
+        val encoded = AiChannel.encodeProcessStep(
+            "plan:auto", "执行计划", "2/3 · 整理结论", "RUNNING", "PLAN", "", "", lines,
+        )
+        // 位置 0–8 与 v4.11 逐字一致（尾部追加）⇒ 旧手机端按原偏移解析照常出单行
+        assertEquals(
+            listOf(AiChannel.CMD_PROCESS_STEP, "1", "plan:auto", "执行计划", "2/3 · 整理结论", "RUNNING", "PLAN", "", "", lines),
+            encoded,
+        )
+        val f = AiChannel.decodeProcessStep(encoded)!!
+        assertEquals(lines, f.lines)
+        // v4.11 手机端（9 字段，只有 hint）：lines 兜底空串 → 单行渲染
+        val v411 = AiChannel.decodeProcessStep(
+            listOf(AiChannel.CMD_PROCESS_STEP, "1", "k1", "l", "d", "RUNNING", "PLAN", "", ""),
+        )!!
+        assertEquals("", v411.lines)
+        // 不传 lines 时编码为尾部空串
+        assertEquals("", AiChannel.decodeProcessStep(AiChannel.encodeProcessStep("k", "l", "", "OK"))!!.lines)
+    }
+
+    @Test
+    fun `parsePlanLines 解析状态标题 首个竖线切分 未知状态归一 todo 空标题丢弃`() {
+        // 2026-12-17 计划并入过程卡：lines = 状态|标题 × N（\n 分隔）
+        val raw = "done|只读调研\nnow|整理|结论\ntodo|给出建议\n\nweird|未知状态\ntodo|\n纯标题无分隔"
+        val lines = ProcessTimelineController.parsePlanLines(raw)
+        assertEquals(
+            listOf(
+                "done" to "只读调研",
+                "now" to "整理|结论",     // 只按首个 | 切，标题里的 | 保留
+                "todo" to "给出建议",
+                "todo" to "未知状态",     // 未知状态归一 todo（容错，不丢行）
+                "todo" to "纯标题无分隔", // 无分隔符按 todo 标题处理
+            ),
+            lines,
+        )
+        // 空标题行丢弃（`todo|`）
+        assertEquals(emptyList<Pair<String, String>>(), ProcessTimelineController.parsePlanLines("todo|"))
+        // 空串 / 纯空白 → 空表（调用方据此走单行渲染，普通过程不受影响）
+        assertTrue(ProcessTimelineController.parsePlanLines("").isEmpty())
+        assertTrue(ProcessTimelineController.parsePlanLines("  \n ").isEmpty())
+    }
+
+    @Test
+    fun `parsePlanLines 识别 sel 勾选态 不被归一成 todo`() {
+        // 2026-12-17 四类决策：多选/分类的勾选项用 sel 状态（画 ☑），不能丢成 todo
+        val lines = ProcessTimelineController.parsePlanLines("sel|城墙骑行\nnow|回民街\ntodo|大雁塔")
+        assertEquals(
+            listOf("sel" to "城墙骑行", "now" to "回民街", "todo" to "大雁塔"),
+            lines,
+        )
     }
 
     @Test

@@ -400,8 +400,25 @@
     <string name="chat_groups_model_follow_global">跟随全局（不单独配置）</string>
     <string name="chat_groups_model_pick_hint">选一个模型</string>
     <string name="chat_groups_model_name_label">专属模型</string>
+    <string name="chat_groups_memory_section">记忆</string>
+    <string name="chat_groups_account_memory_label">使用账户记忆</string>
+    <string name="chat_groups_account_memory_hint">开启：本分组对话能看到「本组记忆 + 账户级记忆」；关闭：只看本组自己的记忆，与其他分组和账户完全隔离。本组对话记住的内容仍归本组共享，工具失败沉淀的经验教训始终跨分组共享。</string>
     <string name="chat_groups_cap_section">能力收窄</string>
     <string name="chat_groups_cap_hint">勾选 = 该分组停用这项能力。只收窄不放宽：全局已关闭的能力，任何分组都开不了。</string>
+    <string name="chat_groups_preset_section">工具预设（一键收窄）</string>
+    <string name="chat_groups_preset_hint">点一个预设 = 用它覆盖当前的工具勾选（MCP 服务器与技能不受影响），套用后仍可继续手动微调；再点一次已选中的预设可清空工具收窄。</string>
+    <string name="chat_groups_preset_chat">纯聊天</string>
+    <string name="chat_groups_preset_chat_desc">不带任何工具，只管说话——适合陪伴、闲聊、角色扮演。</string>
+    <string name="chat_groups_preset_readonly">只读顾问</string>
+    <string name="chat_groups_preset_readonly_desc">只保留查询类工具（搜索、读文件、看时间…），不碰任何设备控制与写操作。</string>
+    <string name="chat_groups_preset_research">查资料</string>
+    <string name="chat_groups_preset_research_desc">只留联网搜索与本地阅读，适合资料整理、问答案、读文档。</string>
+    <string name="chat_groups_preset_writing">文件与写作</string>
+    <string name="chat_groups_preset_writing_desc">读写文件 + 联网查询，用来整理、改写、导出文档；不碰设备控制与命令，也不含删除类操作。</string>
+    <string name="chat_groups_preset_device">控设备</string>
+    <string name="chat_groups_preset_device_desc">手机与眼镜功能全开（提醒、音乐、眼镜显示…）＋所有查询，适合日常助手。</string>
+    <string name="chat_groups_preset_developer">开发者</string>
+    <string name="chat_groups_preset_developer_desc">文件、本机命令、网页与屏幕操作全开（不含手机与眼镜控制），适合写代码、跑脚本。</string>
     <string name="chat_groups_cap_tools">工具（已停用 %1$d）</string>
     <string name="chat_groups_cap_tools_search">搜索工具…</string>
     <string name="chat_groups_cap_mcp">MCP 服务器（已停用 %1$d）</string>
@@ -410,7 +427,7 @@
     <string name="chat_groups_cap_skills_empty">尚未安装任何技能</string>
     <string name="chat_groups_cap_narrowed">本分组已停用</string>
     <string name="chat_groups_delete_title">删除这个分组？</string>
-    <string name="chat_groups_delete_message">删除分组「%1$s」后，分组内的对话会保留并移到「默认」，消息不会被删除。</string>
+    <string name="chat_groups_delete_message">删除分组「%1$s」后，分组内的对话会保留并移到「默认」，消息不会被删除；该分组自己的长期记忆会并入账户级记忆，不会丢失。</string>
     <string name="chat_groups_move">移动到分组</string>
     <string name="chat_groups_move_title">移动到分组</string>
 
@@ -789,12 +806,16 @@
     <string name="chat_slash_no_match">没有匹配的技能或指令</string>
     <string name="chat_slash_cmd_new">新建会话</string>
     <string name="chat_slash_cmd_clear">清空当前会话</string>
+    <string name="chat_slash_cmd_temp">临时对话（本会话不记忆）</string>
     <string name="chat_slash_cmd_summary">总结当前对话</string>
-    <string name="chat_slash_cmd_plan">生成执行计划</string>
-    <string name="chat_slash_clear_empty">当前没有可清空的消息</string>
+    <string name="chat_slash_cmd_plan">计划模式</string>
+    <string name="chat_slash_clear_empty">当前没有可清空的内容</string>
+    <string name="chat_temp_on_toast">已开启临时对话：本会话不读取也不记入任何记忆</string>
+    <string name="chat_temp_off_toast">已退出临时对话，恢复正常记忆</string>
+    <string name="chat_temp_chip">临时对话 · 不记忆</string>
     <string name="chat_program_ended_hint">运行中的程序已结束（可能因空闲超时），这条消息将发给 AI</string>
     <string name="chat_slash_summary_prompt">请总结一下我们当前的对话要点</string>
-    <string name="chat_slash_plan_prompt">请先帮我列出这个任务要做的步骤计划，使用 update_plan 工具输出 2~6 条带状态的步骤。暂时**不要执行任何工具**——计划出来后我确认了再执行。如果之前的对话里我已经说过要做什么，就基于那个内容来规划。</string>
+    <string name="chat_slash_plan_prompt">现在是计划模式（只读调研期）。请先只用只读工具把情况查清楚，再用 update_plan 输出 2~6 条带状态的步骤计划；**不要执行任何写操作或修改动作**——计划出来后我点了「批准执行」再动手。如果之前的对话里我已经说过要做什么，就基于那个内容来规划。</string>
     <string name="chat_slash_skill_insert">请使用技能「%1$s」：</string>
     <!-- C3（2026-11-24）：插件命令只声明未实现 command/execute 处理时的提示。
          插件注册的命令由插件自己执行，Lab 无 Host 命令执行器，不能假装已执行。 -->
@@ -831,6 +852,8 @@
     <string name="plugin_center_runtime_services">宿主服务 %1$d 项</string>
     <string name="plugin_center_runtime_stubs">降级垫片服务 %1$d 项</string>
     <string name="plugin_center_runtime_stub_warn">有插件在使用 Lab 未实现的服务替身，其行为不可当作已验证</string>
+    <string name="plugin_center_runtime_refused">明确不提供的服务 %1$d 项</string>
+    <string name="plugin_center_runtime_refused_warn">有插件调用了 Lab 体系里不存在的服务，这类调用会被直接拒绝</string>
     <string name="plugin_center_runtime_commands">已注册插件命令 %1$d 条</string>
     <string name="chat_suggest_translate">帮我翻译一句话</string>
     <string name="chat_suggest_joke">讲个笑话</string>
@@ -1022,6 +1045,7 @@
     <string name="ai_tool_cat_files">文件</string>
     <string name="ai_tool_cat_shell">本机执行</string>
     <string name="ai_tool_cat_mcp">外部 MCP</string>
+    <string name="ai_tool_cat_dsh">DSH 插件</string>
     <string name="ai_tool_cat_browser">网页操作</string>
     <string name="ai_tool_cat_screen">屏幕操作</string>
     <string name="chat_settings_mcp">外部 MCP</string>
@@ -1093,6 +1117,7 @@
     <string name="plugin_center_author">作者：%1$s</string>
     <string name="plugin_center_verified">已验证</string>
     <string name="plugin_center_cat_all">全部</string>
+    <string name="plugin_center_channel_hint">按可装到 Lab 的功能分类；带 ~ 的数字仍在补全中</string>
     <string name="plugin_center_featured">⚡ 精选</string>
     <string name="plugin_center_featured_src">来自 DSH.SO 精选榜单</string>
     <string name="plugin_center_view_installed">查看已安装</string>
@@ -1118,10 +1143,13 @@
     <string name="plugin_center_detail_versions">版本历史</string>
     <string name="plugin_center_route">去向：%1$s · 置信度 %2$s</string>
     <string name="plugin_center_source">来源：%1$s</string>
-    <string name="plugin_center_show_all">显示全部</string>
-    <string name="plugin_center_only_installable">只看可装</string>
-    <string name="plugin_center_hidden_count">已隐藏 %1$d 个不可安装的插件（桌面端/线索不足/需人工映射）</string>
-    <string name="plugin_center_no_installable">该索引源没有可安装的插件，点「显示全部」可查看原始条目</string>
+    <string name="plugin_center_no_installable">该索引源当前没有可安装的插件</string>
+    <string name="plugin_center_manifest_title">清单判定</string>
+    <string name="plugin_center_manifest_basis_manifest">依据：package.json 清单字段（keywords / dsh.client / exports / bin / dependencies）</string>
+    <string name="plugin_center_manifest_basis_index">依据：索引元数据推断（未拉到 package.json 清单）</string>
+    <string name="plugin_center_manifest_client_web">客户端半：Web 客户端（声明注入 %1$d 个宿主模块）</string>
+    <string name="plugin_center_manifest_client_none">客户端半：无（仅宿主半，由 Lab 内置翻译器运行）</string>
+    <string name="plugin_center_manifest_host">宿主依赖：%1$d 个 @deepseek-ai/* 模块（Lab 翻译器按内置壳解析所需模块）</string>
     <string name="plugin_center_install">安装</string>
     <string name="plugin_center_installed_short">已装</string>
     <string name="plugin_center_update_short">更新</string>
@@ -1131,6 +1159,7 @@
     <string name="plugin_center_installed_theme">主题（%1$d）</string>
     <string name="plugin_center_installed_pet">桌宠皮肤（%1$d）</string>
     <string name="plugin_center_installed_side">侧栏面板（%1$d）</string>
+    <string name="plugin_center_installed_host">宿主插件（%1$d）</string>
     <string name="plugin_center_uninstall_ok">已卸载 %1$s</string>
     <string name="plugin_center_confirm_title">确认安装「%1$s」</string>
     <string name="plugin_center_confirm_body">将进入「%1$s」通道继续配置。</string>
@@ -1154,6 +1183,7 @@
     <string name="plugin_type_sidebar">侧栏</string>
     <string name="plugin_type_wallpaper">壁纸</string>
     <string name="plugin_type_theme">主题</string>
+    <string name="plugin_type_host">宿主</string>
     <string name="plugin_cat_knowledge">知识库</string>
     <string name="plugin_cat_office">办公</string>
     <string name="plugin_cat_appearance">外观</string>
@@ -1220,6 +1250,12 @@
     <string name="plugin_center_wall_ok">已导入 %1$d 张壁纸并设为聊天背景（设置 → 聊天背景可切换）</string>
     <string name="plugin_center_wall_fail">壁纸提取失败：%1$s</string>
     <string name="plugin_target_theme">主题（全局换色）</string>
+    <string name="plugin_target_host">宿主插件（内置翻译器运行）</string>
+    <string name="plugin_center_host_start">正在下载并部署宿主插件…</string>
+    <string name="plugin_center_host_ok">已装好宿主插件「%1$s」并已启动，工具默认关闭（在 AI 工具里按需开启）</string>
+    <string name="plugin_center_host_ok_not_running">已装好宿主插件「%1$s」，但暂未启动：%2$s</string>
+    <string name="plugin_center_host_fail">宿主插件安装失败：%1$s</string>
+    <string name="plugin_center_host_fail_no_entry">包内缺少可运行的宿主入口（需声明 dsh.bundle.patch 与挂载行，且入口文件随包）</string>
     <string name="plugin_center_theme_start">正在提取主题…</string>
     <string name="plugin_center_theme_ok">已应用主题「%1$s」（侧栏 → 美化 → 主题可切换/恢复默认）</string>
     <string name="plugin_center_theme_ok_walls">；已随主题激活配套壁纸</string>
@@ -1335,31 +1371,45 @@
     <string name="chat_clear">清空对话</string>
     <string name="chat_ambient_listen">持续听周围</string>
     <string name="chat_subtitle_ambient">聆听模式 · 眼镜播报</string>
-    <string name="chat_clear_confirm">清空当前对话的聊天记录与 AI 上下文记忆？清空后不可恢复。对话本身会保留在列表里，附加提示词等设置不变。</string>
+    <string name="chat_clear_confirm">将清空当前对话：聊天记录、该对话的 AI 上下文记忆、该对话的计划模式与未完成任务进度（眼镜上的计划卡同步撤下）。\n清空后不可恢复；对话本身保留在列表里，附加提示词等设置不变。\n长期记忆（事实与经验教训）全局共享，不受影响。</string>
     <!-- 审计修 2026-10-26：清空被生成门禁拦下时的可见提示 -->
     <string name="chat_clear_blocked_generating">AI 正在生成回复，暂时无法清空对话</string>
 
-    <!-- 乐奇聊天 - Agent 会话记忆 -->
-    <string name="agent_section_title">会话记忆</string>
-    <string name="agent_section_subtitle">会话记忆各自保存 · 长期记忆共享</string>
+    <!-- 乐奇聊天 - 记忆管理（2026-12-17 记忆边界收口：会话记忆 / 长期记忆分栏讲清） -->
+    <string name="agent_section_title">记忆管理</string>
+    <string name="agent_section_subtitle">会话记忆各自独立 · 长期记忆全局共享</string>
+    <string name="agent_memory_section_title">会话记忆（每个对话独立）</string>
+    <string name="agent_memory_section_subtitle">每个对话单独保存、单独清空，互不影响。清空某个对话会一并丢弃它的计划模式与未完成任务进度；清空或删除对话不会动长期记忆。</string>
     <string name="agent_memory_switch">启用会话记忆</string>
     <string name="agent_memory_switch_hint">开启后 AI 能听懂「再来一首」「它是什么」这类指代。关闭只是停用——已积累的上下文会保留，重新开启后仍然生效</string>
-    <string name="agent_memory_info">超出上下文上限时自动压缩较早的对话，要点以摘要保留</string>
+    <string name="agent_memory_info">超出上下文上限时自动压缩较早的对话，要点以摘要保留。临时对话（输入 /temp 开启）既不读取也不写入这部分记忆。</string>
     <string name="agent_memory_clear">清空全部会话记忆</string>
-    <string name="agent_memory_clear_confirm">将清空全部对话的上下文记忆（其中 %1$d 个存有记忆），聊天记录不受影响。此操作不可恢复。</string>
+    <string name="agent_memory_clear_confirm">将清空全部对话的上下文记忆（其中 %1$d 个存有记忆），聊天记录与长期记忆不受影响。此操作不可恢复。</string>
     <string name="agent_memory_cleared">已清空全部会话记忆</string>
     <string name="agent_memory_none">当前没有会话记忆</string>
+    <string name="agent_memory_clear_blocked_generating">AI 正在生成回复，暂时无法清空会话记忆</string>
+    <string name="agent_longterm_section_title">长期记忆（账户级 + 分组共享）</string>
+    <string name="agent_longterm_section_subtitle">不随单个对话清空或删除而丢失，只在本页管理。分为「事实与偏好」与「经验教训」，分别注入、互不挤占。未分组对话用账户级记忆；分组对话默认看到「本组记忆 + 账户级记忆」（可在分组设置里关掉「使用账户记忆」完全隔离），组内对话共享本组记忆；经验教训始终跨分组共享。</string>
     <string name="agent_longterm_switch">启用长期记忆</string>
-    <string name="agent_longterm_switch_hint">开启后 AI 会记住你的偏好与个人信息（如称呼、喜欢的歌手、常用应用），对所有对话生效</string>
-    <string name="agent_longterm_info">已记住 %1$d 条长期记忆</string>
+    <string name="agent_longterm_switch_hint">开启后 AI 会记住你的偏好与个人信息（如称呼、喜欢的歌手、常用应用），并把工具失败的经验沉淀为教训，对所有对话生效</string>
+    <string name="agent_longterm_info">事实与偏好 %1$d 条 · 经验教训 %2$d 条</string>
     <string name="agent_longterm_clear">清空长期记忆</string>
-    <string name="agent_longterm_clear_confirm">清空全部长期记忆？AI 将忘记已记住的用户偏好与个人信息，聊天记录不受影响。</string>
+    <string name="agent_longterm_clear_confirm">清空全部长期记忆？将同时删除事实与偏好 %1$d 条、AI 自动积累的经验教训 %2$d 条。聊天记录与各对话的会话记忆不受影响。</string>
     <string name="agent_longterm_cleared">长期记忆已清空</string>
     <string name="agent_longterm_manage">查看与编辑</string>
     <string name="agent_longterm_manage_title">长期记忆</string>
-    <string name="agent_longterm_manage_hint">这些是乐奇在所有对话里记住的关于你的事实与偏好。发现记错了可以直接改，或者删掉——不需要重新跟它说一遍。</string>
+    <string name="agent_longterm_manage_hint">上面是乐奇在对话里记住的关于你的事实与偏好（可改可删，标了来源）；下面是它因工具反复失败自动攒下的经验教训（可删）。都在本机保存：账户级记忆所有对话共享，分组记忆只在本组对话共享。</string>
     <string name="agent_longterm_manage_loading">读取中…</string>
-    <string name="agent_longterm_manage_empty">还没有长期记忆。跟乐奇说「记住我喜欢…」就会出现在这里。</string>
+    <string name="agent_longterm_manage_empty">还没有长期记忆。在对话里说「记住我喜欢…」就会出现在这里；同一个工具反复失败时 AI 也会自动记下一条经验教训。</string>
+    <string name="agent_longterm_fact_section">事实与偏好</string>
+    <string name="agent_longterm_lesson_section">经验教训（AI 自动积累）</string>
+    <string name="agent_longterm_lesson_empty">暂无经验教训</string>
+    <string name="agent_longterm_source_label">来源：%1$s</string>
+    <string name="agent_longterm_group_label">分组：%1$s</string>
+    <string name="agent_longterm_source_user">手动添加</string>
+    <string name="agent_longterm_source_ai">对话中记住</string>
+    <string name="agent_longterm_source_tool">工具失败后自动记录</string>
+    <string name="agent_longterm_source_unknown">较早记录</string>
     <string name="agent_longterm_item_delete">删除这一条</string>
     <string name="agent_longterm_item_edit">编辑这一条</string>
     <string name="agent_longterm_save">保存</string>
@@ -1367,6 +1417,14 @@
     <string name="agent_longterm_deleted">已删除</string>
     <string name="agent_longterm_update_failed">没改成：内容不能为空，也不能与已有记忆完全重复</string>
     <string name="agent_longterm_close">关闭</string>
+    <string name="agent_always_allow_title">总是允许的工具</string>
+    <string name="agent_always_allow_hint">你在审批弹窗里选过「总是允许」的工具会跳过确认。可在这里撤销单个或全部；run_shell 永远逐条确认，不进这个列表。</string>
+    <string name="agent_always_allow_manage">查看与撤销</string>
+    <string name="agent_always_allow_empty">没有总是允许的工具</string>
+    <string name="agent_always_allow_revoke">撤销</string>
+    <string name="agent_always_allow_revoked">已撤销</string>
+    <string name="agent_always_allow_clear">全部撤销</string>
+    <string name="agent_always_allow_cleared">已全部撤销</string>
 
     <!-- Store main interface -->
     <string name="featured_apps">精选应用</string>
@@ -1390,6 +1448,7 @@
     <string name="select_app_below">点击下方应用选择操作</string>
     <string name="app_count_fmt">共 %d 个应用</string>
     <string name="updating_dots">更新中…</string>
+    <string name="action_running">执行中，请稍候…</string>
     <string name="tap_to_select_app">点击选择应用…</string>
     <string name="shell_connected">已连接</string>
     <string name="shell_disconnected">未连接</string>
@@ -2032,6 +2091,32 @@
     <string name="ai_tool_press_key_desc">返回/回桌面/最近任务/通知栏/快捷开关</string>
     <string name="ai_tool_type_text_name">界面输入文字</string>
     <string name="ai_tool_type_text_desc">往当前聚焦的输入框里填文字（不代填密码）</string>
+    <!-- DSH 插件管理域（search / install / uninstall / list 四件套，2026-12-18） -->
+    <string name="ai_tool_search_dsh_plugins_name">搜索 DSH 插件</string>
+    <string name="ai_tool_search_dsh_plugins_desc">从 dsh 插件市场按关键词搜索可用插件（七通道全查）</string>
+    <string name="ai_tool_install_dsh_plugin_name">安装 DSH 插件</string>
+    <string name="ai_tool_install_dsh_plugin_desc">从 dsh 市场按插件名安装，走完整流水线（格式校验 → 索引查找 → 兼容性 → 通道分派）</string>
+    <string name="ai_tool_uninstall_dsh_plugin_name">卸载 DSH 插件</string>
+    <string name="ai_tool_uninstall_dsh_plugin_desc">卸载已安装的 DSH 插件（任意通道：MCP / 技能 / 桌宠 / 壁纸 / 主题 / 侧栏 / 宿主）</string>
+    <string name="ai_tool_list_installed_dsh_plugins_name">列出已装 DSH 插件</string>
+    <string name="ai_tool_list_installed_dsh_plugins_desc">列出当前 Lab 里通过 DSH 通道已安装的所有插件及版本</string>
+    <!-- DSH 主题/壁纸对话管理（2026-12-18 第二批闭环） -->
+    <string name="ai_tool_manage_dsh_theme_name">DSH 主题管理</string>
+    <string name="ai_tool_manage_dsh_theme_desc">列出、切换或恢复默认配色主题（整套主题含配套壁纸/立绘）</string>
+    <string name="ai_tool_delete_dsh_theme_name">删除 DSH 主题</string>
+    <string name="ai_tool_delete_dsh_theme_desc">删除一个已导入的配色主题（删除后回默认配色）</string>
+    <string name="ai_tool_manage_dsh_wallpaper_name">DSH 壁纸管理</string>
+    <string name="ai_tool_manage_dsh_wallpaper_desc">列出、切换或恢复默认聊天背景壁纸</string>
+    <string name="ai_tool_delete_dsh_wallpaper_name">删除 DSH 壁纸</string>
+    <string name="ai_tool_delete_dsh_wallpaper_desc">删除一张已导入的聊天背景壁纸</string>
+    <!-- 眼镜 ADB 原语（2026-12-18 第二批闭环） -->
+    <string name="ai_tool_adb_shell_name">眼镜 Shell 命令</string>
+    <string name="ai_tool_adb_shell_desc">在眼镜上执行任意 adb shell 命令并返回输出（诊断/查询/系统操作）</string>
+    <string name="ai_tool_adb_push_name">推送文件到眼镜</string>
+    <string name="ai_tool_adb_push_desc">把手机存储里的一个文件推送到眼镜存储的指定路径（≤8MB）</string>
+    <!-- MCP 卸载（2026-12-18 第二批闭环） -->
+    <string name="ai_tool_uninstall_mcp_server_name">卸载 MCP 服务器</string>
+    <string name="ai_tool_uninstall_mcp_server_desc">删除一个已配置的外部工具服务器（MCP）及其全部工具</string>
     <!-- 无障碍服务本身（显示在系统「设置 → 无障碍」的服务列表里） -->
     <string name="accessibility_service_label">乐奇实验室·屏幕操作</string>
     <string name="accessibility_service_summary">让乐奇实验室读取屏幕内容并执行点击/输入</string>
@@ -2763,6 +2848,37 @@
     <!-- 暂停/恢复（长按停止键 = 暂停）：轮边界挂起后输入栏上方的横幅与恢复入口 -->
     <string name="chat_paused_banner">已暂停，进度已保存</string>
     <string name="chat_paused_resume">继续</string>
+
+    <!-- 计划模式（v12）：只读调研期 + 用户批准后才动手；输入栏上方横幅与入口提示 -->
+    <string name="chat_plan_mode_banner">计划模式（只读调研）</string>
+    <string name="chat_plan_mode_ready">计划已生成 · 点「批准执行」开始动手</string>
+    <string name="chat_plan_mode_approve">批准执行</string>
+    <string name="chat_plan_mode_exit">退出</string>
+    <string name="chat_plan_mode_stale_banner">上次任务「%1$s」还未完成：可继续执行，或放弃后重新计划</string>
+    <string name="chat_plan_mode_stale_continue">继续</string>
+    <string name="chat_plan_mode_stale_discard">放弃</string>
+    <string name="chat_plan_mode_stale_discarded">已放弃上次任务</string>
+    <string name="chat_slash_shortcut">快捷指令</string>
+    <string name="chat_plan_mode_on_toast">已进入计划模式：直接输入你的任务，我只做只读调研并出计划</string>
+    <string name="chat_plan_mode_approve_prompt">计划已批准，请按计划开始执行。</string>
+    <string name="chat_plan_mode_approve_after_turn">已退出计划模式，这一轮结束后再发送即可执行</string>
+    <string name="chat_plan_mode_exited_toast">已退出计划模式</string>
+
+    <!-- 计划模式眼镜过程卡（2026-12-17：并入过程时间线，不再单开 ink 卡） -->
+    <!-- 进入计划模式后的等待态：等用户说任务，不是"在跑"（旧文案「执行计划·只读调研中」会被读成卡住） -->
+    <string name="glasses_plan_label_mode">计划模式</string>
+    <string name="glasses_plan_detail_await_task">请说出你的任务</string>
+    <string name="glasses_plan_label_execute">执行计划</string>
+    <string name="glasses_plan_label_task">任务计划</string>
+    <string name="glasses_plan_detail_research">只读调研中</string>
+    <string name="glasses_plan_detail_waiting">待批准</string>
+    <string name="glasses_plan_detail_exited">已退出计划模式</string>
+    <string name="glasses_plan_hint_confirm">[点头]批准  [摇头]放弃</string>
+    <string name="glasses_plan_confirm_summary">批准执行计划</string>
+    <string name="glasses_plan_tts_approved">已批准，开始执行</string>
+    <string name="glasses_plan_tts_discarded">已放弃计划，退出计划模式</string>
+    <string name="glasses_plan_tts_not_ready">计划还没生成，等调研完成后再批准</string>
+    <string name="glasses_plan_tts_busy">本轮还在进行，等它停下来再批准</string>
 
     <!-- 实时执行卡（过程卡片流）：输入栏上方常驻的执行状态行 -->
     <string name="chat_live_thinking">思考中…</string>

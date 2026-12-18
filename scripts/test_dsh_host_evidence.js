@@ -73,9 +73,12 @@ assert(names.indexOf("module:probe-unknown-module") >= 0, "未知模块未登记
 assert(names.indexOf("sessions") >= 0, "sessions stub 未登记证据");
 assert(
     debug.stubEvidence.every(function (e) {
+        // P1（2026-12-16）：sessions 从「未知 stub」升格为「已知降级」——证据级别 DEGRADED、
+        // 来源 lab-host-degraded；其余未知服务仍是 UNVERIFIED / lab-host-stub。
+        if (e.name === "sessions") return e.level === "DEGRADED" && e.source === "lab-host-degraded" && !!e.note;
         return e.level === "UNVERIFIED" && e.source === "lab-host-stub" && !!e.note;
     }),
-    "每条 stub 证据都必须是 UNVERIFIED + 来源 + 说明",
+    "每条 stub 证据都必须是 UNVERIFIED/DEGRADED + 来源 + 说明",
 );
 assert(
     names.filter(function (n) { return n === "probe.unknown.service"; }).length === 1,

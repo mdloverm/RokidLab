@@ -459,18 +459,17 @@ internal fun StoreModule(
             // 骨架屏（2026-12-14）：只在「正在刷新且没有任何内容」的首载窗口显示——
             // 有缓存内容时保持 stale-while-revalidate，绝不闪骨架；真注册表为空时
             // 刷新结束后回落到原有空态分支。
+            // 2026-12-18：改用 [BrewSkeletonList]（整组共用一个呼吸相位）——
+            // 此前 repeat(5) { BrewSkeletonCard() } 每张卡各算一次 transition，
+            // 5 个独立相位 ⇒ 视觉上「几块砖头各自闪」，割裂。
             if (isRefreshing && lists.featuredApps.isEmpty() && lists.categories.isEmpty() &&
                 lists.visibleApps.isEmpty()
             ) {
                 item(key = "first-load-skeleton") {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(top = 8.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        repeat(5) { BrewSkeletonCard() }
-                    }
+                    BrewSkeletonList(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                        count = 5,
+                    )
                 }
             }
             

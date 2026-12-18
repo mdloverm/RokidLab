@@ -11,17 +11,18 @@ import com.rokidlab.phone.ai.ToolRisk
  * 2. [UnknownToolGuard] —— 名字压根不存在
  * 3. [ToolEnabledGuard] —— 用户把工具开关关掉了（全局）
  * 4. [GroupScopeGuard] —— 当前聊天分组把该工具收窄了（2026-10-19 二期）
- * 5. [UnattendedScopeGuard] —— 无人值守下的只读∪媒体白名单
- * 6. [SourceRateLimitGuard] —— 限流（**有状态**，放在纯判定之后）
- * 7. [GlassesDependencyGuard] —— 本机模式下的眼镜依赖
- * 8. [RememberedApprovalGuard] —— 「总是允许」记忆（显式 Allow，终止链；2026-11-22）
- * 9. [ShellStageGuard] —— run_shell 的分阶段审批（命令碰到真实用户数据才问）
- * 10. [RiskApprovalGuard] —— 外部副作用 → 用户确认
+ * 5. [PlanModeGuard] —— 计划模式（只读期）只放行只读档工具（2026-12-16 v12）
+ * 6. [UnattendedScopeGuard] —— 无人值守下的只读∪媒体白名单
+ * 7. [SourceRateLimitGuard] —— 限流（**有状态**，放在纯判定之后）
+ * 8. [GlassesDependencyGuard] —— 本机模式下的眼镜依赖
+ * 9. [RememberedApprovalGuard] —— 「总是允许」记忆（显式 Allow，终止链；2026-11-22）
+ * 10. [ShellStageGuard] —— run_shell 的分阶段审批（命令碰到真实用户数据才问）
+ * 11. [RiskApprovalGuard] —— 外部副作用 → 用户确认
  *
- * ⚠️ 顺序是有意的，不要随意重排：限流排在 guard 1–5 这些"纯判定"之后，被它们拒掉的
+ * ⚠️ 顺序是有意的，不要随意重排：限流排在 guard 1–6 这些"纯判定"之后，被它们拒掉的
  * 调用不占配额。⚠️ 但**不是所有被拒都不扣**（2026-09-30 审计更正，原文「统一为不扣」
- * 与实现不符）：限流在 7/8 之前 —— 被眼镜依赖（本机模式）拒绝、或在用户确认环节
- * 被取消/超时的调用，配额在 guard 6 已经扣了。影响可忽略（对话 120/min 的量级
+ * 与实现不符）：限流在 8/9 之前 —— 被眼镜依赖（本机模式）拒绝、或在用户确认环节
+ * 被取消/超时的调用，配额在 guard 7 已经扣了。影响可忽略（对话 120/min 的量级
  * 远先碰不到上限），且把限流挪到确认**之后**反而更糟：确认等待是秒级阻塞，
  * 等待期间同 source 的新调用会绕过限流直奔确认通道。
  *
@@ -41,6 +42,10 @@ internal object ToolGuards {
         UnknownToolGuard(),
         ToolEnabledGuard(),
         GroupScopeGuard(),
+        // 计划模式（只读期，2026-12-16 v12）：与分组收窄同为纯排除判定，必须排在
+        // 限流与确认闸门之前 —— 被计划模式拒掉的调用既不扣配额、也不该弹确认打扰用户
+        //（只读期本来就不该执行副作用，问"要不要执行"是自相矛盾的）。
+        PlanModeGuard(),
         UnattendedScopeGuard(),
         SourceRateLimitGuard(),
         PageElevatedDomainGuard(),
@@ -213,6 +218,49 @@ internal class GroupScopeGuard : ToolGuard {
             DecisionOrigin.GROUP_SCOPE,
             "工具 ${ctx.name} 未在当前聊天分组启用。可在会话列表里进入该分组的设置，" +
                 "放宽它的能力范围后重试；或换用其他工具",
+        )
+    }
+}
+
+/**
+ * 计划模式（只读期）闸门（2026-12-16 v12）：只放行**只读**工具，其余一律单调拒绝。
+ *
+ * ## 为什么需要它，而不是只靠装配侧不下发
+ * 与 [GroupScopeGuard] / [UnattendedScopeGuard] 同一个论证：装配侧（`schemasFor` 的
+ * `planMode` 过滤）不下发 Schema 只省 token；模型仍可能从**历史对话**里复述出一个
+ * 副作用工具名（或换个工具名继续试），执行侧不查，计划模式就只是提示词级的软约定 ——
+ * 那就退回到 `/plan` 斜杠指令今天的样子了。
+ *
+ * ## 判据与装配侧同源
+ * 直接吃 [com.rokidlab.phone.ai.PlanMode.allows]（先问 [PseudoTools] 再问 `ToolRiskMap`
+ * 的只读档，**外加排除 ask_user**——只读期不打扰用户，2026-12-17 真机反馈）。于是：
+ *  - `update_plan` / `load_skill` / `load_skill_section` / `list_skills`
+ *    这些只读伪工具照常可用（调研与出计划所需）；
+ *  - `ask_user` 被拒：计划模式里不该弹全屏问题卡打断用户，假设写进计划即可；
+ *  - `manage_memory` / `install_skill` / `delete_skill` / `run_code` 以及所有
+ *    本机/外部副作用工具被拒。
+ *
+ * ## 顺序与来源
+ * 排在 [GroupScopeGuard] 之后、[UnattendedScopeGuard] 与限流之前：同为纯排除判定，
+ * 被计划模式拒掉的调用不扣限流配额，也不会走到 [RiskApprovalGuard] 去弹确认
+ * （只读期本来就不该执行副作用，"要不要执行"的问题自相矛盾）。
+ * 只对 [ToolSource.CONVERSATION] 生效：计划模式是**当前对话会话**的模式位，
+ * AIUI 页面 / 头动规则 / dsh 插件与它无关。
+ */
+internal class PlanModeGuard : ToolGuard {
+
+    override val id: String = "plan-mode"
+
+    override val sources: Set<ToolSource> = setOf(ToolSource.CONVERSATION)
+
+    override fun evaluate(ctx: ToolCallContext): ToolDecision? {
+        if (!ctx.planMode) return null
+        // 判据直接吃 PlanMode.allows（只读档 + 排除 ask_user），与装配侧逐字同源
+        if (com.rokidlab.phone.ai.PlanMode.allows(ctx.name)) return null
+        return ToolDecision.Deny(
+            DecisionOrigin.PLAN_MODE,
+            "当前处于计划模式（只读）：${ctx.name} 会改变状态，暂不执行。先完成调研并给出计划，" +
+                "等用户批准退出计划模式后再执行",
         )
     }
 }

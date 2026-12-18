@@ -14,8 +14,16 @@ import java.io.File
  * 下次只能从头再来。而**产物级** checkpoint 其实一直存在（save_code_file 落的文件在磁盘上），
  * 缺的是「流程级」：走到第几步、还剩什么、上次为什么停。
  *
- * 本对象把任务状态落到 `filesDir/agent_task.json`（单槽位，只保留最近一个任务）：
- *   - 由 `update_plan` 调用点写入/更新计划（步骤 + 状态）
+ * ### 会话归属（2026-12-17 记忆边界收口）
+ * 任务检查点**按会话隔离**：每个会话一个文件 `filesDir/agent_task_<sessionId>.json`。
+ * 改造前是全局单槽位 `agent_task.json` —— 一个会话的计划/产物/中断原因会被注入到**所有**
+ * 会话的提示词里（在 A 会话说「继续」，B 会话的「继续」也会接上 A 的进度），且「清空对话」
+ * 清不到它（清完依旧说「上次的任务还有两步没做」）。现在每个读写入口都显式带 `sessionId`，
+ * 调用方从本轮上下文（`turnSid(turnContext)`）或当前会话取，跨会话互不可见。
+ * ⚠️ 旧的全局文件 `agent_task.json` 有意不再读取：它没有归属信息，无法判断属于哪个会话，
+ * 继续读回来等于把旧串扰保留到升级之后（TTL 只有 24h，升级后自然失效）。
+ *
+ * 槽位规则（每会话内）：由 `update_plan` 调用点写入/更新计划（步骤 + 状态）
  *   - 由 `save_code_file` 成功点累积产物清单
  *   - 预算触顶 / 被打断 / 正常完成时标记终态与原因
  *   - 新一轮对话开始时，把 TTL 内未完成的任务摘要注入 system 提示词 → 模型可接着做
@@ -27,7 +35,8 @@ import java.io.File
  */
 object AgentTaskStore {
     private const val TAG = "AgentTaskStore"
-    private const val FILE_NAME = "agent_task.json"
+    private const val FILE_PREFIX = "agent_task_"
+    private const val DEFAULT_BUCKET = "default"
 
     /** 未完成任务的可续做窗口：超过此时长视为过期（不再注入提示词） */
     private const val TTL_MS = 24 * 60 * 60 * 1000L
@@ -50,7 +59,17 @@ object AgentTaskStore {
     /** 汇总产物：项目名 → 已落盘文件（相对路径） */
     private class Artifact(val project: String, val file: String)
 
-    private fun file(context: Context): File = File(context.filesDir, FILE_NAME)
+    /**
+     * 会话 id → 检查点文件（每会话独立，互不串扰）。
+     * id 做字符白名单清洗；清洗后与原值不同时追加 hashCode 防撞桶；空 id 落独立默认桶。
+     */
+    private fun file(context: Context, sessionId: String): File {
+        val raw = sessionId.trim()
+        if (raw.isEmpty()) return File(context.filesDir, FILE_PREFIX + DEFAULT_BUCKET + ".json")
+        val safe = raw.map { if (it.isLetterOrDigit() || it == '_' || it == '-') it else '_' }.joinToString("")
+        val name = if (safe == raw) safe.take(64) else "${safe.take(48)}_${raw.hashCode().toUInt().toString(16)}"
+        return File(context.filesDir, FILE_PREFIX + name + ".json")
+    }
 
     /** 计划步骤的状态文案（提示词与状态查询共用） */
     private fun mark(status: String): String = when (status) {
@@ -73,14 +92,16 @@ object AgentTaskStore {
         val artifactCount: Int,
         /** ★ 2e：任务级 token 累计（跨多次「继续」，增量口径；侧栏卡片显示预算进度） */
         val tokenSpent: Long = 0L,
+        /** 最后更新时刻（epoch ms，2026-12-17）：计划模式横幅区分「新计划 / 旧任务残留」用 */
+        val updatedAt: Long = 0L,
     )
 
     /**
      * 读当前任务的卡片投影：已完成（done）或超过 TTL 视为「无任务」返回 null——
      * 侧栏只展示**还有意义**的任务，完结的任务留在聊天记录里即可。
      */
-    fun readCard(context: Context): TaskCard? {
-        val snap = load(context) ?: return null
+    fun readCard(context: Context, sessionId: String): TaskCard? {
+        val snap = load(context, sessionId) ?: return null
         if (snap.status == STATUS_DONE || System.currentTimeMillis() - snap.updatedAt > TTL_MS) return null
         return TaskCard(
             goal = snap.goal,
@@ -88,6 +109,7 @@ object AgentTaskStore {
             steps = snap.steps.map { it.title to mark(it.status) },
             artifactCount = snap.artifacts.size,
             tokenSpent = snap.tokenSpent,
+            updatedAt = snap.updatedAt,
         )
     }
 
@@ -156,13 +178,13 @@ object AgentTaskStore {
         }
     }
 
-    private fun load(context: Context): Snapshot? = runCatching {
-        val f = file(context)
+    private fun load(context: Context, sessionId: String): Snapshot? = runCatching {
+        val f = file(context, sessionId)
         if (!f.isFile) return null
         Snapshot.fromJson(JSONObject(f.readText()))
     }.onFailure { Log.w(TAG, "load failed: ${it.message}") }.getOrNull()
 
-    private fun save(context: Context, snap: Snapshot) {
+    private fun save(context: Context, sessionId: String, snap: Snapshot) {
         runCatching {
             snap.updatedAt = System.currentTimeMillis()
             // 🚨 必须走原子写（2026-10-07 安全修复）：5 个写入点（recordPlan/recordArtifact/
@@ -170,7 +192,7 @@ object AgentTaskStore {
             // 而 `load` 失败返回 null ⇒ 长任务的 goal/计划进度/已产出文件清单**静默丢失**，
             // 症状是「Agent 续做能力归零」且无报错。读端容错把损坏翻译成静默归零，比崩溃更难发现。
             com.rokidlab.phone.ai.writeTextFileAtomically(
-                file(context),
+                file(context, sessionId),
                 snap.toJson().toString(),
             )
         }.onFailure { Log.w(TAG, "save failed: ${it.message}") }
@@ -187,10 +209,10 @@ object AgentTaskStore {
      * （只更新 steps，goal 保持首次创建时的用户原话）；任务已完成、过期或无任务时才新建。
      * 这样跨轮续做不会被 goal 覆写成"继续"两个字，也不会静默丢弃未完成任务。
      */
-    fun recordPlan(context: Context, goal: String, arguments: String) {
+    fun recordPlan(context: Context, sessionId: String, goal: String, arguments: String) {
         val steps = AgentPlan.parseSteps(arguments) ?: return
         val now = System.currentTimeMillis()
-        val existing = load(context)
+        val existing = load(context, sessionId)
         val snap = if (existing != null && isUnfinished(existing.status) && now - existing.updatedAt <= TTL_MS) {
             existing.apply {
                 this.steps = steps
@@ -208,18 +230,19 @@ object AgentTaskStore {
                 updatedAt = now,
             )
         }
-        save(context, snap)
+        save(context, sessionId, snap)
         Log.i(TAG, "recordPlan: ${steps.size} steps, goal=${snap.goal.take(40)}")
+        // 眼镜端刷新：计划模式由过程帧（forward(PLAN) / 轮末待批准帧）负责，此处不再推送
     }
 
     /**
      * 累积产物（`save_code_file` 成功点）。无任务时按「代码生成任务」新建，
      * goal 用当前用户诉求 —— 模型可能不调 update_plan 直接开始落盘。
      */
-    fun recordArtifact(context: Context, goal: String?, project: String, file: String) {
+    fun recordArtifact(context: Context, sessionId: String, goal: String?, project: String, file: String) {
         if (project.isBlank() || file.isBlank()) return
         val now = System.currentTimeMillis()
-        val snap = load(context)
+        val snap = load(context, sessionId)
             ?: Snapshot(
                 goal = goal?.take(200).orEmpty(),
                 steps = mutableListOf(),
@@ -228,15 +251,15 @@ object AgentTaskStore {
                 status = STATUS_RUNNING,
                 createdAt = now,
                 updatedAt = now,
-            ).also { save(context, it) }
+            ).also { save(context, sessionId, it) }
         if (snap.artifacts.none { it.project == project && it.file == file }) {
             snap.artifacts.add(Artifact(project, file))
             while (snap.artifacts.size > MAX_ARTIFACTS) snap.artifacts.removeAt(0)
-            save(context, snap)
+            save(context, sessionId, snap)
             Log.i(TAG, "recordArtifact: $project/$file (${snap.artifacts.size} total)")
         } else {
             snap.updatedAt = now
-            save(context, snap)
+            save(context, sessionId, snap)
         }
     }
 
@@ -259,11 +282,12 @@ object AgentTaskStore {
      */
     fun markStatus(
         context: Context,
+        sessionId: String,
         status: String,
         reason: String? = null,
         userText: String? = null,
     ) {
-        val existing = load(context)
+        val existing = load(context, sessionId)
         if (existing == null) {
             // 只为"未完成"状态建槽位：STATUS_DONE 无槽位时本就无处可标，
             // 建一个 done 快照只会污染 pendingContext 的存在性判断（它见到 done 返回 null，
@@ -272,6 +296,7 @@ object AgentTaskStore {
             val now = System.currentTimeMillis()
             save(
                 context,
+                sessionId,
                 Snapshot(
                     goal = userText?.take(200).orEmpty(),
                     steps = emptyList(),
@@ -293,7 +318,7 @@ object AgentTaskStore {
         // 槽位存在但 goal 为空（当年由 update_plan 之外的路径建过）⇒ 用本轮原话补上，
         // 让「继续」至少有"用户当时要什么"可依据。已有 goal 则保持不动（见 recordPlan）
         if (snap.goal.isBlank() && !userText.isNullOrBlank()) snap.goal = userText.take(200)
-        save(context, snap)
+        save(context, sessionId, snap)
         Log.i(TAG, "markStatus: $status ${reason?.take(60).orEmpty()}")
     }
 
@@ -301,22 +326,22 @@ object AgentTaskStore {
      * 一轮对话结束时按计划结算状态：
      * 还有 pending/in_progress 步骤 → 视为未完成（可续做）；全部 done 或没有计划 → 完成。
      */
-    fun settleAfterTurn(context: Context, reason: String? = null) {
-        val snap = load(context) ?: return
+    fun settleAfterTurn(context: Context, sessionId: String, reason: String? = null) {
+        val snap = load(context, sessionId) ?: return
         val unfinished = snap.steps.any { it.status != "done" }
         if (snap.steps.isEmpty()) {
-            markStatus(context, STATUS_DONE)
+            markStatus(context, sessionId, STATUS_DONE)
         } else if (unfinished) {
-            markStatus(context, STATUS_INTERRUPTED, reason ?: "本轮结束仍有未完成步骤")
+            markStatus(context, sessionId, STATUS_INTERRUPTED, reason ?: "本轮结束仍有未完成步骤")
         } else {
-            markStatus(context, STATUS_DONE)
+            markStatus(context, sessionId, STATUS_DONE)
         }
     }
 
-    /** 清除任务（用户放弃 / 显式请求） */
-    fun clear(context: Context) {
-        runCatching { file(context).delete() }
-        Log.i(TAG, "cleared")
+    /** 清除任务（用户放弃 / 显式请求 / 清空对话 / 删除会话） */
+    fun clear(context: Context, sessionId: String) {
+        runCatching { file(context, sessionId).delete() }
+        Log.i(TAG, "cleared: session=${sessionId.take(12)}")
     }
 
     /**
@@ -330,19 +355,19 @@ object AgentTaskStore {
      * 内存基线（基线 + tokenBudget.total），进程被杀最多丢一次回答的账（TokenBudget
      * 本身也是内存态，同级别损失）。
      */
-    fun chargeTokens(context: Context, charged: Int) {
+    fun chargeTokens(context: Context, sessionId: String, charged: Int) {
         if (charged <= 0) return
-        val snap = load(context) ?: return
+        val snap = load(context, sessionId) ?: return
         if (snap.status == STATUS_DONE) return
         if (System.currentTimeMillis() - snap.updatedAt > TTL_MS) return
         snap.tokenSpent += charged.toLong()
-        save(context, snap)
+        save(context, sessionId, snap)
         Log.i(TAG, "chargeTokens: +$charged, task total=${snap.tokenSpent}")
     }
 
     /** 任务级 token 累计（[chargeTokens] 的读端；无槽位/done/过期 = 0） */
-    fun taskTokenSpent(context: Context): Long {
-        val snap = load(context) ?: return 0L
+    fun taskTokenSpent(context: Context, sessionId: String): Long {
+        val snap = load(context, sessionId) ?: return 0L
         if (snap.status == STATUS_DONE) return 0L
         if (System.currentTimeMillis() - snap.updatedAt > TTL_MS) return 0L
         return snap.tokenSpent
@@ -353,8 +378,8 @@ object AgentTaskStore {
     // ═══════════════════════════════════════════════════
 
     /** 当前任务摘要（供 get_agent_status 展示）；无任务或已过期返回 null */
-    fun summary(context: Context): String? {
-        val snap = load(context) ?: return null
+    fun summary(context: Context, sessionId: String): String? {
+        val snap = load(context, sessionId) ?: return null
         if (snap.status == STATUS_DONE) return null
         return render(snap)
     }
@@ -367,8 +392,8 @@ object AgentTaskStore {
      * （= 无计划驱动，预算回落到复杂度 cap）。一次小 JSON 读盘，轮首/续做点
      * 调用可接受（单次 <1ms）。
      */
-    fun remainingSteps(context: Context): Int {
-        val snap = load(context) ?: return 0
+    fun remainingSteps(context: Context, sessionId: String): Int {
+        val snap = load(context, sessionId) ?: return 0
         if (snap.status == STATUS_DONE) return 0
         if (System.currentTimeMillis() - snap.updatedAt > TTL_MS) return 0
         return snap.steps.count { it.status != "done" }
@@ -391,8 +416,8 @@ object AgentTaskStore {
      * 22 步预算跑光，最终回复是空的。现在把续做收紧成**只有用户明确说「继续/接着做」**才接管；
      * 单点动作（预览/看一眼/导出）只做那一个动作，并用一句话告知计划里的剩余步骤。
      */
-    fun pendingContext(context: Context): String? {
-        val snap = load(context) ?: return null
+    fun pendingContext(context: Context, sessionId: String): String? {
+        val snap = load(context, sessionId) ?: return null
         if (snap.status == STATUS_DONE) return null
         if (System.currentTimeMillis() - snap.updatedAt > TTL_MS) return null
         val hasPlan = snap.steps.isNotEmpty() || snap.artifacts.isNotEmpty()
@@ -422,8 +447,8 @@ object AgentTaskStore {
      * @param tokenExhausted true = token 预算触顶；false = 工具轮次预算触顶
      * @return 追加到回复尾部的说明文本（永远非空——即使没有快照也要说清"停在哪"）
      */
-    fun budgetStopNote(context: Context, tokenExhausted: Boolean): String {
-        val snap = load(context)
+    fun budgetStopNote(context: Context, sessionId: String, tokenExhausted: Boolean): String {
+        val snap = load(context, sessionId)
         val pending = snap?.steps?.filter { it.status != "done" }.orEmpty()
         return budgetStopNote(
             pendingTitles = pending.map { it.title },
@@ -501,8 +526,8 @@ object AgentTaskStore {
      *
      * 返回 null = 无活跃计划 / 已完成 / 过期 / 步骤全部 done，调用方按正常收尾处理。
      */
-    fun planContinuationPrompt(context: Context): String? {
-        val snap = load(context) ?: return null
+    fun planContinuationPrompt(context: Context, sessionId: String): String? {
+        val snap = load(context, sessionId) ?: return null
         if (snap.status == STATUS_DONE) return null
         if (System.currentTimeMillis() - snap.updatedAt > TTL_MS) return null
         val pending = snap.steps.filter { it.status != "done" }

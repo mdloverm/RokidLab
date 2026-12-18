@@ -107,6 +107,8 @@ object StepIconMap {
         ToolRegistry.DOMAIN_INFO to (ID_INFO to Icons.Outlined.Info),
         ToolRegistry.DOMAIN_SCREEN to (ID_CAST to Icons.Outlined.Cast),
         ToolRegistry.DOMAIN_MCP to (ID_EXTENSION to Icons.Outlined.Extension),
+        // DSH 宿主插件工具：与 MCP 同类（外部作者提供的扩展工具），复用扩展图标
+        ToolRegistry.DOMAIN_DSH to (ID_EXTENSION to Icons.Outlined.Extension),
         ToolRegistry.DOMAIN_KNOWLEDGE to (ID_MENU_BOOK to Icons.AutoMirrored.Outlined.MenuBook),
     )
 
@@ -162,7 +164,9 @@ object StepIconMap {
             val domain = ToolRegistry.domainOfOrNull(toolName)
             if (domain != null) DOMAIN_ICONS[domain]?.let { return it }
             // MCP 动态工具的 entryByName 理论上必有域；判据兜底仅防运行时装配间隙
-            if (ToolRegistry.isMcpTool(toolName)) return ID_EXTENSION to Icons.Outlined.Extension
+            if (ToolRegistry.isMcpTool(toolName) || ToolRegistry.isDshHostTool(toolName)) {
+                return ID_EXTENSION to Icons.Outlined.Extension
+            }
         }
         return BUILD_ICON
     }

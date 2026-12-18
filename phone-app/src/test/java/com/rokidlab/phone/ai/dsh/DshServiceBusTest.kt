@@ -47,6 +47,35 @@ class DshServiceBusTest {
     }
 
     @Test
+    fun `parseReport reads unsupported list and keeps it apart from stub`() {
+        // P1（2026-12-16）：host.js 上报 unsupported（uiWorkspace / workspaces 这类 Lab 明确拒绝的服务）
+        val (_, decls) = DshServiceBus.parseReport(
+            """{"pluginId":"eva","provided":[],"consumed":[],"stubs":["module:x"],"unsupported":["uiWorkspace","workspaces"]}""",
+        )!!
+        assertEquals(2, decls.count { it.kind == DshServiceBus.Declaration.Kind.UNSUPPORTED })
+        assertEquals(1, decls.count { it.kind == DshServiceBus.Declaration.Kind.STUB })
+    }
+
+    @Test
+    fun `report without unsupported key stays compatible`() {
+        // 旧版 host.js 不发 unsupported：按空处理，不报错（向后兼容）
+        val (_, decls) = DshServiceBus.parseReport(report("eva", listOf("a"), emptyList(), emptyList()))!!
+        assertEquals(1, decls.size)
+        assertFalse(decls.any { it.kind == DshServiceBus.Declaration.Kind.UNSUPPORTED })
+    }
+
+    @Test
+    fun `unified view puts unsupported consumers on their own field`() {
+        DshServiceBus.applyReport("panel", DshServiceBus.parseReport(
+            """{"pluginId":"p1","provided":[],"consumed":[],"stubs":["module:x"],"unsupported":["uiWorkspace"]}""",
+        )!!)
+        val rows = DshServiceBus.unifiedSnapshot().associateBy { it.name }
+        assertEquals(listOf("p1"), rows.getValue("uiWorkspace").unsupportedConsumers)
+        assertTrue("明确拒绝不得混进 stub 消费者", rows.getValue("uiWorkspace").stubConsumers.isEmpty())
+        assertTrue("stub 不得被当成拒绝", rows.getValue("module:x").unsupportedConsumers.isEmpty())
+    }
+
+    @Test
     fun `parseReport rejects malformed json`() {
         assertNull(DshServiceBus.parseReport("nope"))
         assertNull(DshServiceBus.parseReport("""{"provided":["a"]}""")) // 缺 pluginId
@@ -106,6 +135,7 @@ class DshServiceBusTest {
         val first = arr.getJSONObject(0)
         assertTrue(first.has("hosted"))
         assertTrue(first.has("jsProviders"))
+        assertTrue("P1：诊断 JSON 必须带 unsupportedConsumers 字段", first.has("unsupportedConsumers"))
     }
 
     // ── 命令台账 ────────────────────────────────────────────

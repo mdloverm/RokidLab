@@ -952,6 +952,26 @@ class ApprovalGateTest {
         assertNull(PageElevatedDomainGuard().evaluate(ctxOf("get_current_time", source = ToolSource.AIUI_PAGE)))
     }
 
+    @Test
+    fun `H7 宿主插件工具域不对 AIUI 页面开放（整域摘除）`() {
+        // 2026-12-17 第 2 步 B 拍板：DOMAIN_DSH 从页面准入域整域摘除（唯一产地 PageScope）。
+        // 页面既在能力发现里看不见、也在准入里调不到；对话/计划/眼镜路径不受影响
+        // （它们不经 PageScopeGuard，走 ToolGateway 的对话入口 + DshHostToolProvider）。
+        assertFalse("DOMAIN_DSH 不该在页面开放域里", ToolRegistry.DOMAIN_DSH in PageScope.ALLOWED_DOMAINS)
+        val reason = PageScope.rejectReason(
+            "dsh__p__t",
+            knownTools = setOf("dsh__p__t"),
+            toolDomain = { ToolRegistry.DOMAIN_DSH },
+        )
+        assertTrue("页面调宿主插件工具必须被域白名单拒: $reason", reason != null && reason.contains("is not allowed"))
+        // 页面可见工具清单（能力发现）也拿不到 dsh 域（静态清单里本就没有，动态工具由
+        // ToolGateway.listAllowed 再按 ALLOWED_DOMAINS 过滤）
+        val allowedByGateway = ToolRegistry.toolList.filter {
+            it.group in ToolGateway.ALLOWED_DOMAINS && it.name !in PageScope.DENY_TOOLS
+        }
+        assertTrue("发现面也不该出现 dsh 域工具", allowedByGateway.none { it.group == ToolRegistry.DOMAIN_DSH })
+    }
+
     // ════════════════════════════════════════════════════════════════════
     // I. ToolEnabledGuard —— 用户开关的**执行侧**落点
     // ════════════════════════════════════════════════════════════════════
@@ -987,7 +1007,7 @@ class ApprovalGateTest {
     }
 
     @Test
-    fun `I3b guard 全序逐字锁定（11 道一个不少一个不错）`() {
+    fun `I3b guard 全序逐字锁定（13 道一个不少一个不错）`() {
         // 为什么不能只做 pairwise indexOf（I3 那种）：两两比较挡不住「在中间插入新 guard」——
         // 比如有人往 4 和 5 之间插一个 deny 型 guard，pairwise 全绿，但限流与纯判定的
         // 相对语义已经被破坏（新 guard 拒掉的调用会白扣配额）。全量 assertEquals 让任何
@@ -1010,6 +1030,10 @@ class ApprovalGateTest {
         // 位置即权力边界：只豁免"问不问用户"，不豁免任何准入 deny；也不许买断
         // run_shell 的分阶段审批（canRemember 已排除）。理由详见
         // ToolGuards.RememberedApprovalGuard 的 KDoc。
+        //
+        // 2026-12-16 v12：plan-mode 插在 5 与 6 之间（group-scope 之后、unattended-scope 之前）
+        // —— 与 group-scope 同一族（"这个工具此刻能不能调"的纯查表判定），必须早于限流；
+        // 排在其后是因为分组的排除表是长期配置，计划模式是会话级临时位，更临时的在里层。
         assertEquals(
             listOf(
                 "page-scope",            // 1 第三方制品的准入面（AIUI_PAGE + DSH_PLUGIN）
@@ -1017,13 +1041,14 @@ class ApprovalGateTest {
                 "unknown-tool",          // 3 名字压根不存在（真实 ∪ 伪工具）
                 "tool-disabled",         // 4 用户在设置页关掉了它
                 "group-scope",           // 5 当前聊天分组收窄了它（只对 CONVERSATION/AIUI_PAGE）
-                "unattended-scope",      // 6 无人值守下的只读∪媒体白名单（只对 CONVERSATION）
-                "rate-limit",            // 7 限流（有状态，排在纯判定之后：被拒的不扣配额）
-                "page-elevated-domain",  // 8 页面/插件调 shell/screen 域强制确认（fail-closed）
-                "glasses-required",      // 9 本机模式下的眼镜依赖（只对 CONVERSATION）
-                "remembered-approval",   // 10 「总是允许」记忆（唯一显式 Allow，终止链）
-                "shell-stage",           // 11 run_shell 分阶段审批（更具体的判定优先）
-                "risk-confirmation",     // 12 外部副作用 → 用户确认
+                "plan-mode",             // 6 计划模式只读期（只对 CONVERSATION，2026-12-16 v12）
+                "unattended-scope",      // 7 无人值守下的只读∪媒体白名单（只对 CONVERSATION）
+                "rate-limit",            // 8 限流（有状态，排在纯判定之后：被拒的不扣配额）
+                "page-elevated-domain",  // 9 页面/插件调 shell/screen 域强制确认（fail-closed）
+                "glasses-required",      // 10 本机模式下的眼镜依赖（只对 CONVERSATION）
+                "remembered-approval",   // 11 「总是允许」记忆（唯一显式 Allow，终止链）
+                "shell-stage",           // 12 run_shell 分阶段审批（更具体的判定优先）
+                "risk-confirmation",     // 13 外部副作用 → 用户确认
             ),
             ToolGuards.default().map { it.id },
         )

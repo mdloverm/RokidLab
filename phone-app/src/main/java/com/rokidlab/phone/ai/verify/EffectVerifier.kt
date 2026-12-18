@@ -93,6 +93,27 @@ object EffectVerifiers {
         "save_code_file" to SaveCodeFileEffectChecker,
         "delete_file" to DeleteFileEffectChecker,
         "capture_screen" to TakeScreenshotEffectChecker,
+        // 第二批（2026-12-16）：高频 + 假成功风险真实 + 状态可同步探测
+        "write_clipboard" to WriteClipboardEffectChecker,
+        "download_file" to DownloadFileEffectChecker,
+        "manage_calendar" to ManageCalendarEffectChecker,
+        // 第三批（2026-12-16 扩面）：判据修正——删掉误加的「高频」约束，只留三条硬标准
+        // （成功文本明确 × 状态可同步探测 × 假成功风险真实）。文件/日历类状态都能同步读回，
+        // 之前用「高频」挡掉是过度保守。9 个 checker 共享 3 个 probe 接缝，纯函数三态映射。
+        "edit_text_file" to EditTextFileEffectChecker,
+        "apply_patch" to ApplyPatchEffectChecker,
+        "restore_file" to RestoreFileEffectChecker,
+        "move_file" to MoveFileEffectChecker,
+        "zip_files" to ZipFilesEffectChecker,
+        "unzip_file" to UnzipFileEffectChecker,
+        "save_summary_txt" to SaveSummaryTxtEffectChecker,
+        "delete_calendar_event" to DeleteCalendarEventEffectChecker,
+        "update_calendar_event" to UpdateCalendarEventEffectChecker,
+        // 第四批（2026-12-16 复审再补）：同一判据复扫，本地 Store 状态可同步读回的剩余工具
+        "delete_script" to DeleteScriptEffectChecker,
+        "update_goal" to UpdateGoalEffectChecker,
+        "manage_proactive" to ManageProactiveEffectChecker,
+        "clear_agent_task" to ClearAgentTaskEffectChecker,
     )
 
     /** 防漂移测试读口：核验器 key 集合 */
@@ -849,5 +870,553 @@ internal object TakeScreenshotEffectChecker : ToolEffectChecker {
                 "工具宣称已截图，但文件 $pathMatch 不存在——截图可能失败或路径不匹配",
             )
         }
+    }
+}
+
+// ════════════════════════════════════════════════════════════════════════
+// 第二批（2026-12-16）：高频工具效果核验。三态映射全部抽成纯函数供 JVM 单测，
+// 依赖 Context / MediaStore / CalendarContract 的探测走 @Volatile 接缝注入。
+// ════════════════════════════════════════════════════════════════════════
+
+/**
+ * write_clipboard 的效果核验：守「宣称复制的内容 = 剪贴板里实际的内容」这条等号。
+ *
+ * provider（PhoneTools.writeClipboard）在 setPrimaryClip 后返回成功文本，成功文本里
+ * 带内容前 60 字 + 总字数。真正的风险不是"没写进去"（setPrimaryClip 同步、异常已被
+ * provider 的 try/catch 判失败），而是**写入内容与请求串台/截断**——模型会拿着
+ * 「已复制到剪贴板：X」宣称复制了 X，而剪贴板里可能是别的东西（多轮并发、参数被
+ * 静默截断）。与 send_sms 的「回执正文 = 请求正文」同型。
+ *
+ * 判据（克制）：
+ * - 成功文本（「已复制到剪贴板：」开头）→ 读回主剪贴板，断言其正文包含请求的完整文本；
+ * - 失败文本（「请提供…」/「复制失败…」）已诚实，不核验；
+ * - 读回失败（App 退到后台 / Android 10+ 前台限制 / 剪贴板含非文本）→ Unverified，
+ *   不判 Failed（读不到不等于写失败，别制造假警报）。
+ *
+ * ⚠️ 与 PhoneTools.writeClipboard 的成功文本耦合，改措辞必须同步本判据。
+ */
+internal object WriteClipboardEffectChecker : ToolEffectChecker {
+
+    /** 剪贴板正文读回探针（测试注入；生产 = ClipboardManager.primaryClip 主文本）。 */
+    @Volatile
+    internal var clipboardTextProbe: (Context) -> String? = { ctx ->
+        runCatching {
+            val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE)
+                as? android.content.ClipboardManager ?: return@runCatching null
+            if (!cm.hasPrimaryClip()) return@runCatching null
+            cm.primaryClip?.getItemAt(0)?.text?.toString()
+        }.getOrNull()
+    }
+
+    override fun check(context: Context, args: JSONObject, toolResult: String): EffectVerification? {
+        if (!toolResult.startsWith("已复制到剪贴板")) return null
+        val claimed = args.optString("text").trim()
+        if (claimed.isEmpty()) return null
+        val actual = clipboardTextProbe(context)
+            ?: return EffectVerification.Unverified("无法读回剪贴板正文（App 可能在后台或剪贴板非文本），写入内容未核验")
+        return verifyClipboardClaim(claimed, actual)
+    }
+}
+
+/** 剪贴板声明一致性三态映射（纯 JVM 可测）。 */
+internal fun verifyClipboardClaim(claimed: String, actual: String): EffectVerification =
+    if (actual.contains(claimed)) {
+        EffectVerification.Verified("剪贴板正文与请求内容一致（共 ${claimed.length} 字）")
+    } else {
+        EffectVerification.Failed(
+            "工具宣称已复制「${claimed.take(30)}」，但读回的剪贴板正文与之不符——请如实告知用户复制的内容可能不对",
+        )
+    }
+
+/**
+ * download_file 的效果核验：守「宣称下载成功 ↔ 下载目录里真有一个非空文件」这条等号。
+ *
+ * provider（WebTools.downloadFile）流式下载完成后返回「已下载 name（size）到…」，
+ * 但 MediaStore.insert 拿到 Uri ≠ 内容真的落盘完整（写中断、IS_PENDING 未复位、
+ * 下载 0 字节等都可能让"已下载"变成打不开的残 file）。与 show_image 本地源
+ * 「200 但空体」同型——文件存在且非空才算效果达成。
+ *
+ * 判据（克制）：
+ * - 成功文本（「已下载 」开头）→ 从文本解析文件名，查下载目录文件大小；
+ * - 失败文本（「下载失败…」）已诚实，不核验；
+ * - 查不到大小（MediaStore 查询异常 / 路径解析失败）→ Unverified，不判 Failed。
+ *
+ * ⚠️ 与 WebTools.downloadFile 的成功文本耦合，改措辞必须同步本判据。
+ */
+internal object DownloadFileEffectChecker : ToolEffectChecker {
+
+    /** 文件字节数探针（测试注入；生产 = MediaStore.Downloads 按文件名查 SIZE）。 */
+    @Volatile
+    internal var fileSizeProbe: (Context, String) -> Long? = { ctx, name ->
+        runCatching {
+            val resolver = ctx.contentResolver
+            val cursor = resolver.query(
+                android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                arrayOf(android.provider.MediaStore.MediaColumns.SIZE),
+                "${android.provider.MediaStore.MediaColumns.DISPLAY_NAME}=?",
+                arrayOf(name),
+                null,
+            )
+            cursor?.use { c ->
+                if (c.moveToFirst()) c.getLong(c.getColumnIndexOrThrow(android.provider.MediaStore.MediaColumns.SIZE))
+                else null
+            }
+        }.getOrNull()
+    }
+
+    override fun check(context: Context, args: JSONObject, toolResult: String): EffectVerification? {
+        if (!toolResult.startsWith("已下载 ")) return null
+        // 成功文本："已下载 name（size）到「手机存储/...」。" —— name 是清洗后的真实文件名，
+        // 比 args.fileName 更可靠（后者可能因 URL 推断被改写），故从文本解析。
+        val name = Regex("""已下载\s+(.+?)（""").find(toolResult)?.groupValues?.get(1)?.trim()
+            ?: return null
+        val size = fileSizeProbe(context, name)
+            ?: return EffectVerification.Unverified("无法查询下载文件大小（MediaStore 不可用），落盘效果未核验")
+        return verifyDownloadClaim(name, size)
+    }
+}
+
+/** 下载落盘三态映射（纯 JVM 可测）：size<=0 → Failed（残文件/空文件）。 */
+internal fun verifyDownloadClaim(name: String, sizeBytes: Long?): EffectVerification =
+    when {
+        sizeBytes == null -> EffectVerification.Unverified("下载目录里查不到文件「$name」，落盘效果未核验")
+        sizeBytes <= 0L -> EffectVerification.Failed(
+            "工具宣称已下载「$name」，但下载目录里的文件为 0 字节——可能是中断的残文件，请如实告知用户",
+        )
+        else -> EffectVerification.Verified("文件已落盘（$sizeBytes 字节）")
+    }
+
+/** 日历事件标题快照（探测接缝返回值；纯数据，JVM 可构造）。 */
+internal data class CalendarEventState(val found: Boolean)
+
+/**
+ * manage_calendar create 的效果核验：守「宣称已创建日程 ↔ 日历里真有这个标题」。
+ *
+ * provider（PhoneTools.addCalendarEvent）在 CalendarContract.Events.CONTENT_URI insert
+ * 返回非 null 时报「已创建日程「title」…」。insert 成功但被日历 App / 同步服务
+ * 静默丢弃、或写入了另一个账户导致用户在日历里看不到，是"成功但业务失败"的现实风险。
+ *
+ * 判据（克制）：
+ * - 只核验 create 成功文本（「已创建日程「」开头）；query 是查询本就诚实，失败文本已如实；
+ * - 用标题查日历事件，查得到 → Verified，查不到 → Failed；
+ * - 查询异常 / READ_CALENDAR 未授权 → Unverified（不是写失败，别放假警报）。
+ *
+ * ⚠️ 与 PhoneTools.addCalendarEvent 的成功文本耦合，改措辞必须同步本判据。
+ */
+internal object ManageCalendarEffectChecker : ToolEffectChecker {
+
+    /** 日历事件标题探测（测试注入；生产 = ContentResolver query Events by TITLE）。 */
+    @Volatile
+    internal var eventTitleProbe: (Context, String) -> CalendarEventState? = { ctx, title ->
+        runCatching {
+            val cursor = ctx.contentResolver.query(
+                android.provider.CalendarContract.Events.CONTENT_URI,
+                arrayOf(android.provider.CalendarContract.Events.TITLE),
+                "${android.provider.CalendarContract.Events.TITLE}=?",
+                arrayOf(title),
+                null,
+            )
+            cursor?.use { CalendarEventState(it.count > 0) }
+        }.getOrNull()
+    }
+
+    override fun check(context: Context, args: JSONObject, toolResult: String): EffectVerification? {
+        if (!toolResult.startsWith("已创建日程「")) return null
+        val title = Regex("""已创建日程「(.+?)」""").find(toolResult)?.groupValues?.get(1)
+            ?: args.optString("title").trim()
+        if (title.isBlank()) return null
+        val state = eventTitleProbe(context, title)
+            ?: return EffectVerification.Unverified("无法查询日历事件（权限或未授权），日程创建未核验")
+        return verifyCalendarClaim(title, state)
+    }
+}
+
+/** 日历登记三态映射（纯 JVM 可测）。 */
+internal fun verifyCalendarClaim(title: String, state: CalendarEventState): EffectVerification =
+    if (state.found) {
+        EffectVerification.Verified("日历中存在日程「$title」")
+    } else {
+        EffectVerification.Failed(
+            "工具宣称日程「$title」已创建，但日历里查不到——可能写入了其他账户或被静默丢弃，请如实告知用户",
+        )
+    }
+
+// ════════════════════════════════════════════════════════════════════════
+// 第三批（2026-12-16 扩面）：文件写入类 + 日历删改
+//
+// 判据修正：第二批把「高频」当成硬门槛是过度保守——核验器是低成本护栏，
+// 真正该卡的只有三条：①成功文本明确（能精确匹配、不误伤失败文本）
+// ②状态可同步探测（本地文件/日历 ContentResolver 都能当场读回）
+// ③假成功风险真实（写中断/0 字节/写错路径都真实发生过）。
+//
+// 文件类工具共享一个「文件存在 + 非空」探针接缝（FileState），
+// 日历删改复用 CalendarEventState。三态映射全部抽成纯函数，JVM 可测。
+// ════════════════════════════════════════════════════════════════════════
+
+/** 文件探测快照（纯数据，JVM 可构造）：存在性与字节数。 */
+internal data class FileState(val exists: Boolean, val sizeBytes: Long)
+
+/**
+ * 项目镜像文件探针：测试注入；生产 = FileWorkspace.resolveInProject(project, path) 后读 exists/length。
+ * 与 SaveCodeFileEffectChecker 不同：那批查的是下载目录副本，本批查的是**项目镜像源**
+ * （edit/apply/restore/move 都写在这里），两者不是同一路径，不能共用探针。
+ */
+@Volatile
+internal var projectFileProbe: (android.content.Context, String, String) -> FileState? = { ctx, project, path ->
+    runCatching {
+        com.rokidlab.phone.ai.FileWorkspace.resolveInProject(ctx, project, path)?.let { f ->
+            FileState(f.exists(), if (f.exists()) f.length() else 0L)
+        }
+    }.getOrNull()
+}
+
+/** 下载目录文件探针：测试注入；生产 = FileWorkspace.downloadAbsPath + java.io.File。 */
+@Volatile
+internal var downloadFileProbe: (android.content.Context, String) -> FileState? = { ctx, name ->
+    runCatching {
+        val f = java.io.File(com.rokidlab.phone.ai.FileWorkspace.downloadAbsPath(ctx, name))
+        FileState(f.exists(), if (f.exists()) f.length() else 0L)
+    }.getOrNull()
+}
+
+/** 文件写入三态（纯 JVM 可测）：存在且非空 → Verified；不存在/0 字节 → Failed；探测失败 → Unverified。 */
+internal fun verifyFileWritten(label: String, state: FileState?): EffectVerification =
+    when {
+        state == null -> EffectVerification.Unverified("无法探测文件「$label」状态，写入效果未核验")
+        !state.exists -> EffectVerification.Failed(
+            "工具宣称已写入「$label」，但文件不存在——写入可能失败或路径不对，请如实告知用户",
+        )
+        state.sizeBytes <= 0L -> EffectVerification.Failed(
+            "工具宣称已写入「$label」，但文件为 0 字节——可能是写中断的残文件，请如实告知用户",
+        )
+        else -> EffectVerification.Verified("「$label」已落盘（${state.sizeBytes} 字节）")
+    }
+
+/** 文件移动三态（纯 JVM 可测）：目标存在非空 + 源消失 → Verified；其余按证据判 Failed/Unverified。 */
+internal fun verifyFileMoved(
+    from: String,
+    to: String,
+    srcState: FileState?,
+    dstState: FileState?,
+): EffectVerification = when {
+    srcState == null || dstState == null ->
+        EffectVerification.Unverified("无法探测移动前后文件状态，移动效果未核验")
+    !dstState.exists -> EffectVerification.Failed(
+        "工具宣称已移动「$from」→「$to」，但目标不存在，请如实告知用户",
+    )
+    dstState.sizeBytes <= 0L -> EffectVerification.Failed(
+        "工具宣称已移动「$from」→「$to」，但目标为 0 字节，请如实告知用户",
+    )
+    srcState.exists -> EffectVerification.Failed(
+        "工具宣称已移动「$from」→「$to」，但源文件仍在——可能只复制未移动，请如实告知用户",
+    )
+    else -> EffectVerification.Verified("已移动「$from」→「$to」（源已消失、目标非空）")
+}
+
+// ── edit_text_file：成功文本「已覆盖「proj/path」…」/「已追加「proj/path」…」 ──
+internal object EditTextFileEffectChecker : ToolEffectChecker {
+    override fun check(context: android.content.Context, args: org.json.JSONObject, toolResult: String): EffectVerification? {
+        if (!toolResult.startsWith("已覆盖「") && !toolResult.startsWith("已追加「")) return null
+        val project = args.optString("project").trim()
+        val path = args.optString("path").trim()
+        if (project.isBlank() || path.isBlank()) return null
+        return verifyFileWritten("$project/$path", projectFileProbe(context, project, path))
+    }
+}
+
+// ── apply_patch：成功文本「已对「proj/path」应用补丁…」 ──
+internal object ApplyPatchEffectChecker : ToolEffectChecker {
+    override fun check(context: android.content.Context, args: org.json.JSONObject, toolResult: String): EffectVerification? {
+        if (!toolResult.startsWith("已对「")) return null
+        val project = args.optString("project").trim()
+        val path = args.optString("path").trim()
+        if (project.isBlank() || path.isBlank()) return null
+        return verifyFileWritten("$project/$path", projectFileProbe(context, project, path))
+    }
+}
+
+// ── restore_file：成功文本「已把「proj/path」恢复到备份…」 ──
+internal object RestoreFileEffectChecker : ToolEffectChecker {
+    override fun check(context: android.content.Context, args: org.json.JSONObject, toolResult: String): EffectVerification? {
+        if (!toolResult.startsWith("已把「")) return null
+        val project = args.optString("project").trim()
+        val path = args.optString("path").trim()
+        if (project.isBlank() || path.isBlank()) return null
+        return verifyFileWritten("$project/$path", projectFileProbe(context, project, path))
+    }
+}
+
+// ── move_file：成功文本「已移动「from」→「to」…」；查目标非空 + 源消失 ──
+internal object MoveFileEffectChecker : ToolEffectChecker {
+    override fun check(context: android.content.Context, args: org.json.JSONObject, toolResult: String): EffectVerification? {
+        if (!toolResult.startsWith("已移动「")) return null
+        val project = args.optString("project").trim()
+        val from = args.optString("from").trim()
+        val to = args.optString("to").trim()
+        if (project.isBlank() || from.isBlank() || to.isBlank()) return null
+        val src = projectFileProbe(context, project, from)
+        val dst = projectFileProbe(context, project, to)
+        return verifyFileMoved(from, to, src, dst)
+    }
+}
+
+// ── zip_files：成功文本「已打包…为「手机存储/Download/name.zip」。」 ──
+internal object ZipFilesEffectChecker : ToolEffectChecker {
+    override fun check(context: android.content.Context, args: org.json.JSONObject, toolResult: String): EffectVerification? {
+        if (!toolResult.startsWith("已打包「")) return null
+        val name = Regex("""手机存储/[^/]+/([^」]+)」""").find(toolResult)?.groupValues?.get(1)?.trim()
+            ?: return null
+        return verifyFileWritten(name, downloadFileProbe(context, name))
+    }
+}
+
+// ── save_summary_txt：成功文本「总结已保存为 txt 文件：name（位于系统下载目录）…」 ──
+internal object SaveSummaryTxtEffectChecker : ToolEffectChecker {
+    override fun check(context: android.content.Context, args: org.json.JSONObject, toolResult: String): EffectVerification? {
+        if (!toolResult.startsWith("总结已保存为 txt 文件：")) return null
+        val name = Regex("""总结已保存为 txt 文件：(.+?)（""").find(toolResult)?.groupValues?.get(1)?.trim()
+            ?: return null
+        return verifyFileWritten(name, downloadFileProbe(context, name))
+    }
+}
+
+// ── unzip_file：成功文本「已解压 N 个文件到「手机存储/Download/dir/」…」 ──
+// 解压落点是目录，不是单文件：用该目录下任一文件非空的探针。
+@Volatile
+internal var unzipDirProbe: (android.content.Context, String) -> FileState? = { ctx, dir ->
+    runCatching {
+        val base = java.io.File(com.rokidlab.phone.ai.FileWorkspace.downloadAbsPath(ctx, ""))
+        val target = java.io.File(base.parentFile, dir)
+        val anyFile = target.listFiles()?.firstOrNull { it.isFile }
+        FileState(target.isDirectory, anyFile?.length() ?: 0L)
+    }.getOrNull()
+}
+
+/** 解压三态（纯 JVM 可测）：目录存在且有非空文件 → Verified。 */
+internal fun verifyUnzipClaim(dir: String, state: FileState?): EffectVerification =
+    when {
+        state == null -> EffectVerification.Unverified("无法探测解压目录「$dir」，解压效果未核验")
+        !state.exists -> EffectVerification.Failed(
+            "工具宣称已解压到「$dir」，但目录不存在，请如实告知用户",
+        )
+        state.sizeBytes <= 0L -> EffectVerification.Failed(
+            "工具宣称已解压到「$dir」，但目录里没有非空文件，可能解压到一半失败，请如实告知用户",
+        )
+        else -> EffectVerification.Verified("「$dir」已生成且含非空文件")
+    }
+
+internal object UnzipFileEffectChecker : ToolEffectChecker {
+    override fun check(context: android.content.Context, args: org.json.JSONObject, toolResult: String): EffectVerification? {
+        if (!toolResult.startsWith("已解压 ")) return null
+        val dir = Regex("""已解压\s+\d+\s+个文件到「手机存储/[^/]+/([^/」]+)/」""")
+            .find(toolResult)?.groupValues?.get(1)?.trim()
+            ?: return null
+        return verifyUnzipClaim(dir, unzipDirProbe(context, dir))
+    }
+}
+
+// ════════════════════════════════════════════════════════════════════════
+// 日历删 / 改：复用 CalendarEventState 探测接缝（各自独立 @Volatile，避免测试串味）
+// ════════════════════════════════════════════════════════════════════════
+
+/** 日历删除三态（纯 JVM 可测）：事件已消失 → Verified；仍在 → Failed；探测不可用 → Unverified。 */
+internal fun verifyCalendarDeletion(title: String, state: CalendarEventState?): EffectVerification =
+    when {
+        state == null -> EffectVerification.Unverified("无法查询日历事件，删除效果未核验")
+        state.found -> EffectVerification.Failed(
+            "工具宣称已删除日程「$title」，但日历里仍查得到——可能删了别的账户或命中了其他 id，请如实告知用户",
+        )
+        else -> EffectVerification.Verified("日历中已查不到日程「$title」")
+    }
+
+internal object DeleteCalendarEventEffectChecker : ToolEffectChecker {
+    @Volatile
+    internal var eventTitleProbe: (android.content.Context, String) -> CalendarEventState? = { ctx, title ->
+        runCatching {
+            val cursor = ctx.contentResolver.query(
+                android.provider.CalendarContract.Events.CONTENT_URI,
+                arrayOf(android.provider.CalendarContract.Events.TITLE),
+                "${android.provider.CalendarContract.Events.TITLE}=?",
+                arrayOf(title),
+                null,
+            )
+            cursor?.use { CalendarEventState(it.count > 0) }
+        }.getOrNull()
+    }
+
+    override fun check(context: android.content.Context, args: org.json.JSONObject, toolResult: String): EffectVerification? {
+        if (!toolResult.startsWith("已删除日程「")) return null
+        val title = Regex("""已删除日程「(.+?)」""").find(toolResult)?.groupValues?.get(1)
+            ?: args.optString("title").trim().takeIf { it.isNotBlank() }
+            ?: return null
+        return verifyCalendarDeletion(title, eventTitleProbe(context, title))
+    }
+}
+
+internal object UpdateCalendarEventEffectChecker : ToolEffectChecker {
+    @Volatile
+    internal var eventTitleProbe: (android.content.Context, String) -> CalendarEventState? = { ctx, title ->
+        runCatching {
+            val cursor = ctx.contentResolver.query(
+                android.provider.CalendarContract.Events.CONTENT_URI,
+                arrayOf(android.provider.CalendarContract.Events.TITLE),
+                "${android.provider.CalendarContract.Events.TITLE}=?",
+                arrayOf(title),
+                null,
+            )
+            cursor?.use { CalendarEventState(it.count > 0) }
+        }.getOrNull()
+    }
+
+    override fun check(context: android.content.Context, args: org.json.JSONObject, toolResult: String): EffectVerification? {
+        if (!toolResult.startsWith("已更新日程「")) return null
+        val title = Regex("""已更新日程「(.+?)」""").find(toolResult)?.groupValues?.get(1)
+            ?: args.optString("title").trim().takeIf { it.isNotBlank() }
+            ?: return null
+        // update 成功但事件消失 = 真失败；查得到 = 至少事件还在（时间/备注是否真的改了不在最小探测范围）
+        val state = eventTitleProbe(context, title)
+            ?: return EffectVerification.Unverified("无法查询日历事件，更新效果未核验")
+        return if (state.found) {
+            EffectVerification.Verified("日历中仍有日程「$title」")
+        } else {
+            EffectVerification.Failed(
+                "工具宣称已更新日程「$title」，但日历里查不到——可能更新时误删或被同步丢弃，请如实告知用户",
+            )
+        }
+    }
+}
+
+// ════════════════════════════════════════════════════════════════════════
+// 第四批（2026-12-16 复审再补）：本地 Store 状态可同步读回的剩余工具
+// 用户质疑「确定不需要再增加了？」后按同一判据复扫——之前只扫了文件/日历，
+// 漏了脚本库/目标/主动开关/任务卡这四类同样「成功文本明确 + 状态可探测」的。
+// ════════════════════════════════════════════════════════════════════════
+
+// ── delete_script：成功文本「已删除脚本「n」…」；查 ScriptStore.find(n) 是否消失 ──
+/** 脚本是否仍存在（测试注入；生产 = ScriptStore.find(context, name) != null）。 */
+@Volatile
+internal var scriptExistsProbe: (android.content.Context, String) -> Boolean? = { ctx, name ->
+    runCatching { com.rokidlab.phone.ai.ScriptStore.find(ctx, name) != null }.getOrNull()
+}
+
+/** 删除脚本三态（纯 JVM 可测）。 */
+internal fun verifyScriptDeleted(name: String, stillExists: Boolean?): EffectVerification =
+    when {
+        stillExists == null -> EffectVerification.Unverified("无法查询脚本库，删除效果未核验")
+        stillExists -> EffectVerification.Failed(
+            "工具宣称已删除脚本「$name」，但脚本库里仍有——删除可能写回失败，请如实告知用户",
+        )
+        else -> EffectVerification.Verified("脚本「$name」已从脚本库消失")
+    }
+
+internal object DeleteScriptEffectChecker : ToolEffectChecker {
+    override fun check(context: android.content.Context, args: org.json.JSONObject, toolResult: String): EffectVerification? {
+        if (!toolResult.startsWith("已删除脚本「")) return null
+        val name = Regex("""已删除脚本「(.+?)」""").find(toolResult)?.groupValues?.get(1)?.trim()
+            ?: args.optString("name").trim().takeIf { it.isNotBlank() }
+            ?: return null
+        return verifyScriptDeleted(name, scriptExistsProbe(context, name))
+    }
+}
+
+// ── update_goal 的 complete/drop：成功文本「已达成/已放弃目标「title」」;查 GoalStore status ──
+/** 目标状态探测（测试注入；生产 = GoalStore.get(id).status）。 */
+@Volatile
+internal var goalStatusProbe: (android.content.Context, String) -> String? = { ctx, key ->
+    runCatching {
+        val store = com.rokidlab.phone.proactive.GoalStore.get(ctx)
+        // goal_id 可能是 id 或标题：与 provider 的 resolveGoal 同口径（id 精确→标题精确→双向包含）
+        val all = store.all()
+        val goal = all.firstOrNull { it.id == key }
+            ?: all.firstOrNull { it.title == key }
+            ?: all.firstOrNull { it.title.contains(key) || key.contains(it.title) }
+        goal?.status
+    }.getOrNull()
+}
+
+/** 目标了结三态（纯 JVM 可测）：expected=done/dropped 与探测状态一致才 Verified。 */
+internal fun verifyGoalSettled(title: String, expected: String, actualStatus: String?): EffectVerification =
+    when {
+        actualStatus == null -> EffectVerification.Unverified("无法查询目标状态，了结效果未核验")
+        actualStatus == expected -> EffectVerification.Verified("目标「$title」状态已变为 $expected")
+        else -> EffectVerification.Failed(
+            "工具宣称目标「$title」已${if (expected == "done") "达成" else "放弃"}，但存储里的状态是「$actualStatus」——请如实告知用户",
+        )
+    }
+
+internal object UpdateGoalEffectChecker : ToolEffectChecker {
+    override fun check(context: android.content.Context, args: org.json.JSONObject, toolResult: String): EffectVerification? {
+        val expected = when {
+            toolResult.startsWith("已达成目标「") -> com.rokidlab.phone.proactive.GOAL_STATUS_DONE
+            toolResult.startsWith("已放弃目标「") -> com.rokidlab.phone.proactive.GOAL_STATUS_DROPPED
+            else -> return null // add_step/complete_step/set_next_check 不在此批最小探测范围
+        }
+        val title = Regex("""已(?:达成|放弃)目标「(.+?)」""").find(toolResult)?.groupValues?.get(1)?.trim()
+            ?: args.optString("goal_id").trim().takeIf { it.isNotBlank() }
+            ?: return null
+        return verifyGoalSettled(title, expected, goalStatusProbe(context, title))
+    }
+}
+
+// ── manage_proactive toggle：成功文本「已开启/关闭「X」」；查 gate.isFeatureOn ──
+/** 开关状态探测（测试注入；生产 = ProactiveGate.get(ctx).isFeatureOn(feature)）。featureId 用 args.feature。 */
+@Volatile
+internal var proactiveFeatureProbe: (android.content.Context, String) -> Boolean? = { ctx, featureId ->
+    runCatching {
+        val feature = com.rokidlab.phone.proactive.ProactiveGatePolicy.ProactiveFeature.of(featureId)
+        feature?.let { com.rokidlab.phone.proactive.ProactiveGate.get(ctx).isFeatureOn(it) }
+    }.getOrNull()
+}
+
+/** 主动开关三态（纯 JVM 可测）。 */
+internal fun verifyProactiveToggle(label: String, expectedOn: Boolean, actualOn: Boolean?): EffectVerification =
+    when {
+        actualOn == null -> EffectVerification.Unverified("无法查询「$label」开关状态，切换效果未核验")
+        actualOn == expectedOn -> EffectVerification.Verified("「$label」已${if (expectedOn) "开启" else "关闭"}")
+        else -> EffectVerification.Failed(
+            "工具宣称已${if (expectedOn) "开启" else "关闭"}「$label」，但开关实际是${if (actualOn) "开" else "关"}——请如实告知用户",
+        )
+    }
+
+internal object ManageProactiveEffectChecker : ToolEffectChecker {
+    override fun check(context: android.content.Context, args: org.json.JSONObject, toolResult: String): EffectVerification? {
+        // 成功文本形如「已开启「早晚安」。\n…」，取首行的 label；feature id 从 args 取（更可靠）
+        val firstLine = toolResult.lineSequence().firstOrNull().orEmpty()
+        if (!firstLine.startsWith("已开启「") && !firstLine.startsWith("已关闭「")) return null
+        val expectedOn = firstLine.startsWith("已开启「")
+        val label = Regex("""已(?:开启|关闭)「(.+?)」""").find(firstLine)?.groupValues?.get(1)?.trim()
+            ?: return null
+        val featureId = args.optString("feature").trim().lowercase()
+        if (featureId.isBlank()) return null
+        return verifyProactiveToggle(label, expectedOn, proactiveFeatureProbe(context, featureId))
+    }
+}
+
+// ── clear_agent_task：成功文本「已放弃未完成的任务记录。」；查 readCard 是否清空 ──
+/** 任务卡是否仍在（测试注入；生产 = AgentTaskStore.readCard(context) != null）。 */
+@Volatile
+internal var taskCardProbe: (android.content.Context) -> Boolean? = { ctx ->
+    runCatching {
+        com.rokidlab.phone.ai.AgentTaskStore.readCard(
+            ctx,
+            com.rokidlab.phone.ai.AgentSessionManager.currentSessionId(),
+        ) != null
+    }.getOrNull()
+}
+
+/** 清空任务三态（纯 JVM 可测）。 */
+internal fun verifyTaskCleared(stillPresent: Boolean?): EffectVerification =
+    when {
+        stillPresent == null -> EffectVerification.Unverified("无法查询任务记录，清空效果未核验")
+        stillPresent -> EffectVerification.Failed(
+            "工具宣称已放弃未完成任务记录，但任务卡仍在——清空可能失败，请如实告知用户",
+        )
+        else -> EffectVerification.Verified("未完成任务记录已清空")
+    }
+
+internal object ClearAgentTaskEffectChecker : ToolEffectChecker {
+    override fun check(context: android.content.Context, args: org.json.JSONObject, toolResult: String): EffectVerification? {
+        if (!toolResult.startsWith("好的，已放弃未完成的任务记录")) return null
+        return verifyTaskCleared(taskCardProbe(context))
     }
 }

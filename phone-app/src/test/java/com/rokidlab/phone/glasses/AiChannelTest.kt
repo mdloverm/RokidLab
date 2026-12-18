@@ -506,6 +506,36 @@ class AiChannelTest {
         assertEquals("", AiChannel.decodeProcessStep(AiChannel.encodeProcessStep("k", "l", "", "OK", "TOOL", "", "  "))!!.hint)
     }
 
+    @Test
+    fun `process_step 携带 lines 多行清单尾部可选字段往返且旧帧兜底空串`() {
+        // 2026-12-17：任务计划清单（第 10 字段，尾部可选；空串 = 沿用单行渲染）
+        val lines = "done|只读调研\nnow|整理结论\ntodo|给出建议"
+        val encoded = AiChannel.encodeProcessStep(
+            "plan:auto", "执行计划", "2/3 · 整理结论", "RUNNING", "PLAN", "", "", lines,
+        )
+        // 位置 0–8 不变（尾部追加），旧眼镜端按原偏移解析照常出单行
+        assertEquals(AiChannel.CMD_PROCESS_STEP, encoded[0])
+        assertEquals("1", encoded[1])
+        assertEquals("plan:auto", encoded[2])
+        assertEquals("执行计划", encoded[3])
+        assertEquals("2/3 · 整理结论", encoded[4])
+        assertEquals("RUNNING", encoded[5])
+        assertEquals("PLAN", encoded[6])
+        assertEquals("", encoded[7])
+        assertEquals("", encoded[8])
+        assertEquals(lines, encoded[9])
+        val f = AiChannel.decodeProcessStep(encoded)!!
+        assertEquals(lines, f.lines)
+        assertEquals("PLAN", f.kind)
+        // 旧手机端（9 字段，只有 hint）：lines 兜底空串 → 眼镜端按单行渲染
+        val legacy = AiChannel.decodeProcessStep(
+            listOf(AiChannel.CMD_PROCESS_STEP, "1", "k1", "l", "d", "OK", "TOOL", "search", ""),
+        )!!
+        assertEquals("", legacy.lines)
+        // 不传 lines 时编码为尾部空串
+        assertEquals("", AiChannel.decodeProcessStep(AiChannel.encodeProcessStep("k", "l", "", "OK"))!!.lines)
+    }
+
     // ── 版本契约总检 ──
 
     @Test

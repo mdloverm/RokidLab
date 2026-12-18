@@ -26,6 +26,8 @@ enum class DshImportErrorCode {
     NO_SKILL,
     /** package.json 里没有可解析的入口，或入口文件未随包落盘。 */
     NO_ENTRY,
+    /** 宿主半插件包缺宿主入口：无 dsh.bundle.patch / 挂载文件不在包内 / 挂载行为空。 */
+    NO_HOST_ENTRY,
     /** 单条/总量超限（包体）。 */
     TOO_LARGE,
     /** 技能包文本总量超限（与包体上限是两套文案/上限）。 */
@@ -70,6 +72,11 @@ object DshImportErrors {
             // 先于 NO_MANIFEST 的宽泛匹配：入口缺失与清单缺失是两种错误。
             r.equals("no resolvable entry in package.json", true) ||
                 r.startsWith("entry missing in package", true) -> DshImportErrorCode.NO_ENTRY
+            // 宿主半插件（2026-12-17 第 2 步 B）：缺挂载声明 / 挂载文件不在包内 / 挂载行为空
+            // （空 patch 需要 profile 手动配置才生效，在 Lab 里装上也没有可运行行）。
+            r.equals("no host entry in package", true) ||
+                r.equals("host patch file missing in package", true) ||
+                r.equals("host patch has no mount rows", true) -> DshImportErrorCode.NO_HOST_ENTRY
             r.equals("skill pack oversize", true) -> DshImportErrorCode.SKILL_TOO_LARGE
             r.startsWith("image too large", true) ||
                 r.startsWith("tar entry too large", true) ||

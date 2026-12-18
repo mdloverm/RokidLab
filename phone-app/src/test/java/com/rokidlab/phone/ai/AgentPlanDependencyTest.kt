@@ -66,6 +66,34 @@ class AgentPlanDependencyTest {
         assertTrue(parsed!![0].dependsOn.isEmpty())
     }
 
+    // ── 状态词归一化（2026-12-17 真机瑕疵修）────────────────────────────
+
+    @Test
+    fun `状态同义词归一化 - 英文变体与中文都收`() {
+        // 真机案例：模型回「五步都已标为完成」但任务卡被标 interrupted ——
+        // 它用了枚举外的写法（completed / 已完成 / 漏带 status），旧实现全兜成 pending。
+        listOf("done", "completed", "complete", "finished", "已完成", "完成").forEach {
+            assertEquals("「$it」应归为 done", "done", AgentPlan.normalizeStatus(it))
+        }
+        listOf("in_progress", "in progress", "doing", "进行中", "正在").forEach {
+            assertEquals("「$it」应归为 in_progress", "in_progress", AgentPlan.normalizeStatus(it))
+        }
+        listOf("pending", "todo", "待办", "", "随便写的").forEach {
+            assertEquals("「$it」应兜 pending", "pending", AgentPlan.normalizeStatus(it))
+        }
+    }
+
+    @Test
+    fun `updatePlan 步骤用同义词 - 全 done 时结算判 DONE 而非 interrupted`() {
+        // 端到端口径：parseSteps 归一化后，settleAfterTurn 的 `status != "done"` 判定
+        // 才能真的看到"全做完了"。
+        val parsed = AgentPlan.parseSteps(
+            """{"steps":[{"title":"查开放时间","status":"completed"},{"title":"写攻略","status":"已完成"}]}"""
+        )
+        assertNotNull(parsed)
+        assertTrue("同义词应被归一化", parsed!!.all { it.status == "done" })
+    }
+
     // ── 校验 ────────────────────────────────────────────────────
 
     @Test

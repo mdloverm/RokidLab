@@ -716,6 +716,10 @@ class BluetoothHidManager(private val appContext: Context) {
         // destroy() 之后允许再次 initialize()，这里重新拉起报告线程
         if (reportExecutor == null) reportExecutor = Executors.newSingleThreadExecutor { r -> Thread(r, "hid-report") }
         lastBlockReason = null
+        // 自愈：无 Mouse 降级标志只在「本轮注册链」内有意义。上一轮会话中 destroy()/重注册
+        // 竞态可能把它错误置位（表现：手柄键可用、鼠标静默失效），新一轮会话必须重新从
+        // 带 Mouse 的描述符试起；若该栈真的拒绝，注册失败回调会在本轮内再次降级。
+        qtiMouseDowngraded = false
 
         val hogpNeeded = ManufacturerUtils.needsHogpManualEnablement()
         Log.i(
@@ -777,41 +781,63 @@ class BluetoothHidManager(private val appContext: Context) {
     private fun registerApp() {
         registerAppRetryCount = 0
         val hid = hidDevice ?: return
+        val executor = reportExecutor ?: return
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             if (appContext.checkSelfPermission(android.Manifest.permission.BLUETOOTH_CONNECT)
                 != android.content.pm.PackageManager.PERMISSION_GRANTED
             ) return
         }
-        // 先断开已有连接和注销 App，确保眼镜 HID Host 正确清理旧状态
-        connectedDeviceInternal?.let { disconnect(it) }
-        runCatching { hid.unregisterApp() }
+        // 整段「注销 → 等待 → 重新注册」挪到串行后台线程：含 sleep，不能卡调用方
+        // （onServiceConnected 在 binder 线程、retryRegisterApp 在主线程）。
+        executor.execute {
+            try {
+                // 关键保护：本函数内部的 unregisterApp 会异步回调 registered=false，
+                // 而该回调的 QTI 降级分支判定条件（activeDescriptor==QTI_FULL）在「重注册前」
+                // 和「重注册后」都恒成立（旧值与新值都是 QTI_FULL）—— 不加保护时，每次
+                // 重新注册都会被注销回调错误降级为无 Mouse 描述符，鼠标从此静默失效
+                // （手柄键走 Report 1/2 不受影响，与「手柄能用、鼠标失灵」的现场完全一致）。
+                // 与 switchToGamepadMode/switchToKeyboardMode 相同：注销回调落在标志位
+                // 置 true 的窗口内即被跳过；真正的注册失败回调发生在注册发起之后，不受影响。
+                descriptorSwitching = true
+                // 先断开已有连接和注销 App，确保眼镜 HID Host 正确清理旧状态
+                connectedDeviceInternal?.let { disconnect(it) }
+                runCatching { hid.unregisterApp() }
+                isRegistered = false
+                // 给注销回调留出投递窗口（切换描述符的两个函数同样等 200ms）
+                sleepQuiet(200)
 
-        // 描述符裁剪与否由蓝牙栈决定，并记录当前描述符类型：
-        // 后续所有报告都要按它归一化长度，否则严格栈会拒收。
-        // QTI 栈描述符长度受限：优先注册带 Mouse 的版本（修手柄鼠标无反应），
-        // 被拒则置位 qtiMouseDowngraded 并回退到无 Mouse 的精简版。
-        val useQti = btStack == BtHidCompat.Stack.QTI
-        val descriptor: ByteArray
-        if (useQti) {
-            val withMouse = !qtiMouseDowngraded
-            descriptor = buildQtiCompatibleDescriptor(includeMouse = withMouse)
-            activeDescriptor =
-                if (withMouse) BtHidCompat.DescriptorKind.QTI_FULL else BtHidCompat.DescriptorKind.QTI
-        } else {
-            descriptor = buildHidDescriptor(1)
-            activeDescriptor = BtHidCompat.DescriptorKind.FULL
+                // 描述符裁剪与否由蓝牙栈决定，并记录当前描述符类型：
+                // 后续所有报告都要按它归一化长度，否则严格栈会拒收。
+                // QTI 栈描述符长度受限：优先注册带 Mouse 的版本（修手柄鼠标无反应），
+                // 被拒则置位 qtiMouseDowngraded 并回退到无 Mouse 的精简版。
+                val useQti = btStack == BtHidCompat.Stack.QTI
+                val descriptor: ByteArray
+                if (useQti) {
+                    val withMouse = !qtiMouseDowngraded
+                    descriptor = buildQtiCompatibleDescriptor(includeMouse = withMouse)
+                    activeDescriptor =
+                        if (withMouse) BtHidCompat.DescriptorKind.QTI_FULL else BtHidCompat.DescriptorKind.QTI
+                } else {
+                    descriptor = buildHidDescriptor(1)
+                    activeDescriptor = BtHidCompat.DescriptorKind.FULL
+                }
+                val sdp = BluetoothHidDeviceAppSdpSettings(
+                    "RokidLab Keyboard",
+                    "RokidLab",
+                    "RokidLab Keyboard",
+                    BluetoothHidDevice.SUBCLASS2_UNCATEGORIZED,
+                    descriptor,
+                )
+                val ok = hid.registerApp(sdp, null, null, Runnable::run, hidCallback)
+                Log.i(TAG, "registerApp result: $ok (descriptor=${activeDescriptor.label}, size=${descriptor.size}B, stack=${btStack.label})")
+                // 不立即 connect：等待 onAppStatusChanged 回调确认注册完成后，
+                // 在回调内部检查 pendingConnectDevice 并执行连接，避免竞争条件
+            } catch (e: Exception) {
+                Log.e(TAG, "registerApp error", e)
+            } finally {
+                descriptorSwitching = false
+            }
         }
-        val sdp = BluetoothHidDeviceAppSdpSettings(
-            "RokidLab Keyboard",
-            "RokidLab",
-            "RokidLab Keyboard",
-            BluetoothHidDevice.SUBCLASS2_UNCATEGORIZED,
-            descriptor,
-        )
-        val ok = hid.registerApp(sdp, null, null, Runnable::run, hidCallback)
-        Log.i(TAG, "registerApp result: $ok (descriptor=${activeDescriptor.label}, size=${descriptor.size}B, stack=${btStack.label})")
-        // 不立即 connect：等待 onAppStatusChanged 回调确认注册完成后，
-        // 在回调内部检查 pendingConnectDevice 并执行连接，避免竞争条件
     }
 
     // ========================================================================
@@ -881,9 +907,14 @@ class BluetoothHidManager(private val appContext: Context) {
         registerAppRetryRunnable?.let { mainHandler.removeCallbacks(it); registerAppRetryRunnable = null }
         pendingConnectDevice = null
         // 审计修 2026-10-26：关停报告线程池并置 null（initialize() 判 null 会重建，闭环）；
-        // 通道预热的匿名 postDelayed 任务由 connectSequence/isRegistered 守卫自然失效
-        reportExecutor?.shutdown()
+        // 通道预热的匿名 postDelayed 任务由 connectSequence/isRegistered 守卫自然失效。
+        // 先置 null 再 shutdown：降级重试路径的 mainHandler.post { registerApp() } 可能在
+        // 销毁窗口期并发执行，若先 shutdown，registerApp 会拿到「已 shutdown 但非 null」的
+        // executor 并抛 RejectedExecutionException（主线程 handler runnable 未捕获即崩溃）；
+        // 置 null 后 registerApp 判空直接返回。
+        val executorToStop = reportExecutor
         reportExecutor = null
+        executorToStop?.shutdown()
         bluetoothAdapter?.closeProfileProxy(BluetoothProfile.HID_DEVICE, hidDevice)
         hidDevice = null; isRegistered = false
         updateConnectionState(STATE_DISCONNECTED, null)

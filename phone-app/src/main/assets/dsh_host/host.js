@@ -19,6 +19,19 @@
  *     桌面宿主专有服务（sidebarRight / conversation / modules …）的探测而不崩。
  *     ⚠️ stub 只是防崩垫片：每个都带 __dshEvidence=UNVERIFIED，并经 __dshDebug().stubEvidence
  *     上报（A0 证据纪律），不能当作 DSH 服务行为已验证。
+ *
+ * 2026-12-16（P1 客户端翻译扩面）：DSH Client API 的 8 个服务在 Lab 里分四档——
+ *   - 真服务：slots / locale / theme / commands / tools / projection / settingsScope /
+ *     configForms / **timer**（新增，6 个 helper 全实现）/ **layout**（新增，最小真实现）；
+ *   - 降级（DEGRADED）：sessions —— 只有 Lab 扩展的只读 `list` store（Kotlin 灌入），
+ *     契约的 8 个方法（retain/using/retainInfo/refreshProjections/search/fork/scope/binding）
+ *     全部明确 reject；
+ *   - 明确拒绝（UNSUPPORTED）：uiWorkspace / workspaces —— Lab 无工作区体系，任何成员
+ *     访问得到「调用即 reject 的拒绝函数」，不再假装成功；
+ *   - 未知 stub（UNVERIFIED）：其余任何未实现的桌面/宿主服务。
+ * 事件：可真实发出 slots/changed（槽位变更）与 theme/change（Kotlin 派发的 CustomEvent 桥）；
+ * locale/change（Lab 切语言会重建 WebView）与 connection/reset（Lab 无远端连接）没有触发
+ * 时机，不伪造。
  */
 (function () {
 	"use strict";
@@ -643,7 +656,6 @@
 	// whileServed 的观察者表（C：settings 槽驱动的 served 判定，见 configFormsService）
 	var servedWatchers = []; // { namespaces: [], register, off }
 	function notifySlots() {
-		if (!bridge || typeof bridge.onSlotsChanged !== "function") return;
 		var names = [];
 		var meta = {};
 		for (var i = 0; i < registry.length; i++) {
@@ -668,6 +680,14 @@
 		var json = JSON.stringify({ pluginId: activePluginId || "", slots: names, slotMeta: meta });
 		if (json === lastSlotsJson) return;
 		lastSlotsJson = json;
+		// slots/changed（P1，2026-12-16）：DSH Client EVENT_API 的官方事件名。与 report-all 同一
+		// 去重点（槽位确实变了才发），插件可经 ctx.on('slots/changed') 收——不再只有 Kotlin 台账。
+		try {
+			if (typeof window.__dshEmitEvent === "function") {
+				window.__dshEmitEvent("slots/changed", { slots: names, slotMeta: meta });
+			}
+		} catch (e) { /*lab*/ }
+		if (!bridge || typeof bridge.onSlotsChanged !== "function") return;
 		try { bridge.onSlotsChanged(json); } catch (e) { /*lab*/ }
 		// 槽位变了 ⇒ settings 槽的有无可能变了 ⇒ whileServed 重新求值
 		syncServedWatchers();
@@ -723,6 +743,9 @@
 	var providedServiceNames = {};  // name → true（ctx.provide 成功发布）
 	var consumedServiceNames = {};  // name → true（ctx.get / ctx.inject 真实命中）
 	var stubServiceNames = {};      // name → true（未知服务 → 防崩垫片）
+	// P1（2026-12-16）：明确拒绝的服务（Lab 体系里根本没有这个东西，不是「没验证」）。
+	// 与 stub 的区别：stub 是「不知道、先兜住不崩」，拒绝是「知道 DSH 有、Lab 明确不给」。
+	var refusedServiceNames = {};   // name → true（UNSUPPORTED）
 	var lastServicesJson = "";
 	function notifyServices() {
 		if (!bridge || typeof bridge.onServicesChanged !== "function") return;
@@ -730,51 +753,124 @@
 			pluginId: activePluginId || "",
 			provided: Object.keys(providedServiceNames),
 			consumed: Object.keys(consumedServiceNames),
-			stubs: Object.keys(stubServiceNames)
+			stubs: Object.keys(stubServiceNames),
+			// DSH Client API 明确拒绝的服务（Kotlin 台账 Kind.UNSUPPORTED）
+			unsupported: Object.keys(refusedServiceNames)
 		});
 		if (json === lastServicesJson) return;
 		lastServicesJson = json;
 		try { bridge.onServicesChanged(json); } catch (e) { /*lab*/ }
 	}
 	var stubEvidence = []; // [{ name, level, source, note }]
-	function recordStubEvidence(name, note) {
+	/** [level] 默认 UNVERIFIED；Lab 已知但只做了降级实现的服务传 "DEGRADED"（见 sessions）。 */
+	function recordStubEvidence(name, note, level) {
 		var rec = {
 			name: String(name),
-			level: "UNVERIFIED",
-			source: "lab-host-stub",
+			level: level || "UNVERIFIED",
+			source: level === "DEGRADED" ? "lab-host-degraded" : "lab-host-stub",
 			note: note || "No DSH runtime probe; Lab placeholder only, behaviour unverified."
 		};
 		stubEvidence.push(rec);
 		stubServiceNames[String(name)] = true;
 		notifyServices();
 		try {
-			console.warn("[dsh-host][UNVERIFIED] service " + rec.name + ": " + rec.note);
+			console.warn("[dsh-host][" + rec.level + "] service " + rec.name + ": " + rec.note);
 		} catch (e) { /* console 缺席不影响插件 */ }
 		return rec;
 	}
+
+	// ── 明确拒绝的客户端服务（P1，2026-12-16）────────────────────
+	// DSH Client API 目录（api-catalog.ts SERVICE_API）里 Lab **根本没有承载物**的服务：
+	// 不是「没实现」，是「Lab 的体系里不存在这个东西」。返回「拒绝代理」——访问任何成员
+	// 得到同一个拒绝函数，调用它返回 rejected Promise（并带 __dshUnsupported = true）。
+	// 旧实现让这些服务落到「万能可调用 stub」：调用假装成功、返回链式 stub，插件以为
+	// 工作区建好了 / 会话打开了，实际什么都没发生——属于静默假成功，必须停掉。
+	var REFUSED_SERVICES = {
+		uiWorkspace: "Lab 没有工作区 / 多会话视图（会话 UI 在 Compose 层，WebView 插件拿不到工作区数据）",
+		workspaces: "Lab 没有工作区注册表（DSH 的 Workspace = 本地磁盘目录 + 会话分组）"
+	};
+	var refusedEvidence = []; // [{ name, level, source, note }]
+	var refusedStubs = {};    // name → 拒绝代理
+	function baseServiceName(name) {
+		return String(name).replace(/^(ctx\.|module:)/, "");
+	}
+	function refusedServiceFor(name, reason) {
+		var key = String(name);
+		if (refusedStubs[key]) return refusedStubs[key];
+		var rec = {
+			name: key,
+			level: "UNSUPPORTED",
+			source: "lab-host-refused",
+			note: reason || "not supported in Lab"
+		};
+		refusedEvidence.push(rec);
+		refusedServiceNames[key] = true;
+		notifyServices();
+		try {
+			console.warn("[dsh-host][UNSUPPORTED] service " + key + ": " + rec.note);
+		} catch (e) { /* console 缺席不影响插件 */ }
+		function refuse() {
+			return Promise.reject(new Error(
+				"[dsh-host] service '" + key + "' is not available in Lab: " + rec.note));
+		}
+		var proxy = new Proxy(refuse, {
+			get: function (t, prop) {
+				if (typeof prop === "symbol" || prop === "then") return undefined;
+				if (prop === "__dshUnsupported") return true;
+				if (prop === "__dshEvidence") return rec;
+				return proxy; // 任意成员（方法）都是同一个拒绝函数
+			}
+		});
+		refusedStubs[key] = proxy;
+		return proxy;
+	}
+
+	// sessions 契约（api-catalog SERVICE_API "sessions"）的 8 个方法名：Lab 只有 `list` 只读面
+	// （Lab 自己的扩展，契约里没有），契约 8 个方法全部明确 reject
+	// （未列名的属性保持 undefined，不改成「看起来存在」的函数）。
+	var SESSIONS_DENIED_METHODS = ["retain", "using", "retainInfo", "refreshProjections", "search", "fork", "scope", "binding"];
+
 	function hasComponentish(o) {
 		return ["component", "Component", "render", "view", "content", "body"].some(function (k) {
 			return typeof o[k] === "function";
 		});
 	}
 	function serviceStubFor(name) {
+		// ① 明确拒绝表（uiWorkspace / workspaces）：先于一切 stub 判定
+		var rawName = baseServiceName(name);
+		if (Object.prototype.hasOwnProperty.call(REFUSED_SERVICES, rawName)) {
+			return refusedServiceFor(rawName, REFUSED_SERVICES[rawName]);
+		}
 		// sessions 特例（2026-11-22，实测自 dsh-codex-pet 的 agent 状态消费）：
 		// 插件经 require/inject("sessions").list（或 ctx.sessions.list）拿快照 store，
 		// 消费字段 ids/byId[].running/pendingInteraction + jobsBySession[].status——
 		// 宿主把 Lab 的 AI 状态（发送中/失败）灌进这个 store，插件宠物即对 AI 轮次
 		// 播 working/failed/waiting/得意 动画（dsh 桌面同源机制）。
+		// 2026-12-16（P1）：整服务从「UNVERIFIED stub」改标 **DEGRADED**——list 读面是
+		// Lab 真灌的（Kotlin 轮询）；契约的 8 个方法（retain/using/search/fork…）Lab
+		// 没有，一律返回**明确 reject** 的函数，不再给万能 stub 假装成功。
 		var shortName = String(name);
 		if (shortName === "sessions" || /(^|\.)sessions$/.test(shortName)) {
 			if (!stubs["sessions"]) {
-				// 这个 stub 有 Lab 侧状态灌入，但字段形状只是从插件反推的静态契约——
-				// 仍然不是 DSH runtime 探查，证据级别不能上调。
-				var sessionsEvidence = recordStubEvidence("sessions",
-					"Lab bridge fills running/pendingInteraction only; DSH sessions API unverified.");
+				var sessionsEvidence = recordStubEvidence(
+					"sessions",
+					"Lab fills a read-only `list` store only (running/pendingInteraction/jobsBySession); " +
+					"other DSH sessions methods (retain/using/search/fork/scope/binding) reject in Lab.",
+					"DEGRADED"
+				);
+				var denySession = function (method) {
+					return function () {
+						return Promise.reject(new Error(
+							"[dsh-host] sessions." + method + " is not supported in Lab (only sessions.list, read-only)"));
+					};
+				};
 				stubs["sessions"] = new Proxy(function () {}, {
 					get: function (t, prop) {
 						if (typeof prop === "symbol") return undefined;
 						if (prop === "__dshEvidence") return sessionsEvidence;
+						if (prop === "__dshDegraded") return true;
 						if (prop === "list") return window.__dshSessionsStore;
+						if (SESSIONS_DENIED_METHODS.indexOf(String(prop)) >= 0) return denySession(String(prop));
 						return undefined;
 					}
 				});
@@ -1421,6 +1517,211 @@
 		return serviceStubFor("module:" + name);
 	}
 
+	// ── timer 服务（P1，2026-12-16）：真实现，归插件 fiber 的定时 ─────────────
+	// 官方契约（cordis-client-runner api-catalog SERVICE_API "timer"，随 runtime 混入 ctx）：
+	//   timeout(cb, delay) → disposer；timeout(delay) → Promise（dispose 时 reject）；
+	//   interval(cb, delay) → disposer；interval(delay) → AsyncIterableIterator；
+	//   throttle(cb, delay, noTrailing?) → fn & {dispose}；debounce(cb, delay) → fn & {dispose}。
+	// 六个 helper 全是 WebView 原生 setTimeout/setInterval 的真实现（不需要 bridge、不需要
+	// 宿主），语义与 DSH 一致：所有句柄都登记到 current fiber 的清理表（重载/卸载统一回收）。
+	function makeTimerService(registerCleanup) {
+		function ms(v) {
+			var d = Number(v);
+			return (isFinite(d) && d > 0) ? d : 0;
+		}
+		var svc = {};
+		svc.timeout = function (cb, delay) {
+			if (typeof cb === "function") {
+				var id = setTimeout(function () { cb(); }, ms(delay));
+				var rec = registerCleanup("timer.timeout", function () { clearTimeout(id); });
+				return function () { if (rec) rec.run(); };
+			}
+			var wait = ms(cb);
+			return new Promise(function (resolve, reject) {
+				var settled = false;
+				var t = setTimeout(function () { settled = true; resolve(); }, wait);
+				registerCleanup("timer.timeout", function () {
+					if (settled) return;
+					settled = true;
+					clearTimeout(t);
+					var err = new Error("[dsh-host] timer.timeout promise disposed");
+					err.name = "Disposed";
+					reject(err);
+				});
+			});
+		};
+		svc.interval = function (cb, delay) {
+			if (typeof cb === "function") {
+				var id = setInterval(function () { cb(); }, ms(delay));
+				var rec = registerCleanup("timer.interval", function () { clearInterval(id); });
+				return function () { if (rec) rec.run(); };
+			}
+			// interval(delay) → AsyncIterableIterator：每次 tick resolve 一个 {done:false}
+			var wait = ms(cb);
+			var closed = false;
+			var pending = false;
+			var waiters = [];
+			var timer = 0;
+			function arm() {
+				if (closed || timer) return;
+				timer = setTimeout(function () {
+					timer = 0;
+					if (closed) return;
+					pending = true;
+					drain();
+					if (!closed) arm();
+				}, wait);
+			}
+			function drain() {
+				while (pending && waiters.length) {
+					pending = false;
+					waiters.shift()({ value: undefined, done: false });
+				}
+			}
+			function stop() {
+				closed = true;
+				if (timer) { clearTimeout(timer); timer = 0; }
+				while (waiters.length) waiters.shift()({ value: undefined, done: true });
+			}
+			registerCleanup("timer.intervalIter", stop);
+			var iter = {
+				next: function () {
+					if (closed) return Promise.resolve({ value: undefined, done: true });
+					return new Promise(function (resolve) {
+						waiters.push(resolve);
+						arm();
+						drain();
+					});
+				},
+				"return": function () { stop(); return Promise.resolve({ value: undefined, done: true }); },
+				"throw": function (e) { stop(); return Promise.reject(e); }
+			};
+			iter[Symbol.asyncIterator] = function () { return iter; };
+			return iter;
+		};
+		svc.throttle = function (cb, delay, noTrailing) {
+			var wait = ms(delay);
+			var last = 0;
+			var timer = 0;
+			var lastArgs = null;
+			function invoke() {
+				timer = 0;
+				last = Date.now();
+				var a = lastArgs;
+				lastArgs = null;
+				if (a) cb.apply(null, a);
+			}
+			var throttled = function () {
+				var now = Date.now();
+				lastArgs = Array.prototype.slice.call(arguments);
+				if (now - last >= wait) {
+					if (timer) { clearTimeout(timer); timer = 0; }
+					last = now;
+					var a = lastArgs;
+					lastArgs = null;
+					cb.apply(null, a);
+				} else if (!timer && !noTrailing) {
+					timer = setTimeout(invoke, wait - (now - last));
+				}
+			};
+			throttled.dispose = function () {
+				if (timer) { clearTimeout(timer); timer = 0; }
+				lastArgs = null;
+			};
+			registerCleanup("timer.throttle", function () { throttled.dispose(); });
+			return throttled;
+		};
+		svc.debounce = function (cb, delay) {
+			var wait = ms(delay);
+			var timer = 0;
+			var lastArgs = null;
+			var debounced = function () {
+				lastArgs = Array.prototype.slice.call(arguments);
+				if (timer) clearTimeout(timer);
+				timer = setTimeout(function () {
+					timer = 0;
+					var a = lastArgs;
+					lastArgs = null;
+					cb.apply(null, a);
+				}, wait);
+			};
+			debounced.dispose = function () {
+				if (timer) { clearTimeout(timer); timer = 0; }
+				lastArgs = null;
+			};
+			registerCleanup("timer.debounce", function () { debounced.dispose(); });
+			return debounced;
+		};
+		return svc;
+	}
+
+	// ── layout 服务（P1，2026-12-16）：最小真实现（Lab 单面板，无右栏）────────────
+	// 官方契约（api-catalog SERVICE_API "layout"）：selectPanel / beginNavigation /
+	// toggleSidebar / openRightbar / closeRightbar。
+	// Lab 的 WebView 不是 dsh 的 console：只有一个面板，没有右侧栏、没有可切换的主面板。
+	// 诚实边界（不是 stub，也不是完整实现）：
+	//  - beginNavigation()：真实现——AbortController；新导航 abort 旧的，dispose 也 abort；
+	//  - selectPanel(null)：真 no-op（Lab 默认就是对话）；selectPanel(已注册的 main 槽)：同；
+	//    未注册的 key：按官方契约 throw（「preserves the current selection」）；
+	//  - toggleSidebar / openRightbar / closeRightbar：Lab 没有这些 UI 位 → 只记录调用，
+	//    no-op（不假装有布局），调用痕迹进 __dshDebug().layout 供排查。
+	function makeLayoutService(registerCleanup) {
+		var navCtl = null;
+		var rightbar = { track: false, fullscreen: false };
+		var calls = [];
+		function abortNav() {
+			if (navCtl) { try { navCtl.abort(); } catch (e) { } navCtl = null; }
+		}
+		function newCtl() {
+			if (typeof AbortController === "function") return new AbortController();
+			// 老 WebView 兜底：只有 aborted 标志 + abort 监听
+			var ls = [];
+			var ctl = {
+				signal: {
+					aborted: false,
+					addEventListener: function (n, fn) { if (n === "abort") ls.push(fn); },
+					removeEventListener: function (n, fn) { var i = ls.indexOf(fn); if (i >= 0) ls.splice(i, 1); }
+				},
+				abort: function () {
+					if (ctl.signal.aborted) return;
+					ctl.signal.aborted = true;
+					ls.slice().forEach(function (fn) { try { fn(); } catch (e) { } });
+				}
+			};
+			return ctl;
+		}
+		// 只有真的调用 beginNavigation 才登记清理资源（不污染「插件资源数」诊断口径）
+		var navCleanupRegistered = false;
+		return {
+			selectPanel: function (panelId) {
+				if (panelId === null || panelId === undefined) return;
+				for (var i = 0; i < registry.length; i++) {
+					if (slotName(registry[i]) === String(panelId)) return;
+				}
+				throw new Error("[dsh-host] layout.selectPanel: main panel '" + String(panelId) + "' is not registered in Lab");
+			},
+			beginNavigation: function () {
+				if (!navCleanupRegistered) {
+					navCleanupRegistered = true;
+					registerCleanup("layout.nav", abortNav);
+				}
+				abortNav();
+				navCtl = newCtl();
+				return navCtl.signal;
+			},
+			toggleSidebar: function () { calls.push("toggleSidebar"); },
+			openRightbar: function (track, fullscreen, instant) {
+				rightbar = { track: !!track, fullscreen: !!fullscreen };
+				calls.push("openRightbar");
+			},
+			closeRightbar: function (instant) {
+				rightbar = { track: false, fullscreen: false };
+				calls.push("closeRightbar");
+			},
+			__dshDebug: function () { return { rightbar: rightbar, calls: calls.slice() }; }
+		};
+	}
+
 	// ── 插件上下文 ────────────────────────────────────────────
 	/** 插件经 ctx.provide 发布的服务（跨插件共享，如 better-sidebar 的 betterLocale）。 */
 	var providedServices = {};
@@ -1439,6 +1740,23 @@
 		});
 		return n;
 	};
+
+	// 客户端事件（P1，2026-12-16）：DSH Client EVENT_API 4 事件中 Lab 能**真实发出**的：
+	// - slots/changed：槽位注册表变更（notifySlots 里去重后发）；
+	// - theme/change：Kotlin 侧经 document.dispatchEvent 派发的 CustomEvent，这里桥到
+	//   ctx.on('theme/change')（两套听法都能收到）；CONFIG_MODE 的 document 监听在文件头。
+	// 发不出的（不伪造，报告如实标注）：
+	// - locale/change：Lab 切换语言会重建 WebView（没有运行期切语言时机）；
+	// - connection/reset：Lab 没有 DSH 的远程连接（无断线/重连）。
+	if (typeof document !== "undefined" && document.addEventListener) {
+		try {
+			document.addEventListener("theme/change", function (ev) {
+				try {
+					window.__dshEmitEvent("theme/change", (ev && ev.detail) || {});
+				} catch (e) { /*lab*/ }
+			});
+		} catch (e) { /*lab*/ }
+	}
 
 	/** cleanup 两种合法形态：cleanup 函数 或 {dispose}（cordis 都认）；其余 = 无资源。 */
 	function asCleanup(raw) {
@@ -1523,6 +1841,10 @@
 			disposers.length = 0;
 			return disposedTotal;
 		}
+		// P1（2026-12-16）：timer / layout 两个 Client 服务，按本 fiber 的清理表构造
+		// （定时器与导航信号随插件重载/卸载一并回收）。
+		var timerSvc = makeTimerService(registerCleanup);
+		var layoutSvc = makeLayoutService(registerCleanup);
 		var base = {
 			pluginId: pluginId,
 			/** 注册带清理的资源：fn 返回 cleanup 函数或 {dispose}；返回 {dispose} 句柄。 */
@@ -1588,6 +1910,14 @@
 			// C（2026-11-24）：三个真服务门面。theme 真值在 Kotlin（只转发），
 			// configForms 复用 settingsScope 的持久化，commands 落 Kotlin 台账。
 			theme: themeService,
+			// P1（2026-12-16）：Client API 的 timer / layout 服务（见上面各工厂 KDoc）。
+			// timer 的四个 helper 按官方 INHERITED_CTX_API 直接混在 ctx 上（ctx.timeout 等）。
+			timer: timerSvc,
+			timeout: timerSvc.timeout,
+			interval: timerSvc.interval,
+			throttle: timerSvc.throttle,
+			debounce: timerSvc.debounce,
+			layout: layoutSvc,
 			// 阶段 C：三个 AI 座位接 Lab 真能力（替代通用 stub），按 dsh 官方契约形状暴露。
 			agentDefaultModel: labAiServices.agentDefaultModel,
 			credentials: labAiServices.credentials,
@@ -1706,6 +2036,8 @@
 				case "configForms": return base.configForms;
 				case "commands": return base.commands;
 				case "tools": return base.tools;
+				case "timer": return base.timer;
+				case "layout": return base.layout;
 				default: return undefined;
 			}
 		}
@@ -2370,9 +2702,19 @@
 				.filter(function (n) { return !isOverlaySlot(n); }),
 			stubs: Object.keys(stubs),
 			// A0：每条 stub 都带证据级别，诊断时能区分「服务确实不存在」与「只是没验证」。
+			// P1（2026-12-16）：sessions 是 level=DEGRADED（只读 list 面），其余是 UNVERIFIED。
 			stubEvidence: stubEvidence.map(function (e) {
 				return { name: e.name, level: e.level, source: e.source, note: e.note };
 			}),
+			// P1：明确拒绝的服务（uiWorkspace / workspaces）——Lab 根本没有承载物，
+			// 成员访问返回「调用即 reject」的拒绝函数（不是防崩 stub，不假装成功）。
+			refused: Object.keys(refusedServiceNames),
+			refusedEvidence: refusedEvidence.map(function (e) {
+				return { name: e.name, level: e.level, source: e.source, note: e.note };
+			}),
+			// P1：layout 的最小真实现只记录调用痕迹（Lab 无右栏/侧栏开关，no-op 要可查）
+			layout: (activeCtx && activeCtx.layout && typeof activeCtx.layout.__dshDebug === "function")
+				? activeCtx.layout.__dshDebug() : null,
 			lastError: window.__dshLastError || null,
 			// 槽位组件渲染异常（overlay 静默时的唯一取证口）：slot / message / stack
 			overlayErrors: (window.__dshOverlayErrors || []).slice(-10),
@@ -2393,7 +2735,12 @@
 				theme: !!bridge && typeof bridge.themeGet === "function",
 				commands: commandsService.list().length,
 				provided: Object.keys(providedServiceNames),
-				consumed: Object.keys(consumedServiceNames)
+				consumed: Object.keys(consumedServiceNames),
+				// P1：Lab 的真/降级/拒绝分级面（诊断一眼能看到哪些服务不是真实现）
+				real: ["slots", "locale", "theme", "commands", "tools", "projection", "settingsScope",
+					"configForms", "timer", "layout"],
+				degraded: ["sessions"],
+				unsupported: Object.keys(refusedServiceNames)
 			},
 			// 设置卡片槽的可触发 face（importFromFolder 等）：冒烟测试与真机 console 诊断用
 			cardFaces: registry.filter(function (r) {

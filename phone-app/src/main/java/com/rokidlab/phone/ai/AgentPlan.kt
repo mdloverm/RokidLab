@@ -115,14 +115,23 @@ object AgentPlan {
             val s = steps.optJSONObject(i) ?: continue
             val title = s.optString("title").trim()
             if (title.isEmpty()) continue
-            val status = when (s.optString("status")) {
-                "done" -> "done"
-                "in_progress" -> "in_progress"
-                else -> "pending"
-            }
-            out.add(PlanStep(title, status, parseDeps(s.optJSONArray("depends_on"), out.size)))
+            out.add(PlanStep(title, normalizeStatus(s.optString("status")), parseDeps(s.optJSONArray("depends_on"), out.size)))
         }
         return out.ifEmpty { null }
+    }
+
+    /**
+     * 步骤状态词归一化（2026-12-17 真机瑕疵修）：schema 虽然给了 `done/in_progress/pending`
+     * 枚举，模型（尤其中文语境）仍会用 `completed` / `已完成` / `进行中` 等同义词，甚至漏带
+     * status。旧实现只认两个英文枚举值，其余一律兜 `pending` ⇒ 明明五步全做完，
+     * `settleAfterTurn` 仍按「有未完成步骤」把任务卡标成 interrupted（真机实测：
+     * 模型回复「五步都已标为完成」而任务卡 `interrupted 本轮结束仍有未完成步骤`）。
+     * 这里把常见同义词归到三档；识别不了的仍兜 pending（宁漏放不误标 done）。
+     */
+    internal fun normalizeStatus(raw: String): String = when (raw.trim().lowercase()) {
+        "done", "completed", "complete", "finished", "finish", "ok", "success", "succeeded", "done.", "已完成", "完成", "做完", "已做完" -> "done"
+        "in_progress", "in progress", "inprogress", "doing", "active", "started", "running", "current", "进行中", "正在", "正在做", "doing中" -> "in_progress"
+        else -> "pending"
     }
 
     /**

@@ -275,6 +275,46 @@ internal object ToolIntentRouter {
             keywords = setOf("附近有什么", "周边有什么", "附近有什么好吃的", "附近推荐", "周边推荐", "附近有哪些"),
             tools = setOf("search_web", "get_location"),
         ),
+        // ── 2026-12-18：DSH 插件 / MCP / 主题 / 壁纸 / ADB 管理类补路由 ──
+        // 这些管理动作过去没有规则：用户说「安装 dsh-pet」「卸载 wallpaper-mcp」时
+        // 只能落全量或探测轮再点名，工具域装配慢半拍。只收高置信管理说法。
+        Rule(
+            "dsh",
+            keywords = setOf("dsh", "插件", "插件市场", "插件中心"),
+            tools = setOf(
+                "search_dsh_plugins", "install_dsh_plugin",
+                "uninstall_dsh_plugin", "list_installed_dsh_plugins",
+            ),
+        ),
+        Rule(
+            "mcp",
+            keywords = setOf("mcp", "mcp服务器", "mcp server", "外部工具"),
+            tools = setOf(
+                "uninstall_mcp_server", "list_installed_dsh_plugins",
+                "search_dsh_plugins", "install_dsh_plugin",
+            ),
+        ),
+        Rule(
+            "theme",
+            keywords = setOf("主题", "配色", "换肤"),
+            tools = setOf("manage_dsh_theme", "delete_dsh_theme", "make_theme"),
+        ),
+        Rule(
+            "wallpaper",
+            keywords = setOf("壁纸", "聊天背景", "背景图", "换背景"),
+            tools = setOf("manage_dsh_wallpaper", "delete_dsh_wallpaper", "make_theme"),
+        ),
+        Rule(
+            "adb",
+            // 「在眼镜上执行 adb 命令」「把文件推到眼镜」天然含全局排除词「眼镜」「文件」，
+            // 但它们是高置信的 ADB 管理任务 ⇒ 命中本规则关键词时豁免全局任务形状。
+            keywords = setOf(
+                "adb", "adb shell", "shell 命令", "执行命令",
+                "推到眼镜", "推送到眼镜", "眼镜上执行", "眼镜上运行", "眼镜执行",
+            ),
+            tools = setOf("adb_shell", "adb_push", "list_glasses_files", "download_glasses_file"),
+            ignoreGlobalShape = true,
+        ),
     )
 
     /**
@@ -307,7 +347,11 @@ internal object ToolIntentRouter {
         ALL to setOf(
             "写", "做一", "做个", "生成", "页面", "代码", "网页", "网站", "http", "www.", ".com", ".cn",
             "aiui", "翻译", "知识库", "文件", "视频", "图片", "画", "截图", "截屏", "拍照", "眼镜",
-            "安装", "卸载",
+            // ⚠️ 2026-12-18 撤下「安装/卸载」：它们是 DSH 插件/MCP/AIUI/APK 的**管理动作**，
+            // 不是造物任务——用户说「安装 dsh-pet」「卸载 wallpaper-mcp」时 Router 会
+            // 正确装配 DSH/MCP 域让模型直接调工具，退回任务形状会把工具域挡掉导致
+            // 模型看不到对应工具只能瞎答。
+            // "安装", "卸载",
         ),
         // 「写个天气 app」「做一个天气页面」—— 对天气是造物，不是查询
         //（只挂 weather：time 无此歧义，「天气app几点更新」该照常路由）

@@ -85,6 +85,9 @@ import com.rokidlab.phone.domain.AiConversationService.Companion.PROJECT_RULES_M
         val budgetNote: String?,
         val execCtx: TurnExecContext,
         val fastPathActive: Boolean,
+        // 计划模式（v12）：不单列字段 —— 本轮冻结位已在 execCtx.planMode（执行侧
+        //   ApprovalGate 与主循环同一份），宿主/UI 都能从 execCtx 读；单列一份是
+        //   无人消费的死字段，还会让「回传字段数」契约失真。
         val routedToolNames: Set<String>?,
         val menuModeActive: Boolean,
         val menuProbeActive: Boolean,
@@ -113,6 +116,13 @@ import com.rokidlab.phone.domain.AiConversationService.Companion.PROJECT_RULES_M
         val readOnlyTools = deps.readOnlyTools
         val recordHistory = deps.recordHistory
         val turnContext = deps.turnContext
+        // 本轮所属会话 id（任务检查点按会话隔离；headless 轮用 turnContext.sessionId）
+        val turnSessionId = turnSid(turnContext)
+        // 临时对话（本会话不记忆）：不注入/不记录会话记忆，也不读写长期记忆与教训。
+        // headless 轮的 sessionId 不在会话索引里 ⇒ 恒为 false（定时任务/拍照答题不受影响）。
+        val tempNoMemory = runCatching {
+            com.rokidlab.phone.store.ChatStateHolder.sessionNoMemory(turnSessionId)
+        }.getOrDefault(false)
         val phoneOnly = deps.phoneOnly
         val localTakeover = deps.localTakeover
         val onTrace = deps.onTrace
@@ -158,8 +168,9 @@ import com.rokidlab.phone.domain.AiConversationService.Companion.PROJECT_RULES_M
         //   同源消费）—— 本轮用户输入定稿后评估一次、整轮冻结。
         // ★ 2c：planSteps 接入 —— 活跃计划剩余步骤 ≥3 直接判 COMPLEX（计划本身就是
         //   复杂任务的权威信号，比文本启发式可靠）；一次读盘两处消费（evaluate + cap）。
-        val initialPlanSteps =
-            com.rokidlab.phone.ai.AgentTaskStore.remainingSteps(session.appContext)
+        val initialPlanSteps = if (tempNoMemory) 0 else {
+            com.rokidlab.phone.ai.AgentTaskStore.remainingSteps(session.appContext, turnSessionId)
+        }
         val complexity =
             com.rokidlab.phone.ai.llm.ComplexityHint.evaluate(text, initialPlanSteps)
         // ★ 2c 计划驱动预算：分账 cap = max(复杂度 cap, 剩余步骤×3 封顶 24)。
@@ -237,8 +248,8 @@ import com.rokidlab.phone.domain.AiConversationService.Companion.PROJECT_RULES_M
         if (turnContext == null) {
             syncPickedHistorySession(agentSession.currentSessionId())
         }
-        // 同时校验 AgentSessionManager 开关，关闭时本次不注入历史也不记录本轮
-        val memoryEnabled = agentSession.isEnabled(session.appContext)
+        // 同时校验 AgentSessionManager 开关与「临时对话」标记，关闭时本次不注入历史也不记录本轮
+        val memoryEnabled = agentSession.isEnabled(session.appContext) && !tempNoMemory
         val effectiveRecord = recordHistory && memoryEnabled
         // 本轮用户输入的来源（"这句是说的、打的、还是拍的"）—— 只为落盘回溯，不参与逻辑
         val msgSource = when {
@@ -269,9 +280,15 @@ import com.rokidlab.phone.domain.AiConversationService.Companion.PROJECT_RULES_M
         }
         // 长期记忆：跨会话记住用户事实/偏好（注入 <memories> + 注册 manage_memory 工具）
         val longTermMemory = com.rokidlab.phone.ai.LongTermMemoryManager
-        val longTermOn = longTermMemory.isEnabled(session.appContext)
+        // 临时对话既不注入长期记忆/教训，也不在工具失败时沉淀新教训（见 executeToolInTurn）
+        val longTermOn = longTermMemory.isEnabled(session.appContext) && !tempNoMemory
+        // 记忆作用域（2026-12-17 分组作用域，对齐 Claude/ChatGPT Projects）：
+        // 按**本轮会话**归属解析（不是 currentSessionId —— 异步轮可能已切会话）：
+        // 未分组 = 账户级；分组会话 = 本组记忆 + 账户记忆（分组关了「使用账户记忆」则只有本组）。
+        // 其他分组的记忆不会被注入，组内会话共享本组记忆。教训不走作用域（始终全局，见 lessonsContext）。
+        val memoryScope = longTermMemory.scopeForSession(turnSessionId)
         // 检索式注入：按当前提问相关性取 top-K 长期记忆（无相关性时回退最近 K 条）
-        val longTermContext = if (longTermOn) longTermMemory.memoriesContext(session.appContext, text) else null
+        val longTermContext = if (longTermOn) longTermMemory.memoriesContext(session.appContext, text, scope = memoryScope) else null
         // 经验教训（Agent 缺口「同一错误不犯第二次」）：同样是跨会话积累，但与用户事实
         // 分开成独立注入窗口 —— 教训是会自己长大的（失败后自动写、模型也可主动记），
         // 混在一个 top-K 里迟早把用户亲口说过的事实挤出窗口（见 LongTermMemoryManager 类注释）。
@@ -281,6 +298,19 @@ import com.rokidlab.phone.domain.AiConversationService.Companion.PROJECT_RULES_M
         // 设备操作/联网等能力由用户切回在线 Agent 提供（对齐 RikkaHub 按会话装配思路）。
         val localLight = localBase
         localLightMode = localLight
+        // ★ 计划模式（只读期，2026-12-16 v12）：轮首冻结一次。装配侧（工具面/菜单/提示词段）
+        // 与执行侧（TurnExecContext.planMode → ApprovalGate.preExecute → PlanModeGuard）
+        // 同吃这一位，整轮不变 —— 中途切会话被 H1 门禁拦住，不会出现"装配只读、执行放开"。
+        // 本地轻量（无工具）与无人值守（只读∪媒体白名单自有一套）不叠加计划模式。
+        // ⚠️ 必须声明在 QuickActionRouter 门禁之前（直办快路不吃计划模式：它直接执行动作）。
+        val planMode = !localLight && !readOnlyTools &&
+            turnPlanMode(turnContext)
+        // 计划模式下伪工具的准入：与 ToolRegistry.visibleInAssembly 同一判据
+        // （风险档 == READ_ONLY，见 PlanMode.allows）—— update_plan / ask_user /
+        // load_skill / load_skill_section / list_skills 是只读，照常装配；
+        // manage_memory / install_skill / delete_skill / run_code 会被排掉。
+        fun planAllows(name: String): Boolean =
+            !planMode || com.rokidlab.phone.ai.PlanMode.allows(name)
         // ★ 一句话动作/查询直办快路（2026-10-25，结构性省 token 第三刀，通用化）：
         //   「放一首晴天」「打开手电筒」「现在几点」「5分钟后提醒我喝水」「378*56」这类
         //   高置信、参数自含的整句本地直办，模型零往返 —— 完整循环要付两次全价模型调用
@@ -294,7 +324,7 @@ import com.rokidlab.phone.domain.AiConversationService.Companion.PROJECT_RULES_M
         //   分组收窄在路由器 execute 内核对（快路不是绕过装配的后门）；
         //   抢占检查同副作用工具纪律（执行前 isSuperseded）。
         //   ⚠️ execute 返回 null = 不直办（未命中或被门禁挡下）⇒ 必须落回完整循环。
-        if (!localLight && !readOnlyTools && imageBase64 == null && instruction == null &&
+        if (!localLight && !readOnlyTools && !planMode && imageBase64 == null && instruction == null &&
             !isSuperseded()
         ) {
             val directReply = com.rokidlab.phone.ai.QuickActionRouter.execute(session.appContext, text)
@@ -328,31 +358,89 @@ import com.rokidlab.phone.domain.AiConversationService.Companion.PROJECT_RULES_M
             turnGroupToolScope(turnContext)
         val groupDisabledSkills =
             turnGroupDisabledSkills(turnContext)
+        // 计划模式下整轮几乎全是只读轮（连 update_plan / ask_user 也是只读档）→ 只吃
+        // 只读分账，10（NORMAL）/15（COMPLEX）的默认额度对「调研 + 出计划」偏紧。
+        // 这里只**放宽**这一次冻结的值：按 COMPLEX 档的只读额度给足；仍受 loopCeiling
+        // 硬顶与 MAX_AUTO_CONTINUES 约束，不会失控。动作分账不动（批准后重开一轮新冻结）。
+        if (planMode) {
+            readonlyRoundCap = maxOf(
+                readonlyRoundCap,
+                com.rokidlab.phone.ai.llm.ComplexityHint.readonlyRoundCap(
+                    MAX_READONLY_ROUNDS,
+                    com.rokidlab.phone.ai.llm.ComplexityHint.Hint.COMPLEX,
+                    0,
+                ),
+            )
+        }
         val skillsOn = !localLight && com.rokidlab.phone.ai.SkillRegistry.isEnabled(session.appContext)
         val skillsContext = if (skillsOn) {
             com.rokidlab.phone.ai.SkillRegistry.skillsContext(session.appContext, groupDisabledSkills)
+        } else null
+        // DSH 宿主插件提示词段（P2 第 2 步 A，2026-12-17）：运行中且 applied 的插件声明的段。
+        // 本地轻量轮不注入（无工具面，与 skills 同门控）；走尾消息不进稳定 system（缓存前缀纪律）。
+        val dshPluginContext = if (!localLight) {
+            com.rokidlab.phone.ai.dsh.DshHostToolRegistry.promptText()
         } else null
         // 伪工具的菜单/点名口径（R11）：伪工具不在 ToolRegistry.toolList 里，
         // 菜单漏列 + 点名集合不含它们 ⇒ 模型回「[TOOLS] update_plan」会被静默丢弃
         // （它以为点到了）。这里的**装配条件必须与 buildTools 的伪工具装配逐条一致** ——
         // 菜单承诺了的，点名后必须真能被装配出来，否则又是一个"空头承诺"。
         // 一份产地供「菜单文本」与「点名解析的 knownNames」两处共用。
+        // ★ 伪工具 Schema 的唯一产地（2026-12-17 修）：buildTools 的直调面与 PTC 的 SDK
+        // 声明段必须同源 —— 此前 PTC 的 `ptcToolNames` 绑定集含 update_plan 等伪工具，
+        // 但 `ptcSchemas` 只取 ToolRegistry 真实工具，模型在提示词里看不到它们的声明，
+        // 只能靠"记忆"猜 `tools.update_plan(...)`：猜中了也只是回文本、没有 PLAN 帧/任务单。
+        // 装配条件逐条对齐 buildTools 的 apply 块，新增伪工具只改这里。
+        val pseudoSchemas: () -> List<JSONObject> = {
+            buildList {
+                if (longTermOn && !localLight && planAllows(LongTermMemoryManager.TOOL_NAME)) {
+                    add(longTermMemory.schema())
+                }
+                if (!localLight) add(com.rokidlab.phone.ai.AgentPlan.schema())
+                if (!localLight && planAllows(com.rokidlab.phone.ai.AskUser.TOOL_NAME)) {
+                    add(com.rokidlab.phone.ai.AskUser.schema())
+                }
+                if (skillsOn) {
+                    if (skillsContext != null) {
+                        add(com.rokidlab.phone.ai.SkillRegistry.schema())
+                        add(com.rokidlab.phone.ai.SkillRegistry.sectionSchema())
+                    }
+                    if (planAllows(com.rokidlab.phone.ai.SkillRegistry.TOOL_INSTALL)) {
+                        add(com.rokidlab.phone.ai.SkillRegistry.installSchema())
+                    }
+                    add(com.rokidlab.phone.ai.SkillRegistry.listSchema())
+                    if (planAllows(com.rokidlab.phone.ai.SkillRegistry.TOOL_DELETE)) {
+                        add(com.rokidlab.phone.ai.SkillRegistry.deleteSchema())
+                    }
+                }
+            }
+        }
         val pseudoToolEntries: List<Pair<String, String>> = buildList {
-            if (longTermOn) {
+            // 计划模式（v12）：只读伪工具照常进菜单/点名集；会改状态的（manage_memory /
+            // install_skill / delete_skill）按 planAllows 排掉 —— 与 buildTools 逐条同源
+            if (longTermOn && planAllows(LongTermMemoryManager.TOOL_NAME)) {
                 add(LongTermMemoryManager.TOOL_NAME to "读写长期记忆：跨会话记住/查询用户的事实与偏好")
             }
             if (!localLight) {
                 add(com.rokidlab.phone.ai.AgentPlan.TOOL_NAME to "多步任务显式规划：生成带状态的步骤计划")
-                add(com.rokidlab.phone.ai.AskUser.TOOL_NAME to "需要用户拍板时给出候选项，弹选项卡等用户点选后继续")
+                // ask_user 计划模式排除（2026-12-17）：只读期不弹全屏问题卡打断用户，
+                // 假设写进计划里 —— 与 PlanMode.allows 的例外同源
+                if (planAllows(com.rokidlab.phone.ai.AskUser.TOOL_NAME)) {
+                    add(com.rokidlab.phone.ai.AskUser.TOOL_NAME to "需要用户拍板时给出候选项，弹选项卡等用户点选后继续")
+                }
             }
             if (skillsOn) {
                 if (skillsContext != null) {
                     add(com.rokidlab.phone.ai.SkillRegistry.TOOL_NAME to "加载指定技能的完整说明")
                     add(com.rokidlab.phone.ai.SkillRegistry.TOOL_NAME_SECTION to "按章节读技能文档（省 token）")
                 }
-                add(com.rokidlab.phone.ai.SkillRegistry.TOOL_INSTALL to "安装技能包")
+                if (planAllows(com.rokidlab.phone.ai.SkillRegistry.TOOL_INSTALL)) {
+                    add(com.rokidlab.phone.ai.SkillRegistry.TOOL_INSTALL to "安装技能包")
+                }
                 add(com.rokidlab.phone.ai.SkillRegistry.TOOL_LIST to "列出已安装的技能")
-                add(com.rokidlab.phone.ai.SkillRegistry.TOOL_DELETE to "删除已安装的技能")
+                if (planAllows(com.rokidlab.phone.ai.SkillRegistry.TOOL_DELETE)) {
+                    add(com.rokidlab.phone.ai.SkillRegistry.TOOL_DELETE to "删除已安装的技能")
+                }
             }
         }
         // 自动 RAG（Agent 缺口 #3）：知识库有文档时，按当前提问自动检索 top-2 命中注入
@@ -432,9 +520,9 @@ import com.rokidlab.phone.domain.AiConversationService.Companion.PROJECT_RULES_M
         // 长任务续做（Agent 缺口「长任务可恢复」）：TTL 内未完成任务的流程级状态
         // （原话 / 计划进度 / 已产出文件 / 上次中断原因）注入提示词 —— 用户说「继续」时
         // 模型能接着做而不是从头重来；已完成或过期任务不会注入。
-        val taskNote = if (localLight) null else {
+        val taskNote = if (localLight || tempNoMemory) null else {
             com.rokidlab.phone.ai.ContextAssembly.taskNote(
-                com.rokidlab.phone.ai.AgentTaskStore.pendingContext(session.appContext)
+                com.rokidlab.phone.ai.AgentTaskStore.pendingContext(session.appContext, turnSessionId)
             )
         }
         // 事件流：把本轮**实际注入提示词的上下文**记下来。改造前这些注入是一次性的 ——
@@ -444,6 +532,7 @@ import com.rokidlab.phone.domain.AiConversationService.Companion.PROJECT_RULES_M
         agentTurn?.contextInject("lesson", lessonsContext)
         agentTurn?.contextInject("knowledge", mergedContext)
         agentTurn?.contextInject("skills", skillsContext)
+        agentTurn?.contextInject("dsh_plugin", dshPluginContext)
         agentTurn?.contextInject("task", taskNote)
         agentTurn?.contextInject("budget", budgetNote)
         // ★ 注入也进「过程」（2026-10-10）。此前 6 个 origin 里只有 `knowledge`
@@ -464,6 +553,10 @@ import com.rokidlab.phone.domain.AiConversationService.Companion.PROJECT_RULES_M
             // knowledge 走 [AgentStep.knowledge]，它带命中来源（用户核对答案出处要用）
             skillsContext?.takeIf { it.isNotBlank() }?.let {
                 tr(AgentStep.contextInjected("skills", "已注入技能说明"))
+            }
+            // 插件说明：同技能一样只报来源摘要，不回显正文
+            dshPluginContext?.takeIf { it.isNotBlank() }?.let {
+                tr(AgentStep.contextInjected("dsh_plugin", "已注入插件说明"))
             }
             taskNote?.takeIf { it.isNotBlank() }?.let {
                 tr(AgentStep.contextInjected("task", "已接上未完成的任务进度"))
@@ -508,7 +601,9 @@ import com.rokidlab.phone.domain.AiConversationService.Companion.PROJECT_RULES_M
         // ⚠️ 2026-09-29 第六轮：撤掉「上一轮用过工具就跳过」的粘滞位 —— 三层的逃生舱
         // 已齐（[NEED_TOOLS] 升级/菜单点名），粘滞位只剩延迟收益，却让「查天气→谢谢/
         // 那上海呢」这类最高频的后续轮全价发 83 个 Schema（方舟无缓存端点尤其亏）。
-        var fastPathActive = !localLight && !readOnlyTools && imageBase64 == null &&
+        // 计划模式（v12）不走闲聊快路：快路无工具、精简人设，与「计划模式只能只读调研」
+        // 的确定性行为冲突（一句「你好」会得到一套不带计划模式说明的回复面）。
+        var fastPathActive = !localLight && !readOnlyTools && !planMode && imageBase64 == null &&
             instruction == null &&
             com.rokidlab.phone.ai.ChatFastPath.isPureChat(text)
         if (fastPathActive) {
@@ -522,8 +617,10 @@ import com.rokidlab.phone.domain.AiConversationService.Companion.PROJECT_RULES_M
         // 实测 42.4k 账单教训）：扩全量让工具循环的每一轮都背全价 83 个 Schema，
         // 还会打断缓存前缀；多步意图由路由并集覆盖（「查天气然后提醒我」= 天气∪提醒），
         // 清单外能力由 escapeNote 里的 [NEED_TOOLS] 约定兜底。粘滞位已撤（第六轮）。
+        // 计划模式（v12 补丁）：不路由。路由会按意图只给一小撮工具（还可能全是写工具，
+        // 被只读过滤后只剩 Tier0）—— 计划模式要的是「全部只读工具都在手边」才能调研。
         var routedToolNames: Set<String>? = if (!fastPathActive && !localLight &&
-            !readOnlyTools && imageBase64 == null && instruction == null
+            !readOnlyTools && imageBase64 == null && instruction == null && !planMode
         ) {
             com.rokidlab.phone.ai.ToolIntentRouter.route(text)
         } else {
@@ -575,7 +672,9 @@ import com.rokidlab.phone.domain.AiConversationService.Companion.PROJECT_RULES_M
         val ptcAutoTaskTurn = !localLight && !readOnlyTools && !fastPathActive && !continuationTurn &&
             routedToolNames == null &&
             imageBase64 == null && instruction == null
-        val ptcMode = (ptcUserOverride || ptcAutoTaskTurn) && !localLight && !readOnlyTools
+        // 计划模式（v12）不进 PTC：run_code 是 LOCAL 副作用工具（会被 PlanModeGuard 拒），
+        // 且 PTC 把全部工具塞进 SDK 声明段 —— 绕开装配侧的只读收窄，与计划模式语义相悖。
+        val ptcMode = (ptcUserOverride || ptcAutoTaskTurn) && !localLight && !readOnlyTools && !planMode
         // PTC 轮的全量 schema（绑定集 + SDK 声明段的数据源；schemaCache 兜住重复取用）。
         // 口径与 buildTools 全量路径逐字一致（AGENT_DOMAINS / phoneOnly / 分组收窄）。
         // ⚠️ includeManagement=true：第⑤层平台自管理工具只在 PTC SDK 声明段随装配
@@ -588,7 +687,7 @@ import com.rokidlab.phone.domain.AiConversationService.Companion.PROJECT_RULES_M
                 excludeGlassesTools = phoneOnly,
                 groupScope = groupToolScope,
                 includeManagement = true,
-            )
+            ) + pseudoSchemas() // 伪工具声明与绑定集同源（见 pseudoSchemas 注释）
         } else {
             emptyList()
         }
@@ -616,9 +715,14 @@ import com.rokidlab.phone.domain.AiConversationService.Companion.PROJECT_RULES_M
         //   不再每次挂菜单文本做探测（清单外能力走 subsetNote 的 [NEED_TOOLS] 逃生舱）。
         //   菜单探测只在会话首轮（累计集还空着）发生一次；点名/路由并入后即冻结。
         //   4b-2：PTC 轮恒不进菜单模式（见上方 ptcMode 注释）。
+        // ★ 计划模式（v12 补丁）同样不进：会话首轮 pickedToolHistory 还是空的，且我们
+        //   上面把 routedToolNames 关了 —— 不拦这一条就会掉进「菜单探测轮」这条在
+        //   PTC 自动开启后已基本没人走的老路（首轮不流式、先菜单再点名多一次往返；
+        //   模型持续只点名不干活时每轮 continue，全程无流式 = 用户眼里的卡死）。
+        //   计划模式要的就是一次性给全「全部只读工具面」，本来就不需要探测。
         var menuModeActive = !fastPathActive && routedToolNames == null && !localLight &&
             !readOnlyTools && imageBase64 == null && instruction == null && !continuationTurn &&
-            pickedToolHistory.isEmpty() && !ptcMode
+            pickedToolHistory.isEmpty() && !ptcMode && !planMode
         // 探测轮 = 菜单模式的第一轮（不流式；响应后菜单收束，后续轮转常规处理）
         var menuProbeActive = menuModeActive
         // 可用工具随会话推进可变：主 Agent 全量域起步；命中 AIUI 生成场景后切到精简
@@ -646,27 +750,11 @@ import com.rokidlab.phone.domain.AiConversationService.Companion.PROJECT_RULES_M
                     domains,
                     excludeGlassesTools = phoneOnly,
                     groupScope = groupToolScope,
+                    planMode = planMode,
                 ).toMutableList().apply {
-                    if (longTermOn && !localLight) add(longTermMemory.schema())
-                    // 任务计划伪工具（Agent 缺口 #1）：所有域子集都带，多步任务显式规划
-                    if (!localLight) add(com.rokidlab.phone.ai.AgentPlan.schema())
-                    // 决策点伪工具（2026-10-12）：需要用户拍板时弹选项卡收集作答。
-                    // 与 update_plan 同闸门（localLight 本地轻量无此链路）；
-                    // 菜单探测/意图路由子集按名截取时天然不带 —— 决策点只出现在完整 Agent 任务里。
-                    if (!localLight) add(com.rokidlab.phone.ai.AskUser.schema())
-                    if (skillsOn) {
-                        // 读技能（第 2 层按需加载）：只有**装了技能**才挂 —— 零技能时
-                        // load_skill 没有任何可加载对象，挂上只会诱使模型空调一次。
-                        if (skillsContext != null) {
-                            add(com.rokidlab.phone.ai.SkillRegistry.schema())
-                            add(com.rokidlab.phone.ai.SkillRegistry.sectionSchema())
-                        }
-                        // 技能管理三件套（装/看/删）：与"有没有技能"无关，只要技能功能开着就挂 ——
-                        // 零技能时恰恰最需要 install_skill（用户说"把这个技能装上"）。
-                        add(com.rokidlab.phone.ai.SkillRegistry.installSchema())
-                        add(com.rokidlab.phone.ai.SkillRegistry.listSchema())
-                        add(com.rokidlab.phone.ai.SkillRegistry.deleteSchema())
-                    }
+                    // 伪工具（长期记忆/任务计划/决策点/技能）：与 PTC SDK 声明段同源，
+                    // 唯一产地见上方 pseudoSchemas（2026-12-17 收敛）。
+                    addAll(pseudoSchemas())
                 }
             }
             // 本地严格校验一遍（每进程一次）：服务端对 schema 是严格校验，
@@ -678,8 +766,9 @@ import com.rokidlab.phone.domain.AiConversationService.Companion.PROJECT_RULES_M
         }
         // ★ 观测域桶（2026-10-15 Phase 1）：续做轮按"上一轮实际用过的域"装配，替代原先直接给全量。
         // continuationTurn 已排除菜单探测（menuModeActive 含 !continuationTurn）；护栏与路由同款。
+        // 计划模式（v12 补丁）不进：要的是全部只读工具面，不是上一轮用过的几个域。
         val observedSeed: Set<String>? = if (continuationTurn && !fastPathActive && !localLight &&
-            !readOnlyTools && imageBase64 == null && instruction == null
+            !readOnlyTools && imageBase64 == null && instruction == null && !planMode
         ) {
             ToolRegistry.observedSeedDomains(lastTurnDomains)
         } else {
@@ -714,7 +803,11 @@ import com.rokidlab.phone.domain.AiConversationService.Companion.PROJECT_RULES_M
             //   伪工具（长期记忆/任务计划/技能）本轮不挂（同旧路由分支，求最小面）。
             //   续做轮（continuationTurn）也走这里：冻结面含 save_code_file 等动手
             //   工具，能力不缺；逃生舱兜清单外。
+            // ★ 计划模式（v12 补丁）不走：上一轮普通模式下点过名的 pickedToolHistory
+            //   仍非空，走冻结面只会拿到「Tier0 ∪ 旧点名」个别只读工具 —— 计划模式要
+            //   全部只读工具都在手边（落到最下面的 else：buildTools 全量，planMode 过滤）。
             !localLight && !readOnlyTools && imageBase64 == null && instruction == null &&
+                !planMode &&
                 (routedToolNames != null || pickedToolHistory.isNotEmpty()) -> {
                 val subset = buildTools(ToolRegistry.SESSION_AGENT_DOMAINS)
                     .filter { ToolRegistry.nameOf(it) in residentNames() }
@@ -796,6 +889,15 @@ import com.rokidlab.phone.domain.AiConversationService.Companion.PROJECT_RULES_M
         // 本次请求**真正下发**的工具名（装配侧的唯一投影，供系统提示做能力闸门）。
         // 切换域子集（aiuiMode）时一并更新 —— 见下面两处 buildTools 调用。
         var assembledToolNames: Set<String> = ToolRegistry.namesOf(activeTools)
+        // 计划模式排障锚点：真机「计划模式卡住」时这一行能一眼看出本轮工具面/额度对不对
+        // （只读全量面、无探测轮、只读分账），不用再从一堆日志里倒推。
+        if (planMode) {
+            Log.i(
+                TAG,
+                "plan mode turn: ${activeTools.size} readonly schemas, " +
+                    "readonlyRoundCap=$readonlyRoundCap, menuMode=$menuModeActive, ptc=$ptcMode",
+            )
+        }
 
         // 项目规则（差距⑥，2026-10-01）：用户写在「下载/RokidLab规则.md」的约定，
         // 代码/项目类任务注入 system。**懒加载 + 每任务只读一次**：闲聊快路轮零开销
@@ -887,7 +989,7 @@ import com.rokidlab.phone.domain.AiConversationService.Companion.PROJECT_RULES_M
                     // —— 各降为 4/2 条。正常轮（含工具轮）不变。
                     // ⚠️ 只影响尾消息（历史之后），不碰缓存前缀纪律。
                     memories = if ((fastPathActive || menuProbeActive) && longTermOn) {
-                        longTermMemory.memoriesContext(session.appContext, text, topK = 4)
+                        longTermMemory.memoriesContext(session.appContext, text, topK = 4, scope = memoryScope)
                     } else {
                         longTermContext
                     },
@@ -897,6 +999,7 @@ import com.rokidlab.phone.domain.AiConversationService.Companion.PROJECT_RULES_M
                         lessonsContext
                     },
                     skills = skillsContext,
+                    pluginSections = dshPluginContext,
                     // 闲聊快路不下发预算说明：那段讲的是"工具调用轮次"，本轮压根没有工具，
                     // 提它等于诱导模型去找不存在的额度机制
                     budget = if (fastPathActive) {
@@ -920,8 +1023,16 @@ import com.rokidlab.phone.domain.AiConversationService.Companion.PROJECT_RULES_M
                             session.appContext,
                             excludeGlassesTools = phoneOnly,
                             groupScope = groupToolScope,
+                            planMode = planMode,
                         ) +
                             pseudoToolEntries.joinToString("\n") { (n, d) -> "- $n：$d" }
+                    } else {
+                        null
+                    },
+                    // ★ 计划模式说明段（v12）：进尾消息（工具菜单之后、预算之前），
+                    // 不进稳定 system 头部 —— 保住缓存前缀纪律（见 buildContextTailMessage KDoc）。
+                    planModeNote = if (planMode) {
+                        com.rokidlab.phone.ai.PlanMode.SYSTEM_SECTION
                     } else {
                         null
                     },
@@ -969,6 +1080,9 @@ val execCtx =                 TurnExecContext(
             turnContext = turnContext,
             // ★ 4b-2：PTC 轮的 guest 绑定集（本轮装配集合全集，空 = 非 PTC 轮）
             ptcToolNames = ptcToolNames,
+            // ★ 计划模式（v12）：轮首冻结位，执行侧据此结算给 PlanModeGuard；
+            //   装配侧不下发 ≠ 调不动（模型硬调写工具会拿到 PLAN_MODE 的明确 Deny）
+            planMode = planMode,
         )
         return AgentTurnPreparation(
             agentTurn = agentTurn,

@@ -47,6 +47,9 @@ internal class GlassToolConfirmChannel : ApprovalGate.ConfirmResolver {
         /** 眼镜提示里工具名的字符上限：一句简单的话，超过就截断（≈10 个汉字） */
         private const val MAX_GLASSES_NAME_CHARS = 20
 
+        /** 计划批准确认的 id 前缀（区别于 `tc-` 工具确认 / `au-` 选择题） */
+        const val PLAN_ID_PREFIX = "pc"
+
         /**
          * 全局唯一通道（常驻）：**动态绑定当前会话**。
          *
@@ -130,6 +133,13 @@ internal class GlassToolConfirmChannel : ApprovalGate.ConfirmResolver {
 
         /** 等待被中止（用户叫停/代际被抢占）—— 必须拒绝，不得按 PROCEED 放行 */
         @Volatile var aborted = false
+
+        /**
+         * 眼镜端 30s 窗口超时（verdict="timeout"，2026-12-17 拆出）：
+         * 与「用户摇头」区分开 —— 计划批准侧超时 ≠ 放弃（回到「待批准」）；
+         * 工具侧仍按旧语义视作「没放行」（见 [confirmInternal] 的 timeoutAsCancel）。
+         */
+        @Volatile var timedOut = false
     }
 
     override fun isAvailable(): Boolean {
@@ -171,6 +181,45 @@ internal class GlassToolConfirmChannel : ApprovalGate.ConfirmResolver {
         toolName: String,
         prompt: String,
         maxWaitMs: Long,
+    ): ApprovalGate.ConfirmOutcome =
+        confirmInternal(
+            idPrefix = "tc",
+            toolName = toolName,
+            prompt = prompt,
+            maxWaitMs = maxWaitMs,
+            glassSummaryOverride = null,
+            timeoutAsCancel = true,
+        )
+
+    /**
+     * 计划模式「批准执行」确认（2026-12-17）：复用本通道的 TTS / 手势 / 按键 / 超时全套机制，
+     * 但有三点不同（都用参数化开关，**不改工具确认的既有语义**）：
+     *  - id 前缀 `pc-`（日志与 `resolvePlan` / `dismissPlan` 按前缀命中）；
+     *  - 眼镜 TTS 摘要用 [glassSummary]（「批准执行计划」），不走 `glassesPrompt`（「执行「工具名」」）；
+     *  - 眼镜端 30s 超时返回 [ApprovalGate.ConfirmOutcome.NOT_ANSWERED]（= 没问到），
+     *    与「摇头 = 用户显式放弃」区分开 —— 计划超时不放弃，回到「待批准」。
+     */
+    fun confirmPlan(
+        prompt: String,
+        maxWaitMs: Long,
+        glassSummary: String,
+    ): ApprovalGate.ConfirmOutcome =
+        confirmInternal(
+            idPrefix = PLAN_ID_PREFIX,
+            toolName = "plan_execute",
+            prompt = prompt,
+            maxWaitMs = maxWaitMs,
+            glassSummaryOverride = glassSummary,
+            timeoutAsCancel = false,
+        )
+
+    private fun confirmInternal(
+        idPrefix: String,
+        toolName: String,
+        prompt: String,
+        maxWaitMs: Long,
+        glassSummaryOverride: String?,
+        timeoutAsCancel: Boolean,
     ): ApprovalGate.ConfirmOutcome {
         val s = session
         val link = s?.cxrLink
@@ -178,7 +227,7 @@ internal class GlassToolConfirmChannel : ApprovalGate.ConfirmResolver {
             Log.w(TAG, "confirm request rejected: link not ready")
             return ApprovalGate.ConfirmOutcome.NOT_ANSWERED
         }
-        val id = "tc-${System.currentTimeMillis()}-${seq.incrementAndGet()}"
+        val id = "$idPrefix-${System.currentTimeMillis()}-${seq.incrementAndGet()}"
         // lease 改造 P3：按 id 租约保活（与手机通道同 owner 前缀、靠 id 隔离并发确认），
         // finally 对称归还。无在线眼镜时内部自行空转，本机模式零影响。
         ensureApprovalGestureAlive(s, id)
@@ -192,7 +241,7 @@ internal class GlassToolConfirmChannel : ApprovalGate.ConfirmResolver {
             val caps = Caps()
             caps.write(id)
             caps.write(toolName)
-            caps.write(glassesPrompt(toolName, s.appContext))
+            caps.write(glassSummaryOverride ?: glassesPrompt(toolName, s.appContext))
             val r = s.rawSendCustomCmd(link, LinkProtocol.TOPIC_TOOL_CONFIRM, caps)
             Log.i(TAG, "confirm request sent (id=$id tool=$toolName wait=${wait / 1000}s) -> $r")
             if (r < 0) {
@@ -207,6 +256,12 @@ internal class GlassToolConfirmChannel : ApprovalGate.ConfirmResolver {
                 // ★ 2026-10-13 审计修 H1：被中止（用户叫停/代际抢占）≠ 没问到 —— 一律拒绝
                 Log.i(TAG, "confirm aborted by user stop (id=$id) -> deny")
                 ApprovalGate.ConfirmOutcome.ABORTED
+            } else if (waiter.timedOut) {
+                // 眼镜端 30s 窗口超时：工具侧保持旧口径「没放行 = 取消」，
+                // 计划批准侧返回 NOT_ANSWERED（超时 ≠ 放弃，见 [confirmPlan]）
+                Log.i(TAG, "confirm glasses timeout (id=$id, timeoutAsCancel=$timeoutAsCancel)")
+                if (timeoutAsCancel) ApprovalGate.ConfirmOutcome(allowed = false, cancelled = true)
+                else ApprovalGate.ConfirmOutcome.NOT_ANSWERED
             } else {
                 ApprovalGate.ConfirmOutcome(waiter.allowed, waiter.cancelled)
             }
@@ -248,15 +303,57 @@ internal class GlassToolConfirmChannel : ApprovalGate.ConfirmResolver {
     }
 
     /** 眼镜端确认结果回执（由 Session 全局指令监听回调，binder 线程安全）。 */
-    fun onResult(id: String, allowed: Boolean) {
+    fun onResult(id: String, allowed: Boolean, timedOut: Boolean = false) {
         val w = pending.remove(id) ?: run {
             Log.w(TAG, "confirm result for unknown/expired id=$id")
             return
         }
         w.allowed = allowed
-        w.cancelled = !allowed   // 眼镜端回执「no」= 用户显式取消
+        // 眼镜端回执「no」= 用户显式取消；「timeout」= 没作答（是否按取消处理由调用方口径定）
+        w.timedOut = timedOut
+        w.cancelled = !allowed && !timedOut
         w.latch.countDown()
-        Log.i(TAG, "confirm result (id=$id allowed=$allowed)")
+        Log.i(TAG, "confirm result (id=$id allowed=$allowed timedOut=$timedOut)")
+    }
+
+    /** 是否有等待中的计划批准确认（`pc-` 前缀） */
+    fun hasPendingPlanConfirm(): Boolean = pending.keys.any { it.startsWith("$PLAN_ID_PREFIX-") }
+
+    /**
+     * 程序化应答计划批准确认（语音「批准执行 / 放弃计划」、手机横幅批准等路径）：
+     * 只解除 `pc-` 前缀的等待者并通知眼镜端关掉待应答态（停 TTS 窗口/手势租约），
+     * 不动正在等待的工具确认（`tc-`）。
+     *
+     * @return true = 确实解除了至少一个等待中的计划确认
+     */
+    fun resolvePlanConfirm(allowed: Boolean): Boolean {
+        val ids = pending.keys.filter { it.startsWith("$PLAN_ID_PREFIX-") }
+        if (ids.isEmpty()) return false
+        ids.forEach { id ->
+            onResult(id, allowed)
+            notifyGlassesClose(id)
+        }
+        Log.i(TAG, "resolvePlanConfirm allowed=$allowed ids=$ids")
+        return true
+    }
+
+    /**
+     * 中性撤销计划批准确认（新一轮生成开始 / 用户叫停 / 手机端直接批准了横幅）：
+     * 等待方拿到 [ApprovalGate.ConfirmOutcome.ABORTED]（既不是允许也不是用户放弃），
+     * 由调用方按「不做动作、不留待应答态」处理。
+     */
+    fun dismissPlanConfirm() {
+        val ids = pending.keys.filter { it.startsWith("$PLAN_ID_PREFIX-") }
+        if (ids.isEmpty()) return
+        ids.forEach { id ->
+            val w = pending.remove(id) ?: return@forEach
+            w.allowed = false
+            w.cancelled = false
+            w.aborted = true
+            w.latch.countDown()
+            notifyGlassesClose(id)
+        }
+        Log.i(TAG, "dismissPlanConfirm ids=$ids")
     }
 
     /**

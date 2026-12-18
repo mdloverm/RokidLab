@@ -104,7 +104,7 @@ android {
         applicationId = "com.rokidlab.phone"
         minSdk = 29
         targetSdk = 34
-        versionCode = 49
+        versionCode = 58
         versionName = "6.3"
         manifestPlaceholders["cleartextTrafficPermitted"] = "false"
 

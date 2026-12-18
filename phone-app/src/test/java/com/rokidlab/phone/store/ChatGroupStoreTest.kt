@@ -231,4 +231,27 @@ class ChatGroupStoreTest {
             ChatGroupStore.resolveEffective(global, group).quizInstruction,
         )
     }
+
+    // ── 记忆作用域（2026-12-17 分组记忆，对齐 Claude Projects 的 Use account memory）──
+
+    @Test
+    fun `关闭使用账户记忆 round-trip 后仍为关闭`() {
+        val groups = listOf(
+            ChatGroupMeta(id = "g1", name = "独立项目", createdAt = 1L, useAccountMemory = false)
+        )
+        val g = ChatGroupStore.parseGroupsOrNull(ChatGroupStore.toGroupsJson(groups))!![0]
+        assertFalse("关了就关着：丢了等于悄悄又看见账户记忆", g.useAccountMemory)
+    }
+
+    @Test
+    fun `默认开启不落盘_旧文件缺字段按开启解析`() {
+        val json = ChatGroupStore.toGroupsJson(listOf(ChatGroupMeta(id = "g1", name = "闲聊", createdAt = 1L)))
+        assertFalse("默认值不该落字段（磁盘格式与旧版一致）", json.contains("useAccountMemory"))
+        assertEquals(true, ChatGroupMeta(id = "g1", name = "闲聊", createdAt = 1L).useAccountMemory)
+        val legacy = """[{"id":"g1","name":"老分组","createdAt":1}]"""
+        assertTrue(
+            "老分组升级后必须沿用『本组 + 账户』行为，不能突然隔离",
+            ChatGroupStore.parseGroupsOrNull(legacy)!![0].useAccountMemory,
+        )
+    }
 }

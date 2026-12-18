@@ -32,12 +32,15 @@ class DshCapabilitiesTest {
     }
 
     @Test
-    fun `tools register is gated but the mechanism already exists`() {
+    fun `tools register is wired through the host plugin registry`() {
+        // 2026-12-17 第 2 步 A/B 口径修正：宿主半已接线
+        // （ctx.tools.register → host-translator → DshHostToolRegistry → ToolRegistry 动态 provider）。
         val v = DshCapabilities.verdict("tools:register")
-        assertEquals(DshCapabilities.Grant.GATED, v.grant)
+        assertEquals(DshCapabilities.Grant.WIRED, v.grant)
         assertEquals("RiskApprovalGuard", v.gate)
-        // 机制已存在（MCP 动态 provider 真能往 ToolRegistry 塞工具），只是 dsh client 侧未接线
-        assertTrue(v.bridge!!.contains("setDynamicProviders"))
+        assertTrue(v.bridge!!.contains("DshHostToolRegistry"))
+        // 未接线的只剩 client 半，bridge 文案里必须写清这一点，避免又被读成“全没接”
+        assertTrue(v.bridge!!.contains("client"))
     }
 
     @Test
@@ -72,7 +75,7 @@ class DshCapabilitiesTest {
     fun `wired capabilities name a real carrier`() {
         // WIRED = 桥已接好、插件的 ctx.tools.call() 现在就能调通。
         // 前提是承载方写得清 —— 空着就等于又回到"说不清能不能用"的老问题。
-        listOf("fs:read", "fs:write", "subprocess", "sessions:read", "mcp-server", "credentials:read").forEach { name ->
+        listOf("fs:read", "fs:write", "subprocess", "sessions:read", "mcp-server", "credentials:read", "tools:register").forEach { name ->
             val v = DshCapabilities.verdict(name)
             assertEquals("$name 应为 WIRED", DshCapabilities.Grant.WIRED, v.grant)
             assertTrue("$name 必须写明真实承载方", !v.bridge.isNullOrBlank())
@@ -83,6 +86,9 @@ class DshCapabilitiesTest {
     fun `every wired capability actually unlocks tools for plugins`() {
         // 🚨 这是 WIRED 这个词的**唯一合法依据**：该能力在 DshToolScope 里有对应的可调工具。
         // 若某条能力标了 WIRED 但工具表里一个都换不来，那就该退回 BRIDGED/GATED。
+        // 注意方向：本表是「插件 → Lab 工具」的白名单（DshToolScope）；
+        // tools:register 是反方向（插件向 agent 注册自己的工具，走 DshHostToolRegistry），
+        // 所以它不在本断言清单里，由上面 `tools register is wired through the host plugin registry` 专测。
         listOf("fs:read", "fs:write", "subprocess", "sessions:read", "network:egress").forEach { cap ->
             assertTrue(
                 "$cap 标了 WIRED 但 DshToolScope 换不出任何工具",
@@ -145,10 +151,10 @@ class DshCapabilitiesTest {
         )
         assertEquals(5, s.declared)
         assertEquals(1, s.granted)   // network:egress
-        assertEquals(3, s.wired)     // sessions:read + fs:write + subprocess
+        assertEquals(4, s.wired)     // sessions:read + fs:write + subprocess + tools:register
         assertEquals(0, s.bridged)   // 桥接档已空（该接的都接完了）
         assertEquals(0, s.partial)
-        assertEquals(1, s.gated)     // tools:register
+        assertEquals(0, s.gated)     // tools:register 2026-12-17 起 WIRED（宿主半已接线）
         assertEquals(0, s.denied)    // 没有一条被拒——这正是修正的重点
         assertTrue(s.hasUsable)
         assertFalse(s.incompatible)
@@ -167,10 +173,15 @@ class DshCapabilitiesTest {
         assertFalse("一条都用不上", blocked.hasUsable)
         assertTrue(blocked.incompatible)
 
-        // 只有 gated（未接线）也算暂时用不上
-        val gatedOnly = DshCapabilities.summarize(listOf("tools:register"))
+        // 只有 gated（未接线）也算暂时用不上（例子用 sessions:write，再无外部工具出口）
+        val gatedOnly = DshCapabilities.summarize(listOf("sessions:write"))
         assertFalse(gatedOnly.hasUsable)
         assertTrue(gatedOnly.incompatible)
+
+        // 声明 tools:register 的宿主半插件现在算“可用”，详情页不再误报「均不可用」
+        val hostOnly = DshCapabilities.summarize(listOf("tools:register"))
+        assertTrue(hostOnly.hasUsable)
+        assertFalse(hostOnly.incompatible)
     }
 
     @Test

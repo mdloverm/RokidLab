@@ -370,6 +370,13 @@ class LabApplication : Application() {
             // 与 MCP 桥并行在同一后台线程里做，不拖冷启动。
             runCatching { com.rokidlab.phone.ai.dsh.DshPetHostRuntime.sweepOrphans() }
                 .onFailure { Log.w(TAG, "dsh pet host sweep failed: ${it.message}") }
+            // 宿主半插件翻译器野进程（rl-dshtrans- 标记，P2 运行时，2026-12-16）：同上，冷启动清一次。
+            runCatching { com.rokidlab.phone.ai.dsh.DshHostTranslatorRuntime.sweepOrphans() }
+                .onFailure { Log.w(TAG, "dsh host translator sweep failed: ${it.message}") }
+            // P2 第 2 步 B（2026-12-17）：宿主插件台账里已装的逐个拉起翻译器（工具/提示词段
+            // 随启动发布进 ToolRegistry 动态 provider，默认关、调用仍走审批闸门）。单个失败不影响其它。
+            runCatching { com.rokidlab.phone.ai.dsh.DshHostTranslatorRuntime.startInstalled(this) }
+                .onFailure { Log.w(TAG, "dsh host plugin autostart failed: ${it.message}") }
             runCatching { com.rokidlab.phone.ai.mcp.McpRegistry.syncAll(this) }
                 .onFailure { Log.w(TAG, "MCP auto-sync failed: ${it.message}") }
         }
@@ -725,6 +732,9 @@ class LabApplication : Application() {
                 com.rokidlab.phone.store.ChatStateHolder.finishTrace(failed, includeStatus)
                 com.rokidlab.phone.store.PetTurnSignal.reportWaiting(false)
                 com.rokidlab.phone.glasses.GlassesProcessBridge.finish(failed)
+                // 计划模式：轮末投「待批准」确认（紧接 finish 之后 → done 帧先到，
+                // 随后 AWAITING_CONFIRM 帧取消 3s 自动收起；失败/被打断不弹）
+                com.rokidlab.phone.ai.PlanModeGlassesBridge.onTurnFinished(failed)
                 com.rokidlab.phone.glasses.HudDataHub.updateAiState(false)
             },
         )

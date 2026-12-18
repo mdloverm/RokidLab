@@ -587,6 +587,8 @@ internal object ChatStateHolder {
         //   UI 侧入口已置灰（ChatSessionsDialog 的 busy 参数），这里是防绕过
         //   （如 deleteSession 的内部补位路径、斜杠指令）。
         if (blockedByGenerating()) return currentSessionId
+        // 眼镜计划卡跟着会话切：旧会话若在计划模式，新会话（默认非计划）要收掉计划帧
+        val wasPlan = sessionPlanMode(currentSessionId)
         val ctx = appContext
         val id = newSessionId()
         val now = System.currentTimeMillis()
@@ -612,6 +614,7 @@ internal object ChatStateHolder {
         // 新会话的记忆从零开始（新的空事件流）
         AgentSessionManager.bindSession(id)
         persistIndex()
+        if (wasPlan) com.rokidlab.phone.ai.PlanModeGlassesBridge.onPlanModeChanged(false)
         return id
     }
 
@@ -622,11 +625,18 @@ internal object ChatStateHolder {
         // ★ H1（2026-10-12）：生成期间禁止切换 —— 在途那一轮会落进新切到的会话。
         if (blockedByGenerating()) return
         val ctx = appContext ?: return
+        // 眼镜计划卡跟着会话切（2026-12-17）：旧会话在计划模式、新会话不在（或反之）时
+        // 必须同步眼镜过程卡与待批准确认，否则眼镜还挂着上一个会话的计划帧。
+        val wasPlan = sessionPlanMode(currentSessionId)
+        val nextPlan = sessionPlanMode(id)
         currentSessionId = id
         setActiveIdPref(ctx, id)
         // 记忆跟着切 —— 否则「切到新会话，AI 还记得上一个会话」的老问题会原样复现
         AgentSessionManager.bindSession(id)
         loadSessionMessages(id)
+        if (wasPlan != nextPlan) {
+            com.rokidlab.phone.ai.PlanModeGlassesBridge.onPlanModeChanged(nextPlan)
+        }
     }
 
     /** 删除会话；删到最后一个会话被删时自动补一个空会话（界面永远有会话可用） */
@@ -642,9 +652,14 @@ internal object ChatStateHolder {
         //   全部变成索引外孤儿，历史在 UI 上不可见（用户视角=数据被清空）。
         if (blockedByGenerating()) return
         val ctx = appContext
+        val deletingCurrent = id == currentSessionId
+        val wasPlan = sessionPlanMode(currentSessionId)
         sessions.removeAt(idx)
         if (ctx != null) {
             submit("delete session") { sessionFile(ctx, id).delete() }
+            // 任务检查点随会话一并回收（否则 agent_task_<id>.json 成为孤儿，
+            // 且会话重建同 id 时旧计划会"复活"）
+            com.rokidlab.phone.ai.AgentTaskStore.clear(ctx, id)
             // ★ 2026-10-17 审计修：回收附件 —— chat_attachments 只写不回收，
             //   删会话后该会话的图片/文本附件就成了永久的孤儿（每张 200-500KB）。
             //   判据 = 其余全部会话的 JSONL 里仍被引用的路径；目录内未引用的才删
@@ -677,6 +692,12 @@ internal object ChatStateHolder {
                 ctx?.let { setActiveIdPref(it, next) }
                 AgentSessionManager.bindSession(next)
                 loadSessionMessages(next)
+            }
+        }
+        if (deletingCurrent) {
+            val nowPlan = sessionPlanMode(currentSessionId)
+            if (wasPlan != nowPlan) {
+                com.rokidlab.phone.ai.PlanModeGlassesBridge.onPlanModeChanged(nowPlan)
             }
         }
         persistIndex()
@@ -718,6 +739,80 @@ internal object ChatStateHolder {
      */
     fun currentSessionPrompt(): String? = sessionPrompt(currentSessionId).takeIf { it.isNotBlank() }
 
+    // ===== 计划模式（只读期，2026-12-16 v12）=====
+
+    /**
+     * 设置某个会话的**计划模式**开关（见 [ChatSessionMeta.planMode] 与 `PlanMode`）。
+     *
+     * 只改索引（会话配置，不是消息）；与 [setSessionPrompt] 同一种落盘纪律。
+     * UI 侧点了横幅的「批准执行」/「退出」、或 `/plan` 入口打开时调用。
+     */
+    fun setSessionPlanMode(id: String, enabled: Boolean) {
+        val idx = sessions.indexOfFirst { it.id == id }
+        if (idx < 0) return
+        if (sessions[idx].planMode == enabled) return
+        sessions[idx] = sessions[idx].copy(
+            planMode = enabled,
+            // 进入时刻打点（横幅用它区分「本模式内新出的计划」与上一任务的残留卡）；
+            // 退出/关闭清 0。
+            planModeSince = if (enabled) System.currentTimeMillis() else 0L,
+        )
+        persistIndex()
+        // 眼镜过程卡联动（2026-12-17：计划并入过程时间线，PlanModeGlassesBridge 内部投后台队列，主线程直接调安全）
+        com.rokidlab.phone.ai.PlanModeGlassesBridge.onPlanModeChanged(enabled)
+    }
+
+    /** 某个会话是否处于计划模式 */
+    fun sessionPlanMode(id: String): Boolean =
+        sessions.firstOrNull { it.id == id }?.planMode == true
+
+    /**
+     * 某个会话**进入计划模式的时刻**（epoch ms；不在计划模式 = 0）。
+     * 见 [ChatSessionMeta.planModeSince]。
+     */
+    fun sessionPlanModeSince(id: String): Long =
+        sessions.firstOrNull { it.id == id }?.planModeSince ?: 0L
+
+    /** **当前会话**进入计划模式的时刻（横幅判「计划是否本模式内生成」用） */
+    fun currentSessionPlanModeSince(): Long = sessionPlanModeSince(currentSessionId)
+
+    /** **当前会话**是否处于计划模式（UI 泳道工具执行侧 / 装配侧的回退取值） */
+    fun currentSessionPlanMode(): Boolean = sessionPlanMode(currentSessionId)
+
+    // ===== 临时对话（本会话不记忆，2026-12-17）=====
+
+    /**
+     * 设置某个会话**不记忆**（临时对话）：true = 不读/不写会话记忆与长期记忆。
+     * 与 [setSessionPlanMode] 同一种"会话配置"落盘纪律（只改索引）。
+     * 开启时若就是当前会话，顺手把已积累的事件流/任务检查点清掉（用户意图就是"别记"）。
+     */
+    fun setSessionNoMemory(id: String, enabled: Boolean) {
+        val idx = sessions.indexOfFirst { it.id == id }
+        if (idx < 0) return
+        if (sessions[idx].noMemory == enabled) return
+        sessions[idx] = sessions[idx].copy(noMemory = enabled)
+        persistIndex()
+        if (enabled && id == currentSessionId) {
+            com.rokidlab.phone.ai.AgentSessionManager.clear()
+            appContext?.let { com.rokidlab.phone.ai.AgentTaskStore.clear(it, id) }
+        }
+    }
+
+    /** 某个会话是否「不记忆」（临时对话） */
+    fun sessionNoMemory(id: String): Boolean =
+        sessions.firstOrNull { it.id == id }?.noMemory == true
+
+    /** **当前会话**是否「不记忆」（装配侧回退取值） */
+    fun currentSessionNoMemory(): Boolean = sessionNoMemory(currentSessionId)
+
+    /** 切换当前会话的「不记忆」开关（`/temp` 指令与 UI 入口共用），返回切换后的状态 */
+    fun toggleCurrentSessionNoMemory(): Boolean {
+        val id = currentSessionId
+        val next = !sessionNoMemory(id)
+        setSessionNoMemory(id, next)
+        return next
+    }
+
     // ===== 分组管理（2026-10-19：一个分组 = 一套独立 agent 配置） =====
 
     /** 未分组常量（= [ChatGroupStore.UNGROUPED]，本地常量省一次跨对象引用） */
@@ -738,6 +833,26 @@ internal object ChatStateHolder {
     /** 当前会话所属分组的 id（未分组返回空串） */
     fun currentGroupId(): String =
         sessions.firstOrNull { it.id == currentSessionId }?.groupId ?: UNGROUPED_ID
+
+    /**
+     * **任意会话**所属分组的 id（未分组 / 查不到返回空串）。
+     * 供长期记忆按会话解析作用域用（[com.rokidlab.phone.ai.LongTermMemoryManager.scopeForSession]）——
+     * 异步轮（眼镜语音/主动轮）跑的时候 `currentSessionId` 可能已经切走，必须按会话 id 取。
+     * 只读快照状态，可从任意线程调用。
+     */
+    fun sessionGroupId(sessionId: String): String =
+        sessions.firstOrNull { it.id == sessionId }?.groupId ?: UNGROUPED_ID
+
+    /**
+     * 该分组是否额外使用**账户级**长期记忆（默认 true）。
+     *
+     * 对标 Claude Projects 的 “Use account memory”：关闭后本组对话只看到本组记忆，
+     * 完全隔离；打开（默认）则「本组记忆 + 账户记忆」都可见、组内会话共享本组记忆。
+     * 经验教训（工具失败沉淀）不受影响，始终跨分组共享。
+     * 查不到分组（已删除/悬空 id）按 true 兜底。
+     */
+    fun groupUseAccountMemory(groupId: String): Boolean =
+        groups.firstOrNull { it.id == groupId }?.useAccountMemory ?: true
 
     /** 某个分组的提示词（空串 = 没设） */
     fun groupPrompt(groupId: String): String =
@@ -889,6 +1004,7 @@ internal object ChatStateHolder {
         disabledSkills: Set<String> = emptySet(),
         modelProviderId: String = "",
         modelName: String = "",
+        useAccountMemory: Boolean = true,
     ): String {
         val id = newGroupId()
         groups.add(
@@ -902,6 +1018,7 @@ internal object ChatStateHolder {
                 disabledSkills = disabledSkills.filterTo(LinkedHashSet()) { it.isNotBlank() },
                 modelProviderId = modelProviderId.trim(),
                 modelName = modelName.trim(),
+                useAccountMemory = useAccountMemory,
             )
         )
         persistGroups()
@@ -918,6 +1035,7 @@ internal object ChatStateHolder {
         disabledSkills: Set<String> = emptySet(),
         modelProviderId: String = "",
         modelName: String = "",
+        useAccountMemory: Boolean = true,
     ) {
         val idx = groups.indexOfFirst { it.id == id }
         if (idx < 0) return
@@ -936,6 +1054,7 @@ internal object ChatStateHolder {
             modelName = if (useRef) modelName.trim() else "",
             modelBaseUrl = "",
             modelApiKey = "",
+            useAccountMemory = useAccountMemory,
         )
         persistGroups()
     }
@@ -954,6 +1073,12 @@ internal object ChatStateHolder {
                 sessions[i] = sessions[i].copy(groupId = UNGROUPED_ID)
                 moved = true
             }
+        }
+        // 分组自己的长期记忆不跟着分组一起消失：并入账户级（group_id 置空），
+        // 会话已移回未分组且默认用账户记忆，所以这些记忆仍然可用、不会变成孤儿行。
+        appContext?.let { ctx ->
+            runCatching { com.rokidlab.phone.ai.LongTermMemoryManager.migrateGroup(ctx, id) }
+                .onFailure { LogCollector.w(TAG, "deleteGroup: migrate memories failed", it) }
         }
         persistGroups()
         if (moved) persistIndex()
@@ -974,14 +1099,23 @@ internal object ChatStateHolder {
     }
 
     /**
-     * 清空当前会话的全部消息（内存 + 落盘，否则重启后历史复活）。
+     * 清空**当前会话**（聊天记录 + AI 上下文记忆 + 任务检查点 + 计划模式，全部一起清）。
      *
-     * 返回 true = 已清空；false = 被门禁拦下（调用方须据此给用户可见提示，
-     * 且不得连带调用 clearAgentHistory）。
+     * 返回 true = 已清空；false = 被门禁拦下（调用方须据此给用户可见提示）。
+     *
+     * ★ 2026-12-17 记忆边界收口：以前这里只清消息，AI 事件流要调用方另调
+     *   `clearAgentHistory()`，而任务检查点（当时是全局单槽）与计划模式**根本没清** ——
+     *   用户清完对话后 AI 还挂着「上次任务还有两步没做 / 说继续接着做」，眼镜还停在
+     *   待批准计划帧。现在统一在本方法内收口：
+     *     1. 消息（内存 + 会话文件）
+     *     2. AI 上下文记忆（`AgentSessionManager.clear()` → 当前会话事件流 wipe）
+     *     3. 任务检查点（`AgentTaskStore.clear(ctx, id)`，按会话清）
+     *     4. 计划模式位（关掉并通知眼镜收起计划帧 + 撤掉待批准确认）
+     *   长期记忆（用户事实/经验教训）是跨会话共享的，不清（设置页有独立入口）。
      */
     fun clear(): Boolean {
         // ★ H1（2026-10-17 审计修）：生成期间禁止清空 —— 屏幕清了，几秒后在途轮的
-        //   过程卡与回复会原样长回来（用户视角"清了没生效"）；且 clearAgentHistory
+        //   过程卡与回复会原样长回来（用户视角"清了没生效"）；且清事件流
         //   与在途轮竞态会把该轮 turn 从 1 重算，UI 与事件流永久对不上。
         // ★ 审计修 2026-10-26：原来静默 return，调用方（确认弹窗）无从区分"清了"与
         //   "被拦"，仍会照调 clearAgentHistory 绕过门禁 —— 改为返回 Boolean。
@@ -992,20 +1126,48 @@ internal object ChatStateHolder {
         messages.clear()
         msgIdCounter.set(0L)
         submit("clear session") { ChatHistoryStore.rewrite(sessionFile(ctx, id), emptyList()) }
+        // 该会话的 AI 上下文记忆（事件流）一并清掉：清空对话 = 这条对话的「记忆」也归零
+        com.rokidlab.phone.ai.AgentSessionManager.clear()
+        // 该会话的任务检查点（计划/产物/中断原因）一并清掉：否则清完还说「说继续接着做」
+        com.rokidlab.phone.ai.AgentTaskStore.clear(ctx, id)
         // ★ 2026-12-05 用户反馈：清空后标题栏还挂着老标题，重进才变"新对话" ——
         //   上面只清了消息，会话元数据（标题/预览/条数）没动。同步重置：界面立即回
         //   "新对话"，下一轮首条消息会按 isFirstTurn（messageCount==0）重新派生标题；
         //   之前排队的标题精炼回写时按"当前标题是否还是触发时的标题"自校验，会主动放弃。
+        // ★ 2026-12-17：计划模式位一并关掉（清空后不该还停在只读调研期，眼镜也不该
+        //   还挂着待批准计划帧）—— 变动时通知眼镜收起。
         val idx = sessions.indexOfFirst { it.id == id }
         if (idx >= 0) {
+            val wasPlan = sessions[idx].planMode
             sessions[idx] = sessions[idx].copy(
                 title = ChatSessionStore.DEFAULT_TITLE,
                 preview = "",
                 messageCount = 0,
+                planMode = false,
+                planModeSince = 0L,
             )
+            if (wasPlan) {
+                com.rokidlab.phone.ai.PlanModeGlassesBridge.onPlanModeChanged(false)
+            }
         }
         touchSession()
         return true
+    }
+
+    /**
+     * 当前会话是否存在**可清空的内容**（聊天消息 / AI 上下文记忆 / 任务检查点 / 计划模式）。
+     *
+     * 清空入口的判空不能只看 `messages.isNotEmpty()`：消息为空但事件流或任务检查点仍有
+     * 残留（历史缺陷/中途异常）时，用户点清空会被判成"没东西可清"而点不动。
+     */
+    fun hasClearableContent(): Boolean {
+        if (messages.isNotEmpty()) return true
+        if (sessionPlanMode(currentSessionId)) return true
+        if (com.rokidlab.phone.ai.AgentSessionManager.getHistory().isNotEmpty()) return true
+        val ctx = appContext ?: return false
+        return runCatching {
+            com.rokidlab.phone.ai.AgentTaskStore.readCard(ctx, currentSessionId) != null
+        }.getOrDefault(false)
     }
 
     /** 后台加载指定会话的消息（带代际校验，快速连点切会话时旧结果作废） */

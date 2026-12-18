@@ -28,8 +28,16 @@ import java.util.concurrent.atomic.AtomicBoolean
  * 2. **手机端过程面板**（`ChatStateHolder.upsertTrace`）：数据面与本桥**完全同源**
  *    （同一个 sink lambda 转发，见 `LabApplication.setCxrL`），不存在第二套采集逻辑。
  *    步骤标题也保持同源：本桥 [labelOf] 直接取 phone-app 的 `R.string.chat_trace_*`
- *    （手机 UI 同一资源），且与 ChatBubble 一样**整体剔除 PLAN 步骤**。
+ *    （手机 UI 同一资源）。⚠️ 手机端 ChatBubble 仍剔除 PLAN（计划另有输入框上方
+ *    PlanChip），**眼镜端自 2026-12-17 起放行 PLAN**：任务计划清单以多行帧进过程卡
+ *    （`lines` 尾部可选字段，普通过程仍单行）—— 这是刻意的两端口径差异。
  * 3. **本桥**：只做「序列化 + 节流 + 下行」，不做任何显示决策。
+ *
+ * ## 计划模式（2026-12-17）
+ * 计划模式不再单开 ink 卡片页（独立 Activity 费电 + 抢官方助手语音输入焦点），改为
+ * 并入本过程卡：`update_plan` 的 PLAN 步骤 → 多行清单帧；批准交互由
+ * [com.rokidlab.phone.ai.PlanModeGlassesBridge] 经 [showPlanFrame] 直接投帧
+ * （`AWAITING_CONFIRM` + 复用 [GlassToolConfirmChannel.confirmPlan] 的 TTS/手势/按键）。
  *
  * ## 节流模型（为什么是 120ms 批量窗口）
  * 步骤帧的真正高频源是 `AgentStep.statusProgress`（拍照答题 OCR 百分比，key 恒为
@@ -69,6 +77,9 @@ object GlassesProcessBridge {
     /** detail 手机侧截断长度：窄卡一行 ≈7 个汉字，眼镜端还会按状态再截（见 ProcessTimelineController） */
     private const val MAX_DETAIL = 40
 
+    /** 计划清单单行标题上限（字符）：眼镜端一行放不下，过长由本端先截，防蓝牙帧过大 */
+    private const val MAX_PLAN_LINE_TITLE = 24
+
     /**
      * 待发帧（key → 帧；同 key 在窗口内覆盖）。forward 多线程调用，全部访问走 [pendingLock]。
      *
@@ -85,6 +96,12 @@ object GlassesProcessBridge {
     private val pendingLock = Any()
 
     private val flushScheduled = AtomicBoolean(false)
+
+    /**
+     * 帧序号：每次实际下行 +1。用于让「延迟 done」（[showPlanFrame] 的 dismissDelayMs）
+     * 在期间已有新帧下发时自动作废 —— 迟到 done 会把新轮次正在显示的过程卡误收起。
+     */
+    private val frameSeq = java.util.concurrent.atomic.AtomicLong(0)
     private val executor = Executors.newSingleThreadScheduledExecutor { r ->
         Thread(r, "glasses-process-bridge").apply { isDaemon = true }
     }
@@ -150,10 +167,7 @@ object GlassesProcessBridge {
     }
 
     private fun toFrame(step: AgentStep): AiChannel.ProcessStepFrame? {
-        // PLAN 与手机端过程卡片保持一致：ChatBubble 把 PLAN 步骤从过程时间线整体剔除
-        // （计划另有输入框上方 PlanChip 入口，见 ChatBubble.kt 的 traceSteps 过滤），
-        // 眼镜端也不显示 —— 否则同一件计划在两端的「过程」里一有一无。
-        if (step.kind == AgentStep.Kind.PLAN) return null
+        // 2026-12-17：PLAN 不再剔除 —— 计划并入过程卡，任务计划清单以多行帧下发。
         val label = labelOf(step)
         if (label.isEmpty()) return null
         return AiChannel.ProcessStepFrame(
@@ -171,7 +185,34 @@ object GlassesProcessBridge {
             // 确认态操作提示（2026-12-11）：ask_user 二选一带「[点头]A [摇头]B」；
             // 工具确认为空串 → 眼镜端回退缺省「[点头]允许 [摇头]取消」。
             hint = step.hint,
+            // 多行清单（2026-12-17 尾部可选）：仅 PLAN 步骤带，其他步骤为空串 = 单行渲染
+            lines = if (step.kind == AgentStep.Kind.PLAN) encodePlanLines(step.planSteps) else "",
         )
+    }
+
+    /**
+     * 计划步骤 → 多行清单载荷（`状态|标题` × N，`\n` 分隔，状态仅 `done`/`now`/`todo`）。
+     *
+     * 标题清洗：换行折成空格、半角 `|` 换全角 `｜`（避免与分隔符混淆，眼镜端虽然只按
+     * 首个 `|` 切，但清洗后远端解析更省心）、超长截断到 [MAX_PLAN_LINE_TITLE]。
+     * 空清单返回 ""（调用方按单行渲染）。
+     */
+    internal fun encodePlanLines(steps: List<com.rokidlab.phone.ai.AgentPlan.PlanStep>): String {
+        if (steps.isEmpty()) return ""
+        return steps.mapNotNull { s ->
+            val title = s.title
+                .replace('\n', ' ').replace('\r', ' ')
+                .replace('|', '｜')
+                .trim()
+                .take(MAX_PLAN_LINE_TITLE)
+            if (title.isEmpty()) return@mapNotNull null
+            val st = when (s.status) {
+                "done" -> "done"
+                "in_progress" -> "now"
+                else -> "todo"
+            }
+            "$st|$title"
+        }.joinToString("\n")
     }
 
     /**
@@ -216,7 +257,7 @@ object GlassesProcessBridge {
      * - TOOL：`ToolRegistry.displayNameOf`（工具设置页同一套名字；查不到回退 wire name，
      *   宁可显示英文工具名也不编一个中文动作）。标题恒非空 ⇒ 任何状态都显示工具名，
      *   与手机端一致（确认/取消态靠 detail 与圆点表达，不改写标题）。
-     * - PLAN：**不进帧**（手机端过程卡片也剔除，见 [toFrame]）。
+     * - PLAN：计划模式中叫「执行计划」，普通任务里叫「任务计划」（与手机侧栏同源文案）。
      */
     private fun labelOf(step: AgentStep): String {
         val c = ctx
@@ -244,8 +285,14 @@ object GlassesProcessBridge {
             AgentStep.Kind.FRAMEWORK -> str(c, R.string.chat_trace_framework, "框架处理")
             AgentStep.Kind.MEMORY -> str(c, R.string.chat_trace_memory, "已注入上下文")
             AgentStep.Kind.REFLECT -> str(c, R.string.chat_trace_reflect, "自我检查")
+            AgentStep.Kind.PLAN ->
+                if (com.rokidlab.phone.store.ChatStateHolder.currentSessionPlanMode()) {
+                    str(c, R.string.glasses_plan_label_execute, "执行计划")
+                } else {
+                    str(c, R.string.glasses_plan_label_task, "任务计划")
+                }
             // TOOL 在上方已提前 return；保留分支只为 when 穷尽（防御性不可达）
-            AgentStep.Kind.TOOL, AgentStep.Kind.PLAN -> ""
+            AgentStep.Kind.TOOL -> ""
         }
     }
 
@@ -270,8 +317,63 @@ object GlassesProcessBridge {
      */
     private fun flushNow() {
         for (f in collectPending()) {
-            Log.i(TAG, "step↓ key=${f.key} state=${f.state} label=${f.label} detail=${f.detail}")
-            send(AiChannel.TOPIC_PROCESS_STEP, AiChannel.encodeProcessStep(f.key, f.label, f.detail, f.state, f.kind, f.icon, f.hint))
+            frameSeq.incrementAndGet()
+            Log.i(TAG, "step↓ key=${f.key} state=${f.state} label=${f.label} detail=${f.detail} lines=${f.lines.length}")
+            send(AiChannel.TOPIC_PROCESS_STEP, AiChannel.encodeProcessStep(f.key, f.label, f.detail, f.state, f.kind, f.icon, f.hint, f.lines))
+        }
+    }
+
+    /**
+     * 计划模式桥直投一帧（2026-12-17）：与普通步骤帧共用同一单线程下发行列，
+     * 因此 `onFinish` 的 `finish()`（done 帧）之后再调本方法，顺序恒为 done → 本帧，
+     * 不会被随之而来的 3s 自动收起吞掉。
+     *
+     * 门禁：眼镜端不支持 PROCESS_TIMELINE → 静默跳过；非 AWAITING_CONFIRM 帧遵守
+     * [GlassesDisplayGate]（确认模态在场时压后，防盖住工具确认）。
+     *
+     * @param dismissDelayMs >= 0 时在投帧后延迟该毫秒数发 process_done（眼镜端再 3s 收起）；
+     *   -1 = 不收（由后续轮次/下一次投帧覆盖）
+     */
+    fun showPlanFrame(
+        key: String,
+        label: String,
+        detail: String,
+        state: String,
+        lines: String,
+        hint: String = "",
+        dismissDelayMs: Long = -1L,
+    ) {
+        if (GlassesHandshake.supports(LinkProtocol.Cap.PROCESS_TIMELINE) != true) return
+        if (state != AgentStep.State.AWAITING_CONFIRM.name &&
+            !GlassesDisplayGate.canShow(GlassesDisplayGate.Layer.PROCESS)
+        ) {
+            Log.d(TAG, "plan frame held back: display gate occupied (key=$key)")
+            return
+        }
+        val frame = AiChannel.ProcessStepFrame(
+            key = key,
+            label = label,
+            detail = detail,
+            state = state,
+            kind = AgentStep.Kind.PLAN.name,
+            icon = StepIconMap.iconIdOf(AgentStep.Kind.PLAN, ""),
+            hint = hint,
+            lines = lines,
+        )
+        executor.execute {
+            flushNow()
+            val seq = frameSeq.incrementAndGet()
+            Log.i(TAG, "plan↓ key=${frame.key} state=${frame.state} label=${frame.label} detail=${frame.detail} lines=${frame.lines.length}")
+            send(AiChannel.TOPIC_PROCESS_STEP, AiChannel.encodeProcessStep(frame.key, frame.label, frame.detail, frame.state, frame.kind, frame.icon, frame.hint, frame.lines))
+            if (dismissDelayMs >= 0L) {
+                // 延迟发 done（让眼镜端 3s 后自动收起）；期间若已有新帧下发则作废 ——
+                // 否则迟到的 done 会把新轮次的过程卡误收起
+                executor.schedule({
+                    if (frameSeq.get() == seq) {
+                        send(AiChannel.TOPIC_PROCESS_DONE, AiChannel.encodeProcessDone(false))
+                    }
+                }, dismissDelayMs, java.util.concurrent.TimeUnit.MILLISECONDS)
+            }
         }
     }
 

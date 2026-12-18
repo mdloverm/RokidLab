@@ -282,11 +282,17 @@ class AiMainLoopContractTest {
             // NPE 降级修复新增两条说明注释，各含一次 `sendCustomCmd` 字面（首拨失败聚合 +
             // ExternalAppClient.sendCustomCmd 抛 NPE 的根因注释）；纯注释增量，无调用/语义变化。
             // 逐文件对比 HEAD：仅 AsrBridgeCoordinator 10→12，其余全同；非拆分裁切。
-            "sendCustomCmd" to 108,
+            // 2026-12-17 基线调整：108→110。长任务正文修复在 AiGlassesDelivery 最终回复前
+            // 补发带 Lab 标记的 ASR_Result/ASR_End 两帧（重建官方 activeTtsItemId），
+            // 两处都是真实调用；无其它语义变化。
+            "sendCustomCmd" to 110,
             "visionRejectedRef" to 14,
             "pauseHitRef" to 13,
             "heartbeatStop" to 4,
-            "readOnlyTools" to 63,
+            // 2026-12-16 基线调整：`readOnlyTools` 63→64（v12 计划模式轮首冻结位
+            // `val planMode = !localLight && !readOnlyTools && turnPlanMode(...)` 新增
+            // 一处真实读取：本地轻量/无人值守轮不叠加计划模式）。无其它语义变更。
+            "readOnlyTools" to 64,
             "runSummaryPhase" to 4,
             "ToolRepetitionTracker" to 7,
         )

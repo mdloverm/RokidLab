@@ -32,7 +32,19 @@ import com.rokid.cxr.Caps
  *  - **确认态**：面板变暗绿底，主行下展开参数行 +「[点头]允许  [摇头]取消」提示行
  *    —— 点头之前先看见自己要批什么；
  *  - 标题与手机端过程卡片**同源**：手机侧 labelOf 取 phone-app 的
- *    `R.string.chat_trace_*`（同一资源），PLAN 步骤两端都不显示。
+ *    `R.string.chat_trace_*`（同一资源）。
+ *
+ * ## 多行清单（2026-12-17：计划并入过程卡）
+ * `process_step` 尾部可选第 10 字段 `lines`（`状态|标题` × N，`\n` 分隔，状态
+ * `done`/`now`/`todo`）非空时，主行下展开**清单区**（普通步骤不带此字段，仍单行）：
+ *  - **5 行可见窗**（用户拍板；底边仍锚在功能行上方 465px，5 行+头行 ≈121px，顶边 ~344px）；
+ *  - 行字形：`✓` done（暗绿+删除线）/ `→` now（亮绿加粗）/ `·` todo（0.72 暗绿），
+ *    只用 `#46FF86` 一色 + 透明度（单色绿屏约束）；行宽固定 200dp、超宽省略号；
+ *  - **自动滚动**（用户拍板节奏）：首屏定住 **2.5s** → 每 **2.0s** 上移 1 行
+ *    （**250ms** ease-out，一步一行不是跑马灯）→ 到底停 **2.0s** → 回顶循环；
+ *  - 当前 `now` 步不在可见窗内 → 立刻跳到以其为中心；进入 `AWAITING_CONFIRM`
+ *    **停止滚动并钉住当前屏**（确认态只保留提示行，不加高）。
+ * 旧手机端不下发 `lines`（空串）⇒ 本区 GONE，行为与历史完全一致。
  *
  * ## 步骤类型图标（v4.10 起：手机端下发 iconId + VectorDrawable）
  * 手机端 `StepIconMap.iconIdOf` 选定图标名随 process_step 第 8 字段下发（尾部可选），
@@ -121,6 +133,56 @@ internal class ProcessTimelineController(
         /** 文字区最大宽度（dp）：单行卡随文字变宽的封顶，超过即省略号（不出屏） */
         private const val TEXT_MAX_WIDTH_DP = 150f
 
+        // ── 多行清单区（2026-12-17：计划并入过程卡）──
+
+        /** 清单可见行数（用户拍板：5 行；超出自动滚动） */
+        private const val LIST_VISIBLE_ROWS = 5
+        /** 清单行高（dp）：等宽 8.5sp 字形的紧凑行盒（固定行高是滚动动画的硬保证） */
+        private const val LIST_ROW_HEIGHT_DP = 12f
+        /** 清单字号（sp） */
+        private const val LIST_SP = 8.5f
+        /** 清单区宽度（dp）：固定宽，行尾省略号，不随标题长短抖窗宽 */
+        private const val LIST_WIDTH_DP = 200f
+        /** 首屏定住时长（用户拍板 2.5s） */
+        private const val LIST_FIRST_HOLD_MS = 2_500L
+        /** 每行滚动间隔（用户拍板 2.0s 上移一行） */
+        private const val LIST_STEP_INTERVAL_MS = 2_000L
+        /** 单步滚动动画时长（用户拍板 250ms ease-out） */
+        private const val LIST_SCROLL_ANIM_MS = 250L
+        /** 一卡多态：单行↔清单卡身高度过渡时长（方案 §4，220ms ease-out） */
+        private const val MORPH_ANIM_MS = 220L
+        /** todo 行颜色：主绿 72% 透明度（单色绿屏只用一色 + 透明度） */
+        private const val COLOR_TODO = 0xB846FF86.toInt()
+        /** 清单行最大条数（防异常大帧把行数撑爆；手机侧最多 8+1 占位） */
+        private const val LIST_MAX_ROWS = 16
+
+        /**
+         * 解析 `lines` 字段：每行 `状态|标题`，只按**首个** `|` 切分；
+         * 状态归一为 `done`/`now`/`todo`（未知按 todo），空标题丢弃。
+         * 无 `|` 的行按 todo 处理（容错，不整体丢弃）。
+         */
+        internal fun parsePlanLines(raw: String): List<Pair<String, String>> {
+            if (raw.isBlank()) return emptyList()
+            val out = ArrayList<Pair<String, String>>()
+            for (ln in raw.split('\n')) {
+                if (out.size >= LIST_MAX_ROWS) break
+                val s = ln.trim('\r', ' ', '\t')
+                if (s.isEmpty()) continue
+                val bar = s.indexOf('|')
+                val statusRaw = if (bar >= 0) s.substring(0, bar).trim() else "todo"
+                val title = (if (bar >= 0) s.substring(bar + 1) else s).trim()
+                if (title.isEmpty()) continue
+                val status = when (statusRaw) {
+                    "done" -> "done"
+                    "now" -> "now"
+                    "sel" -> "sel"   // 决策勾选态（2026-12-17 多选/分类），lineText 画 ☑
+                    else -> "todo"
+                }
+                out.add(status to title)
+            }
+            return out
+        }
+
         // ── 步骤类型图标（Material Outlined 矢量 drawable，v4.10 起）──
 
         /**
@@ -208,9 +270,48 @@ internal class ProcessTimelineController(
     private var iconView: ImageView? = null
     private var textView: TextView? = null
     private var confirmView: TextView? = null
+    private var listView: LinearLayout? = null
+    private var listRows: List<TextView> = emptyList()
     private var wm: WindowManager? = null
 
+    /** 当前清单（status,title）；空 = 单行卡模式 */
+    private var scrollLines: List<Pair<String, String>> = emptyList()
+    /** 清单首行在 scrollLines 中的下标（可见窗起点） */
+    private var scrollOffset = 0
+    /** 滚动动画进行中（防重入；动画期间不排下一拍） */
+    private var scrollAnimating = false
+    /** 已排程下一拍（同一内容的重复帧不重置节奏） */
+    private var scrollScheduled = false
+    /** 滚动动画代号：cancel 后迟到回调按代号丢弃（防 cancel 仍触发 endAction 打乱状态） */
+    private var scrollAnimGen = 0
+
+    /** 一卡多态形变动画（单例，切换时先 cancel）；底边锚定不动，只动画卡身高度 */
+    private var morphAnimator: android.animation.ValueAnimator? = null
+    /** 当前可见卡身形态（用于判断是否真的发生了单行↔清单切换） */
+    private var currentMorphList = false
+
     private val collapseRunnable = Runnable { hide() }
+
+    /**
+     * 自动滚动节拍：到底 → 回顶并重新定住首屏；否则上移 1 行（250ms ease-out）。
+     * 首屏 2.5s / 每行 2.0s / 到底停 2.0s 由 [scheduleScroll] 的 delay 表达。
+     */
+    private val autoScrollRunnable = Runnable {
+        scrollScheduled = false
+        if (box == null || scrollAnimating) return@Runnable
+        if (scrollLines.size <= LIST_VISIBLE_ROWS) return@Runnable
+        val maxOffset = scrollLines.size - LIST_VISIBLE_ROWS
+        if (scrollOffset >= maxOffset) {
+            // 到底停完 → 回顶，首屏重新定住
+            scrollOffset = 0
+            listView?.translationY = 0f
+            bindListRows()
+            scheduleScroll(LIST_FIRST_HOLD_MS)
+        } else {
+            animateScrollOneRow()
+        }
+    }
+
     private val density = service.resources.displayMetrics.density
 
     // ──────────────────────────────────────────────
@@ -238,6 +339,9 @@ internal class ProcessTimelineController(
     /** 服务销毁：停收起任务并移除面板。 */
     fun release() {
         core.mainHandler.removeCallbacks(collapseRunnable)
+        morphAnimator?.cancel()
+        morphAnimator = null
+        currentMorphList = false
         core.mainHandler.post { hide() }
     }
 
@@ -249,15 +353,32 @@ internal class ProcessTimelineController(
         if (box == null && !ensurePanel()) return
         core.mainHandler.removeCallbacks(collapseRunnable)
 
+        val await = frame.state == "AWAITING_CONFIRM"
         // 面板轮廓：确认态最高优先级（暗绿底 + 亮描边），其余纯黑
-        box?.background = panelBackground(frame.state == "AWAITING_CONFIRM")
+        box?.background = panelBackground(await)
         // 单状态圆点随帧 state 着色（RUNNING 亮实心 / 确认态亮圆环 / 其余暗）
         statusDot?.background = statusDotDrawable(frame.state)
         // 步骤类型图标：圆点与文字之间。未知 icon/kind / 资源缺失 → 隐藏（不留空占位）。
         applyStepIcon(frame.icon, frame.kind, frame.state)
-        textView?.text = bodyText(frame)
 
-        if (frame.state == "AWAITING_CONFIRM") {
+        // 多行清单（2026-12-17）：lines 非空 → 头行显示进度 + 下方展开 5 行清单；
+        // 普通步骤 lines 为空 → 单行卡（行为与历史完全一致）
+        val lines = parsePlanLines(frame.lines)
+        if (lines.isNotEmpty()) {
+            textView?.text = planHeaderText(frame, lines)
+            showPlanLines(lines, await)
+        } else {
+            if (scrollLines.isNotEmpty() || listView?.visibility == View.VISIBLE) {
+                stopAutoScroll()
+                scrollLines = emptyList()
+                scrollOffset = 0
+                // 清单 → 单行：卡身形变收起（平滑收缩，不是瞬间消失）
+                morphToCompact()
+            }
+            textView?.text = bodyText(frame)
+        }
+
+        if (await) {
             // 确认态：展开完整参数 + 操作提示（点头前的决策依据；两行都是完整短行，不折行）
             confirmView?.let { v ->
                 v.text = confirmText(frame)
@@ -268,7 +389,221 @@ internal class ProcessTimelineController(
         }
         // 内容（宽度/高度）变了，强制 WindowManager 重测——治「框比内容矮半个字」
         relayoutWindow()
-        Log.i(TAG, "process step: ${frame.key} state=${frame.state}")
+        Log.i(TAG, "process step: ${frame.key} state=${frame.state} lines=${lines.size}")
+    }
+
+    // ──────────────────────────────────────────────
+    //  多行清单（计划并入过程卡，2026-12-17）
+    // ──────────────────────────────────────────────
+
+    /**
+     * 更新清单内容与自动滚动状态。
+     *
+     * - 清单内容变化（新一版计划/状态推进）：重绑定；若当前 `now` 步不在可见窗内，
+     *   立刻跳到以它为中心（否则用户看不到"正在做哪一步"）；重新从首屏节奏开始。
+     * - 内容未变（同 key 的重复帧/仅状态切换）：保持当前滚动位置与节奏，
+     *   只在没排程且没在动画时补排一拍（同一帧反复到达不会饿死滚动）。
+     * - 确认态：停止滚动并钉住当前屏（不重置 offset）。
+     */
+    private fun showPlanLines(lines: List<Pair<String, String>>, await: Boolean) {
+        val container = listView ?: return
+        val changed = lines != scrollLines
+        if (changed) {
+            stopAutoScroll()
+            scrollLines = lines
+            val maxOffset = (lines.size - LIST_VISIBLE_ROWS).coerceAtLeast(0)
+            if (scrollOffset > maxOffset) scrollOffset = maxOffset
+            val nowIdx = lines.indexOfFirst { it.first == "now" }
+            if (nowIdx >= 0 && nowIdx !in scrollOffset until (scrollOffset + LIST_VISIBLE_ROWS)) {
+                scrollOffset = (nowIdx - LIST_VISIBLE_ROWS / 2).coerceIn(0, maxOffset)
+            }
+        }
+        // 容器高度 = 可见行数 × 行高（固定高度 + clipChildren 是滚动裁剪的硬保证；
+        // 行数 ≤ 5 时贴合内容，不留空行）
+        val visible = minOf(lines.size, LIST_VISIBLE_ROWS)
+        val h = (dp(LIST_ROW_HEIGHT_DP) * visible).toInt()
+        if (!currentMorphList) {
+            // 单行 → 清单：卡身形变展开（底边不动、卡头不动，顶边上移）
+            currentMorphList = true
+            animateListHeight(0, h, thenGone = false)
+        } else {
+            container.visibility = View.VISIBLE
+            val lp = container.layoutParams
+            if (lp != null && lp.height != h) {
+                lp.height = h
+                container.layoutParams = lp
+            }
+        }
+        container.translationY = 0f
+        bindListRows()
+        if (await) {
+            // 确认态：停止滚动，钉住当前屏（用户拍板）
+            stopAutoScroll()
+        } else if (changed) {
+            scheduleScroll(LIST_FIRST_HOLD_MS)
+        } else if (!scrollScheduled && !scrollAnimating) {
+            scheduleScroll(LIST_STEP_INTERVAL_MS)
+        }
+    }
+
+    /** 按 [scrollOffset] 把所有行文本重绑（多绑 1 行作滚动动画的"下一行"peek） */
+    private fun bindListRows() {
+        val lines = scrollLines
+        for (i in listRows.indices) {
+            val idx = scrollOffset + i
+            listRows[i].text = if (idx in lines.indices) lineText(lines[idx]) else ""
+        }
+    }
+
+    /** 单行清单文本：`✓/→/·` 前缀 + 标题；done 暗绿删除线 / now 亮绿加粗 / todo 0.72 暗绿 */
+    private fun lineText(line: Pair<String, String>): CharSequence {
+        val (status, title) = line
+        // 前缀由本端统一加（计划清单与决策清单共用）：done=✓ / now=→ / sel=☑ / todo=·
+        val (prefix, color) = when (status) {
+            "done" -> "\u2713 " to COLOR_DIM
+            "now" -> "\u2192 " to COLOR_TEXT
+            "sel" -> "\u2611 " to COLOR_TEXT   // ☑ 方框：与 done 的 ✓ 形成形状差异
+            else -> "\u00b7 " to COLOR_TODO
+        }
+        val raw = prefix + title
+        val ss = SpannableStringBuilder(raw)
+        ss.setSpan(ForegroundColorSpan(color), 0, raw.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        ss.setSpan(AbsoluteSizeSpan(LIST_SP.toInt(), true), 0, raw.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        if (status == "sel") {
+            // 勾选态：粗体 + 下划线，与 done 的删除线形成形状差异（单色绿屏上区分度）
+            ss.setSpan(android.text.style.StyleSpan(android.graphics.Typeface.BOLD), 0, raw.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            ss.setSpan(android.text.style.UnderlineSpan(), 0, raw.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        } else if (status == "done") {
+            // 删除线只压标题（前缀 ✓ 本身不划掉）
+            if (raw.length > prefix.length) {
+                ss.setSpan(
+                    android.text.style.StrikethroughSpan(),
+                    prefix.length, raw.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
+                )
+            }
+        } else if (status == "now") {
+            ss.setSpan(
+                android.text.style.StyleSpan(android.graphics.Typeface.BOLD),
+                0, raw.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
+            )
+        }
+        return ss
+    }
+
+    /**
+     * 清单态头行：label（亮 9sp）+ 进度或短状态（暗 8sp）。
+     * - 详情是短状态（如「待批准」≤4 字且不含 `/`）→ 原样显示；
+     * - 否则显示 `已完成/总步数`（手机侧 detail 是「2/5 · 当前步」，塞单行太长）。
+     */
+    private fun planHeaderText(f: AiChannel.ProcessStepFrame, lines: List<Pair<String, String>>): CharSequence {
+        val label = f.label.ifEmpty { "执行计划" }
+        val ss = SpannableStringBuilder(label)
+        ss.setSpan(ForegroundColorSpan(COLOR_TEXT), 0, label.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        ss.setSpan(AbsoluteSizeSpan(LABEL_SP.toInt(), true), 0, label.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        val progress = "${lines.count { it.first == "done" }}/${lines.size}"
+        val right = if (f.detail.isNotEmpty() && f.detail.length <= 4 && !f.detail.contains('/')) {
+            f.detail
+        } else {
+            progress
+        }
+        val tail = "  " + right
+        val start = ss.length
+        ss.append(tail)
+        ss.setSpan(ForegroundColorSpan(COLOR_DIM), start, ss.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        ss.setSpan(AbsoluteSizeSpan(DETAIL_SP.toInt(), true), start, ss.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        return ss
+    }
+
+    /** 排下一拍滚动（同一时刻至多一拍；清单不够一屏不排） */
+    private fun scheduleScroll(delayMs: Long) {
+        core.mainHandler.removeCallbacks(autoScrollRunnable)
+        scrollScheduled = false
+        if (scrollLines.size <= LIST_VISIBLE_ROWS) return
+        scrollScheduled = true
+        core.mainHandler.postDelayed(autoScrollRunnable, delayMs)
+    }
+
+    /** 取消滚动（停止排程 + 取消在飞动画 + 归零位移） */
+    private fun stopAutoScroll() {
+        core.mainHandler.removeCallbacks(autoScrollRunnable)
+        scrollScheduled = false
+        scrollAnimating = false
+        scrollAnimGen++
+        listView?.animate()?.cancel()
+        listView?.translationY = 0f
+    }
+
+    /**
+     * 一卡多态形变（方案 §4）：在 220ms 内把清单卡身高度从 [fromH] 动画到 [toH]。
+     * 底边锚定（Gravity.BOTTOM）不动 ⇒ 卡身增高时顶边上移、卡头（dot/icon/text）位置恒定，
+     * 视觉上是同一张卡原地长高，而不是换成另一张卡。每帧 relayoutWindow 让 overlay 跟随测量。
+     *
+     * @param thenGone 动画结束后是否把 listView 设 GONE（单行收起用）
+     */
+    private fun animateListHeight(fromH: Int, toH: Int, thenGone: Boolean) {
+        morphAnimator?.cancel()
+        val container = listView ?: return
+        container.visibility = View.VISIBLE
+        container.layoutParams?.let { lp -> lp.height = fromH; container.layoutParams = lp }
+        morphAnimator = android.animation.ValueAnimator.ofInt(fromH, toH).apply {
+            duration = MORPH_ANIM_MS
+            interpolator = android.view.animation.DecelerateInterpolator()
+            addUpdateListener { anim ->
+                val v = anim.animatedValue as Int
+                container.layoutParams?.let { lp -> lp.height = v; container.layoutParams = lp }
+                relayoutWindow()
+            }
+            addListener(object : android.animation.AnimatorListenerAdapter() {
+                override fun onAnimationEnd(animation: android.animation.Animator) {
+                    if (thenGone) {
+                        container.visibility = View.GONE
+                        relayoutWindow()
+                    }
+                }
+            })
+            start()
+        }
+        Log.i(TAG, "morph list height $fromH -> $toH in ${MORPH_ANIM_MS}ms (thenGone=$thenGone)")
+    }
+
+    /** 清单 → 单行：卡身高度平滑收缩到 0 再隐藏（不瞬间 removeView） */
+    private fun morphToCompact() {
+        val container = listView ?: return
+        val h = container.layoutParams?.height ?: 0
+        currentMorphList = false
+        if (h <= 0) {
+            container.visibility = View.GONE
+            relayoutWindow()
+            return
+        }
+        animateListHeight(h, 0, thenGone = true)
+    }
+
+    /**
+     * 上移 1 行：整块清单 250ms ease-out 上移一个行高（第 6 行 peek 进入窗内），
+     * 动画结束瞬间重绑（offset+1，位移归零）—— 视觉上就是"滚了一行"。
+     */
+    private fun animateScrollOneRow() {
+        val container = listView ?: return
+        if (container.visibility != View.VISIBLE) return
+        scrollAnimating = true
+        val gen = ++scrollAnimGen
+        val rowPx = dp(LIST_ROW_HEIGHT_DP)
+        container.animate()
+            .translationY(-rowPx)
+            .setDuration(LIST_SCROLL_ANIM_MS)
+            .setInterpolator(android.view.animation.DecelerateInterpolator())
+            .withEndAction {
+                if (gen != scrollAnimGen) return@withEndAction
+                container.translationY = 0f
+                scrollAnimating = false
+                if (box == null) return@withEndAction
+                val maxOffset = (scrollLines.size - LIST_VISIBLE_ROWS).coerceAtLeast(0)
+                if (scrollOffset < maxOffset) scrollOffset++
+                bindListRows()
+                scheduleScroll(LIST_STEP_INTERVAL_MS)
+            }
+            .start()
     }
 
     private fun markDone(failed: Boolean) {
@@ -347,6 +682,15 @@ internal class ProcessTimelineController(
      */
     private fun confirmText(f: AiChannel.ProcessStepFrame): CharSequence {
         val ss = SpannableStringBuilder()
+        if (f.lines.isNotEmpty()) {
+            // 多行清单确认态（2026-12-17）：头行已带「待批准」+ 清单占 5 行，参数行省略，
+            // 只留一行操作提示（控高：5 行清单 + 头行 + 提示 ≈ 137px，顶边 ~328px 不压正文）
+            val hint = "  " + f.hint.ifEmpty { "[点头]允许  [摇头]取消" }
+            ss.append(hint)
+            ss.setSpan(ForegroundColorSpan(COLOR_DIM), 0, ss.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            ss.setSpan(AbsoluteSizeSpan(DETAIL_SP.toInt(), true), 0, ss.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            return ss
+        }
         if (f.detail.isNotEmpty()) {
             ss.append("  " + f.detail.take(MAX_DETAIL_COLS_CONFIRM))
             ss.setSpan(ForegroundColorSpan(COLOR_DIM), 0, ss.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
@@ -476,6 +820,39 @@ internal class ProcessTimelineController(
                 dp(2f).toInt(), 0, 0,
             )
         }
+        // 清单区（2026-12-17）：固定宽度 + 固定行高 + 裁剪切窗（5 行可见），
+        // 默认 GONE（普通步骤单行卡完全不受影响）。多建 1 行 peek：滚动上移时下一行先露头。
+        val rowHeightPx = dp(LIST_ROW_HEIGHT_DP).toInt()
+        val list = LinearLayout(service).apply {
+            orientation = LinearLayout.VERTICAL
+            clipChildren = true
+            clipToPadding = true
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                dp(LIST_WIDTH_DP).toInt(),
+                rowHeightPx * LIST_VISIBLE_ROWS,
+            ).apply {
+                // 缩进对齐主行文字起点（与 confirm 的缩进同一算法）
+                marginStart = (dp(STATUS_DOT_DP + DOT_ICON_GAP_DP + ICON_WIDTH_DP + DOT_TEXT_GAP_DP)).toInt()
+                topMargin = dp(1.5f).toInt()
+            }
+        }
+        val rows = (0 until LIST_VISIBLE_ROWS + 1).map {
+            TextView(service).apply {
+                textSize = LIST_SP
+                typeface = android.graphics.Typeface.MONOSPACE
+                setTextColor(COLOR_DIM)
+                includeFontPadding = false
+                maxLines = 1
+                ellipsize = android.text.TextUtils.TruncateAt.END
+                gravity = Gravity.CENTER_VERTICAL
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    rowHeightPx,
+                )
+            }
+        }
+        rows.forEach { list.addView(it) }
         val panel = LinearLayout(service).apply {
             orientation = LinearLayout.VERTICAL
             background = panelBackground(false)
@@ -484,6 +861,7 @@ internal class ProcessTimelineController(
                 dp(PANEL_PAD_H_DP).toInt(), dp(PANEL_PAD_BOTTOM_DP).toInt(),
             )
             addView(mainRow)
+            addView(list)
             addView(confirm)
         }
         // 位置：坐在官方对话页底部功能行（「滑动翻页 / 双击退出」实测 top=471px）上方。
@@ -512,6 +890,8 @@ internal class ProcessTimelineController(
         iconView = icon
         textView = text
         confirmView = confirm
+        listView = list
+        listRows = rows
         Log.i(TAG, "process timeline panel created")
         return true
     }
@@ -533,6 +913,10 @@ internal class ProcessTimelineController(
 
     private fun hide() {
         core.mainHandler.removeCallbacks(collapseRunnable)
+        stopAutoScroll()
+        morphAnimator?.cancel()
+        morphAnimator = null
+        currentMorphList = false
         box?.let { panel -> runCatching { wm?.removeView(panel) } }
         box = null
         windowParams = null
@@ -540,6 +924,10 @@ internal class ProcessTimelineController(
         iconView = null
         textView = null
         confirmView = null
+        listView = null
+        listRows = emptyList()
+        scrollLines = emptyList()
+        scrollOffset = 0
         Log.i(TAG, "process timeline panel hidden")
     }
 }

@@ -54,6 +54,17 @@ internal data class ChatGroupMeta(
     val modelBaseUrl: String = "",
     /** 旧版手填配置：API key（仅兼容老数据；新 UI 不再产出，也不再明文落盘） */
     val modelApiKey: String = "",
+    /**
+     * 是否使用**账户级（全局）长期记忆**（2026-12-17，对齐 Claude Projects 的
+     * 「Use account memory」）。
+     *
+     * 分组自己的长期记忆在组内各对话间共享；此开关只决定本分组对话是否**额外看到**
+     * 账户级记忆（未分组会话写入的 / scope=global 写入的 / 升级前的老数据）：
+     *  - true（默认）：本组记忆 + 账户记忆都注入（与 Claude 默认一致）；
+     *  - false：只看本组记忆，完全与账户隔离（Claude 的"保持项目记忆完全独立"）。
+     * 经验教训（工具失败沉淀）不受此开关影响，恒为账户级跨组注入。
+     */
+    val useAccountMemory: Boolean = true,
 ) {
 
     /** 是否用「选择式」配置（providerId + 模型名齐） */
@@ -141,6 +152,8 @@ internal object ChatGroupStore {
                     // 旧版手填字段：老文件里可能只有这三个，照读不误
                     modelBaseUrl = o.optString("modelBaseUrl").trim(),
                     modelApiKey = o.optString("modelApiKey").trim(),
+                    // 缺省 true：老数据没有这个字段时按「使用账户记忆」处理（与升级前一致）
+                    useAccountMemory = o.optBoolean("useAccountMemory", true),
                 )
             )
         }
@@ -162,6 +175,8 @@ internal object ChatGroupStore {
                     if (g.disabledTools.isNotEmpty()) put("disabledTools", JSONArray(g.disabledTools.toList()))
                     if (g.disabledMcpServers.isNotEmpty()) put("disabledMcpServers", JSONArray(g.disabledMcpServers.toList()))
                     if (g.disabledSkills.isNotEmpty()) put("disabledSkills", JSONArray(g.disabledSkills.toList()))
+                    // 缺省 true 不落字段（老分组文件与默认分组磁盘格式不变）
+                    if (!g.useAccountMemory) put("useAccountMemory", false)
                     // 专属模型只在**配置完整**时整组落盘（与 hasModelOverride 同一条纪律）；
                     // 选择式只写引用（providerId+modelName，key 不落明文），
                     // 旧版手填数据原样保留（升级兼容，但 UI 改写后会自然消失）

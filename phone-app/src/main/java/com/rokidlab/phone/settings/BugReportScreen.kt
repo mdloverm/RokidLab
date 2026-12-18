@@ -2,6 +2,7 @@ package com.rokidlab.phone.settings
 
 import com.rokidlab.phone.R
 import com.rokidlab.phone.design.*
+import com.rokidlab.phone.store.ChatStateHolder
 import com.rokidlab.phone.util.LogCollector
 import com.rokidlab.phone.util.RomFingerprint
 import android.content.Context
@@ -309,9 +310,49 @@ internal object BugReportUploader {
         }
         appendLine()
         runCatching { RomFingerprint.compatReport(ctx) }.getOrNull()?.let { appendLine(it); appendLine() }
+        recentAiTraceText().takeIf { it.isNotBlank() }?.let {
+            appendLine("【最近 AI 过程】")
+            appendLine(it)
+            appendLine()
+        }
         appendLine("【最近错误日志】")
         appendLine(LogCollector.getErrorLogText().takeLast(MAX_LOG_CHARS))
     }
+
+    /**
+     * 最近一轮 AI 的「过程」摘要（2026-12-17：计划模式卡死排障加的）。
+     *
+     * 为什么需要：反馈里的「最近错误日志」只收 ERROR 级（LogCollector.e），而 AI 工具
+     * 循环的关键节点（计划模式轮、工具被审批闸门拒、轮次/预算额度、计划续做…）全部走
+     * android.util.Log 的 info —— 用户导一次反馈只能看到 ADB / 链路错误，与 AI 毫无关系，
+     * 定位不了"卡在哪一轮"。过程步骤（AgentStep）本来就随消息在内存里，拍成文本零成本，
+     * 却能把"卡住"落到具体轮次、工具名与状态上。空串 = 没有可拍的过程（新装 / 未聊过）。
+     */
+    private fun recentAiTraceText(maxSteps: Int = 12): String = runCatching {
+        val msg = ChatStateHolder.messages.lastOrNull { !it.isUser && it.trace.isNotEmpty() }
+            ?: return@runCatching ""
+        buildString {
+            append("planMode=").append(ChatStateHolder.currentSessionPlanMode())
+            append(" · 步数=").append(msg.trace.size)
+            append(" · 正文=").append(msg.content.length).append("字")
+            append(" · 状态=").append(
+                when {
+                    msg.failed -> "失败"
+                    msg.partial -> "半截"
+                    else -> "正常"
+                },
+            )
+            appendLine()
+            msg.trace.takeLast(maxSteps).forEach { s ->
+                append("- [").append(s.kind.name).append("] ")
+                append(s.title.ifBlank { "-" })
+                append(" <").append(s.state.name).append(">")
+                val d = s.detail.replace('\n', ' ').trim()
+                if (d.isNotEmpty()) append(" :: ").append(d.take(160))
+                appendLine()
+            }
+        }
+    }.getOrNull().orEmpty()
 
     private fun buildTitle(description: String): String {
         val firstLine = description.lineSequence().firstOrNull()?.trim().orEmpty()
@@ -335,6 +376,13 @@ internal object BugReportUploader {
         runCatching { RomFingerprint.compatReport(ctx) }.getOrNull()?.let { appendLine(it) }
         appendLine("```")
         appendLine()
+        recentAiTraceText().takeIf { it.isNotBlank() }?.let {
+            appendLine("## 最近 AI 过程")
+            appendLine("```")
+            appendLine(it)
+            appendLine("```")
+            appendLine()
+        }
         appendLine("## 最近错误日志")
         appendLine("```")
         appendLine(LogCollector.getErrorLogText().takeLast(MAX_LOG_CHARS))

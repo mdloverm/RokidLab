@@ -102,7 +102,7 @@ android {
         applicationId = "com.rokidlab.rokidlink"
         minSdk = 28
         targetSdk = 34
-        versionCode = 38
+        versionCode = 41
         versionName = "6.3"
     }
 

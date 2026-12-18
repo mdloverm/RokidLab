@@ -6,6 +6,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -42,6 +44,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.RadioButton
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -64,6 +67,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.rokidlab.phone.R
+import com.rokidlab.phone.ai.GroupToolPresets
 import com.rokidlab.phone.ai.SkillRegistry
 import com.rokidlab.phone.ai.ToolRegistry
 import com.rokidlab.phone.ai.llm.ProviderStore
@@ -445,11 +449,12 @@ internal fun ChatSessionsDialog(
             initialDisabledSkills = emptySet(),
             initialModelProviderId = "",
             initialModelName = "",
+            initialUseAccountMemory = true,
             onConfirm = { r ->
                 ChatStateHolder.createGroup(
                     r.name, r.prompt,
                     r.disabledTools, r.disabledMcpServers, r.disabledSkills,
-                    r.modelProviderId, r.modelName,
+                    r.modelProviderId, r.modelName, r.useAccountMemory,
                 )
                 creatingGroup = false
             },
@@ -466,11 +471,12 @@ internal fun ChatSessionsDialog(
             initialDisabledSkills = g.disabledSkills,
             initialModelProviderId = g.modelProviderId,
             initialModelName = g.modelName,
+            initialUseAccountMemory = g.useAccountMemory,
             onConfirm = { r ->
                 ChatStateHolder.updateGroup(
                     g.id, r.name, r.prompt,
                     r.disabledTools, r.disabledMcpServers, r.disabledSkills,
-                    r.modelProviderId, r.modelName,
+                    r.modelProviderId, r.modelName, r.useAccountMemory,
                 )
                 editingGroup = null
             },
@@ -813,6 +819,8 @@ private data class GroupEditResult(
     /** 专属模型：供应商 id + 模型名（选择式；任一为空 = 跟随全局，存储层整组清空） */
     val modelProviderId: String,
     val modelName: String,
+    /** 分组对话是否额外使用账户级长期记忆（默认 true；false = 只看本组记忆，完全隔离） */
+    val useAccountMemory: Boolean,
 )
 
 /**
@@ -829,7 +837,13 @@ private data class GroupEditResult(
  *
  * 布局：text 槽直接放 LazyColumn（限高 440dp）——**不要**在外层套 verticalScroll，
  * 那会让 LazyColumn 拿到无穷高度直接崩；所有字段与勾选行都是同一个 lazy list 的 item。
+ *
+ * **工具预设**（2026-12-16，[GroupToolPresets]）：能力收窄区最上面一排 chip，
+ * 点一下 = 用该预设的排除集合**整体替换** `disabledTools`（不碰 MCP/技能/人设/模型）；
+ * 再点一次已选中的可清空。chip 选中态纯由 `disabledTools` 推导（[GroupToolPresets.matched]），
+ * 不另存「上次点了哪个」的界面状态 —— 手工微调后自然回到「无预设选中」。
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun GroupEditorDialog(
     initialName: String,
@@ -839,6 +853,7 @@ private fun GroupEditorDialog(
     initialDisabledSkills: Set<String>,
     initialModelProviderId: String,
     initialModelName: String,
+    initialUseAccountMemory: Boolean = true,
     onConfirm: (GroupEditResult) -> Unit,
     onDismiss: () -> Unit,
 ) {
@@ -849,6 +864,7 @@ private fun GroupEditorDialog(
     var disabledSkills by remember { mutableStateOf(initialDisabledSkills) }
     var modelProviderId by remember { mutableStateOf(initialModelProviderId) }
     var modelName by remember { mutableStateOf(initialModelName) }
+    var useAccountMemory by remember { mutableStateOf(initialUseAccountMemory) }
     var toolQuery by remember { mutableStateOf("") }
 
     val ctx = LocalContext.current
@@ -877,10 +893,27 @@ private fun GroupEditorDialog(
     // 工具清单：排除 MCP（走 server 粒度勾选）与 hidden（设置页同样不展示的内部机制）
     val toolMetas = remember {
         ToolRegistry.toolList.filter {
-            !it.hidden && it.category != ToolRegistry.ToolCategory.MCP
+            !it.hidden &&
+                it.category != ToolRegistry.ToolCategory.MCP &&
+                it.category != ToolRegistry.ToolCategory.DSH
         }
     }
     val mcpServers = remember { McpRegistry.allStates() }
+    // 工具预设：事实表与上面 toolMetas 同一份清单（同口径过滤，不会两处各说一套）；
+    // 每个预设的排除集合在这里算一次，chip 选中态与点击套用都读这一份
+    val toolFacts = remember(toolMetas) {
+        GroupToolPresets.factsOf(toolMetas) { name -> ToolRegistry.riskOfOrNull(name) }
+    }
+    val presetExclusions = remember(toolFacts) {
+        GroupToolPresets.Preset.entries.associateWith { p -> GroupToolPresets.excludedFor(p, toolFacts) }
+    }
+    val activePreset = remember(disabledTools, presetExclusions) {
+        if (disabledTools.isEmpty()) {
+            null
+        } else {
+            presetExclusions.entries.firstOrNull { it.value == disabledTools }?.key
+        }
+    }
     // 技能清单要读盘 + 解析每个 SKILL.md（大技能好几十 KB）—— 必须后台加载，
     // 主线程做会让对话框弹出时掉帧
     val skills by produceState<List<SkillRegistry.SkillMeta>>(initialValue = emptyList()) {
@@ -1073,9 +1106,65 @@ private fun GroupEditorDialog(
                             color = BrewMuted,
                             fontSize = 11.sp,
                         )
+                        // ── 记忆（2026-12-17 分组作用域，对齐 Claude Projects 的 “Use account memory”）──
+                        // 放在「用什么脑子（模型）→ 记得什么（记忆）→ 能碰什么（收窄）」中间：
+                        // 这是分组级开关，决定本组对话是否额外看到账户级长期记忆；本组记忆恒共享。
+                        sectionTitle(stringResource(R.string.chat_groups_memory_section))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = stringResource(R.string.chat_groups_account_memory_label),
+                                    color = BrewTextBright,
+                                    fontSize = 13.sp,
+                                )
+                            }
+                            Switch(
+                                checked = useAccountMemory,
+                                onCheckedChange = { useAccountMemory = it },
+                            )
+                        }
+                        Text(
+                            text = stringResource(R.string.chat_groups_account_memory_hint),
+                            color = BrewMuted,
+                            fontSize = 11.sp,
+                        )
                         sectionTitle(stringResource(R.string.chat_groups_cap_section))
                         Text(
                             text = stringResource(R.string.chat_groups_cap_hint),
+                            color = BrewMuted,
+                            fontSize = 11.sp,
+                        )
+                        // ── 工具预设（一键收窄，2026-12-16）──
+                        // 放在三张排除表之前：先选「这个分组大概是什么用」（一套完整的
+                        // 松紧度），再往下手工微调；不放最后是因为最后的位置用户以为
+                        // 是"提交前确认"，而它其实是要覆盖上面的勾选的。
+                        sectionTitle(stringResource(R.string.chat_groups_preset_section))
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            GroupToolPresets.Preset.entries.forEach { preset ->
+                                val selected = activePreset == preset
+                                PresetChip(
+                                    label = stringResource(preset.nameRes),
+                                    selected = selected,
+                                    onClick = {
+                                        // 整体替换（见 GroupToolPresets 类注释）；已选中再点 = 清空工具收窄
+                                        disabledTools = if (selected) {
+                                            emptySet()
+                                        } else {
+                                            presetExclusions[preset] ?: emptySet()
+                                        }
+                                    },
+                                )
+                            }
+                        }
+                        Text(
+                            text = activePreset?.let { stringResource(it.descRes) }
+                                ?: stringResource(R.string.chat_groups_preset_hint),
                             color = BrewMuted,
                             fontSize = 11.sp,
                         )
@@ -1191,6 +1280,7 @@ private fun GroupEditorDialog(
                             disabledSkills = disabledSkills,
                             modelProviderId = modelProviderId,
                             modelName = modelName,
+                            useAccountMemory = useAccountMemory,
                         )
                     )
                 },
@@ -1199,6 +1289,30 @@ private fun GroupEditorDialog(
             )
         }
     }
+}
+
+/**
+ * 工具预设的单个 chip（胶囊形，选中 = 当前排除表正好等于这个预设）。
+ *
+ * 风格对齐 `SessionTraceDialog` 的 `FilterChip`（圆角 999dp、11sp、BrewChat 高亮），
+ * 区别是未选中态给了描边 + 面板底 —— 在对话框里一排灰字容易看成纯文本标签，
+ * 用户不知道该点。
+ */
+@Composable
+private fun PresetChip(label: String, selected: Boolean, onClick: () -> Unit) {
+    Text(
+        text = label,
+        color = if (selected) BrewBg else BrewMuted,
+        fontSize = 11.sp,
+        fontWeight = if (selected) FontWeight.Medium else FontWeight.Normal,
+        maxLines = 1,
+        modifier = Modifier
+            .clip(RoundedCornerShape(999.dp))
+            .background(if (selected) BrewChat else BrewPanel)
+            .border(1.dp, if (selected) BrewChat else BrewBorder, RoundedCornerShape(999.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 10.dp, vertical = 5.dp),
+    )
 }
 
 /**

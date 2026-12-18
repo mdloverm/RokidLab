@@ -72,6 +72,8 @@ internal object GlassesToolProvider : ToolProvider {
         "list_glasses_files",
         "read_glasses_file",
         "download_glasses_file",
+        "adb_shell",
+        "adb_push",
         "screen_mirror_glasses",
     )
 
@@ -262,6 +264,81 @@ internal object GlassesToolProvider : ToolProvider {
                         "fileName" to mapOf("type" to "string", "description" to "可选：保存到手机时的文件名，默认沿用原文件名"),
                     ),
                     "required" to listOf("path"),
+                ),
+            ),
+        ),
+        ToolEntry(
+            name = "adb_shell",
+            group = ToolRegistry.DOMAIN_GLASSES,
+            displayNameRes = R.string.ai_tool_adb_shell_name,
+            descriptionRes = R.string.ai_tool_adb_shell_desc,
+            // 任意 shell 命令 = 可以改眼镜系统任意状态（settings put / pm / rm…），
+            // 定档 EXTERNAL + BLOCK：与 manage_glasses_app 同判据——动眼镜系统必须有明确确认，
+            // 问不到用户（无人值守/AIUI 页面）一律拒。
+            risk = ToolRisk.EXTERNAL_SIDE_EFFECT,
+            confirmPolicy = ToolConfirmPolicy.BLOCK,
+            sideEffect = true,
+            requiresGlasses = true,
+            statusText = "正在执行眼镜命令…",
+            summarize = { args ->
+                val cmd = args.optString("command").trim().take(40)
+                if (cmd.isNotBlank()) "在眼镜上执行：$cmd" else "执行眼镜 Shell 命令"
+            },
+            schema = toolSchema(
+                name = "adb_shell",
+                description = "在 Rokid 眼镜上执行任意 adb shell 命令并返回原始输出。适用场景：诊断查询（dumpsys/logcat/ps/df/settings get/system properties）、文件操作（ls/cat/cp/rm/mkdir）、应用管理（pm list/am start/monkey）、系统设置（settings put）等。已有专用工具时优先用专用工具（查应用列表用 list_glasses_apps、查状态用 get_glasses_status、看文件用 list_glasses_files）。⚠️ 会先向用户确认；输出超过 4000 字符会截断。",
+                parameters = mapOf(
+                    "type" to "object",
+                    "properties" to mapOf(
+                        "command" to mapOf(
+                            "type" to "string",
+                            "description" to "要在眼镜上执行的 shell 命令（不含 adb shell 前缀），如 dumpsys battery、settings get global adb_enabled、ls -la /sdcard/",
+                        ),
+                        "timeoutMs" to mapOf(
+                            "type" to "integer",
+                            "description" to "超时毫秒数，默认 15000，上限 60000。长命令（logcat 抓取等）可适当调大",
+                        ),
+                    ),
+                    "required" to listOf("command"),
+                ),
+            ),
+        ),
+        ToolEntry(
+            name = "adb_push",
+            group = ToolRegistry.DOMAIN_GLASSES,
+            displayNameRes = R.string.ai_tool_adb_push_name,
+            descriptionRes = R.string.ai_tool_adb_push_desc,
+            // 手机→眼镜的文件写入改变眼镜存储状态、且不在本机（不可直接撤销）⇒ EXTERNAL + BLOCK，
+            // 与 manage_glasses_app(install) 同判据。
+            risk = ToolRisk.EXTERNAL_SIDE_EFFECT,
+            confirmPolicy = ToolConfirmPolicy.BLOCK,
+            sideEffect = true,
+            requiresGlasses = true,
+            statusText = "正在推送文件到眼镜…",
+            summarize = { args ->
+                val local = args.optString("localPath").trim().substringAfterLast('/')
+                val remote = args.optString("remotePath").trim()
+                when {
+                    local.isNotBlank() && remote.isNotBlank() -> "推送 $local → 眼镜:$remote"
+                    else -> "推送文件到眼镜"
+                }
+            },
+            schema = toolSchema(
+                name = "adb_push",
+                description = "把手机存储里的一个文件推送到 Rokid 眼镜存储的指定路径（如配置、脚本、小文件）。localPath 是手机上的绝对路径（不确定先用 list_files 查；「下载」目录的文件也可用 scope=\"downloads\"）。remotePath 是眼镜端目标绝对路径（目录不存在会自动创建）。⚠️ 上限 8MB（蓝牙链路较慢，大文件需要一两分钟）；会先向用户确认。",
+                parameters = mapOf(
+                    "type" to "object",
+                    "properties" to mapOf(
+                        "localPath" to mapOf(
+                            "type" to "string",
+                            "description" to "手机上源文件的绝对路径，如 /sdcard/Download/config.json",
+                        ),
+                        "remotePath" to mapOf(
+                            "type" to "string",
+                            "description" to "眼镜端目标文件的绝对路径，如 /sdcard/Download/config.json",
+                        ),
+                    ),
+                    "required" to listOf("localPath", "remotePath"),
                 ),
             ),
         ),
@@ -510,6 +587,69 @@ internal object GlassesToolProvider : ToolProvider {
                 //   （与 zip_files / save_summary_txt 同一通道，同一线程前提见 ProducedFileSink）。
                 ProducedFileSink.record(saved, saved.substringAfterLast('/'))
                 "已把眼镜上的 ${bytes.size / 1024}KB 文件下载到手机「下载」目录：$saved"
+            }
+
+            // ── ADB 原语（2026-12-18 对话闭环第二批）：任意 shell + 推文件 ──
+            "adb_shell" -> synchronized(ToolRegistry.adbLock) {
+                val client = ToolRegistry.adbClient(context) ?: return "眼镜 ADB 连接失败，无法执行命令"
+                val command = args.optString("command").trim()
+                if (command.isEmpty()) return "请提供要在眼镜上执行的 shell 命令"
+                val timeoutMs = args.optInt("timeoutMs", 15_000).coerceIn(1_000, 60_000)
+                val out = runCatching { client.executeShellCommand(command, timeoutMs) }
+                    .getOrElse { return "命令执行失败：${it.message ?: it.javaClass.simpleName}" }
+                val trimmed = out.trim()
+                when {
+                    // executeShellCommand 内部吞异常并返回空串 + 标记会话死亡：空输出时用
+                    // isConnected 区分「命令本就无输出」与「链路/会话断了」。
+                    trimmed.isEmpty() && !client.isConnected() ->
+                        "命令执行失败：眼镜 ADB 连接已断开（请检查眼镜连接与 ADB 授权后重试）"
+                    trimmed.isEmpty() -> "命令执行完成，无输出"
+                    trimmed.length > 4000 -> trimmed.take(4000) + "\n…（输出已截断，共 ${trimmed.length} 字符）"
+                    else -> trimmed
+                }
+            }
+
+            "adb_push" -> synchronized(ToolRegistry.adbLock) {
+                val client = ToolRegistry.adbClient(context) ?: return "眼镜 ADB 连接失败，无法推送文件"
+                val localPath = args.optString("localPath").trim()
+                val remotePath = args.optString("remotePath").trim()
+                if (localPath.isEmpty() || remotePath.isEmpty()) {
+                    return "localPath 与 remotePath 都必填（手机源文件绝对路径 → 眼镜目标绝对路径）"
+                }
+                val src = File(localPath)
+                if (!src.isFile) return "手机上找不到文件：$localPath（可先用 list_files 确认路径）"
+                if (src.length() > MAX_DOWNLOAD_BYTES) {
+                    return "文件 ${humanSize(src.length())} 超过 8MB 上限（蓝牙链路速度有限），暂不支持"
+                }
+                // 远端目录确保存在
+                val remoteDir = remotePath.substringBeforeLast('/')
+                if (remoteDir.isNotEmpty() && remoteDir != "/") {
+                    runCatching { client.executeShellCommand("mkdir -p ${shellQuote(remoteDir)}") }
+                }
+                // 分块 base64 写入（口径同 AdbFileManagerClient.uploadFileShell：首块 >、后续 >>、最后 wc -c 对账）
+                val chunkSize = 64 * 1024
+                var first = true
+                src.inputStream().use { fis ->
+                    val buffer = ByteArray(chunkSize)
+                    while (true) {
+                        val read = fis.read(buffer)
+                        if (read <= 0) break
+                        val b64 = android.util.Base64.encodeToString(buffer.copyOf(read), android.util.Base64.NO_WRAP)
+                        val redirect = if (first) ">" else ">>"
+                        val cmd = "echo '$b64' | base64 -d $redirect ${shellQuote(remotePath)}"
+                        val ok = runCatching { client.executeShellCommand(cmd, 30_000) }.isSuccess
+                        if (!ok) return "推送中断：写入分块失败，请检查眼镜连接后重试"
+                        first = false
+                    }
+                }
+                // 字节对账：半截包绝不报成功
+                val remoteSize = runCatching {
+                    client.executeShellCommand("wc -c < ${shellQuote(remotePath)} 2>/dev/null")
+                }.getOrNull()?.trim()?.toLongOrNull() ?: -1L
+                if (remoteSize != src.length()) {
+                    return "推送未完成：远端落盘 $remoteSize 字节 ≠ 本地 ${src.length()} 字节（链路中断），请重试"
+                }
+                "已把 ${src.name}（${humanSize(src.length())}）推送到眼镜：$remotePath"
             }
 
             // ── 眼镜 → 手机 实时投屏（2026-10-18 审计 M5 落地）──

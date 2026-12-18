@@ -33,6 +33,7 @@ import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
@@ -64,8 +65,11 @@ import com.rokidlab.phone.R
 import com.rokidlab.phone.ai.SkillRegistry
 import com.rokidlab.phone.ai.dsh.DshCapabilities
 import com.rokidlab.phone.ai.dsh.DshCategorySupport
+import com.rokidlab.phone.ai.dsh.DshChannelSupport
 import com.rokidlab.phone.ai.dsh.DshDownloadEvent
 import com.rokidlab.phone.ai.dsh.DshDownloadPhase
+import com.rokidlab.phone.ai.dsh.DshHostPluginStore
+import com.rokidlab.phone.ai.dsh.DshHostTarballInstaller
 import com.rokidlab.phone.ai.dsh.DshImportErrorCode
 import com.rokidlab.phone.ai.dsh.DshImportErrors
 import com.rokidlab.phone.ai.dsh.DshIndexCache
@@ -90,7 +94,6 @@ import com.rokidlab.phone.ai.dsh.ThemeStore
 import com.rokidlab.phone.ai.mcp.McpServerStore
 import com.rokidlab.phone.app.LabApplication
 import com.rokidlab.phone.design.BrewAmber
-import com.rokidlab.phone.design.BrewSkeletonCard
 import com.rokidlab.phone.design.BrewBg
 import com.rokidlab.phone.design.BrewBorder
 import com.rokidlab.phone.design.BrewChat
@@ -154,8 +157,6 @@ internal fun PluginCenterPage(
     var searchOpen by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
     var query by remember { mutableStateOf("") }
-    // 默认只留能落到 Lab 受管通道（MCP/SKILL）的插件；装不了的只占列表不产生价值。
-    var showUninstallable by remember { mutableStateOf(false) }
     var addingSource by remember { mutableStateOf(false) }
     // 桌宠造型提取进行中（同一时刻只允许一个，防止重复下载/覆盖）
     var importingSkin by remember { mutableStateOf(false) }
@@ -167,6 +168,8 @@ internal fun PluginCenterPage(
     var importingMcp by remember { mutableStateOf(false) }
     // 技能 tarball 直装进行中（同一时刻只允许一个）
     var importingSkill by remember { mutableStateOf(false) }
+    // 宿主半插件 tarball 安装 + 翻译器拉起进行中（2026-12-17 第 2 步 B）
+    var importingHost by remember { mutableStateOf(false) }
     // ⑧ 安装过程可视反馈（2026-11-24 用户反馈「下载进度、出错原因都没显示」，对齐
     //    DSH 官方安装详情）：installStatus = 常驻状态行（当前源/已下载字节/失败换源），
     //    null = 空闲隐藏；忙时点击 toast 提示（此前静默吞点击——「很多时候没反应」主因之一）
@@ -195,11 +198,14 @@ internal fun PluginCenterPage(
         }
         confirm = plugin to route
     }
-    // ① 分类 chips：当前选中的 category key（null = 全部分类）
-    var selectedCategory by remember { mutableStateOf<String?>(null) }
-    // ⑤ 类型 Tab（2026-11-23）：一级分类 = Lab 四条安装通道（PluginClassifier.Target），
-    //    null = 全部；选中具体类型时绕开「仅可安装」滤网——用户明确点名要看该类全部。
-    var typeFilter by remember { mutableStateOf<PluginClassifier.Target?>(null) }
+    // ① 分类 chips：当前选中的**安装通道**（null = 全部通道）。
+    //    2026-12-18 分类改版：维度从「dsh 官方 16 类」换成「Lab 七通道」
+    //    （壁纸/主题/桌宠/侧栏/技能/MCP/宿主）——官方 16 类回答的是「属于哪类业务」，
+    //    对「能装到 Lab 哪儿」零信息量；七通道才是用户真正要的维度。
+    //    通道归属有**真实数据**支撑（插件自己 package.json 里的作者声明字段，
+    //    见 DshChannelSupport 的实测对比：清单判定可装率 42.8% vs 索引线索 8.3%）。
+    //    官方 16 类不丢——降级为卡片 meta 行的副标签。
+    var selectedChannel by remember { mutableStateOf<PluginClassifier.Target?>(null) }
     // ② 插件详情二级页：当前打开的插件
     var detail by remember { mutableStateOf<DshPluginIndex.Plugin?>(null) }
     // ③ 精选榜单（dsh.so top-rank，固定 URL）：null = 还没拉到/拉取失败
@@ -257,12 +263,22 @@ internal fun PluginCenterPage(
     // 方案 A：npm 描述批量补全（2026-11-23，并发 8，内存+磁盘缓存，只拉内存里没有的；
     // 失败条目记负缓存不重试）。onProgress 每 50 条推进 metaTick，
     // 让列表过滤/卡片安装钮/描述行在补全过程中逐步亮起。
-    LaunchedEffect(sourceUrls) {
+    //
+    // 2026-12-18 分类改版：**把 top-rank 精选榜的插件一并纳入补全**——精选卡现在按
+    // Lab 通道归属过滤/显示图标，若只补主索引，选中某个通道时精选区会「空的」
+    // （榜单插件没清单 ⇒ 判不出通道）。榜单条目与主索引同源，重复项由 enrichBatch 去重。
+    //
+    // ⚠️ key 必须含 topRank 的就绪状态：榜单是**异步**拉到的，只按 sourceUrls 做 key
+    // 会在榜单到位前就把补全跑完，榜单插件永远补不上（enrichBatch 有负缓存，
+    // 补完的不会重试）。topRankReady 翻转 ⇒ 补全再跑一轮（已缓存的跳过，代价极小）。
+    val topRankReady = topRank is DshPluginIndex.Result.Ok
+    LaunchedEffect(sourceUrls, topRankReady) {
         if (results.isEmpty()) return@LaunchedEffect
         val all = results.values
             .filterIsInstance<DshPluginIndex.Result.Ok>()
             .flatMap { it.index.plugins }
-        DshPluginMetaCache.enrichBatch(ctx, all) { done, total ->
+        val topPlugins = (topRank as? DshPluginIndex.Result.Ok)?.index?.plugins ?: emptyList()
+        DshPluginMetaCache.enrichBatch(ctx, all + topPlugins) { done, total ->
             enrichProgress = done to total
             metaTick++
         }
@@ -284,16 +300,42 @@ internal fun PluginCenterPage(
         (PetSkinStore.list(ctx).map { it.source } + SidePanelSectionStore.list(ctx).mapNotNull { it.source } +
             WallpaperStore.list(ctx).map { it.source }).toSet()
     }
+    // 宿主半插件台账（2026-12-17 第 2 步 B）：已装页列表、已装状态匹配/更新提示、卸载都读它。
+    // 台账在 filesDir（稳定），不随共享盘公共/私有降级切换"丢件"。
+    val hostPlugins = remember(reloadTick) { DshHostPluginStore.load(ctx) }
+    val hostVersions: Map<String, String?> = remember(hostPlugins) {
+        hostPlugins.associate { it.pkgName to it.version.takeIf(String::isNotBlank) }
+    }
 
     // 🚨 内存护栏：索引动辄 1.5 万条。过滤结果只随「结果/查询/源集合/开关/类型」变化重算一次；
     // 列表本体交给下面的 LazyColumn 懒加载——绝不 forEach 全量组合，否则十几万个
     // Compose 节点会瞬间吃光 256MB 堆（真机 OOM 实证）。
-    // typeFilter != null 时 fromIndex 全量跑一遍（1.5 万次纯字符串启发式，毫秒级）：
-    // 用户点名要看某类，绕开「仅可安装」滤网，让 DESKTOP_ONLY 桌宠/侧栏类也能看见。
     // 元数据补全 hint（2026-11-23 方案 A）：审计索引描述全空 → npm registry 补全。
     val metaHint: (DshPluginIndex.Plugin) -> String? =
         { DshPluginMetaCache.cached(ctx, it.name)?.description }
-    val filteredBySource = remember(results, query, sourceUrls, showUninstallable, selectedCategory, typeFilter, metaTick) {
+    // L0 清单翻译（2026-12-16 用户拍板「不支持的就不要显示」）：支持判定的唯一入口是
+    // DshPluginCenterSupport.supportOf——有清单读清单字段，没清单退回索引线索。
+    // 不支持 Lab 七条通道（MCP/技能/桌宠/侧栏/壁纸/主题/宿主插件）的插件**不出现在列表里**。
+    val supportOf: (DshPluginIndex.Plugin) -> DshPluginCenterSupport.Support = { p ->
+        DshPluginCenterSupport.supportOf(p, DshPluginMetaCache.cached(ctx, p.name))
+    }
+    // 通道归属表（2026-12-18 分类改版）：插件名 → (Lab 安装通道, 判定依据)。
+    // 与列表过滤**共用** supportOf（唯一判定入口），杜绝两套口径打架。
+    // ⚠️ 只算「可装」插件——不支持的不出现在列表里，也就不该占通道计数。
+    // 一次遍历同时产出通道与依据：判定依据要区分「清单核验」与「索引线索」，
+    // 两者都进同一个 map，避免后面再回头反查插件（那是 O(n×m)）。
+    val channelByName = remember(results, sourceUrls, metaTick) {
+        val map = HashMap<String, DshPluginCenterSupport.ChannelAssignment>()
+        sources.forEach { src ->
+            val ok = results[src.url] as? DshPluginIndex.Result.Ok
+            ok?.index?.plugins?.forEach { p ->
+                val s = supportOf(p)
+                if (s.supported) map[p.name] = DshPluginCenterSupport.ChannelAssignment(s.route.target, s.basis)
+            }
+        }
+        map
+    }
+    val filteredBySource = remember(results, query, sourceUrls, selectedChannel, channelByName) {
         val q = query.trim().lowercase()
         sources.associate { src ->
             val ok = results[src.url] as? DshPluginIndex.Result.Ok
@@ -303,57 +345,23 @@ internal fun PluginCenterPage(
                     p.name, p.author, p.title?.display("zh"), p.description?.display("zh"),
                     metaHint(p),
                 ).any { it.contains(q, ignoreCase = true) }) &&
-                    (selectedCategory == null || p.category == selectedCategory) &&
-                    (typeFilter == null ||
-                        PluginClassifier.fromIndex(p, metaHint(p)).target == typeFilter)
+                    (selectedChannel == null || channelByName[p.name]?.target == selectedChannel)
             }
-            // 默认只展示能进 MCP/SKILL 通道的插件；其余类型没有安装出口，留着只是噪音。
-            // 「显示全部」开关打开或用户选了具体类型 Tab 时才保留全部——判据与卡片
-            // 是否给安装按钮共用同一个函数。
-            val list = if (showUninstallable || typeFilter != null) {
-                matched
-            } else {
-                matched.filter { isInstallable(it, metaHint(it)) }
-            }
-            src.url to list
+            src.url to matched
         }
     }
 
-    // 每个源被隐藏的条数，用于列表头提示「已隐藏 N 个无法安装的插件」。
-    val hiddenCountBySource = remember(results, showUninstallable, selectedCategory, typeFilter, metaTick) {
-        if (showUninstallable || typeFilter != null) {
-            emptyMap()
-        } else {
-            sources.associate { src ->
-                val ok = results[src.url] as? DshPluginIndex.Result.Ok
-                val matched = ok?.index?.plugins
-                    ?.filter { selectedCategory == null || it.category == selectedCategory }
-                    ?: emptyList()
-                src.url to matched.count { !isInstallable(it, metaHint(it)) }
-            }
-        }
+    // ① 通道 chips（2026-12-18）：按 Lab 七通道聚合，条数 = 该通道下的可装插件数。
+    //    固定语义顺序（不按条数排）——条数会随清单补全增长，动态排序会让 chip 搬家。
+    //    exact=false 表示计数含索引线索猜测的部分（如实标注，不假装是定论）。
+    val channelChips = remember(channelByName) {
+        DshPluginCenterSupport.channelChips(channelByName.values.toList())
     }
 
-    // ① 分类 chips：聚合多份索引里实际被插件使用的分类（条数降序），只在有分类时显示。
-    val categoryChips = remember(results, sourceUrls) {
-        DshPluginCenterSupport.categoryChips(
-            results.values.mapNotNull { (it as? DshPluginIndex.Result.Ok)?.index },
-        )
-    }
-
-    // ⑥ 功能分类反查表（2026-11-23）：top-rank 索引的 metadata.category 是榜单名
-    //    （stars/npm-week…）不是功能分类，精选卡要按包名从功能索引（sources 的结果）
-    //    反查 16 类——既修精选图标，也让精选区跟随分类过滤。
-    val funcCategoryByName = remember(results, sourceUrls) {
-        val map = HashMap<String, String?>()
-        sources.forEach { src ->
-            if (src.url == DshPluginCenterSupport.TOP_RANK_URL) return@forEach
-            (results[src.url] as? DshPluginIndex.Result.Ok)?.index?.plugins?.forEach { p ->
-                map.putIfAbsent(p.name, p.category)
-            }
-        }
-        map
-    }
+    // ⑥ 精选榜单的通道归属（2026-12-18 分类改版）：top-rank 索引的 metadata.category
+    //    是榜单名（stars/npm-week…）不是功能分类，精选卡要按**包名**从功能索引
+    //    反查 Lab 通道——既让精选图标显示通道图标，也让精选区跟随通道筛选。
+    val featuredChannelByName = remember(channelByName) { channelByName }
 
     Dialog(
         onDismissRequest = onBack,
@@ -513,77 +521,10 @@ internal fun PluginCenterPage(
                 }
             }
 
-            // ⑤ 类型 Tab（2026-11-23，一级分类）：分段控件，与侧栏页签同款视觉语言——
-            // 单轨道 BrewPanel 承载五段，选中段实心药丸反白。四级：全部 / MCP / 技能 /
-            // 桌宠 / 侧栏（= PluginClassifier.Target 四条安装通道）。
-            if (tab == 0) {
-                val typeSegments = listOf<PluginClassifier.Target?>(
-                    null,
-                    PluginClassifier.Target.MCP,
-                    PluginClassifier.Target.SKILL,
-                    PluginClassifier.Target.PET_SKIN,
-                    PluginClassifier.Target.SIDEBAR,
-                    PluginClassifier.Target.WALLPAPER,
-                    PluginClassifier.Target.THEME,
-                )
-                val typeLabelRes = { t: PluginClassifier.Target ->
-                    when (t) {
-                        PluginClassifier.Target.MCP -> R.string.plugin_type_mcp
-                        PluginClassifier.Target.SKILL -> R.string.plugin_type_skill
-                        PluginClassifier.Target.PET_SKIN -> R.string.plugin_type_pet
-                        PluginClassifier.Target.WALLPAPER -> R.string.plugin_type_wallpaper
-                        PluginClassifier.Target.THEME -> R.string.plugin_type_theme
-                        else -> R.string.plugin_type_sidebar
-                    }
-                }
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(vertical = 6.dp)
-                        .clip(RoundedCornerShape(999.dp))
-                        .background(BrewPanel)
-                        .padding(3.dp),
-                    horizontalArrangement = Arrangement.spacedBy(2.dp),
-                ) {
-                    typeSegments.forEach { target ->
-                        val selected = typeFilter == target
-                        // 2026-11-24 用户反馈「MCP 的字看不到」根因：emoji+空格+文字在分段宽度下
-                        // 恰好折行，maxLines=1 裁掉第二行只剩 emoji（emoji 字体行高还把首行撑大）。
-                        // 类型签去 emoji 只留彩色文字（与项目记忆里「类型签移除 emoji」决策同源）。
-                        val label = target?.let { stringResource(typeLabelRes(it)) }
-                            ?: stringResource(R.string.plugin_center_cat_all)
-                        // 选中段底色与卡片类型签同源（2026-11-23 五改）：
-                        // MCP=青 / 技能=绿 / 桌宠=橙 / 侧栏=紫 / 壁纸=珊瑚 / 配色=洋红，全部=主题青
-                        val segColor = when (target) {
-                            PluginClassifier.Target.MCP -> BrewCyan
-                            PluginClassifier.Target.SKILL -> BrewSuccess
-                            PluginClassifier.Target.PET_SKIN -> BrewWarning
-                            PluginClassifier.Target.SIDEBAR -> BrewPurple
-                            PluginClassifier.Target.WALLPAPER -> BrewCoral
-                            PluginClassifier.Target.THEME -> BrewMagenta
-                            else -> BrewChat
-                        }
-                        Box(
-                            modifier = Modifier
-                                .weight(1f)
-                                .clip(RoundedCornerShape(999.dp))
-                                .background(if (selected) segColor else Color.Transparent)
-                                .clickable { typeFilter = target }
-                                .padding(vertical = 7.dp),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Text(
-                                text = label,
-                                color = if (selected) BrewBg else BrewMuted,
-                                fontSize = 12.sp,
-                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                                maxLines = 1,
-                                softWrap = false,
-                            )
-                        }
-                    }
-                }
-            }
+            // ⑤ 类型 Tab 已移除（2026-12-16）：它展示的不是插件真实分类，而是
+            //    PluginClassifier 按包名/描述关键词猜的「安装通道」（MCP/技能/桌宠…），
+            //    与索引自带的 16 类真实分类 chips 重复且互相打架。分类现统一走 chips；
+            //    「安装通道」作为功能说明留在卡片类型签与详情页，不作一级分类维度。
 
             // 🚨 必须 LazyColumn：默认源 1.5 万条，Column + forEach 会全量组合导致 OOM。
             LazyColumn(
@@ -592,47 +533,74 @@ internal fun PluginCenterPage(
                     .fillMaxWidth(),
             ) {
                 if (tab == 0) {
-                    // ① 分类 chips（横向一排，点选过滤；再点一次取消）+「仅可安装」过滤 chip
-                    item(key = "chips") {
-                        CategoryChipRow(
-                            chips = categoryChips,
-                            selected = selectedCategory,
-                            onSelect = { selectedCategory = if (selectedCategory == it) null else it },
-                            trailingLabel = stringResource(
-                                if (showUninstallable) R.string.plugin_center_only_installable
-                                else R.string.plugin_center_show_all,
-                            ),
-                            onTrailing = { showUninstallable = !showUninstallable },
-                        )
+                    // ① 通道 chips（横向一排，点选过滤；再点一次取消）。
+                    //    2026-12-18 分类改版：维度从「dsh 官方 16 类」换成「Lab 七通道」
+                    //    （壁纸/主题/桌宠/侧栏/技能/MCP/宿主）——官方 16 类对
+                    //    「这东西能装到 Lab 哪儿」零信息量，已降级为卡片 meta 行副标签。
+                    //    ⚠️ 通道为空时**整行不渲染**：否则首屏会先摆一条空轨道、
+                    //    数据到位后轨道上突然长出 chip，位置跳一下（就是割裂感的另一半）。
+                    if (channelChips.isNotEmpty()) {
+                        item(key = "chips") {
+                            ChannelChipRow(
+                                chips = channelChips,
+                                selected = selectedChannel,
+                                onSelect = {
+                                    selectedChannel = if (selectedChannel == it) null else it
+                                },
+                            )
+                            // 口径说明（2026-12-18）：只在有通道计数尚未定论（带 ~）时出现。
+                            // 全部核验完成后这行自动消失——不留常驻噪音。
+                            if (channelChips.any { !it.exact }) {
+                                Text(
+                                    stringResource(R.string.plugin_center_channel_hint),
+                                    color = BrewMuted,
+                                    fontSize = 10.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.padding(start = 12.dp, top = 1.dp, end = 12.dp),
+                                )
+                            }
+                        }
                     }
-                    // 骨架屏（2026-12-14）：首次进入索引未回（busy + results 空）时占位，
-                    // 替代「chips 下大片空白」；已有缓存内容走静默刷新，绝不闪骨架。
+                    // 首屏加载指示（2026-12-18 改版）：**一条**细进度条 + 一行文字。
+                    // 旧版是 6 张骨架卡（每卡 3 条线各自独立呼吸 = 18 个动画相位乱闪），
+                    // 用户反馈「看着有种割裂感」——改成单一进度条后整屏只有一个律动源，
+                    // 内容到位时进度条消失、列表淡入，不再有「一堆砖头各自闪」的噪点。
+                    // 已有缓存内容走静默刷新，绝不闪加载态（同 2026-12-14 纪律）。
                     if (busy && results.isEmpty()) {
-                        item(key = "first-load-skeleton") {
+                        item(key = "first-load") {
                             Column(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .padding(horizontal = 12.dp, vertical = 8.dp),
-                                verticalArrangement = Arrangement.spacedBy(10.dp),
+                                    .padding(horizontal = 16.dp, vertical = 20.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally,
                             ) {
-                                repeat(6) { BrewSkeletonCard() }
+                                LinearProgressIndicator(
+                                    modifier = Modifier.fillMaxWidth(0.4f).height(2.dp),
+                                    color = BrewChat,
+                                    trackColor = BrewBorder,
+                                )
+                                Spacer(Modifier.height(12.dp))
+                                Text(
+                                    stringResource(R.string.plugin_center_loading),
+                                    color = BrewMuted,
+                                    fontSize = 12.sp,
+                                )
                             }
                         }
                     }
                     // ③ 精选榜单（2026-11-23 版一化：Chrome 商店式 2 列网格大卡）：
-                    // 榜单顺序 = 榜优先级 + 名次；**跟随类型/分类过滤**（2026-11-23 用户反馈
-                    // 「选分类后精选区纹丝不动 = 没重新显示」）——先取 60 条再过滤再截 4 条。
+                    // 榜单顺序 = 榜优先级 + 名次；跟随通道 chips 过滤（2026-12-18 分类改版，
+                    // 分类维度从官方 16 类换成 Lab 七通道）——先取 60 条再过滤再截 4 条。
                     val topOk = topRank as? DshPluginIndex.Result.Ok
                     if (topOk != null) {
                         item(key = "featured") {
-                            val boards = remember(topOk, funcCategoryByName, selectedCategory, typeFilter, metaTick) {
+                            val boards = remember(topOk, featuredChannelByName, selectedChannel, metaTick) {
                                 DshPluginCenterSupport
-                                    .featured(topOk.index, { p -> isInstallable(p, metaHint(p)) }, limit = 60)
+                                    .featured(topOk.index, { p -> supportOf(p).supported }, limit = 60)
                                     .filter { e ->
-                                        val funcCat = funcCategoryByName[e.plugin.name]
-                                        (selectedCategory == null || funcCat == selectedCategory) &&
-                                            (typeFilter == null ||
-                                                PluginClassifier.fromIndex(e.plugin, metaHint(e.plugin)).target == typeFilter)
+                                        selectedChannel == null ||
+                                            featuredChannelByName[e.plugin.name]?.target == selectedChannel
                                     }
                                     .take(4)
                             }
@@ -663,7 +631,7 @@ internal fun PluginCenterPage(
                                                 Box(Modifier.weight(1f)) {
                                                     FeaturedCard(
                                                         e,
-                                                        funcCategory = funcCategoryByName[e.plugin.name],
+                                                        channel = featuredChannelByName[e.plugin.name]?.target,
                                                         onClick = { detail = e.plugin },
                                                         onInstall = { route ->
                                                             requestInstall(e.plugin, route)
@@ -696,7 +664,6 @@ internal fun PluginCenterPage(
                                 lastError = src.lastError,
                                 loading = busy,
                                 hasResult = results[src.url] is DshPluginIndex.Result.Ok,
-                                hiddenCount = hiddenCountBySource[src.url] ?: 0,
                                 onRemove = { sources = DshIndexSourceStore.remove(ctx, src.url) },
                             )
                         }
@@ -713,9 +680,9 @@ internal fun PluginCenterPage(
                             }
                             items(list, key = { "${src.url}|${it.name}|${it.versions.firstOrNull()?.version.orEmpty()}" }) { p ->
                                 val rec = remember(p) { DshPluginIndex.recommended(p) }
-                                val installed = remember(p, mcpIds, mcpVersionById, pkgSources) {
+                                val installed = remember(p, mcpIds, mcpVersionById, pkgSources, hostVersions) {
                                     DshPluginCenterSupport.installedState(
-                                        p.name, rec?.version, mcpIds, mcpVersionById, pkgSources,
+                                        p.name, rec?.version, mcpIds, mcpVersionById, pkgSources, hostVersions,
                                     )
                                 }
                                 Box(Modifier.padding(horizontal = 12.dp)) {
@@ -802,6 +769,26 @@ internal fun PluginCenterPage(
                             }
                             if (sections.isEmpty()) InstalledEmpty()
                         }
+                        // 宿主半插件（2026-12-17 第 2 步 B）：卸载 = 停翻译器（撤工具/提示词段）
+                        // + 删共享盘目录 + 移出台账；没有别的管理页，✕ 就放在这里。
+                        InstalledGroup(stringResource(R.string.plugin_center_installed_host, hostPlugins.size)) {
+                            hostPlugins.forEach { hp ->
+                                InstalledRow(label = hp.name, onRemove = {
+                                    scope.launch {
+                                        withContext(Dispatchers.IO) {
+                                            DshHostTarballInstaller.uninstall(ctx, hp.id)
+                                        }
+                                        reloadTick++
+                                        Toast.makeText(
+                                            ctx,
+                                            ctx.getString(R.string.plugin_center_uninstall_ok, hp.name),
+                                            Toast.LENGTH_SHORT,
+                                        ).show()
+                                    }
+                                })
+                            }
+                            if (hostPlugins.isEmpty()) InstalledEmpty()
+                        }
                     }
                 } else {
                     // 设置页（2026-11-23 设计稿三改，⚙ 进入）：添加索引源 + 源管理 + 查看已装。
@@ -833,7 +820,6 @@ internal fun PluginCenterPage(
                                     lastError = src.lastError,
                                     loading = busy,
                                     hasResult = results[src.url] is DshPluginIndex.Result.Ok,
-                                    hiddenCount = 0,
                                     onRemove = { sources = DshIndexSourceStore.remove(ctx, src.url) },
                                 )
                             }
@@ -891,6 +877,7 @@ internal fun PluginCenterPage(
                 PluginClassifier.Target.SIDEBAR -> stringResource(R.string.plugin_target_sidebar)
                 PluginClassifier.Target.WALLPAPER -> stringResource(R.string.plugin_target_wallpaper)
                 PluginClassifier.Target.THEME -> stringResource(R.string.plugin_target_theme)
+                PluginClassifier.Target.HOST -> stringResource(R.string.plugin_target_host)
                 else -> route.target.name
             },
             sourceHint = route.sourceHint.orEmpty(),
@@ -1178,6 +1165,51 @@ internal fun PluginCenterPage(
                             Toast.makeText(ctx, R.string.plugin_center_busy, Toast.LENGTH_SHORT).show()
                         }
                     }
+                    PluginClassifier.Target.HOST -> {
+                        // 宿主半插件直装（2026-12-17 第 2 步 B）：下载 npm/git 包 → 校验
+                        // dsh.bundle.patch + 挂载行 + 宿主入口 → 原子换入共享盘 dsh-plugins/<id>
+                        // → 记台账 → 拉起翻译器（工具接进 ToolRegistry 默认关、调用仍过审批）。
+                        // 装上但翻译器没拉起来（容器/Node 未装等）如实告知原因，不假装成功。
+                        if (!importingHost) {
+                            importingHost = true
+                            Toast.makeText(ctx, R.string.plugin_center_host_start, Toast.LENGTH_SHORT).show()
+                            scope.launch {
+                                val rec = DshPluginIndex.recommended(plugin)
+                                val result = DshHostTarballInstaller.install(
+                                    ctx,
+                                    plugin.name,
+                                    rec?.version.orEmpty(),
+                                    rec?.source,
+                                    DshPluginCenterSupport.prettyPkgName(plugin.title?.display("zh") ?: plugin.name),
+                                    onEvent = { e -> downloadStatusText(ctx, e)?.let { installStatus = it } },
+                                )
+                                importingHost = false
+                                installStatus = null
+                                when (result) {
+                                    is DshHostTarballInstaller.InstallResult.Ok -> {
+                                        val msg = if (result.started) {
+                                            ctx.getString(R.string.plugin_center_host_ok, result.name)
+                                        } else {
+                                            ctx.getString(
+                                                R.string.plugin_center_host_ok_not_running,
+                                                result.name,
+                                                result.startError.orEmpty(),
+                                            )
+                                        }
+                                        Toast.makeText(ctx, msg, Toast.LENGTH_LONG).show()
+                                        reloadTick++ // 已装台账快照重读
+                                    }
+                                    is DshHostTarballInstaller.InstallResult.Fail -> Toast.makeText(
+                                        ctx,
+                                        ctx.getString(R.string.plugin_center_host_fail, localizeFailReason(ctx, result.reason)),
+                                        Toast.LENGTH_LONG,
+                                    ).show()
+                                }
+                            }
+                        } else {
+                            Toast.makeText(ctx, R.string.plugin_center_busy, Toast.LENGTH_SHORT).show()
+                        }
+                    }
                     else -> Unit // 其余目标不给安装按钮，这里是兜底
                 }
             },
@@ -1188,14 +1220,14 @@ internal fun PluginCenterPage(
     val detailPlugin = detail
     if (detailPlugin != null) {
         val rec = remember(detailPlugin) { DshPluginIndex.recommended(detailPlugin) }
-        val installed = remember(detailPlugin, mcpIds, mcpVersionById, pkgSources) {
+        val installed = remember(detailPlugin, mcpIds, mcpVersionById, pkgSources, hostVersions) {
             DshPluginCenterSupport.installedState(
-                detailPlugin.name, rec?.version, mcpIds, mcpVersionById, pkgSources,
+                detailPlugin.name, rec?.version, mcpIds, mcpVersionById, pkgSources, hostVersions,
             )
         }
         PluginDetailPage(
             plugin = detailPlugin,
-            funcCategory = funcCategoryByName[detailPlugin.name],
+            channel = featuredChannelByName[detailPlugin.name]?.target,
             installed = installed,
             metaTick = metaTick,
             onMetaChanged = { metaTick++ },
@@ -1222,6 +1254,7 @@ private fun localizeFailReason(ctx: android.content.Context, reason: String): St
         DshImportErrorCode.NO_SKILL -> ctx.getString(R.string.plugin_center_skill_fail_no_skill)
         DshImportErrorCode.SKILL_TOO_LARGE -> ctx.getString(R.string.plugin_center_skill_fail_too_large)
         DshImportErrorCode.NO_ENTRY -> ctx.getString(R.string.plugin_center_mcp_fail_no_entry)
+        DshImportErrorCode.NO_HOST_ENTRY -> ctx.getString(R.string.plugin_center_host_fail_no_entry)
         DshImportErrorCode.NOT_FOUND -> ctx.getString(R.string.plugin_center_fail_not_found)
         DshImportErrorCode.TOO_LARGE -> ctx.getString(R.string.plugin_center_fail_too_large)
         DshImportErrorCode.TIMEOUT -> ctx.getString(R.string.plugin_center_fail_timeout)
@@ -1268,8 +1301,10 @@ private fun briefFailReason(ctx: android.content.Context, error: String): String
 }
 
 /**
- * 索引源状态条（2026-11-22 商店化）：单行——状态点 + 域名 + 隐藏计数 + 移除。
+ * 索引源状态条（2026-11-22 商店化）：单行——状态点 + 域名 + 移除。
  * 旧版把搜索框和错误长文都塞在源头上（多源时搜索框重复出现），搜索已收拢为全局。
+ * 2026-12-16：「已隐藏 N 个」提示随「显示全部」一起撤下——不支持的插件不出现在中心里，
+ * 也不需要用「你还有 N 条看不到」去勾起用户。
  */
 @Composable
 private fun SourceBlock(
@@ -1277,7 +1312,6 @@ private fun SourceBlock(
     lastError: String?,
     loading: Boolean,
     hasResult: Boolean,
-    hiddenCount: Int,
     onRemove: () -> Unit,
 ) {
     Column(
@@ -1307,14 +1341,6 @@ private fun SourceBlock(
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
             )
-            if (hasResult && hiddenCount > 0) {
-                Text(
-                    stringResource(R.string.plugin_center_hidden_count, hiddenCount),
-                    color = BrewMuted,
-                    fontSize = 10.sp,
-                )
-                Spacer(Modifier.size(6.dp))
-            }
             Text(
                 stringResource(R.string.plugin_center_remove),
                 color = BrewAmber,
@@ -1352,13 +1378,12 @@ private fun PluginCard(
     onOpen: (DshPluginIndex.Plugin) -> Unit,
 ) {
     // 方案 A/B（2026-11-23）：卡片路由随补全缓存刷新——peek 的 Meta 对象作 remember key，
-    // npm 描述到位后 UNKNOWN → MCP/SKILL 的卡片安装钮自动亮起
+    // npm 清单到位后支持判定/安装钮随之刷新（2026-12-16：改走统一的 supportOf 清单判定）
     val cardMeta = DshPluginMetaCache.peek(plugin.name)
-    val route = remember(plugin, cardMeta) {
-        PluginClassifier.fromIndex(plugin, cardMeta?.description)
-    }
+    val support = remember(plugin, cardMeta) { DshPluginCenterSupport.supportOf(plugin, cardMeta) }
+    val route = support.route
     val rec = remember(plugin) { DshPluginIndex.recommended(plugin) }
-    val installable = isInstallable(plugin, cardMeta?.description)
+    val installable = support.supported
     // A0：兼容结论由纯函数给出；卡片只显示异常态，详情始终显示（见 showCompatBadge 注释）
     val compatBadge = remember(plugin) {
         DshPluginCenterSupport.compatInfo(plugin)
@@ -1375,8 +1400,8 @@ private fun PluginCard(
             .padding(horizontal = 12.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        // 头像：分类 emoji 图标（2026-11-23 五改恢复——用户说的「小图标」是标题旁
-        // 类型签里的 emoji，不是这个头像；头像保留）
+        // 头像（2026-12-18 分类改版）：优先显示**通道图标**——一眼看出这插件装成什么
+        // （壁纸/侧栏/主题…）。官方 16 类图标降级为兜底（通道判不出来的条目）。
         Box(
             modifier = Modifier
                 .size(38.dp)
@@ -1384,7 +1409,8 @@ private fun PluginCard(
                 .background(BrewInfo.copy(alpha = 0.14f)),
             contentAlignment = Alignment.Center,
         ) {
-            val catIcon = DshCategorySupport.icon(plugin.category)
+            val catIcon = DshChannelSupport.icon(route.target)
+                ?: DshCategorySupport.icon(plugin.category)
             if (catIcon != null) {
                 Icon(catIcon, contentDescription = null, tint = BrewInfo, modifier = Modifier.size(20.dp))
             } else {
@@ -1416,16 +1442,19 @@ private fun PluginCard(
                     PluginClassifier.Target.SIDEBAR -> TypeTag(R.string.plugin_type_sidebar, BrewPurple)
                     PluginClassifier.Target.WALLPAPER -> TypeTag(R.string.plugin_type_wallpaper, BrewCoral)
                     PluginClassifier.Target.THEME -> TypeTag(R.string.plugin_type_theme, BrewMagenta)
+                    PluginClassifier.Target.HOST -> TypeTag(R.string.plugin_type_host, BrewInfo)
                     else -> {}
                 }
             }
-            // 一行元信息：作者 · 分类 · ★热度 · 版本（取代旧的作者行+元信息行两行碎文本）
+            // 一行元信息：作者 · 官方分类 · ★热度 · 版本（取代旧的作者行+元信息行两行碎文本）
             val meta = buildList {
                 plugin.author?.let { add(it) }
-                // 分类显示本地化名（16 类官方体系），未收录 key 回退索引自带名/原文
+                // 官方 16 类（2026-12-18 分类改版后降级为副标签）：它回答的是
+                // 「这插件在 dsh 生态里属哪类业务」，不再是主分类维度，但信息不丢。
+                // 放在括号里与作者/热度区分层级——主分类（通道）已在标题旁类型签显示。
                 plugin.category?.let { c ->
                     val res = DshCategorySupport.labelRes(c)
-                    add(if (res != null) stringResource(res) else c)
+                    add("（${if (res != null) stringResource(res) else c}）")
                 }
                 plugin.sortValues["stars"]?.let { add("★ ${formatCount(it)}") }
                 rec?.let { add(it.version) }
@@ -1713,18 +1742,6 @@ private fun InstallConfirmDialog(
     }
 }
 
-/**
- * 插件是否「有安装出口」——能落到 MCP / Skill 受管通道，或桌宠造型可提取（pet.skin 插座），
- * 或侧栏面板可提取信息卡（sidepanel.section 插座）。
- * 🚨 单一判据：过滤列表和卡片按钮共用它，避免「列表里出现了却没有安装按钮」的割裂。
- */
-private fun isInstallable(p: DshPluginIndex.Plugin, descriptionHint: String? = null): Boolean {
-    val t = PluginClassifier.fromIndex(p, descriptionHint).target
-    return t == PluginClassifier.Target.MCP || t == PluginClassifier.Target.SKILL ||
-        t == PluginClassifier.Target.PET_SKIN || t == PluginClassifier.Target.SIDEBAR ||
-        t == PluginClassifier.Target.WALLPAPER || t == PluginClassifier.Target.THEME
-}
-
 /** 热度数字缩写：80566 → 80.5k，1169441 → 1.2m；保持短，避免卡片被撑宽。 */
 private fun formatCount(v: Double): String {
     if (!v.isFinite() || v <= 0.0) return "0"
@@ -1914,6 +1931,7 @@ private fun RouteLines(route: PluginClassifier.Route, installable: Boolean) {
                 PluginClassifier.Target.SIDEBAR -> stringResource(R.string.plugin_target_sidebar)
                 PluginClassifier.Target.WALLPAPER -> stringResource(R.string.plugin_target_wallpaper)
                 PluginClassifier.Target.THEME -> stringResource(R.string.plugin_target_theme)
+                PluginClassifier.Target.HOST -> stringResource(R.string.plugin_target_host)
                 PluginClassifier.Target.GUARD_MAPPING -> stringResource(R.string.plugin_target_guard)
                 PluginClassifier.Target.DESKTOP_ONLY -> stringResource(R.string.plugin_target_desktop)
                 PluginClassifier.Target.UNKNOWN -> stringResource(R.string.plugin_target_unknown)
@@ -1939,35 +1957,37 @@ private fun RouteLines(route: PluginClassifier.Route, installable: Boolean) {
     }
 }
 
-/** ① 分类 chips 行：全部 + 各分类（条数）+ 尾随过滤 chip（仅可安装/显示全部），横向滑动。 */
+/**
+ * ① 通道 chips 行（2026-12-18 分类改版）：全部 + Lab 七通道（带条数），横向滑动。
+ *
+ * 条数口径：该通道下**当前可装**的插件数。exact=false（计数含索引线索猜测的部分，
+ * 或还有插件没核验完）时在数字后加「~」，如实表示这是**下限**而不是定论——
+ * 不用另起一行解释，用户扫一眼就知道这个数还会涨。
+ */
 @Composable
-private fun CategoryChipRow(
-    chips: List<DshPluginCenterSupport.CategoryChip>,
-    selected: String?,
-    onSelect: (String?) -> Unit,
-    trailingLabel: String,
-    onTrailing: () -> Unit,
+private fun ChannelChipRow(
+    chips: List<DshPluginCenterSupport.ChannelChip>,
+    selected: PluginClassifier.Target?,
+    onSelect: (PluginClassifier.Target?) -> Unit,
 ) {
+    val total = remember(chips) { chips.sumOf { it.count } }
     LazyRow(
         horizontalArrangement = Arrangement.spacedBy(6.dp),
         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
     ) {
         item(key = "all") {
-            ChipBox(label = stringResource(R.string.plugin_center_cat_all), selected = selected == null) {
+            ChipBox(label = "${stringResource(R.string.plugin_center_cat_all)} $total", selected = selected == null) {
                 onSelect(null)
             }
         }
-        items(chips, key = { it.key }) { c ->
-            // chip 带分类矢量图标（收录的 16 类才有专属图标；标题用索引自带本地化名）
+        items(chips, key = { it.target.name }) { c ->
+            val res = DshChannelSupport.labelRes(c.target)
+            val title = if (res != null) stringResource(res) else c.target.name
             ChipBox(
-                label = "${c.title} ${c.count}",
-                icon = DshCategorySupport.icon(c.key),
-                selected = selected == c.key,
-            ) { onSelect(c.key) }
-        }
-        item(key = "trailing") {
-            // 分隔 + 尾随过滤 chip：与分类 chips 在同一行（2026-11-22 从顶部按钮条撤下）
-            ChipBox(label = trailingLabel, selected = false, onClick = onTrailing)
+                label = if (c.exact) "$title ${c.count}" else "$title ~${c.count}",
+                icon = DshChannelSupport.icon(c.target),
+                selected = selected == c.target,
+            ) { onSelect(c.target) }
         }
     }
 }
@@ -2005,14 +2025,15 @@ private fun ChipBox(
 @Composable
 private fun FeaturedCard(
     entry: DshPluginCenterSupport.FeaturedEntry,
-    funcCategory: String?,
+    channel: PluginClassifier.Target?,
     onClick: () -> Unit,
     onInstall: (PluginClassifier.Route) -> Unit,
 ) {
     val p = entry.plugin
     // 方案 A（2026-11-23）：peek 的 Meta 对象作为 remember key——补全到位后路由/安装钮随之刷新
     val cardMeta = DshPluginMetaCache.peek(p.name)
-    val route = remember(p, cardMeta) { PluginClassifier.fromIndex(p, cardMeta?.description) }
+    val support = remember(p, cardMeta) { DshPluginCenterSupport.supportOf(p, cardMeta) }
+    val route = support.route
     Box {
         Column(
             modifier = Modifier
@@ -2024,10 +2045,10 @@ private fun FeaturedCard(
                 .padding(12.dp),
         ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            // 图标三级兜底（2026-11-23 修「精选没图标」）：功能索引反查 16 类矢量图标
-            // → 榜单专属图标 → 标题首字符。top-rank 的 category 是榜单名，不是功能分类。
-            val icon = remember(p, funcCategory, entry.boardKey) {
-                funcCategory?.let { DshCategorySupport.icon(it) }
+            // 图标三级兜底（2026-12-18 分类改版）：Lab 通道图标（首选，一眼看出装成什么）
+            // → 榜单专属图标 → 标题首字符。top-rank 的 category 是榜单名，不是通道。
+            val icon = remember(p, channel, entry.boardKey) {
+                DshChannelSupport.icon(channel)
                     ?: DshCategorySupport.topRankIcon(entry.boardKey)
             }
             Box(
@@ -2109,7 +2130,7 @@ private fun FeaturedCard(
                     modifier = Modifier.weight(1f),
                 )
             }
-            if (isInstallable(p, cardMeta?.description)) {
+            if (support.supported) {
                 ActionPill(
                     label = stringResource(R.string.plugin_center_install),
                     container = BrewChat,
@@ -2135,7 +2156,7 @@ private fun FeaturedCard(
 @Composable
 private fun PluginDetailPage(
     plugin: DshPluginIndex.Plugin,
-    funcCategory: String?,
+    channel: PluginClassifier.Target?,
     installed: DshPluginCenterSupport.InstalledState?,
     metaTick: Int,
     onMetaChanged: () -> Unit = {},
@@ -2148,27 +2169,14 @@ private fun PluginDetailPage(
     // 结果（含负缓存）经 metaTick 触发 route 重算——UNKNOWN 被二级定性后，
     // 可装目标的安装钮直接亮起，桌面独占硬否定照旧隐藏。
     val meta = remember(plugin.name, metaTick) { DshPluginMetaCache.peek(plugin.name) }
-    val route = remember(plugin, meta) {
-        val manifestRoute = meta?.packageJson?.let {
-            PluginClassifier.fromManifest(plugin, it, null)
-        }
-        val base = PluginClassifier.fromIndex(plugin, meta?.description)
-        if (manifestRoute != null && manifestRoute.target != PluginClassifier.Target.UNKNOWN) {
-            manifestRoute
-        } else {
-            base
-        }
-    }
+    // 支持判定与列表同口径（DshPluginCenterSupport.supportOf：清单优先、索引兜底），
+    // 这个页面就是「为什么它出现在中心里」的说明页，所以 route 必须与过滤用的是同一份。
+    val support = remember(plugin, meta) { DshPluginCenterSupport.supportOf(plugin, meta) }
+    val route = support.route
     val rec = remember(plugin) { DshPluginIndex.recommended(plugin) }
     // A0：详情页无条件展示兼容结论（含兼容态与证据级别），卡片只展示异常态
     val compat = remember(plugin) { DshPluginCenterSupport.compatInfo(plugin) }
-    // 安装钮判据与列表同口径（六条安装通道），但用本页二级定性后的 route
-    val installable = route.target == PluginClassifier.Target.MCP ||
-        route.target == PluginClassifier.Target.SKILL ||
-        route.target == PluginClassifier.Target.PET_SKIN ||
-        route.target == PluginClassifier.Target.SIDEBAR ||
-        route.target == PluginClassifier.Target.WALLPAPER ||
-        route.target == PluginClassifier.Target.THEME
+    val installable = support.supported
     LaunchedEffect(plugin.name) {
         if (meta == null && plugin.versions.firstOrNull()?.source is DshPluginIndex.Source.Npm) {
             DshPluginMetaCache.probeManifest(ctx, plugin)
@@ -2176,10 +2184,9 @@ private fun PluginDetailPage(
         }
     }
     val dateFormat = remember { SimpleDateFormat("yyyy-MM-dd", Locale.US) }
-    // 图标三级兜底（与 FeaturedCard 同款）：功能索引反查分类 → 索引自带 category → 标题首字符
-    val heroIcon = remember(plugin, funcCategory) {
-        funcCategory?.let { DshCategorySupport.icon(it) }
-            ?: DshCategorySupport.icon(plugin.category)
+    // 图标三级兜底（2026-12-18 分类改版）：Lab 通道图标（首选）→ 官方 16 类图标 → 标题首字符
+    val heroIcon = remember(plugin, channel) {
+        DshChannelSupport.icon(channel) ?: DshCategorySupport.icon(plugin.category)
     }
 
     Dialog(
@@ -2251,8 +2258,11 @@ private fun PluginDetailPage(
                                 maxLines = 2,
                                 overflow = TextOverflow.Ellipsis,
                             )
-                            funcCategory?.let { cat ->
-                                DshCategorySupport.labelRes(cat)?.let { res ->
+                            // 通道名（2026-12-18 分类改版）：标题下第一行显示
+                            // 「装成什么」（壁纸/侧栏/主题…）——这是用户真正要问的问题。
+                            // 官方 16 类降级到下面的 meta 行（插件在 dsh 生态里属哪类业务）。
+                            channel?.let { ch ->
+                                DshChannelSupport.labelRes(ch)?.let { res ->
                                     Text(
                                         stringResource(res),
                                         color = BrewCoral,
@@ -2320,6 +2330,52 @@ private fun PluginDetailPage(
                             // 而不是只看到一句无法复核的「不兼容」。
                             c.detail?.let { reason ->
                                 Text(reason, color = BrewMuted, fontSize = 11.sp)
+                            }
+                        }
+                    }
+                }
+                // ── P0 L0 清单翻译（2026-12-16）：判定依据 + 清单事实 ──
+                // 有清单就明写「依据是 package.json 的哪些字段」，没清单就写「按索引线索推断」，
+                // 并且如实写出客户端半/宿主依赖——不把「猜的」和「读到的」混在一起。
+                item(key = "manifest") {
+                    val facts = remember(plugin.name, meta?.packageJson) {
+                        DshPluginCenterSupport.factsOf(plugin.name, meta?.packageJson)
+                    }
+                    Column(Modifier.padding(top = 12.dp)) {
+                        Text(
+                            stringResource(R.string.plugin_center_manifest_title),
+                            color = BrewTextBright,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Text(
+                            stringResource(
+                                if (support.basis == DshPluginCenterSupport.Basis.MANIFEST) {
+                                    R.string.plugin_center_manifest_basis_manifest
+                                } else {
+                                    R.string.plugin_center_manifest_basis_index
+                                },
+                            ),
+                            color = BrewMuted,
+                            fontSize = 11.sp,
+                            modifier = Modifier.padding(top = 2.dp),
+                        )
+                        if (facts != null) {
+                            Text(
+                                if (facts.hasClientEntry) {
+                                    stringResource(R.string.plugin_center_manifest_client_web, facts.clientInject.size)
+                                } else {
+                                    stringResource(R.string.plugin_center_manifest_client_none)
+                                },
+                                color = BrewMuted,
+                                fontSize = 11.sp,
+                            )
+                            if (facts.hostModules.isNotEmpty()) {
+                                Text(
+                                    stringResource(R.string.plugin_center_manifest_host, facts.hostModules.size),
+                                    color = BrewMuted,
+                                    fontSize = 11.sp,
+                                )
                             }
                         }
                     }
@@ -2501,6 +2557,22 @@ private fun PluginDetailPage(
                                 Text(
                                     stringResource(R.string.plugin_center_runtime_stub_warn),
                                     color = BrewWarning,
+                                    fontSize = 11.sp,
+                                )
+                            }
+                            if (diag.unsupportedServiceCount > 0) {
+                                Text(
+                                    stringResource(
+                                        R.string.plugin_center_runtime_refused,
+                                        diag.unsupportedServiceCount,
+                                    ),
+                                    color = BrewMuted,
+                                    fontSize = 11.sp,
+                                    modifier = Modifier.padding(top = 2.dp),
+                                )
+                                Text(
+                                    stringResource(R.string.plugin_center_runtime_refused_warn),
+                                    color = BrewMuted,
                                     fontSize = 11.sp,
                                 )
                             }

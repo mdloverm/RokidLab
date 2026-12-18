@@ -73,6 +73,15 @@ enum class DecisionOrigin {
     GROUP_SCOPE,
 
     /**
+     * **计划模式（只读期）**下调用了非只读工具（[PlanModeGuard]，2026-12-16 v12）。
+     *
+     * 与 [GROUP_SCOPE] 的分层：那是分组配置（长期、按组），这是会话级临时模式
+     * （调研阶段、出计划后由用户批准退出）。两处都可能拒，但出处不同 ——
+     * 合进一个 origin 会让「计划模式被拦」的拒绝把用户引去分组设置里找原因。
+     */
+    PLAN_MODE,
+
+    /**
      * 无人值守（定时自主任务）下调用了不在 [com.rokidlab.phone.ai.ToolRegistry.unattendedToolNames]
      * 白名单里的工具。装配侧本就只下发只读∪媒体白名单，此闸门防的是「模型凭记忆调出没下发的工具」。
      */

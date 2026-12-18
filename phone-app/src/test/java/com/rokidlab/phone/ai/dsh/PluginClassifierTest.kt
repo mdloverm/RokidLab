@@ -147,14 +147,16 @@ class PluginClassifierTest {
     }
 
     @Test
-    fun `有 dsh bundle 但无可识别声明时保持 LOW 不猜`() {
+    fun `有 dsh bundle 且仅宿主半时走宿主通道而不是猜其他通道`() {
+        // 2026-12-17 第 2 步 B：bundle patch + 无 client 入口 = 宿主半可交内置翻译器运行，
+        // 不再是 UNKNOWN；但 patch 文本无可识别声明时不猜成 MCP/SKILL 等已有通道。
         val r = PluginClassifier.fromManifest(
             plugin("mystery"),
             """{"dsh":{"bundle":{"patch":"./p.yml"}}}""",
             "- id: x\n  name: '@example/mystery'",
         )
-        assertEquals(PluginClassifier.Target.UNKNOWN, r.target)
-        assertEquals(PluginClassifier.Confidence.LOW, r.confidence)
+        assertEquals(PluginClassifier.Target.HOST, r.target)
+        assertEquals(PluginClassifier.Confidence.MEDIUM, r.confidence)
     }
 
     // ═══════════════════ 来源提示（只展示，不是安装命令） ═══════════════════
@@ -342,5 +344,150 @@ class PluginClassifierTest {
             patchText = null,
         )
         assertEquals(PluginClassifier.Target.MCP, r.target)
+    }
+
+    // ═══════════════════ L0 清单翻译（2026-12-16）：结构化字段，不扫原文 ═══════════════════
+
+    @Test
+    fun `清单 dsh_client_inject 依赖侧栏模块升 HIGH 判 SIDEBAR`() {
+        // 真实样本形状（dsh-better-sidebar 0.35.1）：keywords 为空，只有 dsh.client.inject
+        // 声明依赖 @deepseek-ai/dsh-client-ui-sidebar-right——结构性依赖，不是命名习惯
+        val r = PluginClassifier.fromManifest(
+            plugin("dsh-better-sidebar"),
+            """{
+              "name": "dsh-better-sidebar",
+              "main": "lib/index.js",
+              "exports": {".": "./lib/index.js", "./client": "./lib/client.js"},
+              "dsh": {
+                "bundle": {"patch": "./cordis.patch.yml"},
+                "client": {"inject": ["@deepseek-ai/dsh-client-ui-sidebar-right"], "platform": "web"}
+              }
+            }""",
+            patchText = null,
+        )
+        assertEquals(PluginClassifier.Target.SIDEBAR, r.target)
+        assertEquals(PluginClassifier.Confidence.HIGH, r.confidence)
+    }
+
+    @Test
+    fun `清单 keywords 含 sidebar 是 MEDIUM 侧栏线索`() {
+        val r = PluginClassifier.fromManifest(
+            plugin("dsh-posterflow-ai"),
+            """{"name":"dsh-posterflow-ai","keywords":["dsh-plugin","sidebar"],
+                "dsh":{"bundle":{"patch":"./cordis.patch.yml"},"client":{"platform":"web"}},
+                "exports":{".":"./lib/index.js","./client":"./lib/client.js"}}""",
+            patchText = null,
+        )
+        assertEquals(PluginClassifier.Target.SIDEBAR, r.target)
+        assertEquals(PluginClassifier.Confidence.MEDIUM, r.confidence)
+    }
+
+    @Test
+    fun `描述提到 dark theme 不再误判成主题包`() {
+        // 旧版 fromManifest 把 packageJson 原文当 haystack 扫 THEME_WORDS（含裸 "theme"）——
+        // 「支持深色主题」这种描述会被判成主题包，正是分类「像编的」的来源
+        val r = PluginClassifier.fromManifest(
+            plugin("dsh-plugin-foo"),
+            """{"name":"dsh-plugin-foo","description":"Adds a floating widget that supports dark theme and light theme",
+                "dsh":{"bundle":{"patch":"./cordis.patch.yml"},"client":{"platform":"web"}},
+                "exports":{".":"./lib/index.js","./client":"./lib/client.js"}}""",
+            patchText = null,
+        )
+        assertEquals(PluginClassifier.Target.UNKNOWN, r.target)
+    }
+
+    @Test
+    fun `keywords 含 skills 的技能管理器不算技能包`() {
+        // 真实形状（@michengai/dsh-skills-manager）：keywords 有 skill/skills，
+        // 但它是「技能管理器」不是「技能包」——技能包只认清单里随包的 SKILL.md
+        val r = PluginClassifier.fromManifest(
+            plugin("@michengai/dsh-skills-manager"),
+            """{"name":"@michengai/dsh-skills-manager","keywords":["dsh-plugin","skill","skills","agent-skills"],
+                "dsh":{"bundle":{"patch":"./cordis.patch.yml"},"client":{"inject":["@deepseek-ai/dsh-client-ui-slots"],"platform":"web"}},
+                "exports":{".":"./lib/index.js","./client":"./lib/client.js"}}""",
+            patchText = null,
+        )
+        assertEquals(PluginClassifier.Target.UNKNOWN, r.target)
+    }
+
+    @Test
+    fun `清单 files 声明 SKILL_md 才是技能包`() {
+        val r = PluginClassifier.fromManifest(
+            plugin("weather"),
+            """{"name":"weather","files":["SKILL.md"],"exports":{".":"./index.js"}}""",
+            patchText = null,
+        )
+        assertEquals(PluginClassifier.Target.SKILL, r.target)
+        assertEquals(PluginClassifier.Confidence.HIGH, r.confidence)
+    }
+
+    @Test
+    fun `MCP 只认 bin 或依赖或包名 keywords 含 mcp 不算`() {
+        // MCP 市场类插件（keywords: mcp/mcp-server）不是 MCP server
+        val market = PluginClassifier.fromManifest(
+            plugin("dsh-tool-market"),
+            """{"name":"dsh-tool-market","keywords":["dsh-plugin","mcp","mcp-server","marketplace"],
+                "dsh":{"bundle":{"patch":"./cordis.patch.yml"},"client":{"platform":"web"}},
+                "exports":{".":"./lib/index.js","./client":"./lib/client.js"}}""",
+            patchText = null,
+        )
+        assertEquals(PluginClassifier.Target.UNKNOWN, market.target)
+
+        val bin = PluginClassifier.fromManifest(
+            plugin("dsh-mcp-connector"),
+            """{"name":"dsh-mcp-connector","bin":{"dsh-mcp-cli-bridge":"lib/cli.js"}}""",
+            patchText = null,
+        )
+        assertEquals(PluginClassifier.Target.MCP, bin.target)
+    }
+
+    @Test
+    fun `仅宿主半（无 client 入口）走宿主通道而不是猜通道`() {
+        // 2026-12-17 第 2 步 B：清单声明 dsh.bundle.patch + 无 client 入口 → HOST（内置翻译器运行）
+        val r = PluginClassifier.fromManifest(
+            plugin("dsh-whale-widget"),
+            """{"name":"dsh-whale-widget","description":"余额小鲸鱼挂件","main":"lib/index.js",
+                "dsh":{"bundle":{"patch":"./cordis.patch.yml"}}}""",
+            patchText = null,
+        )
+        assertEquals(PluginClassifier.Target.HOST, r.target)
+        assertEquals(PluginClassifier.Confidence.MEDIUM, r.confidence)
+        assertTrue(r.reason.contains("仅宿主半"))
+    }
+
+    @Test
+    fun `同时带 client 入口的通用插件不走宿主通道`() {
+        // 客户端半跑不了的通用插件装上也是半残 → 仍是 UNKNOWN（不给安装钮）
+        val r = PluginClassifier.fromManifest(
+            plugin("dsh-cost-meter"),
+            """{"name":"dsh-cost-meter","main":"lib/index.js",
+                "exports":{".":"./lib/index.js","./client":"./lib/client.js"},
+                "dsh":{"bundle":{"patch":"./cordis.patch.yml"},"client":{"platform":"web"}}}""",
+            patchText = null,
+        )
+        assertEquals(PluginClassifier.Target.UNKNOWN, r.target)
+    }
+
+    @Test
+    fun `宿主半遇桌面宿主服务仍是硬否定 即使有 bundle patch`() {
+        val r = PluginClassifier.fromManifest(
+            plugin("dsh-whale-widget"),
+            """{"name":"dsh-whale-widget","main":"lib/index.js",
+                "dsh":{"bundle":{"patch":"./cordis.patch.yml"}}}""",
+            patchText = "- insert:\n    - id: ui\n      name: dsh-web-app\n      inject: [ctx.slots]",
+        )
+        assertEquals(PluginClassifier.Target.DESKTOP_ONLY, r.target)
+        assertEquals(PluginClassifier.Confidence.HIGH, r.confidence)
+    }
+
+    @Test
+    fun `普通 npm 包无 dsh 声明时不被当成宿主插件`() {
+        // 只有 main、无 dsh.bundle.patch 的普通包不能装进翻译器（patch 缺失 → 无挂载行）
+        val r = PluginClassifier.fromManifest(
+            plugin("plain-lib"),
+            """{"name":"plain-lib","main":"index.js"}""",
+            patchText = null,
+        )
+        assertEquals(PluginClassifier.Target.UNKNOWN, r.target)
     }
 }

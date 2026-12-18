@@ -627,16 +627,20 @@ fun BrutalTextField(
 // ── 骨架屏（2026-12-14）：列表首载占位，替代「标题栏下大片空白」──────────────
 // 动画语言沿用 §五「安装中脉冲」：alpha 呼吸 800ms，不引第三方 shimmer 库。
 
-/** 单条骨架线：固定 BrewPanel 底 + BrewBorder 色 alpha 呼吸脉冲。
- *  [fixedWidth] 给定则画定宽块（图标位），否则按 [widthFraction] 占满行宽比例。 */
+/**
+ * 骨架呼吸 alpha（0.35↔0.9，800ms 往返）。
+ *
+ * 🚨 **全组共用一个 transition**（2026-12-18 修）：此前 [BrewSkeletonLine] 每条线各自
+ * `rememberInfiniteTransition`，一张卡 3 条线 + 6 张卡 = 18 个独立动画，各自带随机起始相位
+ * ⇒ 视觉上「每块砖头各自闪」，用户反馈的**割裂感**就是这么来的。
+ * 现在由 [BrewSkeletonCard] 算一次、往下传，6 张卡的呼吸**同起同落**，是一整片整体的律动。
+ *
+ * @param pulse 当前呼吸 alpha（0.35~0.9）；null = 本组件自己驱动（独立使用时）。
+ */
 @Composable
-internal fun BrewSkeletonLine(
-    modifier: Modifier = Modifier,
-    widthFraction: Float = 1f,
-    height: Dp = 12.dp,
-    fixedWidth: Dp? = null,
-) {
-    val pulse by rememberInfiniteTransition(label = "skeleton").animateFloat(
+internal fun rememberSkeletonPulse(pulse: Float? = null): Float {
+    if (pulse != null) return pulse
+    val animated by rememberInfiniteTransition(label = "skeleton").animateFloat(
         initialValue = 0.35f,
         targetValue = 0.9f,
         animationSpec = infiniteRepeatable(
@@ -645,6 +649,21 @@ internal fun BrewSkeletonLine(
         ),
         label = "skeleton-alpha",
     )
+    return animated
+}
+
+/** 单条骨架线：固定 BrewPanel 底 + BrewBorder 色 alpha 呼吸脉冲。
+ *  [fixedWidth] 给定则画定宽块（图标位），否则按 [widthFraction] 占满行宽比例。
+ *  [pulse] 由调用方传入共享呼吸值（同组同相位）；null = 自行驱动。 */
+@Composable
+internal fun BrewSkeletonLine(
+    modifier: Modifier = Modifier,
+    widthFraction: Float = 1f,
+    height: Dp = 12.dp,
+    fixedWidth: Dp? = null,
+    pulse: Float? = null,
+) {
+    val alpha = rememberSkeletonPulse(pulse)
     val sizeModifier = if (fixedWidth != null) {
         Modifier.width(fixedWidth).height(height)
     } else {
@@ -655,24 +674,58 @@ internal fun BrewSkeletonLine(
             .then(sizeModifier)
             .clip(BrewShapeMedium)
             .background(BrewPanel)
-            .border(1.dp, BrewBorder.copy(alpha = pulse), BrewShapeMedium),
+            .border(1.dp, BrewBorder.copy(alpha = alpha), BrewShapeMedium),
     )
 }
 
-/** 卡片式骨架块：图标方 + 两行文字（对应 AppListItem / 插件卡片的形状语言）。 */
+/** 卡片式骨架块：图标方 + 两行文字（对应 AppListItem / 插件卡片的形状语言）。
+ *  整组卡共用一个呼吸相位（见 [rememberSkeletonPulse] 的说明）。 */
 @Composable
 internal fun BrewSkeletonCard(modifier: Modifier = Modifier) {
+    val pulse = rememberSkeletonPulse()
     Row(
         modifier = modifier
             .fillMaxWidth()
             .padding(vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        BrewSkeletonLine(height = 44.dp, fixedWidth = 44.dp)
+        BrewSkeletonLine(height = 44.dp, fixedWidth = 44.dp, pulse = pulse)
         Spacer(Modifier.width(12.dp))
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            BrewSkeletonLine(widthFraction = 0.6f, height = 13.dp)
-            BrewSkeletonLine(widthFraction = 0.4f, height = 11.dp)
+            BrewSkeletonLine(widthFraction = 0.6f, height = 13.dp, pulse = pulse)
+            BrewSkeletonLine(widthFraction = 0.4f, height = 11.dp, pulse = pulse)
+        }
+    }
+}
+
+/**
+ * 列表首载的**整组**骨架：多张卡共用一个呼吸相位（同起同落，不闪成散沙）。
+ *
+ * ⚠️ 必须用本函数而不是多次调用 [BrewSkeletonCard]：后者每张卡各算一次共享值 ⇒
+ * N 张卡 = N 个 transition ⇒ 又回到「各自闪」的割裂相。
+ */
+@Composable
+internal fun BrewSkeletonList(
+    modifier: Modifier = Modifier,
+    count: Int = 5,
+) {
+    val pulse = rememberSkeletonPulse()
+    Column(
+        modifier = modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        repeat(count) {
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                BrewSkeletonLine(height = 44.dp, fixedWidth = 44.dp, pulse = pulse)
+                Spacer(Modifier.width(12.dp))
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    BrewSkeletonLine(widthFraction = 0.6f, height = 13.dp, pulse = pulse)
+                    BrewSkeletonLine(widthFraction = 0.4f, height = 11.dp, pulse = pulse)
+                }
+            }
         }
     }
 }

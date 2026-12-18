@@ -630,6 +630,41 @@ class CxrLHiRokidSession(
 
     // —— 设备控制域（domain/DeviceControlService）——
     fun sendTtsToGlass(text: String): Int = deviceControl.sendTtsToGlass(text)
+
+    /**
+     * 播报并指定是否为一轮「最终回复」：`isFinal=true` 时眼镜端播完会请求续听
+     * （上行 [LinkProtocol.MARKER_CONTINUE_DIALOG] → 手机下发 `TTS_AudioFinished`
+     * → 官方 `startNewTalk` 重开拾音），用户无需再喊唤醒词直接说下一句。
+     * 计划模式语音回执等「播完就该用户说话」的场景用 true。
+     */
+    fun sendTtsToGlass(text: String, isFinal: Boolean): Int = deviceControl.sendTtsToGlass(text, isFinal)
+
+    /**
+     * 向眼镜官方对话气泡注入一条 Lab 正文（`TTS_Result` + 来源标记），不发声。
+     *
+     * 与播报（[sendTtsToGlass] / `tts_play`）是两条独立通道：官方对话框靠本帧显示文字，
+     * 缺它就只有声音没正文（真机 15:52「已进入计划模式」实证）。
+     * 规格与 `AiGlassesDelivery` 的最终回复显示帧一致（caps[0]=TTS_Result、caps[1]=正文、
+     * caps[2]=[LinkProtocol.AI_REPLY_MARK]，眼镜端据此区分 Lab 正文与官方回声）。
+     */
+    fun sendGlassReplyText(text: String): Int {
+        if (text.isBlank()) return -1
+        val link = cxrLink ?: return -2
+        return try {
+            val caps = Caps()
+            caps.write("TTS_Result")
+            caps.write(text)
+            caps.write(LinkProtocol.AI_REPLY_MARK)
+            // 与下行主链路共用 aiCmdLock 串行（同 sendGlassesProgress），避免与
+            // 正在下行的回复序列交错
+            val r = synchronized(aiCmdLock) { link.sendCustomCmd(LinkProtocol.CXR_CHANNEL_AI, caps) } ?: -3
+            Log.i(TAG, "sendGlassReplyText -> $r (${text.take(30)})")
+            r
+        } catch (e: Exception) {
+            Log.w(TAG, "sendGlassReplyText failed: ${e.message}")
+            -1
+        }
+    }
     fun stopTtsOnGlass(): Int = deviceControl.stopTtsOnGlass()
     fun stopPhoneMirrorOnGlasses(): Int = deviceControl.stopPhoneMirrorOnGlasses()
     fun installApk(apkFile: File, onInstallResult: ((Boolean) -> Unit)? = null) =
@@ -1735,6 +1770,16 @@ class CxrLHiRokidSession(
                         // 拍照+OCR+AI 全流程耗时数秒，同样切后台线程执行
                         appScope.launch(Dispatchers.IO) { startPhotoAsk() }
                     }
+                    LinkProtocol.TOPIC_DECISION_INPUT -> {
+                        // 2026-12-17 四类决策：眼镜端触摸板滑动/单击上行（binder 线程，仅改内存态+投帧）
+                        val f = capsToFieldList(data)
+                        val inputId = f.getOrNull(0)
+                        val action = f.getOrNull(1).orEmpty()
+                        val value = f.getOrNull(2).orEmpty()
+                        if (!inputId.isNullOrBlank()) {
+                            com.rokidlab.phone.ai.AskUserChannel.onDecisionInput(inputId, action, value)
+                        }
+                    }
                     LinkProtocol.TOPIC_TOOL_CONFIRM_RESULT -> {
                         // Phase 4：眼镜端工具确认结果回执（binder 线程，仅 countDown 无阻塞）
                         // 2026-12-04：ask_user 选择题也走本 topic，按 id 前缀分流——
@@ -1751,8 +1796,10 @@ class CxrLHiRokidSession(
                                     confirmId, yes, timedOut = verdict == "timeout"
                                 )
                             } else {
-                                // 工具确认：timeout 与 no 都按"没放行"处理（安全默认）
-                                toolConfirm.onResult(confirmId, yes)
+                                // 工具确认：timeout 与 no 都按"没放行"处理（安全默认）；
+                                // 2026-12-17：timeout 单独传给通道 —— 计划批准（pc-）要区分
+                                // 「超时」与「摇头放弃」，工具确认（tc-）口径保持不变
+                                toolConfirm.onResult(confirmId, yes, timedOut = verdict == "timeout")
                             }
                         }
                     }

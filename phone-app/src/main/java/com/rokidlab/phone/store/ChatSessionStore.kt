@@ -44,6 +44,31 @@ internal data class ChatSessionMeta(
      * 消息内容不受影响，与既有 systemPrompt 丢失同口径接受。
      */
     val groupId: String = "",
+    /**
+     * **计划模式**（只读调研期，2026-12-16 v12）：true = 本会话处于计划模式，
+     * 模型只能用只读工具调研并用 `update_plan` 出计划，经用户在上方横幅点「批准执行」/
+     * 「退出」才离开（见 `PlanMode`）。
+     *
+     * 存进索引（随会话走、按会话读），与 [systemPrompt] / [groupId] 同一种"会话配置"字段；
+     * 只在 true 时落盘（缺字段 = false）。已知留白同两者：索引损坏走重建时回到 false。
+     */
+    val planMode: Boolean = false,
+    /**
+     * **进入计划模式的时刻**（epoch ms，2026-12-17）：配合 [planMode] 用 ——
+     * 横幅用它区分「本模式内 `update_plan` 新出的计划」（任务卡 updatedAt ≥ 此时刻 ⇒
+     * 显示「计划已生成」+ 批准执行）与**上一任务的残留计划卡**（updatedAt < 此时刻 ⇒
+     * 显示「上次任务未完成」+ 继续/放弃，不误报「计划已生成」——否则刚切模式
+     * 一句话没说就跳出「计划已生成」，真机实测）。退出/未在计划模式 = 0。
+     * 只在 planMode=true 时随索引落盘（缺字段 = 0）。
+     */
+    val planModeSince: Long = 0,
+    /**
+     * **本会话不记忆**（临时对话，2026-12-17 记忆边界收口，对标 ChatGPT Temporary Chat /
+     * Gemini temporary chat）：true = 这一轮既不读也不写会话记忆（事件流），
+     * 也不注入/沉淀长期记忆与经验教训（见 `AiTurnPreparation` 的 `effectiveRecord` / `longTermOn`）。
+     * 仅 true 时落盘（缺字段 = false，老版本读到也不出错）。
+     */
+    val noMemory: Boolean = false,
 )
 
 /**
@@ -133,6 +158,9 @@ internal object ChatSessionStore {
                     messageCount = o.optInt("messageCount", 0),
                     systemPrompt = o.optString("systemPrompt"),
                     groupId = o.optString("groupId"),
+                    planMode = o.optBoolean("planMode", false),
+                    planModeSince = o.optLong("planModeSince", 0L),
+                    noMemory = o.optBoolean("noMemory", false),
                 )
             )
         }
@@ -153,6 +181,13 @@ internal object ChatSessionStore {
                     // 空串不落字段（绝大多数会话没设，老版本读到也不出错；缺字段 = 空）
                     if (s.systemPrompt.isNotBlank()) put("systemPrompt", s.systemPrompt)
                     if (s.groupId.isNotBlank()) put("groupId", s.groupId)
+                    // 计划模式（v12）：只在 true 时落字段（缺字段 = false，老版本读到也不出错）
+                    if (s.planMode) {
+                        put("planMode", true)
+                        if (s.planModeSince > 0) put("planModeSince", s.planModeSince)
+                    }
+                    // 临时对话（不记忆本会话）：只在 true 时落字段
+                    if (s.noMemory) put("noMemory", true)
                 }
             )
         }
@@ -205,6 +240,11 @@ internal object ChatSessionStore {
                 systemPrompt = "",
                 // 分组归属同上：只存在索引里，重建后回到「未分组」（见 ChatSessionMeta.groupId 注释）
                 groupId = "",
+                // 计划模式同上：只存在索引里，重建后回到普通模式（见 ChatSessionMeta.planMode 注释）
+                planMode = false,
+                planModeSince = 0L,
+                // 临时对话标记同样只存在索引里，重建后回到普通会话（会记忆）
+                noMemory = false,
             )
         }
         return sorted(metas)

@@ -53,6 +53,15 @@ class AgentTurnContext(
 
     /** 本轮分组人设（null = 没设）。与调用方的 sessionPrompt 在入口合并（见 [combinePrompts]） */
     val groupPrompt: String? = null,
+
+    /**
+     * **本轮是否处于计划模式**（只读期，2026-12-16 v12）：装配侧（工具面收窄 / 提示词段）
+     * 与执行侧（`PlanModeGuard`）同吃这一位 —— 轮首冻结，整轮不变。
+     *
+     * headless 轮默认 false（自主任务没有"计划模式"这个会话状态）；UI 泳道传 null 上下文时
+     * 由 `turnPlanMode(null)` 回退 `ChatStateHolder.currentSessionPlanMode()`。
+     */
+    val planMode: Boolean = false,
 ) {
     companion object {
 

@@ -22,14 +22,17 @@ import org.json.JSONObject
  * 🚨 背景事实：cdn.dsh.so 的审计索引（format:1）**所有插件 title/description 全空**
  * （13832 条实证）——[PluginClassifier.fromIndex] 只剩包名可看，92% 插件被判 UNKNOWN。
  * npm 源插件在 registry 上有完整描述与自定义字段（`dsh.bundle`），可以补全；
- * PC 抽样 60/60 可达。git 源（~1 万条）raw.githubusercontent.com 国内网络 36/40 超时，
- * 本期不拉——它们留给「探测安装」（方案 D，下载 tarball 后包内定性）。
+ * PC 抽样 60/60 可达。
  *
- * **为后期全面兼容留位**：
+ * **git 源走 jsDelivr 镜像（2026-12-18 实测）**：raw.githubusercontent.com 国内网络
+ * 36/40 超时，但 `cdn.jsdelivr.net/gh/{owner}/{repo}@{commit}/package.json` 可达——
+ * 12 个抽样 11 个返回真实清单（另 1 个是真 404），且 11/11 带 `dsh` 字段。
+ * 全量 9718 条 git 源都是 github.com + commit + 无子路径，URL 可确定拼接（见 [jsdelivrUrl]）。
+ * 之前「git 源拿不到清单、通道计数只是下限」的结论因此放开：git 与 npm 一样进补全。
+ *
  * - [Meta] 同时存 `description`（喂 [PluginClassifier.fromIndex] 的 descriptionHint）
  *   与 `packageJson`（喂 [PluginClassifier.fromManifest] 的二级定性）——一个请求两用；
- * - [probeManifest] 按 source 分策略：npm → registry /latest（本期）；git → 预留，
- *   后续接 tarball 内探测（方案 D）后同一个缓存槽直接复用。
+ * - [probeManifest] 按 source 分策略：npm → registry /latest；git → jsDelivr 镜像。
  *
  * 存储格式：`{filesDir}/dsh_meta_cache.json`，`{"name": {"d": 描述, "pj": package.json 原文}}`。
  * description 为 null 且无 pj 的「负缓存」条目表示「拉过但没有」（404/无描述），下次会话不再重试。
@@ -138,8 +141,10 @@ internal object DshPluginMetaCache {
     // ── 方案 A：批量补全描述 ──────────────────────────────────────────────
 
     /**
-     * 批量拉 npm registry 描述（并发 [CONCURRENCY]，只补 npm 源 + 内存里没有的插件）。
-     * 每 200 条落盘一次；进度经 [onProgress]（已完成/总数）回传 UI。
+     * 批量拉描述 + 清单（并发 [CONCURRENCY]，npm 走 registry、git 走 jsDelivr 镜像，
+     * 只补内存里没有/已过期的插件）。
+     * 进度每 50 条回传 UI（[onProgress]）；落盘每 200 条一次——全量 1.6 万条时
+     * 每次 flush 都重写整份 JSON，50 条一写会放大成几百次全量写盘。
      * 单条失败只影响该条（记负缓存），不中断批次。
      */
     suspend fun enrichBatch(
@@ -149,11 +154,17 @@ internal object DshPluginMetaCache {
     ): Unit = withContext(Dispatchers.IO) {
         ensureLoaded(ctx)
         val targets = plugins
-            .filter { it.versions.firstOrNull()?.source is DshPluginIndex.Source.Npm }
+            .filter { p ->
+                when (val src = p.versions.firstOrNull()?.source) {
+                    is DshPluginIndex.Source.Npm -> true
+                    is DshPluginIndex.Source.Git -> jsdelivrUrl(src) != null
+                    null -> false
+                }
+            }
             .distinctBy { it.name }
             .filter { m -> mem[m.name]?.let { !isExpired(it) } != true }
         if (targets.isEmpty()) return@withContext
-        Log.i(TAG, "enrichBatch: ${targets.size} npm plugins to fetch")
+        Log.i(TAG, "enrichBatch: ${targets.size} plugins to fetch")
         val sem = Semaphore(CONCURRENCY)
         val done = AtomicInteger(0)
         onProgress(0, targets.size)
@@ -161,10 +172,10 @@ internal object DshPluginMetaCache {
             targets.map { p ->
                 async {
                     sem.withPermit {
-                        fetchNpmMeta(ctx, p.name)
+                        fetchMeta(ctx, p)
                         val n = done.incrementAndGet()
                         if (n % 50 == 0 || n == targets.size) {
-                            flush(ctx)
+                            if (n % 200 == 0 || n == targets.size) flush(ctx)
                             onProgress(n, targets.size)
                         }
                     }
@@ -178,21 +189,25 @@ internal object DshPluginMetaCache {
     // ── 方案 B：单个懒探测（详情页用） ────────────────────────────────────
 
     /**
-     * 单插件探测：npm 源拉 registry /latest（描述 + package.json 原文一次拿全）；
-     * git 源本期直接给负缓存（网络不可达），为方案 D 留 tarball 内探测的扩展位。
-     * 返回本次探测后的最新 [Meta]（可能仍全空 = 负缓存）。
+     * 单插件探测：npm 源拉 registry /latest，git 源拉 jsDelivr 镜像的 package.json
+     * （描述 + 清单原文一次拿全）。返回本次探测后的最新 [Meta]（可能仍全空 = 负缓存）。
      */
     suspend fun probeManifest(ctx: Context, plugin: DshPluginIndex.Plugin): Meta = withContext(Dispatchers.IO) {
         ensureLoaded(ctx)
         val name = plugin.name
         mem[name]?.takeIf { !isExpired(it) }?.let { return@withContext it }
-        val meta = when (plugin.versions.firstOrNull()?.source) {
-            is DshPluginIndex.Source.Npm -> fetchNpmMeta(ctx, name)
-            else -> Meta() // git 源：负缓存（方案 D 接手）
-        }
+        val meta = fetchMeta(ctx, plugin)
         flush(ctx)
         meta
     }
+
+    /** 按 source 分派：npm → registry；git → jsDelivr 镜像；其余记负缓存。 */
+    private fun fetchMeta(ctx: Context, plugin: DshPluginIndex.Plugin): Meta =
+        when (val src = plugin.versions.firstOrNull()?.source) {
+            is DshPluginIndex.Source.Npm -> fetchNpmMeta(ctx, plugin.name)
+            is DshPluginIndex.Source.Git -> fetchGitMeta(ctx, plugin, src)
+            null -> Meta()
+        }
 
     /**
      * 拉一条 npm 元数据并写缓存（失败也写负缓存，避免每会话重试死包）。
@@ -215,5 +230,53 @@ internal object DshPluginMetaCache {
         }
         put(ctx, name, meta)
         return meta
+    }
+
+    /**
+     * 拉一条 git 源的 package.json（jsDelivr 镜像，见 [jsdelivrUrl]）。
+     * 404 / 网络失败一律记负缓存（24h 后可重试），不区分——上层只需要「有没有清单」。
+     */
+    private fun fetchGitMeta(
+        ctx: Context,
+        plugin: DshPluginIndex.Plugin,
+        src: DshPluginIndex.Source.Git,
+    ): Meta {
+        val url = jsdelivrUrl(src)
+        if (url == null) {
+            put(ctx, plugin.name, Meta())
+            return Meta()
+        }
+        val meta = runCatching {
+            val raw = HttpClient.getString(url, connectTimeout = 8000, readTimeout = 12000)
+            val o = JSONObject(raw)
+            Meta(
+                description = o.optString("description").takeIf { it.isNotBlank() },
+                packageJson = raw.takeIf { it.length <= 64 * 1024 },
+            )
+        }.getOrElse {
+            Log.d(TAG, "git meta fetch failed: ${plugin.name} ${it.message}")
+            Meta()
+        }
+        put(ctx, plugin.name, meta)
+        return meta
+    }
+
+    /**
+     * 拼 git 源的 jsDelivr 镜像清单地址；形态不合法（非 github.com / 缺 commit）返回 null。
+     *
+     * 形如 `https://cdn.jsdelivr.net/gh/{owner}/{repo}@{commit}/{path}package.json`。
+     * path 为空时不能拼出 `//package.json`（那是 301 重定向，对 000 式的连接失败不友好）。
+     */
+    internal fun jsdelivrUrl(src: DshPluginIndex.Source.Git): String? {
+        val trimmed = src.url.trim()
+        val repo = when {
+            trimmed.startsWith("https://github.com/") -> trimmed.removePrefix("https://github.com/")
+            trimmed.startsWith("http://github.com/") -> trimmed.removePrefix("http://github.com/")
+            else -> return null // 非 github.com（gitlab 等）jsDelivr gh 路由不适用
+        }.trim('/')
+        if (repo.isEmpty() || '/' !in repo || src.commit.isBlank()) return null
+        val path = src.path?.trim('/').orEmpty()
+        val prefix = if (path.isEmpty()) "" else "$path/"
+        return "https://cdn.jsdelivr.net/gh/$repo@${src.commit}/${prefix}package.json"
     }
 }

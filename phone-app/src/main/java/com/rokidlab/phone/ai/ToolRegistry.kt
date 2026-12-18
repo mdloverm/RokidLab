@@ -106,6 +106,18 @@ object ToolRegistry {
     const val DOMAIN_MCP = "mcp"
 
     /**
+     * DSH **宿主半插件**注册的工具（动态：插件运行时启动后才知道有哪些，P2 第 2 步 A，2026-12-17）。
+     *
+     * 与 [DOMAIN_MCP] 同构（工具集运行时变化，未运行时产出空集），但来源不同：
+     * MCP 是远端 JSON-RPC server，本域是装在 proot 里由翻译器拉起（`DshHostTranslatorRuntime`）
+     * 的 Node/Cordis 插件。单独成域（而不是并进 MCP）的原因：
+     *  - 审批失败文案的出路不同（「设置 → MCP 服务器标为信任」对插件工具不适用）；
+     *  - 设置页分类不同（用户视角这是「插件工具」而不是「外部 MCP」）；
+     *  - 提示词段 / 生命周期各自跟着插件运行时走。
+     */
+    const val DOMAIN_DSH = "dsh"
+
+    /**
      * 网页操作域：在手机上的可见浏览器里替用户操作真实网站（打开 → 读页面 → 点击/输入 → 滚动）。
      *
      * 单独成域而不是并进 [DOMAIN_WEB]：那个域是**无状态 HTTP**（搜索/读正文/发请求），
@@ -158,11 +170,25 @@ object ToolRegistry {
     /** 名字是否指向一个第三方 MCP 工具（只看形状，不依赖连接状态；见 [MCP_TOOL_PREFIX]） */
     internal fun isMcpTool(name: String): Boolean = name.startsWith(MCP_TOOL_PREFIX)
 
+    /**
+     * DSH 宿主插件工具的 **wire name 前缀**：`dsh__<pluginId>__<工具名>`。
+     *
+     * 与 [MCP_TOOL_PREFIX] 同样只此一处产地：生成侧（`DshHostToolRegistry.wireNameOf`）与
+     * 判定侧（审批拒绝文案分流、步骤图标兜底）都读这里。
+     * 为什么也按前缀判：DSH 工具同样是动态注册的（插件没启动时查表查不到），
+     * 按名字形状判与运行状态无关，单测也能覆盖。
+     */
+    const val DSH_HOST_TOOL_PREFIX = "dsh__"
+
+    /** 名字是否指向一个 DSH 宿主插件工具（只看形状，不依赖插件是否在运行；见 [DSH_HOST_TOOL_PREFIX]） */
+    internal fun isDshHostTool(name: String): Boolean = name.startsWith(DSH_HOST_TOOL_PREFIX)
+
     /** 全部工具域（主 Agent 默认全量装配，未来可拆出子集） */
     val DOMAIN_ALL: Set<String> = setOf(
         DOMAIN_INFO, DOMAIN_KNOWLEDGE, DOMAIN_GLASSES, DOMAIN_TIMER, DOMAIN_GOAL,
         DOMAIN_MEDIA, DOMAIN_DISPLAY, DOMAIN_WEB, DOMAIN_FILES, DOMAIN_AIUI, DOMAIN_PHONE,
-        DOMAIN_RESEARCH, DOMAIN_VISION, DOMAIN_HEARING, DOMAIN_SHELL, DOMAIN_MCP, DOMAIN_BROWSER, DOMAIN_SCREEN,
+        DOMAIN_RESEARCH, DOMAIN_VISION, DOMAIN_HEARING, DOMAIN_SHELL, DOMAIN_MCP, DOMAIN_DSH,
+        DOMAIN_BROWSER, DOMAIN_SCREEN,
     )
 
     /** 主 Agent 会话（眼镜语音/手机聊天，在线模型）装配的工具域 */
@@ -317,21 +343,33 @@ object ToolRegistry {
         com.rokidlab.phone.ai.tools.HearingToolProvider,
         com.rokidlab.phone.ai.tools.BrowserToolProvider,
         com.rokidlab.phone.ai.tools.ScreenOpToolProvider,
+        com.rokidlab.phone.ai.tools.DshPluginToolProvider,
     )
 
-    // ═══════════════════ 动态提供者（MCP）════════════════════════
+    // ═══════════════════ 动态提供者（MCP / DSH 宿主插件）════════════════════════
+    /** 动态 provider 的来源键：MCP server（[McpRegistry] 发布） */
+    internal const val DYNAMIC_SOURCE_MCP = "mcp"
+    /** 动态 provider 的来源键：DSH 宿主插件（[com.rokidlab.phone.ai.dsh.DshHostToolRegistry] 发布） */
+    internal const val DYNAMIC_SOURCE_DSH = "dsh"
+
     /**
-     * **运行时**才知道工具清单的 provider（目前只有 MCP）。
+     * **运行时**才知道工具清单的 provider，按**来源键**分开存放。
      *
-     * 为什么不直接塞进 [providers]：那个列表是编译期常量，而 MCP 的工具要**连上 server**才存在。
-     * 由 `ai/mcp/McpRegistry` 在工具集变化时调用 [setDynamicProviders]，使所有派生表失效重算。
+     * 为什么不直接塞进 [providers]：那个列表是编译期常量，而 MCP/DSH 的工具要 server 连上或
+     * 插件运行时起来才存在。由各自注册表在工具集变化时调用 [setDynamicProviders] 按来源更新。
+     *
+     * ⚠️ 2026-12-17（P2 第 2 步 A）从「单个 List 整表覆盖」改成「按来源键的 Map」：
+     * 之前只有 MCP 一个调用方，MCP 发布时直接 `dynamicProviders = listOf(McpToolProvider)`；
+     * 再接入 DSH 时如果仍整表覆盖，后发布的一方会把先发布的那批工具**静默清空**
+     * （表现为「配好 MCP，启动插件后 MCP 工具全没了」，且不报错）。
+     * 用 `@Volatile` + 写时复制（LinkedHashMap 保序）保证读者永远看到一致快照、顺序稳定。
      */
     @Volatile
-    private var dynamicProviders: List<com.rokidlab.phone.ai.tools.ToolProvider> = emptyList()
+    private var dynamicProviders: Map<String, List<com.rokidlab.phone.ai.tools.ToolProvider>> = emptyMap()
 
     /** 静态 + 动态 provider 的全集（**唯一的工具来源**） */
     internal val allProviders: List<com.rokidlab.phone.ai.tools.ToolProvider>
-        get() = providers + dynamicProviders
+        get() = providers + dynamicProviders.values.flatten()
 
     /**
      * 工具集版本号：任何一次 [refreshTools] 都 +1，用于使 [derivedCache] 与 [schemaCache] 失效。
@@ -424,9 +462,16 @@ object ToolRegistry {
         schemaCache.clear()
     }
 
-    /** 注册/替换动态 provider（MCP）。内部已调用 [refreshTools]，调用方不必再调一次。 */
-    internal fun setDynamicProviders(list: List<com.rokidlab.phone.ai.tools.ToolProvider>) {
-        dynamicProviders = list
+    /**
+     * 注册/替换**某一来源**的动态 provider（[source] 见 [DYNAMIC_SOURCE_MCP] / [DYNAMIC_SOURCE_DSH]）。
+     *
+     * 只替换该来源自己的槽位，其它来源的 provider 原样保留（见 [dynamicProviders] 的说明）。
+     * 传空列表 = 该来源下线（等价于注销）。内部已调用 [refreshTools]，调用方不必再调一次。
+     */
+    internal fun setDynamicProviders(source: String, list: List<com.rokidlab.phone.ai.tools.ToolProvider>) {
+        val next = LinkedHashMap(dynamicProviders)
+        if (list.isEmpty()) next.remove(source) else next[source] = list
+        dynamicProviders = next
         refreshTools()
     }
 
@@ -634,6 +679,14 @@ object ToolRegistry {
          */
         MCP(R.string.ai_tool_cat_mcp),
         /**
+         * DSH 宿主插件提供的工具（`dsh__<pluginId>__<工具名>`，P2 第 2 步 A）。
+         *
+         * 紧跟 [MCP] 之后、同为「外部作者的动态工具」；单独分类而不是并进 MCP：
+         * 用户心智里一个是「外部服务器」，一个是「装在本机的插件」。
+         * 首次出现时同样默认关闭（[ensureDisabledByDefault]），开启后调用仍走外部副作用确认闸门。
+         */
+        DSH(R.string.ai_tool_cat_dsh),
+        /**
          * 网页操作（在手机可见浏览器里替用户操作真实网站）。
          *
          * 位置紧跟 [MCP] 之后：用户视角上它与「信息与联网」同属"跟外面的世界打交道"，
@@ -664,6 +717,7 @@ object ToolRegistry {
         DOMAIN_FILES -> ToolCategory.FILES
         DOMAIN_SHELL -> ToolCategory.SHELL
         DOMAIN_MCP -> ToolCategory.MCP
+        DOMAIN_DSH -> ToolCategory.DSH
         DOMAIN_BROWSER -> ToolCategory.BROWSER
         DOMAIN_SCREEN -> ToolCategory.SCREEN
         // info / web / knowledge 对用户都是「查信息」
@@ -958,6 +1012,14 @@ object ToolRegistry {
         val groupId: String,
         /** 管理工具是否随装配（仅 PTC SDK 声明段为 true，见 [MANAGEMENT_ONLY_TOOLS]） */
         val includeManagement: Boolean = false,
+        /**
+         * 计划模式（只读期，2026-12-16 v12）：true = 只装配 [PlanMode.allows] 的工具。
+         *
+         * 必须进 key：同一个分组在计划模式内外装配的是**两套不同**的 Schema，
+         * 不带这一位会让「刚退掉计划模式工具还没回来 / 刚进计划模式副作用工具还在」
+         * —— 与分组 id 防串组是同一类缓存穿帮。
+         */
+        val planMode: Boolean = false,
     )
 
     private data class SchemaCacheValue(
@@ -976,26 +1038,29 @@ object ToolRegistry {
      * 「设置页关掉的工具不出现在菜单、却仍在下发的 Schema 里」这类事故的根因
      * 就是同一个判断写在了两处。抽出来后二者不可能不一致。
      *
-     * 四个条件是**与**关系（任一不满足即不可见）：
+     * 五个条件是**与**关系（任一不满足即不可见）：
      *  1. 域命中（会话场景只装配自己声明的域子集）；
      *  2. 全局开关为开（[setEnabled] 的 SharedPreferences，MCP 首次出现默认关）；
      *  3. 非 pageOnly（AIUI 页面直达，不进主模型 Schema）；
-     *  4. **分组未收窄**（[GroupToolScope]；null = 未分组/无收窄配置，本条件恒真）。
+     *  4. **分组未收窄**（[GroupToolScope]；null = 未分组/无收窄配置，本条件恒真）；
+     *  5. **计划模式只放行只读**（[PlanMode.allows]；planMode=false 时恒真，2026-12-16 v12）。
      *
-     * ⚠️ 第 4 条只可能**收窄**：全局关掉的工具（第 2 条已拦）任何分组都开不回来，
+     * ⚠️ 第 4/5 条都只可能**收窄**：全局关掉的工具（第 2 条已拦）任何分组都开不回来，
      * 因为分组层是 `groupScope?.excludes(name) != true` 这种纯排除判定，
-     * 结构上不存在"分组把全局关的打开"的路径。
+     * 结构上不存在"分组把全局关的打开"的路径；计划模式同理，只做与运算。
      */
     internal fun visibleInAssembly(
         meta: ToolMeta,
         enabledSnapshot: Map<String, Boolean>,
         domains: Set<String>,
         groupScope: GroupToolScope?,
+        planMode: Boolean = false,
     ): Boolean =
         meta.group in domains &&
             enabledSnapshot[meta.name] == true &&
             !meta.pageOnly &&
-            groupScope?.excludes(meta.name) != true
+            groupScope?.excludes(meta.name) != true &&
+            (!planMode || PlanMode.allows(meta.name))
 
     /**
      * @param excludeGlassesTools true = 摘掉 [GLASSES_REQUIRED_TOOLS]（乐奇聊天「本机模式」：
@@ -1004,6 +1069,8 @@ object ToolRegistry {
      * @param groupScope 当前聊天分组的工具收窄范围（null = 未分组/无收窄，最常见路径）。
      *   来自 [com.rokidlab.phone.store.ChatStateHolder.currentGroupToolScope] ——
      *   审批侧读同一个 resolver，保证"不下发"与"调不动"同源。
+     * @param planMode 计划模式（只读期，2026-12-16 v12）：true = 只装配 [PlanMode.allows]
+     *   放行的只读工具（见 [visibleInAssembly] 第 5 条）。进缓存键，与分组收窄正交叠加。
      */
     fun schemasFor(
         context: Context,
@@ -1011,20 +1078,22 @@ object ToolRegistry {
         excludeGlassesTools: Boolean = false,
         groupScope: GroupToolScope? = null,
         includeManagement: Boolean = false,
+        planMode: Boolean = false,
     ): List<JSONObject> {
         val prefs = context.getSharedPreferences(TOOL_PREFS, Context.MODE_PRIVATE)
         val tools = toolList
         val snapshot = HashMap<String, Boolean>(tools.size)
         tools.forEach { snapshot[it.name] = prefs.getBoolean(KEY_PREFIX + it.name, true) }
         // 版本号也参与 key：单靠 snapshot 捕获不了"工具名不变但 schema 变了"（见 schemaCache 注释）
-        val cacheKey = SchemaCacheKey(domains, tableVersion, groupScope?.groupId ?: "", includeManagement)
+        val cacheKey =
+            SchemaCacheKey(domains, tableVersion, groupScope?.groupId ?: "", includeManagement, planMode)
         val cached = schemaCache[cacheKey]?.let { entry ->
             // 双重校验：开关快照相等 **且** 分组收窄范围相等（data class 按内容比）才命中
             if (entry.snapshot == snapshot && entry.groupScope == groupScope) entry.schemas else null
         }
         val result = cached ?: tools
             .filter {
-                visibleInAssembly(it, snapshot, domains, groupScope) &&
+                visibleInAssembly(it, snapshot, domains, groupScope, planMode) &&
                     // 第⑤层平台自管理工具：普通装配恒排除，仅 PTC SDK 声明段随装配
                     (includeManagement || it.name !in MANAGEMENT_ONLY_TOOLS)
             }
@@ -1062,6 +1131,8 @@ object ToolRegistry {
         context: Context,
         excludeGlassesTools: Boolean = false,
         groupScope: GroupToolScope? = null,
+        /** 计划模式（只读期）：菜单同样只列 [PlanMode.allows] 的工具（与 schemasFor 同口径） */
+        planMode: Boolean = false,
     ): String {
         val prefs = context.getSharedPreferences(TOOL_PREFS, Context.MODE_PRIVATE)
         val tools = toolList
@@ -1070,7 +1141,7 @@ object ToolRegistry {
         return renderMenu(
             tools
                 // DOMAIN_ALL：菜单本来就是全域清单（不按会话域子集裁剪，那是指令路由层的职责）
-                .filter { visibleInAssembly(it, snapshot, DOMAIN_ALL, groupScope) }
+                .filter { visibleInAssembly(it, snapshot, DOMAIN_ALL, groupScope, planMode) }
                 // 第⑤层平台自管理工具不进菜单（模型点名面与直调面同源，见 MANAGEMENT_ONLY_TOOLS）
                 .filter { it.name !in MANAGEMENT_ONLY_TOOLS }
                 .filter { !(excludeGlassesTools && it.name in GLASSES_REQUIRED_TOOLS) }
@@ -1109,6 +1180,7 @@ object ToolRegistry {
         DOMAIN_VISION to "视觉",
         DOMAIN_HEARING to "听觉",
         DOMAIN_MCP to "外部工具（MCP）",
+        DOMAIN_DSH to "插件工具（DSH）",
     )
 
     /**

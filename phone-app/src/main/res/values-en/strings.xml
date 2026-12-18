@@ -401,8 +401,25 @@
     <string name="chat_groups_model_follow_global">Follow global (no override)</string>
     <string name="chat_groups_model_pick_hint">Pick a model</string>
     <string name="chat_groups_model_name_label">Dedicated model</string>
+    <string name="chat_groups_memory_section">Memory</string>
+    <string name="chat_groups_account_memory_label">Use account memory</string>
+    <string name="chat_groups_account_memory_hint">On: chats in this group see this group\'s memory + account-level memory. Off: they see only this group\'s own memory, fully isolated from other groups and the account. What this group remembers is still shared within the group, and tool-failure lessons are always shared across groups.</string>
     <string name="chat_groups_cap_section">Capability narrowing</string>
     <string name="chat_groups_cap_hint">Checked = disabled in this group. Narrowing only: anything off globally stays off in every group.</string>
+    <string name="chat_groups_preset_section">Tool presets (one-tap narrowing)</string>
+    <string name="chat_groups_preset_hint">Pick a preset to replace your current tool selection (MCP servers and skills are untouched); you can still fine-tune afterwards. Tap the selected preset again to clear tool narrowing.</string>
+    <string name="chat_groups_preset_chat">Just chat</string>
+    <string name="chat_groups_preset_chat_desc">No tools at all - conversation only, for companionship, small talk or role-play.</string>
+    <string name="chat_groups_preset_readonly">Read-only advisor</string>
+    <string name="chat_groups_preset_readonly_desc">Keeps query-only tools (search, file reads, clock...) with no device control and no writes.</string>
+    <string name="chat_groups_preset_research">Research</string>
+    <string name="chat_groups_preset_research_desc">Web search and local reading only - for gathering material, answering questions, reading documents.</string>
+    <string name="chat_groups_preset_writing">Files &amp; writing</string>
+    <string name="chat_groups_preset_writing_desc">Read/write files plus web lookups for drafting, rewriting and exporting documents; no device control, shell or deletes.</string>
+    <string name="chat_groups_preset_device">Device control</string>
+    <string name="chat_groups_preset_device_desc">Full phone and glasses features (reminders, music, glasses display...) plus all lookups - the everyday assistant.</string>
+    <string name="chat_groups_preset_developer">Developer</string>
+    <string name="chat_groups_preset_developer_desc">Files, shell, web and screen control (no phone or glasses control) for coding and scripts.</string>
     <string name="chat_groups_cap_tools">Tools (%1$d off)</string>
     <string name="chat_groups_cap_tools_search">Search tools…</string>
     <string name="chat_groups_cap_mcp">MCP servers (%1$d off)</string>
@@ -411,7 +428,7 @@
     <string name="chat_groups_cap_skills_empty">No skills installed yet</string>
     <string name="chat_groups_cap_narrowed">Off in this group</string>
     <string name="chat_groups_delete_title">Delete this group?</string>
-    <string name="chat_groups_delete_message">Chats in \"%1$s\" will be kept and moved to \"Default\". No messages will be deleted.</string>
+    <string name="chat_groups_delete_message">Chats in \"%1$s\" will be kept and moved to \"Default\". No messages will be deleted. This group\'s own long-term memories are merged into account-level memory, nothing is lost.</string>
     <string name="chat_groups_move">Move to group</string>
     <string name="chat_groups_move_title">Move to group</string>
 
@@ -787,12 +804,16 @@
     <string name="chat_slash_no_match">No matching skills or commands</string>
     <string name="chat_slash_cmd_new">New session</string>
     <string name="chat_slash_cmd_clear">Clear current session</string>
+    <string name="chat_slash_cmd_temp">Temporary chat (no memory)</string>
     <string name="chat_slash_cmd_summary">Summarize conversation</string>
-    <string name="chat_slash_cmd_plan">Plan the task</string>
-    <string name="chat_slash_clear_empty">No messages to clear</string>
+    <string name="chat_slash_cmd_plan">Plan mode</string>
+    <string name="chat_slash_clear_empty">Nothing to clear</string>
+    <string name="chat_temp_on_toast">Temporary chat on: this chat won\'t read or save any memory</string>
+    <string name="chat_temp_off_toast">Temporary chat off: memory is back to normal</string>
+    <string name="chat_temp_chip">Temporary chat · no memory</string>
     <string name="chat_program_ended_hint">The running program has ended (possibly idle timeout); this message goes to the AI</string>
     <string name="chat_slash_summary_prompt">Please summarize our conversation so far</string>
-    <string name="chat_slash_plan_prompt">Please first create a step-by-step plan for this task using the update_plan tool with 2 to 6 steps. Do NOT execute any tools yet - I will confirm the plan before you start. If I already described what to do earlier in this chat, build the plan from that context.</string>
+    <string name="chat_slash_plan_prompt">Plan mode is on (read-only research phase). First investigate using read-only tools only, then output a 2 to 6 step plan with update_plan. Do NOT run any write or modifying actions - I will tap Approve before you start. If I already described what to do earlier in this chat, build the plan from that context.</string>
     <string name="chat_slash_skill_insert">Use the %1$s skill: </string>
     <string name="chat_slash_plugin_cmd_decl_only">"%1$s" is a plugin command with no execution handler; filled into the input</string>
     <string name="chat_slash_plugin_cmd_no_options">"%1$s" offered no options</string>
@@ -819,6 +840,8 @@
     <string name="plugin_center_runtime_services">%1$d hosted services</string>
     <string name="plugin_center_runtime_stubs">%1$d stand-in services</string>
     <string name="plugin_center_runtime_stub_warn">A plugin is using stand-ins for services Lab does not implement; its behaviour is not verified</string>
+    <string name="plugin_center_runtime_refused">%1$d explicitly unsupported services</string>
+    <string name="plugin_center_runtime_refused_warn">A plugin called a service that does not exist in Lab; such calls are rejected</string>
     <string name="plugin_center_runtime_commands">%1$d plugin commands registered</string>
     <string name="chat_suggest_translate">Translate a sentence for me</string>
     <string name="chat_suggest_joke">Tell me a joke</string>
@@ -1003,6 +1026,7 @@
     <string name="ai_tool_cat_files">Files</string>
     <string name="ai_tool_cat_shell">On-device</string>
     <string name="ai_tool_cat_mcp">External MCP</string>
+    <string name="ai_tool_cat_dsh">DSH Plugins</string>
     <string name="ai_tool_cat_browser">Web Browsing</string>
     <string name="ai_tool_cat_screen">Screen Control</string>
     <string name="chat_settings_mcp">External MCP</string>
@@ -1074,6 +1098,7 @@
     <string name="plugin_center_author">Author: %1$s</string>
     <string name="plugin_center_verified">Verified</string>
     <string name="plugin_center_cat_all">All</string>
+    <string name="plugin_center_channel_hint">Grouped by what installs into Lab; ~ counts are still filling in</string>
     <string name="plugin_center_featured">⚡ Featured</string>
     <string name="plugin_center_featured_src">from the DSH.SO ranking</string>
     <string name="plugin_center_view_installed">View installed</string>
@@ -1099,10 +1124,13 @@
     <string name="plugin_center_detail_versions">Version history</string>
     <string name="plugin_center_route">Target: %1$s · Confidence %2$s</string>
     <string name="plugin_center_source">Source: %1$s</string>
-    <string name="plugin_center_show_all">Show all</string>
-    <string name="plugin_center_only_installable">Installable only</string>
-    <string name="plugin_center_hidden_count">%1$d not installable hidden (desktop-only / unclear / needs manual mapping)</string>
-    <string name="plugin_center_no_installable">No installable plugins in this source. Tap "Show all" to view raw entries.</string>
+    <string name="plugin_center_no_installable">No installable plugins in this source right now</string>
+    <string name="plugin_center_manifest_title">Manifest verdict</string>
+    <string name="plugin_center_manifest_basis_manifest">Basis: package.json manifest fields (keywords / dsh.client / exports / bin / dependencies)</string>
+    <string name="plugin_center_manifest_basis_index">Basis: inferred from index metadata (package.json manifest not fetched)</string>
+    <string name="plugin_center_manifest_client_web">Client half: web client (%1$d host modules injected)</string>
+    <string name="plugin_center_manifest_client_none">Client half: none (host-side only, run by Lab\'s built-in translator)</string>
+    <string name="plugin_center_manifest_host">Host deps: %1$d @deepseek-ai/* modules (Lab\'s translator resolves them with built-in shims)</string>
     <string name="plugin_center_install">Install</string>
     <string name="plugin_center_installed_short">Installed</string>
     <string name="plugin_center_update_short">Update</string>
@@ -1112,6 +1140,7 @@
     <string name="plugin_center_installed_theme">Themes (%1$d)</string>
     <string name="plugin_center_installed_pet">Pet skins (%1$d)</string>
     <string name="plugin_center_installed_side">Side panels (%1$d)</string>
+    <string name="plugin_center_installed_host">Host plugins (%1$d)</string>
     <string name="plugin_center_uninstall_ok">Uninstalled %1$s</string>
     <string name="plugin_center_confirm_title">Confirm install "%1$s"</string>
     <string name="plugin_center_confirm_body">This will continue in the "%1$s" channel.</string>
@@ -1135,6 +1164,7 @@
     <string name="plugin_type_sidebar">Panels</string>
     <string name="plugin_type_wallpaper">Wallpaper</string>
     <string name="plugin_type_theme">Themes</string>
+    <string name="plugin_type_host">Host</string>
     <string name="plugin_cat_knowledge">Knowledge</string>
     <string name="plugin_cat_office">Office</string>
     <string name="plugin_cat_appearance">Looks</string>
@@ -1201,6 +1231,12 @@
     <string name="plugin_center_wall_ok">Imported %1$d wallpapers and set as chat background (switch in Settings → Chat background)</string>
     <string name="plugin_center_wall_fail">Wallpaper extraction failed: %1$s</string>
     <string name="plugin_target_theme">Themes (global recolor)</string>
+    <string name="plugin_target_host">Host plugin (built-in translator)</string>
+    <string name="plugin_center_host_start">Downloading and deploying host plugin…</string>
+    <string name="plugin_center_host_ok">Installed and started host plugin “%1$s”; its tools are off by default (enable in AI Tools)</string>
+    <string name="plugin_center_host_ok_not_running">Installed host plugin “%1$s”, but it did not start: %2$s</string>
+    <string name="plugin_center_host_fail">Host plugin install failed: %1$s</string>
+    <string name="plugin_center_host_fail_no_entry">No runnable host entry in package (needs dsh.bundle.patch with mount rows and an existing entry file)</string>
     <string name="plugin_center_theme_start">Extracting theme…</string>
     <string name="plugin_center_theme_ok">Applied theme "%1$s" (switch/restore in Side panel → Style → Themes)</string>
     <string name="plugin_center_theme_ok_walls">; bundled wallpaper activated with the theme</string>
@@ -1315,31 +1351,45 @@
     <string name="chat_clear">Clear Chat</string>
     <string name="chat_ambient_listen">Listen nearby</string>
     <string name="chat_subtitle_ambient">Listening · Glass Playback</string>
-    <string name="chat_clear_confirm">Clear the messages and AI context memory of this conversation? This cannot be undone. The conversation itself stays in the list; its settings (extra prompt etc.) are kept.</string>
+    <string name="chat_clear_confirm">This clears this conversation: chat messages, its AI context memory, plan mode and unfinished task progress (the plan card on the glasses is dismissed too).\nThis cannot be undone. The conversation itself stays in the list; its settings (extra prompt etc.) are kept.\nLong-term memory (facts and lessons) is shared across chats and is not affected.</string>
     <!-- Audit fix 2026-10-26: visible hint when clear is blocked by generating gate -->
     <string name="chat_clear_blocked_generating">AI is generating a reply, cannot clear the chat now</string>
 
-    <!-- LeQi Chat - Agent Memory -->
-    <string name="agent_section_title">Session Memory</string>
-    <string name="agent_section_subtitle">Per-chat session · shared long-term memory</string>
+    <!-- LeQi Chat - Memory (2026-12-17 memory boundary cleanup) -->
+    <string name="agent_section_title">Memory</string>
+    <string name="agent_section_subtitle">Per-chat session memory · shared long-term memory</string>
+    <string name="agent_memory_section_title">Session Memory (per chat)</string>
+    <string name="agent_memory_section_subtitle">Saved and cleared per chat, independently. Clearing a chat also discards its plan mode and unfinished task progress; clearing or deleting a chat never touches long-term memory.</string>
     <string name="agent_memory_switch">Enable Session Memory</string>
     <string name="agent_memory_switch_hint">When ON, AI understands references such as \"play another\" or \"what is it\". Turning it OFF only pauses it — accumulated context is kept and takes effect again once re-enabled.</string>
-    <string name="agent_memory_info">When the context limit is exceeded, older turns are compressed and their key points kept in a summary</string>
+    <string name="agent_memory_info">When the context limit is exceeded, older turns are compressed and their key points kept in a summary. Temporary chats (type /temp) never read or write this memory.</string>
     <string name="agent_memory_clear">Clear All Session Memory</string>
-    <string name="agent_memory_clear_confirm">This clears the context memory of all conversations (%1$d currently hold memory). Chat messages are not affected. This cannot be undone.</string>
+    <string name="agent_memory_clear_confirm">This clears the context memory of all conversations (%1$d currently hold memory). Chat messages and long-term memory are not affected. This cannot be undone.</string>
     <string name="agent_memory_cleared">All session memory cleared</string>
     <string name="agent_memory_none">No session memory yet</string>
+    <string name="agent_memory_clear_blocked_generating">AI is generating a reply, cannot clear session memory now</string>
+    <string name="agent_longterm_section_title">Long-term Memory (account + group)</string>
+    <string name="agent_longterm_section_subtitle">Survives clearing or deleting any single chat; managed only here. Split into facts/preferences and lessons, injected separately so they never crowd each other out. Ungrouped chats use account-level memory; grouped chats see \'this group + account\' by default (turn off “Use account memory” in group settings to isolate them completely), and chats in a group share that group\'s memory. Lessons are always shared across groups.</string>
     <string name="agent_longterm_switch">Enable Long-term Memory</string>
-    <string name="agent_longterm_switch_hint">When ON, AI remembers your preferences and personal info (e.g. nickname, favorite singers, common apps), across all conversations.</string>
-    <string name="agent_longterm_info">%1$d long-term memories saved</string>
+    <string name="agent_longterm_switch_hint">When ON, AI remembers your preferences and personal info (e.g. nickname, favorite singers, common apps) and distills tool failures into lessons, across all conversations.</string>
+    <string name="agent_longterm_info">%1$d facts &amp; preferences · %2$d lessons</string>
     <string name="agent_longterm_clear">Clear Long-term Memory</string>
-    <string name="agent_longterm_clear_confirm">Clear all long-term memories? AI will forget your saved preferences and personal info. Chat messages are not affected.</string>
+    <string name="agent_longterm_clear_confirm">Clear all long-term memory? This deletes %1$d facts &amp; preferences and %2$d auto-collected lessons. Chat messages and per-chat session memory are not affected.</string>
     <string name="agent_longterm_cleared">Long-term memory cleared</string>
     <string name="agent_longterm_manage">View &amp; edit</string>
     <string name="agent_longterm_manage_title">Long-term memory</string>
-    <string name="agent_longterm_manage_hint">These are facts and preferences Leqi remembers about you across chats. Fix or delete any that are wrong — no need to tell it again.</string>
+    <string name="agent_longterm_manage_hint">Above are facts and preferences Leqi remembers about you (editable/deletable, with source labels). Below are lessons auto-collected after repeated tool failures (deletable). Stored on this device: account-level memory is shared by all chats, group memory is shared only within its group.</string>
     <string name="agent_longterm_manage_loading">Loading…</string>
-    <string name="agent_longterm_manage_empty">No long-term memories yet. Say “remember that I like …” and it will show up here.</string>
+    <string name="agent_longterm_manage_empty">No long-term memories yet. Say “remember that I like …” and it will show up here; repeated failures of the same tool also add a lesson automatically.</string>
+    <string name="agent_longterm_fact_section">Facts &amp; preferences</string>
+    <string name="agent_longterm_lesson_section">Lessons (auto-collected)</string>
+    <string name="agent_longterm_lesson_empty">No lessons yet</string>
+    <string name="agent_longterm_source_label">Source: %1$s</string>
+    <string name="agent_longterm_group_label">Group: %1$s</string>
+    <string name="agent_longterm_source_user">Added manually</string>
+    <string name="agent_longterm_source_ai">Remembered in chat</string>
+    <string name="agent_longterm_source_tool">Auto-recorded after tool failure</string>
+    <string name="agent_longterm_source_unknown">Earlier record</string>
     <string name="agent_longterm_item_delete">Delete this one</string>
     <string name="agent_longterm_item_edit">Edit this one</string>
     <string name="agent_longterm_save">Save</string>
@@ -1347,6 +1397,14 @@
     <string name="agent_longterm_deleted">Deleted</string>
     <string name="agent_longterm_update_failed">Not saved: the text cannot be empty or identical to an existing memory</string>
     <string name="agent_longterm_close">Close</string>
+    <string name="agent_always_allow_title">Always-allowed tools</string>
+    <string name="agent_always_allow_hint">Tools you chose “Always allow” for skip confirmation. Revoke one or all here; run_shell always asks per command and never enters this list.</string>
+    <string name="agent_always_allow_manage">View &amp; revoke</string>
+    <string name="agent_always_allow_empty">No always-allowed tools</string>
+    <string name="agent_always_allow_revoke">Revoke</string>
+    <string name="agent_always_allow_revoked">Revoked</string>
+    <string name="agent_always_allow_clear">Revoke all</string>
+    <string name="agent_always_allow_cleared">All revoked</string>
 
     <!-- Store main interface -->
     <string name="featured_apps">Featured Apps</string>
@@ -1370,6 +1428,7 @@
     <string name="select_app_below">Select an app below</string>
     <string name="app_count_fmt">%d apps</string>
     <string name="updating_dots">Updating…</string>
+    <string name="action_running">Running, please wait…</string>
     <string name="tap_to_select_app">Tap to select app…</string>
     <string name="shell_connected">Connected</string>
     <string name="shell_disconnected">Disconnected</string>
@@ -2009,6 +2068,32 @@
     <string name="ai_tool_press_key_desc">Back / Home / Recents / Notifications / Quick settings</string>
     <string name="ai_tool_type_text_name">Type on Screen</string>
     <string name="ai_tool_type_text_desc">Type into the focused input box (never fills passwords)</string>
+    <!-- DSH plugin management domain (search / install / uninstall / list, 2026-12-18) -->
+    <string name="ai_tool_search_dsh_plugins_name">Search DSH Plugins</string>
+    <string name="ai_tool_search_dsh_plugins_desc">Search the dsh plugin marketplace by keyword (all 7 channels)</string>
+    <string name="ai_tool_install_dsh_plugin_name">Install DSH Plugin</string>
+    <string name="ai_tool_install_dsh_plugin_desc">Install a dsh plugin by name from the marketplace, running the full pipeline (name validation → index lookup → compat check → channel dispatch)</string>
+    <string name="ai_tool_uninstall_dsh_plugin_name">Uninstall DSH Plugin</string>
+    <string name="ai_tool_uninstall_dsh_plugin_desc">Uninstall an installed DSH plugin from any channel (MCP / skill / pet skin / wallpaper / theme / sidebar / host)</string>
+    <string name="ai_tool_list_installed_dsh_plugins_name">List Installed DSH Plugins</string>
+    <string name="ai_tool_list_installed_dsh_plugins_desc">List all DSH-channel plugins currently installed in Lab with their versions</string>
+    <!-- DSH theme/wallpaper conversation management (batch 2, 2026-12-18) -->
+    <string name="ai_tool_manage_dsh_theme_name">Manage DSH Themes</string>
+    <string name="ai_tool_manage_dsh_theme_desc">List, activate, or restore the default color theme (full theme includes companion wallpaper/pet skin)</string>
+    <string name="ai_tool_delete_dsh_theme_name">Delete DSH Theme</string>
+    <string name="ai_tool_delete_dsh_theme_desc">Delete an imported color theme (falls back to default palette)</string>
+    <string name="ai_tool_manage_dsh_wallpaper_name">Manage DSH Wallpapers</string>
+    <string name="ai_tool_manage_dsh_wallpaper_desc">List, switch, or reset the chat background wallpaper</string>
+    <string name="ai_tool_delete_dsh_wallpaper_name">Delete DSH Wallpaper</string>
+    <string name="ai_tool_delete_dsh_wallpaper_desc">Delete an imported chat background wallpaper</string>
+    <!-- Glasses ADB primitives (batch 2, 2026-12-18) -->
+    <string name="ai_tool_adb_shell_name">Glasses Shell Command</string>
+    <string name="ai_tool_adb_shell_desc">Run any adb shell command on the glasses and return output (diagnostics/queries/system ops)</string>
+    <string name="ai_tool_adb_push_name">Push File to Glasses</string>
+    <string name="ai_tool_adb_push_desc">Push a file from phone storage to a path on the glasses (≤8MB)</string>
+    <!-- MCP uninstall (batch 2, 2026-12-18) -->
+    <string name="ai_tool_uninstall_mcp_server_name">Uninstall MCP Server</string>
+    <string name="ai_tool_uninstall_mcp_server_desc">Delete a configured external tool server (MCP) and all of its tools</string>
     <!-- The accessibility service itself (shown in system Settings > Accessibility) -->
     <string name="accessibility_service_label">RokidLab Screen Control</string>
     <string name="accessibility_service_summary">Let RokidLab read the screen and tap or type for you</string>
@@ -2736,6 +2821,37 @@
     <!-- Pause/resume (long-press stop = pause): banner above the input bar after a round-boundary suspension -->
     <string name="chat_paused_banner">Paused, progress saved</string>
     <string name="chat_paused_resume">Resume</string>
+
+    <!-- Plan mode (v12): read-only research phase, execution only after user approval; banner above input bar -->
+    <string name="chat_plan_mode_banner">Plan mode (read-only)</string>
+    <string name="chat_plan_mode_ready">Plan ready · tap Approve to start</string>
+    <string name="chat_plan_mode_approve">Approve</string>
+    <string name="chat_plan_mode_exit">Exit</string>
+    <string name="chat_plan_mode_stale_banner">Previous task \"%1$s\" is unfinished: continue it, or discard and plan anew</string>
+    <string name="chat_plan_mode_stale_continue">Continue</string>
+    <string name="chat_plan_mode_stale_discard">Discard</string>
+    <string name="chat_plan_mode_stale_discarded">Previous task discarded</string>
+    <string name="chat_slash_shortcut">Quick commands</string>
+    <string name="chat_plan_mode_on_toast">Plan mode on: type your task now, read-only research and a plan first</string>
+    <string name="chat_plan_mode_approve_prompt">Plan approved. Please start executing the plan now.</string>
+    <string name="chat_plan_mode_approve_after_turn">Plan mode off. Send again after this turn to execute</string>
+    <string name="chat_plan_mode_exited_toast">Plan mode off</string>
+
+    <!-- Plan-mode glasses process card (2026-12-17: merged into the process timeline) -->
+    <!-- Waiting-for-task state after entering plan mode: the user still has to say the task -->
+    <string name="glasses_plan_label_mode">Plan mode</string>
+    <string name="glasses_plan_detail_await_task">Say your task</string>
+    <string name="glasses_plan_label_execute">Executing plan</string>
+    <string name="glasses_plan_label_task">Task plan</string>
+    <string name="glasses_plan_detail_research">Researching (read-only)</string>
+    <string name="glasses_plan_detail_waiting">Awaiting approval</string>
+    <string name="glasses_plan_detail_exited">Plan mode off</string>
+    <string name="glasses_plan_hint_confirm">[Nod] Approve  [Shake] Discard</string>
+    <string name="glasses_plan_confirm_summary">Approve executing the plan</string>
+    <string name="glasses_plan_tts_approved">Approved, starting now</string>
+    <string name="glasses_plan_tts_discarded">Plan discarded, plan mode off</string>
+    <string name="glasses_plan_tts_not_ready">No plan yet, approve after research finishes</string>
+    <string name="glasses_plan_tts_busy">Turn still running, approve after it stops</string>
 
     <!-- Live execution card (process-card stream): persistent status line above the input bar -->
     <string name="chat_live_thinking">Thinking…</string>

@@ -391,7 +391,7 @@ internal fun ChatSidePanel(
         if (visible) {
             entries = buildSideEntries(ctx)
             sections = withContext(Dispatchers.IO) { SidePanelSectionStore.list(ctx) }
-            taskCard = withContext(Dispatchers.IO) { AgentTaskStore.readCard(ctx) }
+            taskCard = withContext(Dispatchers.IO) { AgentTaskStore.readCard(ctx, ChatStateHolder.currentSessionId) }
             timerTasks = withContext(Dispatchers.IO) {
                 runCatching {
                     (ctx.applicationContext as LabApplication).timerScheduler.tasks.toList()
@@ -1002,7 +1002,7 @@ internal fun ChatSidePanel(
                                                 card,
                                                 manualTokenCap = manualTokenCap,
                                                 onClear = {
-                                                    AgentTaskStore.clear(ctx)
+                                                    AgentTaskStore.clear(ctx, ChatStateHolder.currentSessionId)
                                                     taskCard = null
                                                 },
                                             )

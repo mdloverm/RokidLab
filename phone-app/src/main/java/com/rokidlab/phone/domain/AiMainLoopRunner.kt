@@ -308,6 +308,7 @@ import com.rokidlab.phone.domain.AiConversationService.Companion.MAX_MARKER_UPGR
                 if (!localLight) {
                     com.rokidlab.phone.ai.AgentTaskStore.markStatus(
                         session.appContext,
+                        turnSid(turnContext),
                         com.rokidlab.phone.ai.AgentTaskStore.STATUS_INTERRUPTED,
                         "被新消息打断（可续做）",
                         userText = text,
@@ -354,6 +355,7 @@ import com.rokidlab.phone.domain.AiConversationService.Companion.MAX_MARKER_UPGR
                 if (!localLight) {
                     com.rokidlab.phone.ai.AgentTaskStore.markStatus(
                         session.appContext,
+                        turnSid(turnContext),
                         com.rokidlab.phone.ai.AgentTaskStore.STATUS_INTERRUPTED,
                         "已暂停（可恢复）",
                         userText = text,
@@ -747,12 +749,17 @@ import com.rokidlab.phone.domain.AiConversationService.Companion.MAX_MARKER_UPGR
                 // 模型自己认为是收尾，但活跃计划仍有未完成步骤时，注入剩余步骤清单
                 // + 强制 tool_choice=required 拉回来继续干（受 MAX_PLAN_CONTINUES 约束；
                 // 无人值守 readOnlyTools / 本地轻量不续做，与预算续做同一边界）。
+                // ★ 计划模式（只读期，2026-12-16 v12 补丁）：**不续做**。计划模式里
+                //   「剩余步骤 > 0」是常态（本轮本来就不执行），拿它当"还没干完"会把
+                //   刚出完计划的模型硬拉回循环 —— 每轮一次全价请求 + 全价带全部工具
+                //   schema，写工具又全被 PlanModeGuard 拒，表现就是真机「发送后卡死」。
                 if (!turn.content.isNullOrBlank()) {
                     val planPrompt = if (planContinues < MAX_PLAN_CONTINUES &&
-                        !readOnlyTools && !localLight
+                        !readOnlyTools && !localLight && !execCtx.planMode
                     ) {
                         com.rokidlab.phone.ai.AgentTaskStore.planContinuationPrompt(
                             session.appContext,
+                            turnSid(turnContext),
                         )
                     } else {
                         null
@@ -798,9 +805,12 @@ import com.rokidlab.phone.domain.AiConversationService.Companion.MAX_MARKER_UPGR
                     // （gps-live：用户说"修"和"重写"，T2~T7 共 37 次工具调用、0 次写操作。）
                     // 只自问一次，且**必须有明确的动作意图**才触发 —— 否则用户只是问个问题
                     // 也会被无端打断（防误伤，见报告 §8 的判据）。
+                    // ★ 计划模式（只读期，v12 补丁）：不查。"用户要的是改"没错，但
+                    //   计划模式**本轮就不允许写** —— 打回让模型"现在动手"只会换来一次
+                    //   PLAN_MODE 拒绝，再读再打回（真机卡死的第二个循环源）。
                     val wantsAction = com.rokidlab.phone.ai.ActionIntent.looksLikeActionRequest(text)
                     if (!intentAlignChecked && wantsAction && turnUsedTools && !actionToolUsed &&
-                        !readOnlyTools && !localLight
+                        !readOnlyTools && !localLight && !execCtx.planMode
                     ) {
                         intentAlignChecked = true
                         val alignPrompt = "你刚才只做了查询、**没有产生任何改动**，但用户要的是" +
@@ -860,6 +870,14 @@ import com.rokidlab.phone.domain.AiConversationService.Companion.MAX_MARKER_UPGR
                     readOnlyTools || localLight ->
                         "readonly" to
                             "请不要再停留在思考，也不要调用任何工具：直接用一两句中文给出最终结论。"
+                    // ★ 计划模式（只读期，v12 补丁）：下面 generic 那条会叫模型
+                    //   「立即调用 save_code_file」—— 那是写工具，planMode 必被拒，只会
+                    //   再空一轮再拒一次。给计划模式自己的引导：补只读调研 → 出计划 → 收尾。
+                    execCtx.planMode ->
+                        "planreadonly" to
+                            "请不要再停留在思考，也不要调用任何会改变状态的工具：本轮处于计划模式（只读）。" +
+                                "如仍缺信息，继续调用只读工具补齐；随后用 update_plan 给出 2~6 步计划，" +
+                                "并用一两句中文向用户简报、请其审阅。不要尝试写文件或执行修改。"
                     // 被截断导致的空轮（content 被切掉、工具调用没收尾）：点明真实原因，
                     // 否则模型会以为是"自己没出手"，原样重发同样大的内容再被截断一次。
                     truncatedLastRound ->
@@ -1184,18 +1202,8 @@ import com.rokidlab.phone.domain.AiConversationService.Companion.MAX_MARKER_UPGR
                     //    且不想要；眼镜过程只保留工具行）；
                     //  - 流程级 checkpoint：计划落盘后即使本 turn 被截断/中断，下轮也能接着做。
                     if (tc.name == com.rokidlab.phone.ai.AgentPlan.TOOL_NAME) {
-                        val planSteps = com.rokidlab.phone.ai.AgentPlan.parseSteps(tc.arguments)
-                        if (planSteps != null) {
-                            onTrace?.invoke(
-                                AgentStep.plan(
-                                    planSteps,
-                                    session.appContext.getString(R.string.trace_plan_hidden_steps),
-                                ),
-                            )
-                        }
-                        com.rokidlab.phone.ai.AgentTaskStore.recordPlan(
-                            session.appContext, goal = text, arguments = tc.arguments,
-                        )
+                        // 与 PTC guest 嵌套派发共用唯一出口（2026-12-17）：PLAN 过程帧 + 任务单落盘。
+                        emitPlanUpdate(session.appContext, tc.arguments, text, onTrace, turnSid(turnContext))
                     }
                     // 落盘结果一句话回报眼镜（「√/×」覆盖上面的「→ 正在生成」，最终 TTS 总结再接续）
                     if (isCodeFile && relFile.isNotEmpty()) {
@@ -1453,7 +1461,8 @@ import com.rokidlab.phone.domain.AiConversationService.Companion.MAX_MARKER_UPGR
                             // 产物级 checkpoint：成功落盘的文件进任务状态，
                             // 续做时模型知道哪些文件已有、不必重新生成
                             com.rokidlab.phone.ai.AgentTaskStore.recordArtifact(
-                                session.appContext, goal = text, project = p, file = f,
+                                session.appContext, turnSid(turnContext),
+                                goal = text, project = p, file = f,
                             )
                         }
                     }
@@ -1484,10 +1493,11 @@ import com.rokidlab.phone.domain.AiConversationService.Companion.MAX_MARKER_UPGR
                         //   📌 同一个类里另一处（:996 工具抛异常那条）**本来就是这么做的**
                         //   ——它只写 lastError 的短摘要 + 框架的处置建议，不写全文。
                         //   这里曾经是两种做法，现已对齐。
-                        com.rokidlab.phone.ai.LongTermMemoryManager.addLessonOnce(
+                        // 2026-12-17 收紧：与 AiConversationService 的异常分支同口径 ——
+                        // 同一工具失败累计达到阈值才自动写教训（单次失败不再永久记一条）。
+                        com.rokidlab.phone.ai.LongTermMemoryManager.recordToolFailure(
                             session.appContext,
-                            dedupKey = tc.name,
-                            content = com.rokidlab.phone.ai.LessonText.toolFailed(tc.name),
+                            tc.name,
                         )
                     }.onFailure { Log.w(TAG, "recordLesson failed: ${it.message}") }
                 }
@@ -1751,6 +1761,7 @@ import com.rokidlab.phone.domain.AiConversationService.Companion.MAX_MARKER_UPGR
                     if (!localLight) {
                         com.rokidlab.phone.ai.AgentTaskStore.markStatus(
                             session.appContext,
+                            turnSid(turnContext),
                             com.rokidlab.phone.ai.AgentTaskStore.STATUS_BUDGET_EXHAUSTED,
                             "动作轮即将用尽且 token 消耗偏高，提前收尾（可续做）",
                             userText = text,
@@ -1778,6 +1789,7 @@ import com.rokidlab.phone.domain.AiConversationService.Companion.MAX_MARKER_UPGR
                 if (!localLight) {
                     com.rokidlab.phone.ai.AgentTaskStore.markStatus(
                         session.appContext,
+                        turnSid(turnContext),
                         com.rokidlab.phone.ai.AgentTaskStore.STATUS_BUDGET_EXHAUSTED,
                         "token 预算用尽（可续做）",
                         userText = text,
@@ -1811,6 +1823,7 @@ import com.rokidlab.phone.domain.AiConversationService.Companion.MAX_MARKER_UPGR
                 if (!localLight) {
                     com.rokidlab.phone.ai.AgentTaskStore.markStatus(
                         session.appContext,
+                        turnSid(turnContext),
                         com.rokidlab.phone.ai.AgentTaskStore.STATUS_BUDGET_EXHAUSTED,
                         "任务 token 总预算用尽（跨多次续做累计，可续做）",
                         userText = text,
@@ -1841,7 +1854,13 @@ import com.rokidlab.phone.domain.AiConversationService.Companion.MAX_MARKER_UPGR
                 //
                 // 例外：只读模式（定时自主任务）不续做 —— 那是无人值守场景，没人能打断，
                 // 越长的自主执行越像失控；宁可如实报告本轮查到什么。
-                if (autoContinues < MAX_AUTO_CONTINUES && !readOnlyTools && !localLight) {
+                // ★ 计划模式（只读期，v12 补丁）：同样不续做。这里续做还会把
+                //   planMode 在 prepare 里放宽的只读额度冲掉（1864 行按 complexity 重算），
+                //   且剩余步骤在只读期永不减少 ⇒ 续做段一段接一段，上限是 loopCeiling
+                //   硬顶（数十轮全价请求、每轮只读却收不了尾）——真机「卡死」的主循环源。
+                if (autoContinues < MAX_AUTO_CONTINUES && !readOnlyTools && !localLight &&
+                    !execCtx.planMode
+                ) {
                     autoContinues++
                     readOnlyRounds = 0
                     actionRounds = 0
@@ -1850,6 +1869,7 @@ import com.rokidlab.phone.domain.AiConversationService.Companion.MAX_MARKER_UPGR
                     run {
                         val steps = com.rokidlab.phone.ai.AgentTaskStore.remainingSteps(
                             session.appContext,
+                            turnSid(turnContext),
                         )
                         actionRoundCap = com.rokidlab.phone.ai.llm.ComplexityHint.actionRoundCap(
                             MAX_ACTION_ROUNDS, complexity, steps,
@@ -1900,6 +1920,7 @@ import com.rokidlab.phone.domain.AiConversationService.Companion.MAX_MARKER_UPGR
                 if (!localLight) {
                     com.rokidlab.phone.ai.AgentTaskStore.markStatus(
                         session.appContext,
+                        turnSid(turnContext),
                         com.rokidlab.phone.ai.AgentTaskStore.STATUS_BUDGET_EXHAUSTED,
                         "工具轮次预算用尽（可续做）",
                         userText = text,

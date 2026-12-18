@@ -286,6 +286,8 @@ internal object ApprovalGate {
      * @param localOnly 乐奇聊天「本机模式」（不经眼镜）；仅 [ToolSource.CONVERSATION] 有意义
      * @param unattended 定时自主任务（无人值守）：只放行 [ToolRegistry.unattendedToolNames]；
      *   仅 [ToolSource.CONVERSATION] 有意义
+     * @param planMode   计划模式（只读期，2026-12-16 v12）：只放行只读档工具（[PlanModeGuard]）；
+     *   由对话执行侧传入本轮冻结值（`TurnExecContext.planMode`），仅 [ToolSource.CONVERSATION] 有意义
      * @param context   读工具开关（[ToolRegistry.isEnabled]）与分组收窄
      *   （[com.rokidlab.phone.store.ChatStateHolder.currentGroupToolScope]）用；
      *   为 null 则开关闸门与分组闸门都不表态
@@ -305,6 +307,7 @@ internal object ApprovalGate {
         args: JSONObject,
         localOnly: Boolean = false,
         unattended: Boolean = false,
+        planMode: Boolean = false,
         context: android.content.Context? = null,
         onAwaitConfirm: ((String) -> Unit)? = null,
         /**
@@ -319,6 +322,9 @@ internal object ApprovalGate {
             args = args,
             localOnly = localOnly,
             unattended = unattended,
+            // 计划模式（只读期，2026-12-16 v12）：纯数据由调用方结算（对话执行侧取本轮冻结值），
+            // 判定链只吃 ToolCallContext 字段
+            planMode = planMode,
             // 开关状态在这里结算（判定链本身只吃纯数据）：context 为 null 时保持 null，
             // 于是开关闸门不表态 —— 与旧行为一致
             enabled = context?.let { ToolRegistry.isEnabled(it, name) },
@@ -557,8 +563,9 @@ internal object ApprovalGate {
      * [ToolDecision.Ask.failClosed] 的拒绝文案。
      *
      * 必须给出**可操作的出路**：否则用户只会看到"AI 说被安全策略挡住"而不知道下一步做什么。
-     * 出路按工具来源分两条 ——
+     * 出路按工具来源分三条 ——
      *  - 第三方 MCP：连上眼镜确认，或在「设置 → MCP 服务器」把该 server 标为信任（免逐次确认）；
+     *  - DSH 宿主插件工具：连上眼镜确认，或在手机上打开乐奇实验室后重试（没有信任档位）；
      *  - 内置工具（如 `send_sms`）：打开手机上的乐奇实验室（让确认弹窗能显示出来）后重试，
      *    或连接眼镜用眼镜确认。**不能只说"被安全策略拦截"** —— 那是没有出路的话。
      *
@@ -573,6 +580,11 @@ internal object ApprovalGate {
         if (ToolRegistry.isMcpTool(toolName)) {
             "$why，第三方工具 '$toolName' 未执行。它来自外部服务器（无法保证未确认时不产生副作用），" +
                 "请连接眼镜后重试以确认本次调用，或在「设置 → MCP 服务器」里把该服务器标为信任"
+        } else if (ToolRegistry.isDshHostTool(toolName)) {
+            // DSH 宿主插件工具：没有 MCP 的「标为信任」档位，出路只有确认通道一条
+            "$why，插件工具 '$toolName' 未执行。它由第三方宿主插件注册（无法保证未确认时不产生副作用），" +
+                "请连接眼镜后重试以确认本次调用，或在手机上打开乐奇实验室后重试" +
+                "（确认弹窗需要 App 在前台，或已授予悬浮窗）"
         } else {
             "$why，'$toolName' 未执行。这个操作会产生本机之外的影响（例如把短信真的发出去），" +
                 "必须由你点头一次：请在手机上打开乐奇实验室后重试" +
