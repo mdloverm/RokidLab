@@ -1,18 +1,18 @@
 {
     "schemaVersion":  1,
-    "generatedAt":  "2026-12-16T00:00:00.000Z",
-    "brewVersion":  "6.3",
-    "brewVersionCode":  49,
+    "generatedAt":  "2026-12-19T00:00:00.000Z",
+    "brewVersion":  "6.4",
+    "brewVersionCode":  59,
     "brewIconUrl":  "",
-    "brewApkUrl":  "https://gitee.com/dlover1314/RokidLab/releases/download/v6.3/RokidLab-v6.3-release.apk",
-    "brewReleaseUrl":  "https://gitee.com/dlover1314/RokidLab/releases/tag/v6.3",
-    "brewNotes":  "DSH 商店重构 + IMU 流租约 + WiFi 熔断器 + 蓝牙省电优化 + 内嵌眼镜端 6.3",
+    "brewApkUrl":  "https://gitee.com/dlover1314/RokidLab/releases/download/v6.4/RokidLab-v6.4-release.apk",
+    "brewReleaseUrl":  "https://gitee.com/dlover1314/RokidLab/releases/tag/v6.4",
+    "brewNotes":  "对话工具闭环 + 本机相机自动拍照 + 统一管理落 Lab + 能力进化中心 + 内嵌眼镜端 6.4",
     "brewChanges":  [
-                        "DSH 商店三件套重写：ChatSidePanel / DshPetOverlay / DshPluginPanel，主题 / 宠物 / 插件 UI 全面升级",
-                        "协议层增强：MuxSession / Frame / LinkEndpoint / TopicRateCounter，多路复用与限流能力补齐",
-                        "眼镜端新模块：ImuStreamLease（IMU 流租约管理）+ WifiRouteCircuitBreaker（WiFi 路由熔断器）",
-                        "蓝牙省电优化：IdleExitGuard / KeepAliveManager / BtTunnelService 改进，降低蓝牙持续占用功耗",
-                        "内嵌眼镜端更新为 6.3 release（需重装眼镜端生效）"
+                        "对话工具闭环：DSH 插件 / 主题 / 壁纸管理、ADB 原语、MCP 卸载、意图路由与多语种文案补齐",
+                        "本机模式拍照：系统相机 Intent（品牌无关）+ Camera2 自动拍照页（预览→对焦稳定→自动快门）",
+                        "统一管理落 Lab：聊天附件镜像进共享盘，AIUI 工程源码统一到共享盘，文件工具 / 容器 / .aix 打包同一份",
+                        "能力进化中心：能力提炼 / 评估 / 实验 / 晋升 / 淘汰全链路 + 自动工具运行时 + 工作流模板 + 质量样本",
+                        "眼镜端流程时间线 / 过程卡片升级，内嵌眼镜端更新为 6.4 release（需重装眼镜端生效）"
                     ],
     "apps":  [
                  {
