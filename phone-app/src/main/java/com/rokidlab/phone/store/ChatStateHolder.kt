@@ -727,6 +727,37 @@ internal object ChatStateHolder {
         persistIndex()
     }
 
+    /**
+     * 给某个分组的人设**追加**一条偏好（P2 半自动提示词采纳落地用）。
+     * 只加不减、已包含则跳过；写入必须回主线程（[android.os.Handler] 主线程 post）。
+     * 返回是否真的写入。
+     */
+    fun appendGroupPrompt(id: String, addition: String): Boolean {
+        val idx = groups.indexOfFirst { it.id == id }
+        if (idx < 0) return false
+        val add = addition.trim()
+        if (add.isEmpty()) return false
+        val cur = groups[idx].systemPrompt.trimEnd()
+        if (cur.contains(add)) return false
+        groups[idx] = groups[idx].copy(systemPrompt = if (cur.isEmpty()) add else cur + "\n" + add)
+        persistGroups()
+        return true
+    }
+
+    /**
+     * 直接设置某个分组的提示词（P2/P3 提示词回滚用，替换整个字段内容）。
+     * 写入必须回主线程。返回是否真的写入（值未变返回 false）。
+     */
+    fun setGroupPrompt(id: String, prompt: String): Boolean {
+        val idx = groups.indexOfFirst { it.id == id }
+        if (idx < 0) return false
+        val clean = prompt.trim()
+        if (groups[idx].systemPrompt == clean) return false
+        groups[idx] = groups[idx].copy(systemPrompt = clean)
+        persistGroups()
+        return true
+    }
+
     /** 某个会话的附加提示词（空串 = 没设） */
     fun sessionPrompt(id: String): String =
         sessions.firstOrNull { it.id == id }?.systemPrompt.orEmpty()

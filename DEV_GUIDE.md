@@ -973,7 +973,7 @@ L0  platform/                       能力与 hook 适配（CapabilityProbe / Sd
 
 **2026-09-20 补齐的三块对话能力**（此前是缺口，不是配置问题）：
 - **`look_at_view`（`vision` 域）**：把眼镜相机暴露成模型可主动调用的工具 —— 此前模型对「看看面前有什么」**无工具可调**，只能编出「没有相机权限」。出图两条路径：确认模型支持看图 ⇒ base64 暂存 `ThreadLocal`，由**对话主循环**补一条带 `image_url` 的 user 消息交给主模型；否则兜底本地 OCR 转文字。⚠️ **不可**在工具内回调 `sendAiTextMessage`（`aiSendLock` 非重入 ⇒ 死锁）。
-- **文件工作区（`ai/FileWorkspace.kt`，新增 6 个文件工具）**：`list_files` / `read_text_file` / `search_files` / `edit_text_file` / `delete_file` / `move_file`。两个边界 —— `project`（`filesDir/aiui_projects/<项目>/` 私有镜像，全能力）与 `downloads`（MediaStore，只列/读/删）。`MANAGE_EXTERNAL_STORAGE` **只在 proot 容器通道上使用**（`Download/Lab` ↔ `/mnt/lab` 内核直连），**文件工具不因此承诺"读任意文件"**，边界必须写进各工具 schema。
+- **文件工作区（`ai/FileWorkspace.kt`，新增 6 个文件工具）**：`list_files` / `read_text_file` / `search_files` / `edit_text_file` / `delete_file` / `move_file`。两个边界 —— `project`（**Lab 共享盘** `aiui_projects/<项目>/`＝容器 `/mnt/lab/aiui_projects/<项目>/`，2026-12-19 起为工程源码唯一真相：文件工具、容器 run_shell、.aix 打包、用户文件管理器改的是同一份，全能力）与 `downloads`（MediaStore，只列/读/删）。`MANAGE_EXTERNAL_STORAGE` **只在 proot 容器通道上使用**（`Download/Lab` ↔ `/mnt/lab` 内核直连），**文件工具不因此承诺"读任意文件"**，边界必须写进各工具 schema。
 - **技能管理三件套（伪工具）**：`install_skill` / `list_skills` / `delete_skill`，可在对话里装/看/删技能（此前只能进设置页）。执行体复用既有 `installFromMarkdown` / `installFromZip` / `listSkills` / `delete`。
 
 **外部 MCP（动态工具集，v3.9 新增）**：`ai/mcp/`（`McpClient` 传输 / `McpServerStore` 落盘 / `McpRegistry` 注册与分发）+ `ai/tools/McpToolProvider`；设置页在「乐奇聊天 → 设置 → 外部 MCP」。

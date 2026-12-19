@@ -147,6 +147,8 @@ internal fun ChatSettingsDialog(
     var showVoiceManage by remember { mutableStateOf(false) }
     // AI 技能管理子页面（用户自定义技能）
     var showSkillsManage by remember { mutableStateOf(false) }
+    // 能力进化子页面（自动产物清单/版本链/质量分/提示词提案，可手动回滚与删除）
+    var showEvolutionManage by remember { mutableStateOf(false) }
     // AIUI 应用管理子页面（对话生成/本地上传的智能体应用）
     var showAiuiManage by remember { mutableStateOf(false) }
     // HUD 主题管理子页面（生成式 HUD 主题库，AIUI 同款形态）
@@ -963,6 +965,34 @@ internal fun ChatSettingsDialog(
             }
 
             Spacer(Modifier.height(16.dp))
+            // 能力进化入口 → 子页面（自动技能/工具/工作流/提示词的版本链与质量分）
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(BrewPanelHi.copy(alpha = 0.5f))
+                    .border(1.dp, BrewBorder, RoundedCornerShape(12.dp))
+                    .clickable { showEvolutionManage = true }
+                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = stringResource(R.string.chat_settings_evolution),
+                        color = BrewTextBright,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
+                    Text(
+                        text = stringResource(R.string.chat_settings_evolution_hint),
+                        color = BrewMuted,
+                        fontSize = 11.sp,
+                    )
+                }
+                Text(text = "›", color = BrewMuted, fontSize = 20.sp)
+            }
+
+            Spacer(Modifier.height(16.dp))
             // AIUI 应用管理入口 → 子页面
             Row(
                 modifier = Modifier
@@ -1103,6 +1133,10 @@ internal fun ChatSettingsDialog(
 
     if (showSkillsManage) {
         SkillsManagePage(app = app, onBack = { showSkillsManage = false })
+    }
+
+    if (showEvolutionManage) {
+        EvolutionManagePage(app = app, onBack = { showEvolutionManage = false })
     }
 
     if (showAiuiManage) {

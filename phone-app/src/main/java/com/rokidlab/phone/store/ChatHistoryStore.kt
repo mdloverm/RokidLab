@@ -28,7 +28,8 @@ internal const val MAX_HISTORY = 500
  */
 internal object ChatHistoryStore {
 
-    /** 私有项目镜像目录名（与应用内 `filesDir/aiui_projects/` 保持一致，仅用于旧数据展示名补全） */
+    /** 项目目录名标记（aiui_projects/；2026-12-19 起源码在 Lab 共享盘，旧数据仍在私有目录——
+     *  展示名补全是纯字符串解析，两种落盘位置都匹配，仅用于旧数据展示名补全） */
     private const val PROJECTS_DIR = "aiui_projects"
 
     /** 序列化为一行 JSONL（不含换行符） */

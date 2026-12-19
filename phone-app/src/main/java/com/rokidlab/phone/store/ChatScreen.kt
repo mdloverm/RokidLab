@@ -145,7 +145,9 @@ import com.rokidlab.phone.ai.ContextUsage
 import com.rokidlab.phone.ai.KbDocInfo
 import com.rokidlab.phone.ai.KnowledgeBase
 import com.rokidlab.phone.ai.PhoneFinder
+import com.rokidlab.phone.ai.PhoneCameraCapture
 import com.rokidlab.phone.ai.SkillRegistry
+import com.rokidlab.phone.ai.WorkflowTemplateStore
 import com.rokidlab.phone.ai.dsh.DshCommandLedger
 import com.rokidlab.phone.ai.dsh.PetSkinStore
 import com.rokidlab.phone.ai.dsh.ThemeProfile
@@ -846,15 +848,9 @@ internal fun ChatModule(app: LabApplication, revealState: RevealState) {
     }
     // 拍照：自己给一个可写 Uri（缺省 EXTRA_OUTPUT 时相机只回一张缩略图，发给模型等于没给）
     var cameraUri by remember { mutableStateOf<android.net.Uri?>(null) }
-    // 本机模式「拍照问 AI」专用：标记本次相机是为了问答而非附件；
-    // 拍到的照片解码后经 localPhotoForAsk 注入 PhotoQuizFlow（OCR → RAG → AI）。
-    var cameraForPhotoAsk by remember { mutableStateOf(false) }
-    var localPhotoForAsk by remember { mutableStateOf<ByteArray?>(null) }
     val cameraLauncher = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { ok ->
         val uri = cameraUri
         cameraUri = null
-        val forPhotoAsk = cameraForPhotoAsk
-        cameraForPhotoAsk = false
         if (!ok || uri == null) return@rememberLauncherForActivityResult
         readingAttach = true
         scope.launch {
@@ -864,16 +860,6 @@ internal fun ChatModule(app: LabApplication, revealState: RevealState) {
             readingAttach = false
             if (picked == null) {
                 Toast.makeText(ctx, ctx.getString(R.string.chat_attach_image_failed), Toast.LENGTH_SHORT).show()
-            } else if (forPhotoAsk) {
-                // 本机模式拍照问 AI：把系统相机拍到的压缩图喂给与眼镜拍照同一条问答链路
-                val jpeg = runCatching {
-                    android.util.Base64.decode(picked.base64Jpeg, android.util.Base64.DEFAULT)
-                }.getOrNull()
-                if (jpeg == null || jpeg.isEmpty()) {
-                    Toast.makeText(ctx, ctx.getString(R.string.chat_attach_image_failed), Toast.LENGTH_SHORT).show()
-                } else {
-                    localPhotoForAsk = jpeg
-                }
             } else {
                 pendingImage = picked
                 pendingImageThumb = withContext(Dispatchers.IO) {
@@ -890,19 +876,17 @@ internal fun ChatModule(app: LabApplication, revealState: RevealState) {
             }
         }
     }
-    fun launchCamera(forPhotoAsk: Boolean = false) {
+    fun launchCamera() {
         val uri = ChatAttachments.newCameraOutput(ctx) ?: run {
             Toast.makeText(ctx, ctx.getString(R.string.chat_attach_image_failed), Toast.LENGTH_SHORT).show()
             return
         }
-        cameraForPhotoAsk = forPhotoAsk
         cameraUri = uri
         // 走系统标准拍照契约（ACTION_IMAGE_CAPTURE）：由系统解析默认相机，
         // 不写死任何品牌包名；无相机应用时 launch 抛异常，这里显式提示而不是静默失败。
         runCatching { cameraLauncher.launch(uri) }.onFailure { e ->
             Log.w(TAG, "launch system camera failed: ${e.javaClass.simpleName}: ${e.message}")
             cameraUri = null
-            cameraForPhotoAsk = false
             Toast.makeText(ctx, ctx.getString(R.string.chat_camera_unavailable), Toast.LENGTH_SHORT).show()
         }
     }
@@ -1332,7 +1316,12 @@ internal fun ChatModule(app: LabApplication, revealState: RevealState) {
         }
         // 上下文：文件正文 + 引用原文（都走同一个「额外上下文」槽位，服务层会与知识库结果合并）
         val context = buildString {
-            file?.let { append(ctx.getString(R.string.chat_attach_context_header, it.name) + "\n" + it.text) }
+            file?.let {
+                append(ctx.getString(R.string.chat_attach_context_header, it.name) + "\n" + it.text)
+                // 文件在 Lab 共享盘的副本路径（2026-12-19 与图片附件同口径）：
+                // 后续轮次让容器工具直接处理这个文件时用得上，不用再让模型把正文手写出去。
+                it.labPath?.let { lab -> append("\n（该文件的 Lab 副本路径：$lab；run_shell 等容器内工具可直接读写它）") }
+            }
             quote?.let {
                 if (isNotEmpty()) append("\n\n")
                 append(ctx.getString(R.string.chat_quote_context_header))
@@ -1351,8 +1340,13 @@ internal fun ChatModule(app: LabApplication, revealState: RevealState) {
         // 模型看得见 base64 载荷、却不知道图落在哪 —— 于是"HUD 用这张图"时它只能给
         // 「重画矢量图 / 找外部 URL」两条弯路（2026-10-21 用户实测）。带上 file:// 路径后，
         // hud_image 等接受本地路径的工具可直接引用；路径随用户消息进历史，后续轮也能引用。
+        // 2026-12-19 补容器路径：上传图同时镜像到了共享盘，run_shell/ffmpeg 等容器内工具
+        // 只认 /mnt/lab 坐标系，宿主 file:// 路径在容器里是死路 —— 两份路径各归各用。
         val modelText = if (img != null) {
-            text + "\n（刚发送图片的本地路径：${img.fileUrl}；要把这张图用于 HUD、按图做主题配色等场景时，直接把这个路径传给接受本地路径的工具，如 hud_image 或 make_theme；用户说「图片当壁纸」时给 make_theme 传 wallpaper=true）"
+            val labNote = img.labPath?.let {
+                "；容器内路径：$it（run_shell、ffmpeg 等**容器内**工具处理这张图时用这个路径）"
+            } ?: ""
+            text + "\n（刚发送图片的本地路径：${img.fileUrl}；要把这张图用于 HUD、按图做主题配色等场景时，直接把这个路径传给接受本地路径的工具，如 hud_image 或 make_theme；用户说「图片当壁纸」时给 make_theme 传 wallpaper=true）$labNote"
         } else {
             text
         }
@@ -1632,18 +1626,29 @@ internal fun ChatModule(app: LabApplication, revealState: RevealState) {
     }
 
     /**
-     * 拍照问 AI：眼镜拍照（本机模式则调手机自己的系统相机）→ 本地 OCR 识别题目文字 →
+     * 拍照问 AI：眼镜拍照（本机模式则调手机相机自动拍）→ 本地 OCR 识别题目文字 →
      * 知识库检索（RAG）→ AI 生成答案。
      * 复用会话层 startPhotoAsk 公共流程（手机按钮 / 镜腿按键共用入口）。
      *
-     * @param localJpeg 本机模式经系统相机拍到并压缩好的 JPEG（非本机/首次点击传 null）
+     * @param localJpeg 本机模式已拍到并压缩好的 JPEG（非本机/首次点击传 null）
      */
     fun askPhotoAi(localJpeg: ByteArray? = null) {
         if (photoAsking) return
         if (localJpeg == null && localOnly) {
-            // 本机模式没有眼镜：改用手机自己的系统相机（ACTION_IMAGE_CAPTURE，系统按默认
-            // 相机解析、品牌无关）；拍完由 cameraLauncher 回调把 JPEG 回注本函数。
-            launchCamera(forPhotoAsk = true)
+            // 本机模式没有眼镜：Camera2 自动拍（打开预览→对焦稳定→自动快门，无需手动点）；
+            // 权限被拒/相机不可用时 PhoneCameraCapture 内部自动回退系统相机。品牌无关。
+            scope.launch {
+                val outcome = withContext(Dispatchers.IO) { PhoneCameraCapture.capture(ctx) }
+                when (outcome) {
+                    is PhoneCameraCapture.Outcome.Captured -> askPhotoAi(outcome.jpeg)
+                    PhoneCameraCapture.Outcome.Cancelled,
+                    PhoneCameraCapture.Outcome.Busy -> Unit
+                    PhoneCameraCapture.Outcome.NoCamera ->
+                        Toast.makeText(ctx, ctx.getString(R.string.chat_camera_unavailable), Toast.LENGTH_SHORT).show()
+                    is PhoneCameraCapture.Outcome.Failed ->
+                        Toast.makeText(ctx, outcome.reason, Toast.LENGTH_SHORT).show()
+                }
+            }
             return
         }
         val session = try {
@@ -1692,13 +1697,6 @@ internal fun ChatModule(app: LabApplication, revealState: RevealState) {
         //   `if (photoAsking) return` 静默吞掉（镜腿在别的 Tab 触发过答题后，
         //   聊天页按钮就点不动了，且 UI 上没有任何视觉态）。
         if (!started) photoAsking = false
-    }
-
-    // 本机模式拍照问 AI：系统相机返回的 JPEG 在此注入同一条问答链路。
-    LaunchedEffect(localPhotoForAsk) {
-        val jpeg = localPhotoForAsk ?: return@LaunchedEffect
-        localPhotoForAsk = null
-        askPhotoAi(jpeg)
     }
 
     // 注册「拍照问 AI」默认 UI 回调：镜腿按键触发的 startPhotoAsk（无显式回调）
@@ -3619,6 +3617,9 @@ private fun ChatInputField(
         slashDismissed = false
     }
     var slashSkills by remember { mutableStateOf<List<SkillRegistry.SkillMeta>>(emptyList()) }
+    // 「/」菜单工作流快捷方式（2026-12-18 用户纠正：放在输入 "/" 弹出的菜单，不是侧边栏）：
+    // 已沉淀的工作流模板清单，点一项 = 把「请按工作流「X」执行：」填进输入框
+    var slashWorkflows by remember { mutableStateOf<List<WorkflowTemplateStore.Template>>(emptyList()) }
     val slashActive = input.startsWith("/") && !input.contains(" ") && !input.contains("\n")
     LaunchedEffect(slashActive) {
         if (slashActive) {
@@ -3631,6 +3632,9 @@ private fun ChatInputField(
                         emptyList()
                     }
                 }.getOrDefault(emptyList())
+            }
+            slashWorkflows = withContext(Dispatchers.IO) {
+                runCatching { WorkflowTemplateStore.list(ctx) }.getOrDefault(emptyList())
             }
         }
     }
@@ -3807,6 +3811,14 @@ private fun ChatInputField(
             } else {
                 slashSkills.filter { it.name.contains(slashQuery) || it.description.contains(slashQuery) }
             }
+            val visibleWorkflows = if (slashQuery.isBlank()) {
+                slashWorkflows
+            } else {
+                slashWorkflows.filter {
+                    it.name.contains(slashQuery, ignoreCase = true) ||
+                        it.description.contains(slashQuery, ignoreCase = true)
+                }
+            }
             // C3（2026-11-24）：插件命令（DshCommandLedger 台账）。台账不是 Compose 状态，
             // 菜单展开时读一次即可（命令注册发生在插件 load 时，非高频变化）。
             val pluginCommands = remember(slashActive) {
@@ -3821,7 +3833,9 @@ private fun ChatInputField(
                         it.description.contains(slashQuery, ignoreCase = true)
                 }
             }
-            if (visibleCommands.isEmpty() && visibleSkills.isEmpty() && visiblePluginCmds.isEmpty()) {
+            if (visibleCommands.isEmpty() && visibleSkills.isEmpty() && visiblePluginCmds.isEmpty() &&
+                visibleWorkflows.isEmpty()
+            ) {
                 Text(
                     text = stringResource(R.string.chat_slash_no_match),
                     color = BrewMuted,
@@ -3892,6 +3906,54 @@ private fun ChatInputField(
                         slashDismissed = false
                     },
                 )
+            }
+            // 工作流快捷方式（2026-12-18）：点一项 = 把自然语言指引填进输入框（「请按工作流「X」执行：」），
+            // 用户补一句具体目标即可发送，模型会调 apply_workflow_template 把步骤铺成任务计划。
+            if (visibleWorkflows.isNotEmpty()) {
+                Text(
+                    text = stringResource(R.string.chat_slash_workflow_title),
+                    color = BrewMuted,
+                    fontSize = 11.sp,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+                )
+                visibleWorkflows.forEach { wf ->
+                    DropdownMenuItem(
+                        text = {
+                            Column {
+                                Text(
+                                    text = wf.name,
+                                    color = BrewText,
+                                    fontSize = 13.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Text(
+                                    text = listOf(
+                                        ctx.getString(R.string.chat_slash_workflow_steps_fmt, wf.steps.size),
+                                        wf.description,
+                                    ).filter { it.isNotBlank() }.joinToString(" · "),
+                                    color = BrewMuted,
+                                    fontSize = 11.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = Icons.Outlined.Checklist,
+                                contentDescription = null,
+                                tint = BrewInfo,
+                                modifier = Modifier.size(16.dp),
+                            )
+                        },
+                        onClick = {
+                            onHaptic()
+                            onInputChange(ctx.getString(R.string.chat_slash_workflow_insert, wf.name))
+                            slashDismissed = false
+                        },
+                    )
+                }
             }
             // 插件命令（C3）：派发回插件所在表面执行；没有插件处理则把 /name 填进输入框
             // 让用户决定（不静默失败——"点了没反应"比"填进输入框"更糟）。

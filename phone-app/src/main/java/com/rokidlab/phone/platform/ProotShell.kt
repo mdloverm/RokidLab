@@ -303,7 +303,15 @@ object ProotShell {
     fun shareStatus(ctx: Context): ShareStatus =
         ShareStatus(canUsePublicDownload(), sharedHostDir(ctx).absolutePath)
 
-    private fun sharedHostDir(ctx: Context): File =
+    /**
+     * 共享盘的宿主真实落点（/mnt/lab ↔ 这里）。
+     *
+     * 2026-12-19 改 internal：AIUI 项目源码的真相所在（aiui_projects/）也搬进共享盘
+     * （用户要求"源码随做随改 + 统一管理"），AiuiProject 需要拿这个目录做根。
+     * 有「所有文件访问」= 公共 下载/Lab（文件管理器可见）；没有 = App 外部私有目录
+     * （文件管理器不可见，但容器绑定 /mnt/lab 后仍可读写）。
+     */
+    internal fun sharedHostDir(ctx: Context): File =
         if (canUsePublicDownload()) {
             File(
                 Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),

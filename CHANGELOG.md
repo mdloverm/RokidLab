@@ -5,6 +5,9 @@
 
 ## v6.2
 
+- **统一管理（Lab 共享盘）**：AIUI 项目源码的真相从 App 私有镜像搬到共享盘 `/mnt/lab/aiui_projects/<项目>/`（＝下载/Lab/aiui_projects）——文件工具、容器 run_shell、.aix 打包、用户文件管理器改的是同一份，改完重装即生效；旧私有镜像首次访问时自动迁移（跨文件系统退化复制，同名不覆盖）
+- **聊天附件进 Lab**：上传图片除私有档案外镜像一份 `chat_img-*.jpg` 进共享盘（容器 ffmpeg/run_shell 可直接处理用户上传的图，此前只给宿主 file:// 路径）；文本附件同理镜像 `chat_attach-*.txt`（UTF-8），上下文附带副本路径
+- **文档同步**：lab-runtime.md（§1 源码落点）、DEV_GUIDE / RULES 文件工作区边界描述、read_code_file / edit_text_file schema 措辞改为共享盘口径
 - **多角色派活**：分组可挂选择式专属模型（providerId + modelName，密钥走 AndroidKeyStore 不落盘）+ 人设 ⇒ 可派活「角色」；新增 `dispatch_role_task`（只读调研）/ `dispatch_write_role_task`（本机写）两个独立工具，复用子代理管道但按副作用档隔离（写版串行泳道、失败不重试）
 - **派活收窄语义**：以目标角色分组的收窄为准，不继承发起会话；角色只换模型 / 人设 / 收窄，不放宽工具 / 轮数 / 副作用安全档
 - **outcome 评测基线**（P0）：`deliverables/evals/` + `phone-app/src/test/.../ai/eval/`（16 条真机用例 / 10 条结构护栏）；仅测试源集与文档，不进 APK

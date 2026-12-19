@@ -3,6 +3,7 @@ package com.rokidlab.phone.ai
 import android.content.Context
 import android.util.Log
 import com.rokidlab.phone.app.LabApplication
+import com.rokidlab.phone.platform.ProotShell
 import com.rokidlab.phone.util.namedThread
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
@@ -28,7 +29,8 @@ import java.util.zip.ZipOutputStream
  * AIUI agent（.aix）项目打包与本地托管。
  *
  * 背景：用户通过对话让 Agent 生成 AIUI 项目（save_code_file 逐个写文件，
- * 私有镜像在 filesDir/aiui_projects/<project>/），本模块把该项目目录打包成
+ * 源码真相在 Lab 共享盘 projectsRoot/aiui_projects/<project>/，容器内即 /mnt/lab/aiui_projects/…，
+ * 用户可在文件管理器直接改），本模块把该项目目录打包成
  * .aix（本质是 zip：VERSION / app.json / app.js / AGENTS.md / pages 目录）。
  *
  * 下发/打开新链路（2026-09 打通）：不再让眼镜走官方下载安装（AgentStore /
@@ -84,9 +86,63 @@ object AiuiProject {
         val catalogUrl: String,
     )
 
-    /** 项目私有镜像根目录（save_code_file 每次写文件时同步镜像） */
+    /**
+     * AIUI 项目源码根目录 —— **Lab 共享盘**（2026-12-19 用户拍板：源码随做随改 + 统一管理）。
+     *
+     * `/mnt/lab/aiui_projects/<项目>/` ↔ 宿主 [ProotShell.sharedHostDir]`/aiui_projects/<项目>/`：
+     * 有「所有文件访问」时就是文件管理器里的 `下载/Lab/aiui_projects/`（用户直接改源码），
+     * 容器内 run_shell 也能直改（`/mnt/lab` 绑定），文件工具（FileWorkspace project 作用域）、
+     * .aix 打包器读写的是**同一份** —— 不再有"私有镜像改了但用户看不到/用户改了但不生效"的两份拷贝。
+     * 没有存储权限时宿主落点降级为 App 外部私有目录（文件管理器不可见，但容器与工具链不受影响）。
+     */
+    fun projectsRoot(context: Context): File {
+        val root = File(ProotShell.sharedHostDir(context), "aiui_projects")
+        ensureLegacyMigrated(context, root)
+        return root
+    }
+
+    @Volatile
+    private var legacyMigrated = false
+
+    /**
+     * 一次性迁移：把旧私有镜像（`filesDir/aiui_projects/`）与「权限从无到有」前落在
+     * App 外部私有共享盘里的项目，搬进当前共享盘根目录。同名目录以现有为准（不覆盖）。
+     * 每进程只跑一次；失败只记日志 —— 迁移是增强项，不能挡住正常读写。
+     */
+    private fun ensureLegacyMigrated(context: Context, root: File) {
+        if (legacyMigrated) return
+        synchronized(this) {
+            if (legacyMigrated) return
+            runCatching {
+                if (!root.exists() && !root.mkdirs()) return
+                val rootCanon = root.canonicalPath
+                val sources = buildList {
+                    add(File(context.filesDir, "aiui_projects"))
+                    if (ProotShell.canUsePublicDownload()) {
+                        context.getExternalFilesDir(null)?.let { add(File(File(it, "Lab"), "aiui_projects")) }
+                    }
+                }
+                sources.filter { it.isDirectory && it.canonicalPath != rootCanon }.forEach { src ->
+                    src.listFiles()?.forEach { child ->
+                        val target = File(root, child.name)
+                        if (target.exists()) return@forEach
+                        if (!child.renameTo(target)) {
+                            // 跨文件系统 rename 会失败（filesDir 内部存储 → 共享存储）：退化成复制
+                            child.copyRecursively(target, overwrite = false)
+                            child.deleteRecursively()
+                        }
+                    }
+                    if (src.list()?.isEmpty() == true) src.delete()
+                }
+                Log.i(TAG, "legacy aiui_projects migrated -> ${root.absolutePath}")
+            }.onFailure { Log.w(TAG, "aiui_projects migration failed: ${it.message}") }
+            legacyMigrated = true
+        }
+    }
+
+    /** 项目源码目录（Lab 共享盘：见 [projectsRoot]） */
     fun projectDir(context: Context, project: String): File =
-        File(context.filesDir, "aiui_projects/${sanitizeName(project)}")
+        File(projectsRoot(context), sanitizeName(project))
 
     /** .aix 输出目录 */
     private fun packageDir(context: Context): File =
@@ -113,7 +169,7 @@ object AiuiProject {
 
     /** 全部本机 AIUI 项目名（有 app.json 才算一个项目；含**还没打包送到眼镜**的） */
     fun localProjects(context: Context): List<String> {
-        val root = File(context.filesDir, "aiui_projects")
+        val root = projectsRoot(context)
         if (!root.isDirectory) return emptyList()
         return root.listFiles()
             ?.filter { it.isDirectory && File(it, "app.json").isFile }

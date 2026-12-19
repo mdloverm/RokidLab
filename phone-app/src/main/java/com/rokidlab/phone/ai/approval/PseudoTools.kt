@@ -68,6 +68,13 @@ internal object PseudoTools {
         // 自动重放 = 重复副作用）。LOCAL_SIDE_EFFECT ⇒ 副作用口径（失败不重试），
         // 且不进无人值守只读白名单。
         com.rokidlab.phone.ai.ptc.PtcRunCode.RUN_CODE_NAME to ToolRisk.LOCAL_SIDE_EFFECT,
+        // forge_capability（自我进化的统一入口）：提炼产物写本地技能目录 / 自动工具库，
+        // 都是本机副作用（同名跳过不覆盖），不越出本机边界 ⇒ LOCAL_SIDE_EFFECT，不走眼镜确认。
+        com.rokidlab.phone.ai.CapabilityForge.TOOL_NAME to ToolRisk.LOCAL_SIDE_EFFECT,
+        // apply_workflow_template（P1）：把沉淀的工作流模板铺成当前任务计划（写本机 AgentTaskStore）⇒ 本机副作用
+        com.rokidlab.phone.ai.WorkflowTemplateStore.TOOL_APPLY to ToolRisk.LOCAL_SIDE_EFFECT,
+        // suggest_prompt_patch（P2）：提一条提示词追加候选，弹确认卡由用户拍板；采纳才写本机会话配置 ⇒ 本机副作用
+        com.rokidlab.phone.ai.PromptPatch.TOOL_NAME to ToolRisk.LOCAL_SIDE_EFFECT,
     )
 
     /** 伪工具风险档；非伪工具返回 null（由调用方回落到真实工具的风险表） */

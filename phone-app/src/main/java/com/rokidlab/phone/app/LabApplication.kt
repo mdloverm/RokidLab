@@ -347,6 +347,20 @@ class LabApplication : Application() {
         // 首次启动落盘内置技能（aiui-dev 等，仅当本地不存在；不覆盖用户编辑）
         com.rokidlab.phone.ai.SkillRegistry.seedBundledSkills(this)
 
+        // 自我进化产出的自动工具：启动时从本地库发布到 ToolRegistry 动态槽。
+        // 必须在任何工具集装配之前完成（setDynamicProviders 内部会 refreshTools）。
+        // 进化二期：先淘汰陈旧的自动产物（低频工具/技能），再发布存活的自动工具。
+        // 顺序刻意：publish 必须在 prune 之后，否则会把即将被删的工具先注册进去。
+        runCatching { com.rokidlab.phone.ai.CapabilityPruner.prune(this) }
+            .onFailure { android.util.Log.w("LabApplication", "capability prune failed: ${it.message}") }
+        runCatching { com.rokidlab.phone.ai.AutoToolRuntime.publish(this) }
+            .onFailure { android.util.Log.w("LabApplication", "auto tool publish failed: ${it.message}") }
+
+        // 进化 P3：后台持续复盘（24h 节流、IO 线程、静默失败）——自动产物版本提交前后
+        // 质量显著下滑则退回上一版。必须在 publish 之后（回滚工具要重新发布才生效）。
+        runCatching { com.rokidlab.phone.ai.CapabilityExperiment.maybeRun(this) }
+            .onFailure { android.util.Log.w("LabApplication", "capability experiment failed: ${it.message}") }
+
         // 清洗测试期遗留的废弃 AIUI agent（"我是黑客"）：先触发注册表过滤落盘，
         // 再异步清理本地/眼镜端 .aix（眼镜未连接时静默跳过）
         runCatching {

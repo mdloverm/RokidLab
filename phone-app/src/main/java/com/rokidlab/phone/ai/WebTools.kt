@@ -692,15 +692,16 @@ object WebTools {
                 return "保存失败：$proj/$rel $err"
             }
         }
-        // 私有目录镜像：build_aiui_app 打包 .aix 时从 filesDir/aiui_projects/<project>/ 读取全部生成文件
+        // 工程源码真相（Lab 共享盘 aiui_projects/<project>/）：build_aiui_app 打包 .aix、
+        // 文件工具、容器内 run_shell（/mnt/lab/aiui_projects/…）读写的都是这一份。
         // ★ 2026-10-17 审计修：镜像写失败**必须如实上报**，不能再 runCatching 空吞 ——
         //   旧代码镜像写失败时工具照样回「已生成」，模型以为落盘成功就继续下一步，
         //   等用户要 build_aiui_app 打包时才发现工程镜像缺文件，且从结果文本反推不出
-        //   「写入那一瞬间就失败了」。公开副本与镜像是两份存储，公开写成功 ≠ 镜像写成功。
+        //   「写入那一瞬间就失败了」。公开副本与源码是两份存储，公开写成功 ≠ 源码写成功。
         //   处理方式：不判整体失败（公开副本可能已落成），在成功文案里追加显式警告，
         //   让模型告知用户「打包会用不到这个文件」，并建议重试一次。
         val mirrorErr = runCatching {
-            val mirror = File(context.filesDir, "aiui_projects/$proj/$rel").apply { parentFile?.mkdirs() }
+            val mirror = File(AiuiProject.projectsRoot(context), "$proj/$rel").apply { parentFile?.mkdirs() }
             writeTextFileAtomically(mirror, payload)
         }.exceptionOrNull()?.message
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -800,9 +801,10 @@ object WebTools {
      * 删除「下载目录/<项目名>/」下的全部生成文件（[writeProjectFile] 落盘的公开副本）。
      *
      * **为什么必须删这里**：生成的源文件同时存在两处 —— 公开的 `Download/<项目名>/`
-     * （MediaStore，用户在文件管理器里能看到，AI 回复里报的也是这个路径）与私有镜像
-     * `filesDir/aiui_projects/<项目名>/`（打包 .aix 时读它）。管理页删除项目时只删了
-     * 私有镜像，于是用户看到「项目删了，手机上的源文件目录还在」。
+     * （MediaStore，用户在文件管理器里能看到，AI 回复里报的也是这个路径）与 Lab 共享盘的
+     * 工程源码 `aiui_projects/<项目名>/`（打包 .aix 时读它，容器内即 /mnt/lab/aiui_projects/…）。
+     * 管理页删除项目时只删了
+     * 源码目录，于是用户看到「项目删了，手机上的源文件目录还在」。
      *
      * API29+ 走 MediaStore：先查 RELATIVE_PATH 前缀匹配的行，再按 _ID 逐条删除 ——
      * 用 id 而不是 LIKE 通配，避免项目名里的 `_` / `%` 被当成 LIKE 通配符误伤。
@@ -870,7 +872,7 @@ object WebTools {
     }
 
     /**
-     * 读取 AI 生成项目（私有镜像 aiui_projects/<project>/）里的源码，供模型修改
+     * 读取 AI 生成项目（Lab 共享盘 aiui_projects/<project>/）里的源码，供模型修改
      * 已有代码时参考（read_code_file 工具）。只读不改任何文件。
      * filePath 为空时返回整个项目的文件清单；带 filePath 时返回该文件完整内容。
      *

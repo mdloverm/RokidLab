@@ -381,6 +381,30 @@ import com.rokidlab.phone.domain.AiConversationService.Companion.PROJECT_RULES_M
         val dshPluginContext = if (!localLight) {
             com.rokidlab.phone.ai.dsh.DshHostToolRegistry.promptText()
         } else null
+        // 工作流模板清单（进化 P1/①，2026-12-18）：已沉淀的模板名 + 用途 + 步数注入尾消息，
+        // 模型才"发现得了"模板并 apply_workflow_template。门控与 TOOL_APPLY 逐条一致
+        // （计划模式下该工具不下发，清单也不注入——不留"菜单承诺了却没有工具"的空头承诺）；
+        // 尾消息逐轮变化，不碰稳定 system 前缀（缓存前缀纪律）。
+        val workflowContext = if (!localLight &&
+            planAllows(com.rokidlab.phone.ai.WorkflowTemplateStore.TOOL_APPLY)
+        ) {
+            com.rokidlab.phone.ai.WorkflowTemplateStore.promptContext(session.appContext)
+        } else null
+        // P3 归因补全（2026-12-18）：本轮带着的"追加提示词"（分组/会话）也记进本轮能力归因 —
+        // 采纳的提示词才有质量样本，复盘才能对比采纳前后、必要时自动回退。只记 key 不记内容。
+        if (!localLight && turnSessionId.isNotBlank()) {
+            runCatching {
+                if (com.rokidlab.phone.store.ChatStateHolder.sessionPrompt(turnSessionId).isNotBlank()) {
+                    agentTurn?.noteCapability("prompt:session:$turnSessionId")
+                }
+                val gid = com.rokidlab.phone.store.ChatStateHolder.sessionGroupId(turnSessionId)
+                if (gid.isNotBlank() &&
+                    com.rokidlab.phone.store.ChatStateHolder.groupPrompt(gid).isNotBlank()
+                ) {
+                    agentTurn?.noteCapability("prompt:group:$gid")
+                }
+            }
+        }
         // 伪工具的菜单/点名口径（R11）：伪工具不在 ToolRegistry.toolList 里，
         // 菜单漏列 + 点名集合不含它们 ⇒ 模型回「[TOOLS] update_plan」会被静默丢弃
         // （它以为点到了）。这里的**装配条件必须与 buildTools 的伪工具装配逐条一致** ——
@@ -413,6 +437,18 @@ import com.rokidlab.phone.domain.AiConversationService.Companion.PROJECT_RULES_M
                         add(com.rokidlab.phone.ai.SkillRegistry.deleteSchema())
                     }
                 }
+                // 自我进化统一入口（本地模型提炼会被 distiller 直接拒，故 !localLight 不装配）
+                if (!localLight && planAllows(com.rokidlab.phone.ai.CapabilityForge.TOOL_NAME)) {
+                    add(com.rokidlab.phone.ai.CapabilityForge.schema)
+                }
+                // 进化 P1：套用已沉淀的工作流模板（把步骤 DAG 铺成任务计划）
+                if (!localLight && planAllows(com.rokidlab.phone.ai.WorkflowTemplateStore.TOOL_APPLY)) {
+                    add(com.rokidlab.phone.ai.WorkflowTemplateStore.schema)
+                }
+                // 进化 P2：提议提示词追加段（弹确认卡，用户点采纳才写入）
+                if (!localLight && planAllows(com.rokidlab.phone.ai.PromptPatch.TOOL_NAME)) {
+                    add(com.rokidlab.phone.ai.PromptPatch.schema)
+                }
             }
         }
         val pseudoToolEntries: List<Pair<String, String>> = buildList {
@@ -441,6 +477,16 @@ import com.rokidlab.phone.domain.AiConversationService.Companion.PROJECT_RULES_M
                 if (planAllows(com.rokidlab.phone.ai.SkillRegistry.TOOL_DELETE)) {
                     add(com.rokidlab.phone.ai.SkillRegistry.TOOL_DELETE to "删除已安装的技能")
                 }
+                if (!localLight && planAllows(com.rokidlab.phone.ai.CapabilityForge.TOOL_NAME)) {
+                    add(com.rokidlab.phone.ai.CapabilityForge.TOOL_NAME to "把一次成功做法沉淀成可复用技能或工具")
+                }
+            }
+            // 进化 P1/P2 伪工具菜单项（与 buildTools 逐条一致）
+            if (!localLight && planAllows(com.rokidlab.phone.ai.WorkflowTemplateStore.TOOL_APPLY)) {
+                add(com.rokidlab.phone.ai.WorkflowTemplateStore.TOOL_APPLY to "套用已沉淀的工作流模板，把步骤铺成任务计划")
+            }
+            if (!localLight && planAllows(com.rokidlab.phone.ai.PromptPatch.TOOL_NAME)) {
+                add(com.rokidlab.phone.ai.PromptPatch.TOOL_NAME to "提议一条提示词偏好，弹确认卡由用户拍板")
             }
         }
         // 自动 RAG（Agent 缺口 #3）：知识库有文档时，按当前提问自动检索 top-2 命中注入
@@ -533,6 +579,7 @@ import com.rokidlab.phone.domain.AiConversationService.Companion.PROJECT_RULES_M
         agentTurn?.contextInject("knowledge", mergedContext)
         agentTurn?.contextInject("skills", skillsContext)
         agentTurn?.contextInject("dsh_plugin", dshPluginContext)
+        agentTurn?.contextInject("workflow", workflowContext)
         agentTurn?.contextInject("task", taskNote)
         agentTurn?.contextInject("budget", budgetNote)
         // ★ 注入也进「过程」（2026-10-10）。此前 6 个 origin 里只有 `knowledge`
@@ -557,6 +604,10 @@ import com.rokidlab.phone.domain.AiConversationService.Companion.PROJECT_RULES_M
             // 插件说明：同技能一样只报来源摘要，不回显正文
             dshPluginContext?.takeIf { it.isNotBlank() }?.let {
                 tr(AgentStep.contextInjected("dsh_plugin", "已注入插件说明"))
+            }
+            // 工作流模板清单：同技能一样只报来源摘要，不回显正文
+            workflowContext?.takeIf { it.isNotBlank() }?.let {
+                tr(AgentStep.contextInjected("workflow", "已注入工作流模板清单"))
             }
             taskNote?.takeIf { it.isNotBlank() }?.let {
                 tr(AgentStep.contextInjected("task", "已接上未完成的任务进度"))
@@ -1000,6 +1051,7 @@ import com.rokidlab.phone.domain.AiConversationService.Companion.PROJECT_RULES_M
                     },
                     skills = skillsContext,
                     pluginSections = dshPluginContext,
+                    workflowTemplates = workflowContext,
                     // 闲聊快路不下发预算说明：那段讲的是"工具调用轮次"，本轮压根没有工具，
                     // 提它等于诱导模型去找不存在的额度机制
                     budget = if (fastPathActive) {

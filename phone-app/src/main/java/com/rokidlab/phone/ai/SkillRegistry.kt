@@ -529,6 +529,9 @@ object SkillRegistry {
         if (full == null) {
             return "未找到技能「$name」，可用的技能名：" + loadableSkillNames(context, groupDisabledSkills)
         }
+        // 能力低价值淘汰（二期）：模型真正命中一个技能时记一次使用。名单外的（内置/手装）忽略，
+        // 失败静默，不影响技能加载本身。
+        runCatching { CapabilityPruner.recordSkillUse(context, name) }
         val doc = SkillMarkdown.parse(full) ?: return "技能「$name」文件损坏（SKILL.md 解析失败）"
         if (doc.body.length <= SkillMarkdown.MAX_INLINE_CHARS) {
             return full // 小技能：保持原渐进披露行为，直接给全文

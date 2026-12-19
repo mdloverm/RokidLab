@@ -118,7 +118,7 @@ internal object FilesToolProvider : ToolProvider {
             statusText = "正在读取项目源码…",
             schema = toolSchema(
                 name = "read_code_file",
-                description = "读取**手机本地**项目镜像里已生成源码的当前内容（只读不改）。读**眼镜**存储用 read_glasses_file，没说哪端先问一句。「修改/改一下/重做/优化之前生成的代码或 AIUI 应用」必须先调本工具：不确定文件就只传 project（返回文件清单），确定后带 file 读全文，再基于真实源码用 save_code_file 覆盖写回同一 project 同一路径，最后 install_aiui_project 重装（可先 open_aiui_app target=phone 在手机上演示确认）。禁止凭印象整文件重编——必须先读现网源码，只重写受影响的文件。",
+                description = "读取**项目工程源码**的当前内容（只读不改；源码在 Lab 共享盘 aiui_projects/，容器内即 /mnt/lab/aiui_projects/<项目>/，与文件管理器里 下载/Lab/aiui_projects/ 是同一份）。读**眼镜**存储用 read_glasses_file，没说哪端先问一句。「修改/改一下/重做/优化之前生成的代码或 AIUI 应用」必须先调本工具：不确定文件就只传 project（返回文件清单），确定后带 file 读全文，再基于真实源码用 save_code_file 覆盖写回同一 project 同一路径，最后 install_aiui_project 重装（可先 open_aiui_app target=phone 在手机上演示确认）。禁止凭印象整文件重编——必须先读现网源码，只重写受影响的文件。",
                 parameters = mapOf(
                     "type" to "object",
                     "properties" to mapOf(
@@ -131,7 +131,7 @@ internal object FilesToolProvider : ToolProvider {
         ),
 
         // ══════════ 文件工作区（列 / 读 / 搜 / 改 / 删 / 移） ══════════
-        // 作用域见 ai/FileWorkspace.kt 的类注释：project = App 私有项目镜像（全部能力），
+        // 作用域见 ai/FileWorkspace.kt 的类注释：project = Lab 共享盘工程源码（全部能力），
         // downloads = 系统下载目录（只能列/读/搜/删）。没有全盘权限，边界必须写进 schema，
         // 否则模型会按"能读任意文件"的直觉乱猜路径。
         ToolEntry(
@@ -230,11 +230,12 @@ internal object FilesToolProvider : ToolProvider {
             presentation = ToolPresentation(presentArgKeys = listOf("path", "file")),
             schema = toolSchema(
                 name = "edit_text_file",
-                description = "修改**项目工程目录**里已有文本文件（App 私有镜像，安装 AIUI 项目读取的源）。" +
+                description = "修改**项目工程目录**里已有文本文件（Lab 共享盘工程源码，安装 AIUI 项目读取的源；" +
+                    "容器内即 /mnt/lab/aiui_projects/<项目>/，用户在文件管理器里改的就是这份）。" +
                     "mode=\"append\" 追加到末尾（文件须已存在）；mode=\"overwrite\" 整文件替换。" +
                     "⚠️ 只改一小段优先用 apply_patch。改中间几行必须先 read_text_file 读全文，" +
                     "再把**完整内容**用 overwrite 写回——不要凭记忆只写改动片段，会丢掉其余内容。" +
-                    "写入自动备份，改坏用 restore_file 退回；同步到下载目录需重新 save_code_file 或安装 AIUI 项目。",
+                    "写入自动备份，改坏用 restore_file 退回；同步到下载目录公开副本需重新 save_code_file 或安装 AIUI 项目。",
                 parameters = mapOf(
                     "type" to "object",
                     "properties" to mapOf(

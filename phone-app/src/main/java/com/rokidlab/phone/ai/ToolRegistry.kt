@@ -183,6 +183,18 @@ object ToolRegistry {
     /** 名字是否指向一个 DSH 宿主插件工具（只看形状，不依赖插件是否在运行；见 [DSH_HOST_TOOL_PREFIX]） */
     internal fun isDshHostTool(name: String): Boolean = name.startsWith(DSH_HOST_TOOL_PREFIX)
 
+    /**
+     * 自我进化产出的**自动工具**的 wire name 前缀：`auto__<能力名>`。
+     *
+     * 与 [MCP_TOOL_PREFIX] / [DSH_HOST_TOOL_PREFIX] 同一产地纪律：生成侧（[CapabilityForge]）
+     * 与判定侧都读这里。按前缀判与"是否已注册"无关 —— 自动工具是动态注册的，
+     * 没提炼过时查表查不到，但名字形状是固有属性。
+     */
+    const val AUTO_TOOL_PREFIX = "auto__"
+
+    /** 名字是否指向一个自我进化产出的自动工具（只看形状；见 [AUTO_TOOL_PREFIX]） */
+    internal fun isAutoTool(name: String): Boolean = name.startsWith(AUTO_TOOL_PREFIX)
+
     /** 全部工具域（主 Agent 默认全量装配，未来可拆出子集） */
     val DOMAIN_ALL: Set<String> = setOf(
         DOMAIN_INFO, DOMAIN_KNOWLEDGE, DOMAIN_GLASSES, DOMAIN_TIMER, DOMAIN_GOAL,
@@ -351,6 +363,8 @@ object ToolRegistry {
     internal const val DYNAMIC_SOURCE_MCP = "mcp"
     /** 动态 provider 的来源键：DSH 宿主插件（[com.rokidlab.phone.ai.dsh.DshHostToolRegistry] 发布） */
     internal const val DYNAMIC_SOURCE_DSH = "dsh"
+    /** 动态 provider 的来源键：自我进化产出的自动工具（[AutoToolRuntime.publish] 发布） */
+    internal const val DYNAMIC_SOURCE_AUTO = "auto"
 
     /**
      * **运行时**才知道工具清单的 provider，按**来源键**分开存放。
@@ -578,6 +592,11 @@ object ToolRegistry {
         com.rokidlab.phone.ai.LongTermMemoryManager.TOOL_NAME to R.string.ai_tool_manage_memory_name,
         // run_code（4b-2，PTC 唯一具名工具）：过程卡片显示名（否则渲染 wire name）
         com.rokidlab.phone.ai.ptc.PtcRunCode.RUN_CODE_NAME to R.string.ai_tool_run_code_name,
+        // forge_capability（自我进化统一入口）：过程卡片显示名
+        com.rokidlab.phone.ai.CapabilityForge.TOOL_NAME to R.string.ai_tool_forge_capability_name,
+        // apply_workflow_template（进化 P1）/ suggest_prompt_patch（进化 P2）：过程卡片显示名
+        com.rokidlab.phone.ai.WorkflowTemplateStore.TOOL_APPLY to R.string.ai_tool_apply_workflow_template_name,
+        com.rokidlab.phone.ai.PromptPatch.TOOL_NAME to R.string.ai_tool_suggest_prompt_patch_name,
     )
 
     /**

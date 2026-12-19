@@ -18,6 +18,7 @@
    - **手机上先看不用装**：刚写完的项目直接 open_aiui_app(target=phone, appName=项目名) 就会就地打包并浮出演示卡片 —— 改一版看一眼只要几秒，确认满意了再 install_aiui_project 送到眼镜。
    - install_aiui_project 只负责打包推送到眼镜（只推不自动开）。
 3. **改已有项目**先 read_code_file 读回真源码（只传 project 返回清单，带 file 读全文），只改受影响处后同名覆盖写回再重装。禁止凭印象整页重编。
+   - **源码只有一份，在 Lab 共享盘**（2026-12-19 起）：容器内 `/mnt/lab/aiui_projects/<项目>/`（宿主＝下载/Lab/aiui_projects，用户在文件管理器改的就是这份）。文件工具（save_code_file/read_code_file/edit_text_file）与 run_shell 直改的是同一份；改完仍须 install_aiui_project 重新打包才送到眼镜。
 4. **多页面项目**：结构固定 `app.json` + `pages/<页面名>/<页面名>.ink`；app.json 的 `pages` 数组列全页面路径、第一个是首页，**增删页面/改页面名后必须同步 pages 数组**（否则眼镜渲染层找不到入口报错）。⚠️ **不要写页面跳转调用**：`Lab.callTool('open_aiui_page', ...)` 这个工具**不存在**（调了必报 unknown tool）——Lab 工具面没有页面跳转工具；需要多视图时用**单页内状态切换**（同一 .ink 里用变量控制显示哪块），不要依赖 `window.location` 或编造跳转工具名。生成顺序：先写 app.json 填满 pages，再逐页写 .ink，最后 install_aiui_project 打包。
 
 ### 单次输出硬上限（★大文件出错根因）

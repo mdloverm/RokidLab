@@ -799,6 +799,12 @@ class OpenAiService(
          * 只包含「运行中且 applied」的插件段（翻译器 seed 段已在注册表侧剔除）。
          */
         pluginSections: String? = null,
+        /**
+         * 已沉淀的工作流模板清单（[com.rokidlab.phone.ai.WorkflowTemplateStore.promptContext]；
+         * 进化 P1/① 注入，2026-12-18）。放尾消息：模板会随提炼/回滚/淘汰变化，进稳定 system
+         * 头部会破坏缓存前缀（同 skills / pluginSections 的缓存前缀纪律）。
+         */
+        workflowTemplates: String? = null,
         budget: String? = null,
         /**
          * **本会话**的附加提示词（用户在会话设置里写的，见 `ChatSessionMeta.systemPrompt`）。
@@ -828,6 +834,7 @@ class OpenAiService(
         if (contextText.isNullOrBlank() && instruction.isNullOrBlank() &&
             memories.isNullOrBlank() && lessons.isNullOrBlank() &&
             skills.isNullOrBlank() && pluginSections.isNullOrBlank() &&
+            workflowTemplates.isNullOrBlank() &&
             budget.isNullOrBlank() && sessionPrompt.isNullOrBlank() &&
             toolMenu.isNullOrBlank() && planModeNote.isNullOrBlank()
         ) {
@@ -870,6 +877,13 @@ class OpenAiService(
                     append("\n\n<plugin_prompts>\n")
                     append(pluginSections)
                     append("\n</plugin_prompts>")
+                }
+                // 工作流模板清单（进化 P1/①）：与技能清单同属"可复用能力说明"，
+                // 让模型能发现已沉淀的模板并 apply_workflow_template，而不是只会从头规划。
+                if (!workflowTemplates.isNullOrBlank()) {
+                    append("\n\n<workflow_templates>\n")
+                    append(workflowTemplates)
+                    append("\n</workflow_templates>")
                 }
                 // 工具菜单段放 budget 之前：菜单探测轮往往 budget/contextText 全空，
                 // 这段是尾消息唯一内容；约定写死在这而不是菜单文本里，保证逐字节稳定可缓存。

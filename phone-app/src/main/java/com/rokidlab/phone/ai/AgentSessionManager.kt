@@ -354,6 +354,12 @@ private val boundSessionId: String get() = binding.id
     /** 丢弃最后一轮对话上下文（用户点「重新生成 / 编辑重发」时调用） */
     fun dropLastTurn() {
         storeOrNull()?.dropLastTurn()
+        // 度量底座（2026-12-18）：用户否定上一轮回复 = 最强质量负反馈。
+        // 把最近一条质量样本改判为 0（不新增样本，避免稀释对照）。静默失败。
+        appContext?.let { ctx ->
+            runCatching { com.rokidlab.phone.ai.QualitySampleStore.markLastRegenerated(ctx) }
+                .onFailure { Log.w(TAG, "quality negative feedback failed (silent): ${it.message}") }
+        }
         Log.i(TAG, "dropLastTurn")
     }
 

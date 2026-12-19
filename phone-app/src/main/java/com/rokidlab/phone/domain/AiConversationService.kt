@@ -398,6 +398,9 @@ class AiConversationService(internal val session: com.rokidlab.phone.glasses.Cxr
                 com.rokidlab.phone.ai.SkillRegistry.listSchema(),
                 com.rokidlab.phone.ai.SkillRegistry.deleteSchema(),
                 com.rokidlab.phone.ai.LongTermMemoryManager.schema(),
+                com.rokidlab.phone.ai.CapabilityForge.schema,
+                com.rokidlab.phone.ai.WorkflowTemplateStore.schema,
+                com.rokidlab.phone.ai.PromptPatch.schema,
             ).map { it.optJSONObject("function")?.optString("name").orEmpty() to it }
             problems += com.rokidlab.phone.ai.ToolSchemaValidator.validateAll(pseudo)
             if (problems.isEmpty()) {
@@ -1917,6 +1920,18 @@ private fun executeToolInTurn(
                         com.rokidlab.phone.ai.SkillRegistry.executeList(session.appContext, groupDisabledSkills)
                     com.rokidlab.phone.ai.SkillRegistry.TOOL_DELETE ->
                         com.rokidlab.phone.ai.SkillRegistry.executeDelete(session.appContext, tc.arguments)
+                    com.rokidlab.phone.ai.CapabilityForge.TOOL_NAME ->
+                        com.rokidlab.phone.ai.CapabilityForge.execute(session.appContext, tc.arguments)
+                    // 进化 P1：把沉淀的工作流模板铺成当前任务计划（写 AgentTaskStore，与 update_plan 同链）
+                    com.rokidlab.phone.ai.WorkflowTemplateStore.TOOL_APPLY ->
+                        com.rokidlab.phone.ai.WorkflowTemplateStore.execute(
+                            session.appContext, tc.arguments, turnSid(ctx.turnContext),
+                        )
+                    // 进化 P2：提示词追加段候选 → 弹确认卡 → 用户点采纳才写入（只碰追加段，不碰 system 前缀）
+                    com.rokidlab.phone.ai.PromptPatch.TOOL_NAME ->
+                        com.rokidlab.phone.ai.PromptPatch.execute(
+                            session.appContext, tc.arguments, turnSid(ctx.turnContext),
+                        )
                     com.rokidlab.phone.ai.AgentPlan.TOOL_NAME ->
                         com.rokidlab.phone.ai.AgentPlan.execute(tc.arguments)
                     // ask_user（决策点伪工具）：阻塞等用户点选（最长 120s，并行泳道专属线程），
@@ -2180,6 +2195,8 @@ private fun executeToolInTurn(
             throw e
         }
         agentTurn?.toolResult(tc.id, tc.name, out)
+        // 能力自动触发（二期）：记本轮工具最终成败。框架硬信号，失败过就不炼（避免把试错写进能力）。
+        if (AgentStep.isFailureResult(out)) agentTurn?.markToolFailed(tc.name)
         return out
     }
 
@@ -3272,18 +3289,53 @@ private fun executeToolInTurn(
         // 收尾本轮事件流：落 [AssistantMessage] + [TurnEnd]，并做压力裁剪
         // （= 改造前 recordTurn 里那一步 trim）。工具轨迹不再单独存一份字符串列表 ——
         // 它由本轮的 ToolCall 事件派生（同一条事实只留一个出处）。
+        val finalReason = com.rokidlab.phone.ai.session.TurnEndReason.resolveTurnEnd(
+            // ★ 2d：任务级跨段总闸触顶与单轮总闸同终态（BUDGET_TOKEN）——
+            //   两者都是"token 总闸触发"，用户解释口径一致（本轮烧了 vs 任务累计烧了）
+            tokenExhausted = tokenExhausted || taskTokenExhausted,
+            roundBudgetExhausted = budgetExhausted,
+            markerLeak = markerLeakSeen,
+            maxTokensTruncated = truncatedThisTurn,
+        )
         agentTurn?.finish(
-            com.rokidlab.phone.ai.session.TurnEndReason.resolveTurnEnd(
-                // ★ 2d：任务级跨段总闸触顶与单轮总闸同终态（BUDGET_TOKEN）——
-                //   两者都是"token 总闸触发"，用户解释口径一致（本轮烧了 vs 任务累计烧了）
-                tokenExhausted = tokenExhausted || taskTokenExhausted,
-                roundBudgetExhausted = budgetExhausted,
-                markerLeak = markerLeakSeen,
-                maxTokensTruncated = truncatedThisTurn,
-            ),
+            finalReason,
             reply,
             reasoning = turnReasoning.toString().ifBlank { null },
         )
+        // 能力自动触发（进化二期）：成功回合 + 反复做成的同类事 → 后台自动提炼能力。
+        // 同步返回、失败静默；走 CapabilityForge 同一条管线（清洗/提炼/三道门/落盘），零分叉。
+        agentTurn?.let { turn ->
+            runCatching {
+                com.rokidlab.phone.ai.CapabilityAutoTrigger.onTurnSettled(
+                    session.appContext,
+                    finalReason,
+                    localLight,
+                    turn.hasFailedTool(),
+                    turn.forgeTrace(),
+                )
+            }.onFailure { e ->
+                Log.w(TAG, "auto trigger hook failed (silent): ${e.message}")
+            }
+            // 度量底座（2026-12-18）：所有非本地轮都采一条质量样本，按做法签名滚动存。
+            // 这是"改完好坏"判据的训练集——候选/基线在同一签名下对照才成立。
+            // 只记事实、静默失败，不影响本轮任何行为（与 auto trigger 同款契约）。
+            if (!localLight) {
+                runCatching {
+                    val signature = turn.forgeSignature()
+                    val sample = turn.qualitySignals(finalReason)
+                    val score = com.rokidlab.phone.ai.CapabilityEvaluator.score(sample).value
+                    if (signature.isNotEmpty()) {
+                        com.rokidlab.phone.ai.QualitySampleStore.record(session.appContext, signature, score)
+                    }
+                    // P3：按能力归因（本轮用到的技能/自动工具）——后台复盘据此对比版本前后质量
+                    turn.capabilityKeys().forEach { key ->
+                        com.rokidlab.phone.ai.QualitySampleStore.recordCapability(session.appContext, key, score)
+                    }
+                }.onFailure { e ->
+                    Log.w(TAG, "quality sample hook failed (silent): ${e.message}")
+                }
+            }
+        }
         // 任务终态结算（缺口「长任务可恢复」）：计划步骤全 done 或没有计划 → 完成；
         // 仍有 pending/in_progress → 标为可续做，下轮注入提示词时模型据此接着做。
         if (!localLight) {

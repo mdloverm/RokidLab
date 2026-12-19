@@ -22,7 +22,7 @@ import java.io.File
  *
  * | scope | 位置 | 支持的操作 |
  * |---|---|---|
- * | `project` | `filesDir/aiui_projects/<项目>/`（私有镜像，打包 .aix 时读它） | 列表 / 读 / 搜 / 追加 / 覆盖 / 删除 / 移动 |
+ * | `project` | **Lab 共享盘** `aiui_projects/<项目>/`（容器内 `/mnt/lab/aiui_projects/<项目>/`；有「所有文件访问」时＝文件管理器 `下载/Lab/aiui_projects/`，用户可直接改源码） | 列表 / 读 / 搜 / 追加 / 覆盖 / 删除 / 移动 |
  * | `downloads` | 系统下载目录（API29+ 走 MediaStore，公开可见） | 列表 / 读 / 搜 / 删除 |
  *
  * ⚠️ `downloads` 里**不能**改文件内容：MediaStore 的更新语义要求按 `_ID` 重写整份内容，
@@ -147,7 +147,7 @@ object FileWorkspace {
      * 同一份措辞不该有两处实现。
      */
     internal fun availableProjectsHint(context: Context): String {
-        val names = File(context.filesDir, "aiui_projects").listFiles()
+        val names = AiuiProject.projectsRoot(context).listFiles()
             ?.filter { it.isDirectory && !it.name.startsWith(".") }
             ?.map { it.name }
             ?.sorted()
@@ -350,7 +350,7 @@ object FileWorkspace {
             // ★ 不传 project = 看**本机有哪些项目**（2026-10-10 用户反馈："让它改某个项目总说找不到"）：
             //   模型在改之前最需要的就是这份清单。原先这里直接报"project 不能为空"，
             //   模型只能猜名字 → 猜错 → 再猜，正是"找不到"循环的起点。
-            val root = File(context.filesDir, "aiui_projects")
+            val root = AiuiProject.projectsRoot(context)
             val dirs = root.listFiles()
                 ?.filter { it.isDirectory && !it.name.startsWith(".") }
                 ?.sortedBy { it.name }
@@ -623,7 +623,7 @@ object FileWorkspace {
         val wantDownloads = raw != SCOPE_PROJECT
         val hits = mutableListOf<String>()
         if (wantProject) {
-            val root = File(context.filesDir, "aiui_projects")
+            val root = AiuiProject.projectsRoot(context)
             root.listFiles()?.filter { it.isDirectory }?.forEach { proj ->
                 proj.walkTopDown()
                     .filter { it.isFile && !it.name.startsWith(".") && it.name.contains(kw, ignoreCase = true) }

@@ -185,7 +185,10 @@ object AiMainLoopPure {
                 val realProj = com.rokidlab.phone.ai.AiuiProject
                     .resolveProjectName(appContext, proj) ?: proj
                 files.forEach { rel ->
-                    val mirror = java.io.File(appContext.filesDir, "aiui_projects/$realProj/$rel")
+                    val mirror = java.io.File(
+                        com.rokidlab.phone.ai.AiuiProject.projectsRoot(appContext),
+                        "$realProj/$rel",
+                    )
                     if (mirror.isFile) {
                         log("codegen file card: $proj/$rel (${mirror.length()}B)")
                         onArtifactFile?.invoke(realProj, rel, mirror)

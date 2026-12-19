@@ -748,8 +748,10 @@ adb/
 - ⚠️ **`MANAGE_EXTERNAL_STORAGE` 已声明**（`AndroidManifest.xml` + `AppPermission.ALL_FILES`），但它的用途
   **只有一处**：proot 容器把 `Download/Lab` 通过**内核 `write()` 直连**绑定成 `/mnt/lab`（绕开 MediaProvider，
   见 D20/D23）。**这不等于**文件工作区获得了全盘读写权 —— 见下。
-- 文件工作区仍只开放两个边界：`project`（`filesDir/aiui_projects/<项目>/`
-  私有镜像，**全能力**：列/读/搜/改/删/移）与 `downloads`（系统下载目录经 MediaStore，**只可列/读/删**）。
+- 文件工作区仍只开放两个边界：`project`（**Lab 共享盘** `aiui_projects/<项目>/`＝容器
+  `/mnt/lab/aiui_projects/<项目>/`，2026-12-19 起为工程源码唯一真相——文件工具、容器 run_shell、
+  .aix 打包、用户文件管理器改的是同一份，**全能力**：列/读/搜/改/删/移）与 `downloads`
+  （系统下载目录经 MediaStore，**只可列/读/删**）。
 - **禁止**对外承诺"能读任意文件"，也**禁止**在 schema 描述里暗示这一点 —— 边界必须写进各工具 schema，
   否则模型会按"能读全盘"的直觉乱猜路径。声明的权限是**给容器通道用的**，不是给工具放开边界的理由。
 - 所有相对路径必须经 `splitRel()` 拒绝 `..` / `.` / 空段 / 绝对路径，并用 `canonicalPath` 前缀比对防越界。

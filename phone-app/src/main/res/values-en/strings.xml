@@ -815,6 +815,9 @@
     <string name="chat_slash_summary_prompt">Please summarize our conversation so far</string>
     <string name="chat_slash_plan_prompt">Plan mode is on (read-only research phase). First investigate using read-only tools only, then output a 2 to 6 step plan with update_plan. Do NOT run any write or modifying actions - I will tap Approve before you start. If I already described what to do earlier in this chat, build the plan from that context.</string>
     <string name="chat_slash_skill_insert">Use the %1$s skill: </string>
+    <string name="chat_slash_workflow_title">Workflows</string>
+    <string name="chat_slash_workflow_insert">Follow the %1$s workflow: </string>
+    <string name="chat_slash_workflow_steps_fmt">%1$d steps</string>
     <string name="chat_slash_plugin_cmd_decl_only">"%1$s" is a plugin command with no execution handler; filled into the input</string>
     <string name="chat_slash_plugin_cmd_no_options">"%1$s" offered no options</string>
 
@@ -1079,6 +1082,39 @@
     <!-- LeQi Chat - AI Skills (user-defined) -->
     <string name="chat_settings_skills">AI Skills</string>
     <string name="chat_settings_skills_hint">Auto-runs steps when its description matches</string>
+
+    <!-- Capability evolution (self-evolution observability panel): auto artifacts, version chain, quality, prompt patches -->
+    <string name="chat_settings_evolution">Capability Evolution</string>
+    <string name="chat_settings_evolution_hint">Auto-forged capabilities, versions and quality; rollback available</string>
+    <string name="evolution_manage_title">Capability Evolution</string>
+    <string name="evolution_manage_hint">Auto-forged skills/tools/workflows and prompt preferences; roll back to older versions</string>
+    <string name="evolution_summary">Skills %1$d · Tools %2$d · Workflows %3$d · Prompts %4$d</string>
+    <string name="evolution_empty">No auto-forged capabilities yet. Repeated successful tasks will be distilled into skills or workflows.</string>
+    <string name="evolution_section_capabilities">Capabilities &amp; Version Chains</string>
+    <string name="evolution_section_signatures">Procedure Quality Scores</string>
+    <string name="evolution_section_patches">Prompt Patch History</string>
+    <string name="evolution_section_signatures_empty">No quality samples yet (collected after each turn)</string>
+    <string name="evolution_section_patches_empty">No prompt patches yet</string>
+    <string name="evolution_kind_skill">Skill</string>
+    <string name="evolution_kind_tool">Tool</string>
+    <string name="evolution_kind_workflow">Workflow</string>
+    <string name="evolution_kind_prompt">Prompt</string>
+    <string name="evolution_quality_avg">Avg %1$.1f (%2$d samples)</string>
+    <string name="evolution_quality_none">No quality samples yet</string>
+    <string name="evolution_hits">%1$d hits</string>
+    <string name="evolution_version_current">current</string>
+    <string name="evolution_version_same">same as current</string>
+    <string name="evolution_version_rollback">Rollback</string>
+    <string name="evolution_delete">Delete</string>
+    <string name="evolution_clear">Clear</string>
+    <string name="evolution_clear_confirm_title">Clear prompt preference</string>
+    <string name="evolution_clear_confirm">Clear the appended prompt for "%1$s" and remove its version history? Proposal log is kept.</string>
+    <string name="evolution_rollback_to">Roll back to v%1$d</string>
+    <string name="evolution_signature_line">%1$s\nAvg %2$.1f · %3$d samples · last %4$d</string>
+    <string name="evolution_patch_applied">Adopted</string>
+    <string name="evolution_patch_rejected">Declined</string>
+    <string name="evolution_delete_confirm_title">Delete auto capability</string>
+    <string name="evolution_delete_confirm">Delete "%1$s"? It may be re-learned from future tasks; version history is removed too.</string>
 
     <!-- dsh plugin center (POC): same shell, native core; index is third-party content -->
     <string name="plugin_center_title">Plugin Center</string>
@@ -1753,6 +1789,7 @@
     <string name="ai_tool_take_phone_photo_name">Phone Photo</string>
     <string name="ai_tool_take_phone_photo_desc">Take a photo with the phone camera and show it to the AI</string>
     <string name="chat_camera_unavailable">No camera app is available</string>
+    <string name="phone_camera_auto_capturing">Taking photo automatically…</string>
     <string name="ai_tool_listen_ambient_name">Ambient Answer</string>
     <string name="ai_tool_listen_ambient_desc">Auto-listen and answer nearby speech</string>
     <!-- Head motion sensing: glasses IMU data query (v1) -->
@@ -1774,6 +1811,9 @@
     <string name="ai_tool_ask_user_name">Ask for Your Pick</string>
     <string name="ai_tool_manage_memory_name">Remember Preference</string>
     <string name="ai_tool_run_code_name">Run Program</string>
+    <string name="ai_tool_forge_capability_name">Forge Capability</string>
+    <string name="ai_tool_apply_workflow_template_name">Apply Workflow Template</string>
+    <string name="ai_tool_suggest_prompt_patch_name">Suggest Prompt Preference</string>
     <string name="ai_tool_open_aiui_app_name">Open Agent App</string>
     <string name="ai_tool_open_aiui_app_desc">Demo on phone or open on glasses</string>
     <string name="ai_tool_install_aiui_project_name">Install Chat-Generated AIUI Project</string>

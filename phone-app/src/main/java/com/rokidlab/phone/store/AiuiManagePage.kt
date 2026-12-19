@@ -354,9 +354,11 @@ private suspend fun reinstallGenerated(
  * 删除记录 + 手机端 .aix 包；源码目录/眼镜端文件按弹窗选项连带删除。
  * 眼镜端删除失败不回滚本地记录（本地已删干净，眼镜残留靠超量自动清理）。
  *
- * **源文件有两份，必须都删**：私有镜像（`filesDir/aiui_projects/<项目>/`，打包 .aix 读它）
- * 与公开的 `Download/<项目>/`（MediaStore，用户在文件管理器里看到的就是这份）。
- * 旧实现只删了前者，用户看到的现象是「项目删了，手机下载目录里的源文件还在」。
+ * **源文件有两份，必须都删**：Lab 共享盘的工程源码（`aiui_projects/<项目>/`，打包 .aix 读它，
+ * 容器内即 /mnt/lab/aiui_projects/…）与公开的 `Download/<项目>/`（MediaStore，用户在文件
+ * 管理器里看到的就是这份）。旧实现只删了前者，用户看到的现象是「项目删了，手机下载目录里的源文件还在」。
+ * 2026-12-19：源码已从 App 私有镜像搬到共享盘 —— 除按登记的旧路径删，再按当前根目录解析删一次，
+ * 兜住"登记路径还是迁移前私有目录"的旧记录。
  */
 private suspend fun deleteRecord(
     ctx: android.content.Context,
@@ -370,6 +372,11 @@ private suspend fun deleteRecord(
     AiuiAppRegistry.remove(ctx, r.agentId)
     if (deleteSource) {
         runCatching { r.sourceProjectDir?.let { File(it).deleteRecursively() } }
+        runCatching {
+            r.project?.takeIf { it.isNotBlank() }?.let {
+                com.rokidlab.phone.ai.AiuiProject.projectDir(ctx, it).deleteRecursively()
+            }
+        }
         runCatching { r.project?.takeIf { it.isNotBlank() }?.let { com.rokidlab.phone.ai.WebTools.deleteDownloadedProject(ctx, it) } }
     }
     runCatching { AiuiProject.deletePackageFiles(ctx, r.agentId) }

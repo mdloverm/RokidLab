@@ -20,6 +20,16 @@ internal data class PickedImage(
     val fileUrl: String,
     /** 给模型的多模态载荷（**JPEG**，本体不含 `data:` 前缀，见 AiConversationService 的拼装） */
     val base64Jpeg: String,
+    /**
+     * 共享盘镜像的容器路径（`/mnt/lab/chat_img-….jpg`；null = 落盘失败，降级为只有宿主路径）。
+     *
+     * 2026-12-19 用户反馈修：上传的图片原来**只在** App 私有 `files/chat_attachments`，
+     * proot 容器（run_shell / ffmpeg 等）完全看不到 —— /mnt/lab 只绑共享盘，
+     * 私有目录没有挂载。与 VisionToolProvider.deliverImage（look/phone/capture_screen）
+     * 对齐：同一张 JPEG 经 [ProotShell.saveToShare] 再落一份到共享盘，
+     * 容器内工具就能直接处理用户上传的图。失败不拦主流程（降级为不回报容器路径）。
+     */
+    val labPath: String? = null,
 )
 
 /** 选中的文本文件：显示名 + 解码后的正文 */
@@ -36,6 +46,12 @@ internal data class PickedText(
      * 存一份纯文本副本，卡片才能长期打开。代价是一点磁盘（正文上限 4MB）。
      */
     val savedPath: String? = null,
+    /**
+     * Lab 共享盘副本的容器路径（`/mnt/lab/chat_attach-….txt`；null = 落盘失败）。
+     * 2026-12-19 与图片附件同口径（用户"统一管理 + 随做随改"）：容器内工具与文件管理器
+     * 可直接读写这份；私有副本仍只当文件卡的长期档案。副本统一转成 UTF-8。
+     */
+    val labPath: String? = null,
 )
 
 /**
@@ -178,12 +194,21 @@ internal object ChatAttachments {
         if (oriented !== decoded) decoded.recycle()
 
         val target = dir(ctx).apply { mkdirs() }
-        val file = File(target, "img-${System.currentTimeMillis()}.jpg")
+        val stamp = System.currentTimeMillis()
+        val file = File(target, "img-$stamp.jpg")
         file.writeBytes(jpeg)
-        Log.i(TAG, "readImage: ${file.name} ${jpeg.size} B (${scaled.width}x${scaled.height})")
+        // 镜像一份进共享盘（/mnt/lab ↔ 下载/Lab）：容器内工具（run_shell/ffmpeg）由此可读
+        // 用户上传的图 —— 不落这一份，模型拿到的私有路径在容器里就是死路（2026-12-19 用户反馈）。
+        val labPath = com.rokidlab.phone.platform.ProotShell.saveToShare(
+            ctx,
+            "chat_img-$stamp.jpg",
+            jpeg,
+        )
+        Log.i(TAG, "readImage: ${file.name} ${jpeg.size} B (${scaled.width}x${scaled.height}) lab=$labPath")
         PickedImage(
             fileUrl = "file://" + file.absolutePath,
             base64Jpeg = Base64.encodeToString(jpeg, Base64.NO_WRAP),
+            labPath = labPath,
         )
     }.onFailure { Log.e(TAG, "readImage failed", it) }.getOrNull()
 
@@ -251,12 +276,23 @@ internal object ChatAttachments {
             f.writeText(text)
             f.absolutePath
         }.onFailure { Log.w(TAG, "cache picked file failed: ${it.message}") }.getOrNull()
-        Log.i(TAG, "readText: $name ${bytes.size} B chars=${text.length} truncated=$truncated")
+        // 镜像一份进 Lab 共享盘（/mnt/lab ↔ 下载/Lab）：与图片附件同口径，统一管理、容器可直接读
+        val labPath = runCatching {
+            val stamp = System.currentTimeMillis()
+            val safe = name.replace(Regex("[^\\w.\\-\\u4e00-\\u9fa5]"), "_").take(60)
+            com.rokidlab.phone.platform.ProotShell.saveToShare(
+                ctx,
+                "chat_attach-$stamp-$safe.txt",
+                text.toByteArray(Charsets.UTF_8),
+            )
+        }.onFailure { Log.w(TAG, "mirror picked file to lab failed: ${it.message}") }.getOrNull()
+        Log.i(TAG, "readText: $name ${bytes.size} B chars=${text.length} truncated=$truncated lab=$labPath")
         PickedText(
             name = name,
             text = text,
             truncated = truncated,
             savedPath = saved,
+            labPath = labPath,
         )
     }.onFailure { Log.e(TAG, "readText failed", it) }.getOrNull()
 }

@@ -457,8 +457,9 @@ private fun formatBackupSize(bytes: Long): String =
 /**
  * 从 [AgentStep.Artifact.path]（绝对路径）反推项目名 + 相对路径。
  *
- * 项目根固定为 `filesDir/aiui_projects/<projectName>/`，所以在绝对路径里找
- * `aiui_projects/` 这段之后的第一个路径段就是项目名，剩余的就是项目内相对路径。
+ * 项目根固定为 `<Lab共享盘>/aiui_projects/<projectName>/`（2026-12-19 起为下载/Lab/aiui_projects，
+ * 此前是 filesDir/aiui_projects —— 目录名没变，两种历史绝对路径都能按同一个 marker 解析），
+ * 所以在绝对路径里找 `aiui_projects/` 这段之后的第一个路径段就是项目名，剩余的就是项目内相对路径。
  * 路径不含 `aiui_projects/`（如下载目录的文件）→ 返回 null（不走 FileWorkspace）。
  */
 private fun analyzeProjectPath(path: String): ProjectPath? {

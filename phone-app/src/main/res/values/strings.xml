@@ -817,6 +817,9 @@
     <string name="chat_slash_summary_prompt">请总结一下我们当前的对话要点</string>
     <string name="chat_slash_plan_prompt">现在是计划模式（只读调研期）。请先只用只读工具把情况查清楚，再用 update_plan 输出 2~6 条带状态的步骤计划；**不要执行任何写操作或修改动作**——计划出来后我点了「批准执行」再动手。如果之前的对话里我已经说过要做什么，就基于那个内容来规划。</string>
     <string name="chat_slash_skill_insert">请使用技能「%1$s」：</string>
+    <string name="chat_slash_workflow_title">工作流</string>
+    <string name="chat_slash_workflow_insert">请按工作流「%1$s」执行：</string>
+    <string name="chat_slash_workflow_steps_fmt">%1$d 步</string>
     <!-- C3（2026-11-24）：插件命令只声明未实现 command/execute 处理时的提示。
          插件注册的命令由插件自己执行，Lab 无 Host 命令执行器，不能假装已执行。 -->
     <string name="chat_slash_plugin_cmd_decl_only">「%1$s」是插件命令，该插件未实现执行处理，已填入输入框</string>
@@ -1098,6 +1101,39 @@
     <!-- 乐奇聊天 - AI 技能（用户自定义） -->
     <string name="chat_settings_skills">AI 技能</string>
     <string name="chat_settings_skills_hint">命中描述时自动按步骤执行</string>
+
+    <!-- 能力进化（自我进化可观测面板）：自动产物、版本链、质量分、提示词提案 -->
+    <string name="chat_settings_evolution">能力进化</string>
+    <string name="chat_settings_evolution_hint">自动沉淀的能力、版本链与质量分，可回滚</string>
+    <string name="evolution_manage_title">能力进化</string>
+    <string name="evolution_manage_hint">自动沉淀的技能/工具/工作流与提示词偏好；可回滚到旧版本</string>
+    <string name="evolution_summary">自动技能 %1$d · 自动工具 %2$d · 工作流 %3$d · 提示词 %4$d</string>
+    <string name="evolution_empty">还没有自动沉淀的能力。同类任务反复做成后会自动炼成技能或工作流。</string>
+    <string name="evolution_section_capabilities">能力与版本链</string>
+    <string name="evolution_section_signatures">做法质量分</string>
+    <string name="evolution_section_patches">提示词提案记录</string>
+    <string name="evolution_section_signatures_empty">还没有质量样本（每轮对话结束后自动累积）</string>
+    <string name="evolution_section_patches_empty">还没有提示词提案</string>
+    <string name="evolution_kind_skill">技能</string>
+    <string name="evolution_kind_tool">工具</string>
+    <string name="evolution_kind_workflow">工作流</string>
+    <string name="evolution_kind_prompt">提示词</string>
+    <string name="evolution_quality_avg">均分 %1$.1f（%2$d 次样本）</string>
+    <string name="evolution_quality_none">暂无质量样本</string>
+    <string name="evolution_hits">命中 %1$d 次</string>
+    <string name="evolution_version_current">当前</string>
+    <string name="evolution_version_same">内容同当前</string>
+    <string name="evolution_version_rollback">回滚</string>
+    <string name="evolution_delete">删除</string>
+    <string name="evolution_clear">清空</string>
+    <string name="evolution_clear_confirm_title">清空提示词偏好</string>
+    <string name="evolution_clear_confirm">清空「%1$s」的附加提示词，并移除它的版本记录？提案记录会保留。</string>
+    <string name="evolution_rollback_to">回滚到 v%1$d</string>
+    <string name="evolution_signature_line">%1$s\n均分 %2$.1f · %3$d 次 · 最近 %4$d</string>
+    <string name="evolution_patch_applied">已采纳</string>
+    <string name="evolution_patch_rejected">未采纳</string>
+    <string name="evolution_delete_confirm_title">删除自动能力</string>
+    <string name="evolution_delete_confirm">删除「%1$s」？之后同类任务会重新学习，版本记录一并移除。</string>
 
     <!-- dsh 插件中心（POC）：同款外壳 + 原生内核，索引为第三方内容 -->
     <string name="plugin_center_title">插件中心</string>
@@ -1775,6 +1811,7 @@
     <string name="ai_tool_take_phone_photo_name">手机拍照</string>
     <string name="ai_tool_take_phone_photo_desc">用手机自己的系统相机拍一张照给 AI 看</string>
     <string name="chat_camera_unavailable">没有找到可用的相机应用</string>
+    <string name="phone_camera_auto_capturing">正在自动拍照…</string>
     <string name="ai_tool_listen_ambient_name">环境音应答</string>
     <string name="ai_tool_listen_ambient_desc">开启后自动听周围说话并回答</string>
     <!-- 头动感知：眼镜 IMU 数据查询（v1） -->
@@ -1797,6 +1834,9 @@
     <string name="ai_tool_ask_user_name">请你拍板</string>
     <string name="ai_tool_manage_memory_name">记住偏好</string>
     <string name="ai_tool_run_code_name">运行程序</string>
+    <string name="ai_tool_forge_capability_name">沉淀能力</string>
+    <string name="ai_tool_apply_workflow_template_name">套用工作流模板</string>
+    <string name="ai_tool_suggest_prompt_patch_name">建议提示词偏好</string>
     <string name="ai_tool_open_aiui_app_name">打开智能体应用</string>
     <string name="ai_tool_open_aiui_app_desc">在手机上演示或送到眼镜打开</string>
     <string name="ai_tool_install_aiui_project_name">安装对话生成的AIUI项目</string>
