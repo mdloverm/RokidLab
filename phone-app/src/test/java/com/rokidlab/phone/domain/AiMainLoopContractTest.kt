@@ -285,7 +285,10 @@ class AiMainLoopContractTest {
             // 2026-12-17 基线调整：108→110。长任务正文修复在 AiGlassesDelivery 最终回复前
             // 补发带 Lab 标记的 ASR_Result/ASR_End 两帧（重建官方 activeTtsItemId），
             // 两处都是真实调用；无其它语义变化。
-            "sendCustomCmd" to 110,
+            // 2026-12-19 基线调整：110→111。ChatScreen.kt 相机/附件改动新增一条说明注释含
+            // `sendCustomCmd` 字面（「sendCustomCmd 是跨进程调用，主线程里做会卡帧」），
+            // 纯注释增量，无调用/语义变化。
+            "sendCustomCmd" to 111,
             "visionRejectedRef" to 14,
             "pauseHitRef" to 13,
             "heartbeatStop" to 4,

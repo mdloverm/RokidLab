@@ -146,9 +146,10 @@ class ApprovalGateTest {
             )
         }
         assertEquals(
-            "伪工具应恰为 9 个（4 个原有 + 技能管理三件套 + ask_user 决策点伪工具 + " +
-                "4b-2 新增的 run_code PTC 唯一具名工具；新增/删除都要同步这里）",
-            9,
+            "伪工具应恰为 12 个（4 个原有 + 技能管理三件套 + ask_user 决策点伪工具 + " +
+                "4b-2 新增的 run_code PTC 唯一具名工具 + 进化中心三件套 " +
+                "forge_capability / apply_workflow_template / suggest_prompt_patch；新增/删除都要同步这里）",
+            12,
             PseudoTools.names().size,
         )
     }
@@ -288,6 +289,10 @@ class ApprovalGateTest {
         //   与 install_packages 同判据：rootfs 可重下；页面路径另有 PageElevatedDomainGuard 更严）。
         // ★ 2026-10-02 手机应用卸载 uninstall_phone_app（EXTERNAL，卸载后应用与数据不可恢复；
         //   系统卸载确认框只是第二道保险，模型侧必须先过闸门）。
+        // ★ 2026-12-18 DSH/MCP 管理面与 ADB 原语入闸（EXTERNAL + BLOCK）：
+        //   adb_push / adb_shell（向眼镜推文件、跑 shell，触达设备外部状态）；
+        //   install_dsh_plugin / uninstall_dsh_plugin / uninstall_mcp_server（装卸第三方包）；
+        //   delete_dsh_theme / delete_dsh_wallpaper（删除用户资产，不可恢复）。
         // 本断言的职责：守住闸门只服务被显式选中的这几个 —— 任何人新增 EXTERNAL_SIDE_EFFECT
         // 工具，都必须回到这里同步，并补一条像 E3b / E3c / E3d 那样的确认用例。
         val external = ToolRegistry.toolList
@@ -297,14 +302,21 @@ class ApprovalGateTest {
         assertEquals(
             "若此项变化，说明确认闸门的服务对象变了，请同步回归用例（见 E3b / E3c / E3d）",
             listOf(
+                "adb_push",
+                "adb_shell",
                 "delete_calendar_event",
+                "delete_dsh_theme",
+                "delete_dsh_wallpaper",
                 "delete_file",
                 "delete_knowledge_doc",
                 "delete_script",
+                "install_dsh_plugin",
                 "install_packages",
                 "manage_glasses_app",
                 "restore_container",
                 "send_sms",
+                "uninstall_dsh_plugin",
+                "uninstall_mcp_server",
                 "uninstall_phone_app",
             ),
             external,

@@ -65,7 +65,8 @@ internal object ExpandDomainToolProvider : ToolProvider {
                     "vision=拍照看图/截屏（look_at_view/capture_screen）｜" +
                     "hearing=环境音听取（listen_ambient）｜" +
                     "shell=Linux 容器与脚本（run_shell/install_packages/save_script）｜" +
-                    "mcp=第三方 MCP 工具（list_mcp_servers）｜" +
+                    "mcp=第三方 MCP 工具（list_mcp_servers/uninstall_mcp_server）｜" +
+                    "dsh=DSH 插件与扩展：插件搜索/安装/卸载、主题与壁纸管理（search_dsh_plugins/install_dsh_plugin/manage_dsh_theme/manage_dsh_wallpaper）｜" +
                     "browser=App 内网页浏览操作（browser_snapshot/browser_click）｜" +
                     "screen=无障碍屏幕操作（tap_screen/type_text）。",
                 parameters = mapOf(
